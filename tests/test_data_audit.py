@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -7,12 +8,13 @@ import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from financedb.audit import compare_category, repair_category
 from financedb.catalog import load_profiles
 from financedb.ingest import SHANGHAI, IngestCancelled, run_ingestion
 from financedb.ops import JobManager
-from financedb.storage import Store
+from financedb.storage import Store, revisions
 from financedb.web import create_app
 
 
@@ -71,6 +73,43 @@ class DataAuditTest(unittest.TestCase):
         status, plan, audit = self.observe(store, [position("000001.SZ", "15")])
         self.assertEqual((status, audit["checked_partitions"], audit["failed_partitions"], plan), ("failed", 0, 1, []))
         self.assertEqual(len(store.list_partitions("daily")), 1)
+
+    def test_us_daily_repair_retains_approved_variants_and_detects_source_drift(self):
+        profile = load_profiles()["us_daily"]
+        request = profile["request"] | {"incremental_days": 1, "incremental_include_today": False,
+                                       "trading_days": False}
+        self.profile = profile | {"request": request}
+        self.profiles = {"us_daily": self.profile}
+        self.targets = ["us_daily"]
+        store = Store("sqlite://")
+        self.addCleanup(store.close)
+        store.initialize()
+
+        existing = position("MSFT", "19") | {"pe": "14"}
+        store.commit_partition(self.profile, "prior", {}, [existing])
+        alternate = position("AAPL", "10")
+        canonical = position("AAPL", "11") | {"pe": "12"}
+        rows = [canonical, alternate, existing, position("MSFT", "18")]
+        status, plan, audit = self.observe(store, rows)
+        self.assertEqual((status, audit["missing"], audit["changed"], audit["source_rows"]), ("complete", 1, 0, 4))
+
+        drifted = [canonical, alternate | {"close": "9"}, *rows[2:]]
+        rejected = repair_category(store, self.profiles, plan, client=FixtureClient(drifted),
+                                   cancelled=lambda: False, notify=lambda _: None)
+        self.assertEqual((rejected["written"], rejected["failed"]), (0, 1))
+        self.assertIn("上游记录已变化", rejected["message"])
+        self.assertEqual(store.query_rows(self.profile)["rows"], [existing])
+        with store.engine.connect() as conn:
+            self.assertEqual(conn.scalars(select(revisions.c.payload)).all(), [])
+
+        result = repair_category(store, self.profiles, plan, client=FixtureClient(list(reversed(rows))),
+                                 cancelled=lambda: False, notify=lambda _: None)
+        self.assertEqual((result["written"], result["failed"]), (1, 0))
+        self.assertCountEqual(store.query_rows(self.profile)["rows"], [existing, canonical])
+        with store.engine.connect() as conn:
+            archived = [json.loads(payload) for payload in conn.scalars(select(revisions.c.payload))]
+        self.assertCountEqual([(row["ts_code"], row["close"]) for row in archived], [("AAPL", "10"), ("AAPL", "11")])
+        self.assertEqual([item["partition_id"] for item in store.list_partitions("us_daily")], ["prior"])
 
     def test_dependency_catalog_is_verified_without_writing_it_or_seeking_its_approval(self):
         store = Store("sqlite://")

@@ -288,18 +288,39 @@ def _incoming_rows(profile, table, key_fields, rows):
         yield row, identity, priority, values
 
 
+def _conflict_order(values):
+    return sum(value not in (None, "") for value in values.values()), _digest(json_text(values))
+
+
+def _prefer_business_row(previous, priority, values, retain_conflicts):
+    if previous is None or priority > previous[0]:
+        return True
+    # No publication time identifies which variant is authoritative. Prefer
+    # a more complete whole quote and break ties independently of row order.
+    return (retain_conflicts and priority == previous[0] and values != previous[1]
+            and _conflict_order(values) > _conflict_order(previous[1]))
+
+
 def _prepare_business_write(profile, table, key_fields, rows, observed_at):
     current, history = {}, {}
     versioned = profile.get("versioned") or profile.get("revision_field") or table.name in {
         "income", "balancesheet", "cashflow", "fina_indicator", "cn_cpi",
     }
+    retain_conflicts = profile.get("retain_conflicting_rows", False)
     for row, identity, priority, values in _incoming_rows(profile, table, key_fields, rows):
-        if identity not in current or priority > current[identity][0]:
+        previous = current.get(identity)
+        if _prefer_business_row(previous, priority, values, retain_conflicts):
             current[identity] = (priority, values)
         if versioned:
-            source_json = json_text(row)
+            variants = (row,)
+        elif retain_conflicts and previous is not None and values != previous[1]:
+            variants = (previous[1], values)
+        else:
+            continue
+        for variant in variants:
+            source_json = json_text(variant)
             content_hash = _digest(source_json)
-            record_key = _revision_key(profile, row, content_hash)
+            record_key = _revision_key(profile, variant, content_hash)
             history[(record_key, content_hash)] = {
                 "dataset_id": table.name, "record_key": record_key, "content_hash": content_hash,
                 "event_date": normalize_date(values.get(profile.get("date_field"))),
@@ -565,8 +586,9 @@ class Store:
         table = business_tables[_profile_id(profile)]
         key_fields = _key_fields(profile)
         current, source = {}, {}
+        retain_conflicts = profile.get("retain_conflicting_rows", False)
         for row, identity, priority, values in _incoming_rows(profile, table, key_fields, rows):
-            if identity not in current or priority > current[identity][0]:
+            if _prefer_business_row(current.get(identity), priority, values, retain_conflicts):
                 current[identity] = (priority, values)
                 source[identity] = row
 

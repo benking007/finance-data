@@ -23,6 +23,22 @@ def _changes_digest(profile, differences):
     return sha256(json_text(content).encode()).hexdigest()
 
 
+def _approved_repair_rows(profile, changes, source):
+    if not profile.get("retain_conflicting_rows"):
+        return changes
+    table = business_tables[profile.get("id") or profile["api_name"]]
+    keys = table.info["key_fields"]
+
+    def identity(row):
+        values = project_fields(table, row)
+        return tuple(values[field] for field in keys)
+
+    # The plan counts canonical business rows. Include their verified variants
+    # so the storage layer can preserve the conflict in the same transaction.
+    approved = {identity(row) for row in changes}
+    return [row for row in source if identity(row) in approved]
+
+
 class _Audit:
     def __init__(self, store, profiles, targets, visible, notify):
         self.store = store
@@ -150,14 +166,16 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
             if fetched.capped:
                 raise IngestError("该分片已无法验证完整性，请重新走查")
             differences = store.compare_business_rows(profile, fetched.rows)
-            if not any(differences.values()):
+            changes = [*differences["missing"], *differences["changed"]]
+            if profile.get("retain_conflicting_rows") or not changes:
                 if _changes_digest(profile, {"source": fetched.rows}) != item["source_digest"]:
                     raise IngestError("分片的上游记录已变化，请重新走查")
+            if not changes:
                 progress["skipped"] += 1
             elif _changes_digest(profile, differences) != item["digest"]:
                 raise IngestError("差异已变化，请重新走查")
             elif not cancelled():
-                applied = store.apply_business_rows(profile, [*differences["missing"], *differences["changed"]])
+                applied = store.apply_business_rows(profile, _approved_repair_rows(profile, changes, fetched.rows))
                 progress["written"] += applied["inserted"] + applied["updated"]
             else:
                 break

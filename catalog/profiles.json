@@ -8019,9 +8019,10 @@
       "category": "美股数据",
       "doc_id": 254,
       "doc_url": "https://tushare.pro/document/2?doc_id=254",
-      "description": "按官方数据字典采集美股日线行情，保留字段及其原始单位。",
+      "description": "采集美股未复权日线行情，保留字段及其原始单位。同一股票代码和交易日有多条不同记录时，查询优先返回有值字段更多的一条。",
       "api_name": "us_daily",
       "mode": "history",
+      "retain_conflicting_rows": true,
       "key": [
         "ts_code",
         "trade_date"

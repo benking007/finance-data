@@ -1,8 +1,11 @@
+import json
 import unittest
+
+from sqlalchemy import select
 
 from financedb.catalog import load_profiles
 from financedb.ingest import Partition, RequestError, _partition_id, run_ingestion
-from financedb.storage import PAGINATION_VERIFIED_MESSAGE, Store
+from financedb.storage import PAGINATION_VERIFIED_MESSAGE, Store, revisions
 
 
 DAY, PREVIOUS = "20261125", "20261124"
@@ -38,11 +41,13 @@ class DailyClient:
 
 
 class ExplicitDailyClient(DailyClient):
-    def __init__(self, rows, *, offset_base=0, page_size=3, reject_zero=False):
+    def __init__(self, rows, *, offset_base=0, page_size=3, reject_zero=False, sample_size=None, ignore_limit=False):
         super().__init__(rows, supports_paging=False)
         self.offset_base = offset_base
         self.page_size = page_size
         self.reject_zero = reject_zero
+        self.sample_size = sample_size
+        self.ignore_limit = ignore_limit
         self.explicit_rows = rows
         self.day_pagination = True
         self.trailing_row = None
@@ -52,11 +57,11 @@ class ExplicitDailyClient(DailyClient):
             return super().query(profile, params, cancelled=cancelled)
         self.calls.append((profile["id"], params.copy()))
         if "offset" not in params or ("trade_date" in params and not self.day_pagination):
-            return list(reversed(self.rows[-profile["row_limit"]:]))
+            return list(reversed(self.rows[-(self.sample_size or profile["row_limit"]):]))
         if params["offset"] < self.offset_base and self.reject_zero:
             raise RequestError("offset 从 1 开始")
         offset = max(0, params["offset"] - self.offset_base)
-        size = min(self.page_size, params["limit"])
+        size = self.page_size if self.ignore_limit else min(self.page_size, params["limit"])
         if self.trailing_row and offset == len(self.explicit_rows):
             return [self.trailing_row]
         return self.explicit_rows[offset:offset + size]
@@ -81,6 +86,53 @@ class USDailyCapTest(unittest.TestCase):
 
     def day_checkpoint(self):
         return next(item for item in self.store.list_partitions("us_daily") if item["params"] == {"trade_date": DAY})
+
+    def variants(self, code):
+        with self.store.engine.connect() as conn:
+            payloads = conn.scalars(select(revisions.c.payload).where(
+                revisions.c.dataset_id == "us_daily", revisions.c.instrument == code,
+            ))
+            return [{key: value for key, value in json.loads(payload).items() if value is not None}
+                    for payload in payloads]
+
+    def test_uncapped_conflicting_rows_resume_without_reloading_completed_day(self):
+        self.store.initialize()
+        previous = {"trade_date": PREVIOUS}
+        previous_partition = _partition_id(self.profile, Partition(previous), "history")
+        self.store.commit_partition(self.profile, previous_partition, previous, [quotation("AAPL", PREVIOUS)])
+        current = {"trade_date": DAY}
+        current_partition = _partition_id(self.profile, Partition(current), "history")
+        self.store.record_failure(self.profile, current_partition, current, "业务键相同的记录")
+
+        first = quotation("AAC.U")
+        alternate = first | {"close": "12.6", "open": "12.4"}
+        source_row = first | {"provider_metadata": "raw-only"}
+        client = DailyClient([source_row, alternate, source_row], supports_paging=False)
+        result = self.collect(client, start=PREVIOUS)
+
+        self.assertEqual((result["status"], result["skipped"]), ("complete", 1), result)
+        self.assertEqual(client.daily_calls(), [current])
+        checkpoint = self.day_checkpoint()
+        self.assertEqual(checkpoint["partition_id"], current_partition)
+        self.assertEqual((checkpoint["status"], checkpoint["source_count"], checkpoint["row_count"]), ("complete", 3, 1))
+        self.assertEqual(self.store.row_count("us_daily"), 2)
+        public = self.store.query_rows(self.profile, code="AAC.U")["rows"]
+        self.assertEqual(public, [alternate])
+        self.assertCountEqual(self.variants("AAC.U"), [first, alternate])
+        self.assertEqual(self.variants("AAPL"), [])
+
+    def test_same_key_equal_coverage_has_stable_current_quote_across_source_order(self):
+        first = quotation("AAC.U")
+        alternate = first | {"close": "12.6"}
+        result = self.collect(DailyClient([first, alternate], supports_paging=False))
+        self.assertEqual(result["status"], "complete", result)
+        as_delivered = self.store.query_rows(self.profile)["rows"]
+
+        self.store = Store("sqlite://")
+        self.addCleanup(self.store.close)
+        result = self.collect(DailyClient([alternate, first], supports_paging=False))
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(self.store.query_rows(self.profile)["rows"], as_delivered)
 
     def test_verified_pagination_repairs_legacy_failure_and_skips_completed_day(self):
         client = DailyClient([quotation("AAPL", PREVIOUS), *self.rows], supports_paging=True)
@@ -120,6 +172,37 @@ class USDailyCapTest(unittest.TestCase):
         self.assertEqual(self.collect(client)["status"], "partial")
         self.assertFalse(any("ts_code" in params for params in client.daily_calls()))
 
+    def test_unverified_capped_day_keeps_conflicts_and_recovers_on_same_scope_resume(self):
+        first = self.rows[0]
+        alternate = first | {"close": "12.6"}
+        rows = [first, alternate, *self.rows[1:]]
+        client = DailyClient([quotation("AAPL", PREVIOUS), *rows], supports_paging=False)
+        result = self.collect(client, start=PREVIOUS)
+
+        self.assertEqual(result["status"], "partial", result)
+        blocked = self.day_checkpoint()
+        self.assertIn("已保留触顶样本", blocked["message"])
+        self.assertIn("名录外", blocked["message"])
+        self.assertCountEqual(self.variants(first["ts_code"]), [first, alternate])
+        self.assertEqual(len(self.store.query_rows(self.profile, code=first["ts_code"])["rows"]), 1)
+
+        client.calls.clear()
+        retry = self.collect(client, start=PREVIOUS)
+        self.assertEqual((retry["status"], retry["skipped"]), ("partial", 3), retry)
+        self.assertTrue(all(params.get("trade_date", params.get("start_date")) == DAY
+                            and "ts_code" not in params for params in client.daily_calls()))
+
+        paged = ExplicitDailyClient(rows, page_size=4)
+        recovered = self.collect(paged, start=PREVIOUS)
+        self.assertEqual((recovered["status"], recovered["skipped"]), ("complete", 1), recovered)
+        checkpoint = self.day_checkpoint()
+        self.assertEqual(checkpoint["partition_id"], blocked["partition_id"])
+        self.assertEqual(checkpoint["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assertEqual(self.store.row_count("us_daily"), len(self.rows) + 1)
+        self.assertCountEqual(self.variants(first["ts_code"]), [first, alternate])
+        self.assertTrue(all(params.get("trade_date", params.get("start_date")) == DAY
+                            and "ts_code" not in params for params in paged.daily_calls()))
+
     def test_explicit_pagination_accepts_different_order_and_detects_offset_base(self):
         for base, reject_zero in ((0, False), (1, False), (1, True)):
             with self.subTest(base=base, reject_zero=reject_zero):
@@ -145,6 +228,24 @@ class USDailyCapTest(unittest.TestCase):
         self.assertIn({"start_date": DAY, "end_date": DAY, "offset": len(self.rows), "limit": 3},
                       client.daily_calls())
 
+    def test_verified_offsets_can_use_observed_page_limit_when_provider_ignores_requested_limit(self):
+        client = ExplicitDailyClient(self.rows, page_size=6, sample_size=6, ignore_limit=True)
+        result = self.collect(client)
+
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(self.day_checkpoint()["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assertEqual(self.store.row_count("us_daily"), len(self.rows))
+        self.assertTrue(any(params.get("offset") == len(self.rows) for params in client.daily_calls()))
+
+    def test_page_larger_than_observed_provider_limit_remains_partial(self):
+        client = ExplicitDailyClient(self.rows, page_size=7, sample_size=6, ignore_limit=True)
+        result = self.collect(client)
+
+        self.assertEqual(result["status"], "partial", result)
+        self.assertIn(f"续页未通过验证 · {DAY}（首批 6 行", self.day_checkpoint()["message"])
+        self.assertIn("分页首批返回 7 行", self.day_checkpoint()["message"])
+        self.assertIn("已保留触顶样本", self.day_checkpoint()["message"])
+
     def test_explicit_pagination_must_contain_original_sample(self):
         client = ExplicitDailyClient(self.rows)
         client.explicit_rows = self.rows[:-1] + [quotation("DIFFERENT"), quotation("NEW")]
@@ -167,12 +268,35 @@ class USDailyCapTest(unittest.TestCase):
         self.assertEqual(result["status"], "partial", result)
         self.assertIn("短页之后仍有记录", self.day_checkpoint()["message"])
 
-    def test_repeated_business_key_outside_overlap_keeps_partition_partial(self):
+    def test_distinct_same_key_rows_outside_overlap_can_be_paginated(self):
+        first = self.rows[1]
+        alternate = first | {"close": "12.6"}
+        rows = self.rows[:4] + [alternate] + self.rows[4:]
+        client = ExplicitDailyClient(rows, page_size=4)
+        result = self.collect(client)
+
+        self.assertEqual(result["status"], "complete", result)
+        checkpoint = self.day_checkpoint()
+        self.assertEqual(checkpoint["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assertEqual(checkpoint["source_count"], len(rows))
+        self.assertEqual(self.store.row_count("us_daily"), len(self.rows))
+        self.assertCountEqual(self.variants(first["ts_code"]), [first, alternate])
+        self.assertEqual(self.variants("AAPL"), [])
+        self.assertFalse(any("ts_code" in params for params in client.daily_calls()))
+
+    def test_identical_row_repeated_outside_overlap_keeps_partition_partial(self):
         client = ExplicitDailyClient(self.rows, page_size=4)
         client.explicit_rows = self.rows[:4] + [self.rows[1]] + self.rows[4:]
         result = self.collect(client)
         self.assertEqual(result["status"], "partial", result)
-        self.assertIn("分页含重复业务键", self.day_checkpoint()["message"])
+        self.assertIn("分页含重复来源记录", self.day_checkpoint()["message"])
+
+    def test_identical_first_rows_do_not_turn_zero_based_paging_into_one_based(self):
+        client = ExplicitDailyClient(self.rows, page_size=4)
+        client.explicit_rows = [self.rows[0], *self.rows]
+        result = self.collect(client)
+        self.assertEqual(result["status"], "partial", result)
+        self.assertIn("分页含重复来源记录", self.day_checkpoint()["message"])
 
     def test_early_history_probe_rechecks_unverified_split_marker_but_skips_normal_day(self):
         complete, unchecked = "20180102", "20180103"

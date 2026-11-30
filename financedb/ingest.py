@@ -1066,6 +1066,7 @@ def _validated_rows(
     required_keys = set(keys) - nullable_keys
     optional_keys = nullable_keys.intersection(request.get("optional_response_fields", ()))
     versioned = profile.get("versioned") or profile.get("revision_field")
+    retain_conflicts = profile.get("retain_conflicting_rows", False)
     dimension_names = [*request.get("cap_dimensions", {}), *request.get("cap_observed_dimensions", ())]
     selectors = {name: name for name in dimension_names} | request.get("validate_parameters", {})
     if request.get("cap_category_values"):
@@ -1110,11 +1111,11 @@ def _validated_rows(
                 if request.get("clip_out_of_window"):
                     continue
                 raise PartitionDateMismatch(f"来源返回了分片日期以外的记录（{date_field}）")
-        if keys and not versioned:
+        if keys and (not versioned or retain_conflicts):
             identity = tuple(row[name] for name in keys)
             if any(isinstance(value, (dict, list)) for value in identity):
                 raise IngestError("来源业务键出现非标量字段")
-            if all(value not in (None, "") for value in identity):
+            if not retain_conflicts and all(value not in (None, "") for value in identity):
                 previous = by_identity.setdefault(identity, row)
                 if previous != row:
                     raise IngestError("同一分片内有内容不同且业务键相同的记录")
@@ -1210,7 +1211,7 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         zero = []
     try:
         one = _page_fingerprints(fetch(1, head_size))
-        if one and (not zero or zero[0] == one[0]):
+        if one and (not zero or zero[:head_size] == one[:head_size]):
             offset, head = 1, one
         elif one and len(zero) > 1 and zero[1] == one[0]:
             offset, head = 0, zero
@@ -1219,16 +1220,22 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
 
         cap = profile["row_limit"]
         initial = fetch(offset, cap)
-        if len(initial) <= 1 or len(initial) > cap or _page_fingerprints(initial[:len(head)]) != head:
+        observed_ceiling = max(cap, len(first_page))
+        if len(initial) > observed_ceiling:
+            raise PaginationError(f"分页首批返回 {len(initial)} 行，超过本次采用的响应上界 {observed_ceiling} 行")
+        if len(initial) <= 1 or _page_fingerprints(initial[:len(head)]) != head:
             raise PaginationError("分页首批没有复现已核验的起始记录")
+        # The endpoint may honor offsets while returning more than the
+        # requested limit. Bound subsequent batches by the first explicit page.
         rows = _collect_pages(client, profile, partition.params, {
-            "page_size": len(initial), "max_pages": 101, "initial_offset": offset, "verify_end": True,
+            "page_size": len(initial), "observed_page_size": len(initial), "max_pages": 101,
+            "initial_offset": offset, "verify_end": True,
         }, cancelled, capped_first=initial)
-        validated = _validated_rows(profile, partition, rows)
-        keys = {tuple(row[name] for name in profile["key"]) for row in validated}
-        if len(keys) != len(rows):
-            raise PaginationError("分页含重复业务键")
-        if not set(_page_fingerprints(first_page)).issubset(_page_fingerprints(rows)):
+        _validated_rows(profile, partition, rows)
+        markers = set(_page_fingerprints(rows))
+        if len(markers) != len(rows):
+            raise PaginationError("分页含重复来源记录")
+        if not set(_page_fingerprints(first_page)).issubset(markers):
             raise PaginationError("分页缺少触顶样本中的已知记录")
         if len(rows) <= len(first_page):
             raise PaginationError("分页未返回触顶样本以外的记录，无法验证覆盖范围")
@@ -1864,7 +1871,11 @@ class _DatasetPull:
         self._gateway_failures = 0
 
         if result.capped or result.probe_needs_daily:
-            coverage_gaps = [f"续页未通过验证（{result.pagination_error}）"] if result.pagination_error else []
+            coverage_gaps = []
+            if result.pagination_error:
+                stamp = partition.params.get(request.get("date_param", "trade_date"))
+                day = f" · {stamp}" if stamp else ""
+                coverage_gaps.append(f"续页未通过验证{day}（首批 {len(raw)} 行，{result.pagination_error}）")
             try:
                 children = partition.probe_children if result.probe_needs_daily else list(
                     _split(self.profile, partition, self.universe, self.dated_universe, raw, coverage_gaps=coverage_gaps)
