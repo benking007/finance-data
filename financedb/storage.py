@@ -213,6 +213,9 @@ def _profile_id(profile):
 def split_scope_message(profile, params):
     request = profile.get("request", {})
     source = request.get("cap_code_supplement")
+    if request.get("cap_code_source_exchange"):
+        sources = "+".join(request["cap_code_sources"])
+        source = f'{request["cap_code_source_exchange"]}:{sources}'
     if request.get("cap_candidate_code_sources"):
         # The candidate list cannot certify a capped parent. Recheck older
         # synthetic "complete" markers while keeping ordinary daily checkpoints.

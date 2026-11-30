@@ -916,6 +916,8 @@ def _split(
             field = request.get("cap_code_source_field")
             sources = request.get("cap_code_sources", ())
             candidate_sources = request.get("cap_candidate_code_sources", ())
+            source_exchange = request.get("cap_code_source_exchange")
+            suffix = request.get("cap_code_suffix")
             if candidate_sources:
                 values = []
                 unavailable = []
@@ -930,6 +932,11 @@ def _split(
                     coverage_gaps.append("候选标的名录无法证明全市场覆盖")
                     if unavailable:
                         coverage_gaps.append(f"尚无完整名录（{', '.join(unavailable)}）")
+            elif source_exchange and partition.start:
+                values = list(dict.fromkeys(
+                    code for source_id in sources
+                    for code in universe(source_id, exchange=source_exchange, listed_on=partition.start.date(), suffix=suffix)
+                ))
             elif date_source and dated_universe and partition.start:
                 values = dated_universe(date_source, partition.start.date(), field)
             elif sources:
@@ -956,7 +963,10 @@ def _split(
                     if not candidate_sources:
                         # The observed codes are valid selectors but do not
                         # establish that the list covers every code.
-                        values = list(dict.fromkeys([*observed, *values]))
+                        additional = observed
+                        if suffix:
+                            additional = [code for code in observed if isinstance(code, str) and code.endswith(suffix)]
+                        values = list(dict.fromkeys([*additional, *values]))
             if candidate_sources:
                 # The sample is saved separately. Recover codes missing from it
                 # without re-querying every listing on each capped day.
@@ -1115,6 +1125,7 @@ def _page_fingerprints(rows):
 def _collect_pages(client, profile, params, pagination, cancelled, *, capped_first=None):
     configured = pagination["page_size"]
     size = min(configured, profile.get("row_limit") or configured)
+    max_response_size = max(size, pagination.get("observed_page_size", size))
     overlap = min(pagination.get("overlap", 2), size - 1)
     if overlap < 1:
         raise PaginationError("分页参数无法校验相邻批次边界")
@@ -1126,8 +1137,8 @@ def _collect_pages(client, profile, params, pagination, cancelled, *, capped_fir
         _check_cancelled(cancelled)
         page = client.query(profile, {**params, offset_name: position, limit_name: size}, cancelled=cancelled)
         _check_cancelled(cancelled)
-        if len(page) > size:
-            raise PaginationError(f"分页 {offset_name}={position} 返回 {len(page)} 行，超过请求的 {size} 行")
+        if len(page) > max_response_size:
+            raise PaginationError(f"分页 {offset_name}={position} 返回 {len(page)} 行，超过可核验的 {max_response_size} 行")
         return page
 
     rows = list(fetch(offset) if capped_first is None else capped_first)
@@ -1142,7 +1153,7 @@ def _collect_pages(client, profile, params, pagination, cancelled, *, capped_fir
         if len(markers) < overlap or markers[:overlap] != previous[-overlap:]:
             raise PaginationError(f"分页 {offset_name}={position} 未接上前页边界，无法核验分页")
         fresh = set(markers[overlap:]) - seen
-        if not fresh and (len(page) == size or (capped_first is not None and page_number == 1)):
+        if not fresh and (len(page) >= size or (capped_first is not None and page_number == 1)):
             raise PaginationError(f"分页 {offset_name}={position} 未提供可核验的新记录，无法核验分页")
         rows.extend(page[overlap:])
         if len(page) < size:
@@ -1159,6 +1170,10 @@ def _verified_capped_pages(client, profile, partition, first_page, cancelled):
         return None
     for initial_offset in request.get("capped_pagination_offsets", (0,)):
         options = {"page_size": profile["row_limit"], "max_pages": 101, "initial_offset": initial_offset}
+        if request.get("capped_pagination_observed_size"):
+            # Some responses exceed the documented cap. Accept only the
+            # observed size, while requiring a short page below the cap.
+            options["observed_page_size"] = len(first_page)
         try:
             rows = _collect_pages(client, profile, partition.params, options, cancelled, capped_first=first_page)
         except RequestError as exc:
@@ -1247,6 +1262,93 @@ class _FetchedPartition:
     incomplete_reason: str | None = None
 
 
+def _verified_fund_history(client, profile, selectors, cancelled):
+    """Check pagination on the documented fund-only request before using its coverage."""
+    def probe(offset):
+        _check_cancelled(cancelled)
+        rows = client.query(profile, {**selectors, "offset": offset, "limit": 1}, cancelled=cancelled)
+        _check_cancelled(cancelled)
+        return rows
+
+    try:
+        _check_cancelled(cancelled)
+        unpaged = client.query(profile, selectors, cancelled=cancelled)
+        _check_cancelled(cancelled)
+        if len(unpaged) < 2 or unpaged[0] == unpaged[1]:
+            return None
+        witnesses = set(_page_fingerprints(unpaged))
+    except RequestError as exc:
+        if exc.retryable or exc.status == "blocked" or exc.network_unavailable:
+            raise
+        return None
+    except PaginationError:
+        return None
+
+    for first in (0, 1):
+        try:
+            head = probe(first)
+            if head != unpaged[:1] or probe(first + 1) != unpaged[1:2]:
+                continue
+            page_size = min(500, profile.get("row_limit") or 500)
+            rows = _collect_pages(client, profile, selectors, {
+                "page_size": page_size, "initial_offset": first, "max_pages": 100,
+            }, cancelled)
+            if (rows[:2] == unpaged[:2] and witnesses.issubset(_page_fingerprints(rows))
+                    and not probe(first + len(rows))):
+                return rows
+        except RequestError as exc:
+            if exc.retryable or exc.status == "blocked" or exc.network_unavailable:
+                raise
+            continue
+        except PaginationError:
+            continue
+    return None
+
+
+def _verified_report_days(client, profile, partition, sample, selectors, observed, irregular_day, table, cancelled):
+    """Use exact report-date bounds only after they reproduce witnessed rows."""
+    request = profile["request"]
+    first, last = partition.start.date(), partition.end.date()
+    if (last - first).days >= 91:
+        return None
+    start_param = request.get("start_param", "start_date")
+    end_param = request.get("end_param", "end_date")
+    cache = {}
+
+    def fetch(day):
+        if day in cache:
+            return cache[day]
+        stamp = day.strftime("%Y%m%d")
+        exact = replace(sample, params={**selectors, start_param: stamp, end_param: stamp},
+                        start=datetime.combine(day, time_of_day.min), end=datetime.combine(day, time_of_day.max))
+        _check_cancelled(cancelled)
+        raw = _fetch_partition(client, profile, exact.params, cancelled)
+        _check_cancelled(cancelled)
+        if profile.get("row_limit") is not None and len(raw) >= profile["row_limit"]:
+            raise IngestError("单日报告期响应达到请求上限")
+        rows = _validated_rows(profile, exact, raw)
+        if not observed.get(day, set()).issubset(_projected_row(table, row) for row in rows):
+            raise IngestError("单日报告期响应缺少已知记录")
+        cache[day] = rows
+        return rows
+
+    # Probe both bounds and confirm that non-quarter dates can be selected.
+    controls = {min(observed), max(observed), irregular_day}
+    if len(controls) == 1:
+        controls.add(min(controls) - DAY)
+    try:
+        for day in sorted(controls):
+            fetch(day)
+        return [row for offset in range((last - first).days + 1)
+                for row in fetch(first + timedelta(days=offset))]
+    except RequestError as exc:
+        if exc.retryable or exc.status == "blocked" or exc.network_unavailable:
+            raise
+    except IngestError:
+        pass
+    return None
+
+
 def _fetch_report_periods(client, profile, partition, raw, cancelled):
     """Recover a report-date window after the provider returned an out-of-range row."""
     request = profile["request"]
@@ -1258,7 +1360,7 @@ def _fetch_report_periods(client, profile, partition, raw, cancelled):
     observed = defaultdict(set)
     inside = []
     announcements = set()
-    irregular = False
+    irregular_day = None
     for row in _validated_rows(profile, sample, raw):
         try:
             reporting_day = _source_datetime(row.get(date_field)).date()
@@ -1266,7 +1368,8 @@ def _fetch_report_periods(client, profile, partition, raw, cancelled):
             raise IngestError(f"无法解析来源日期字段 {date_field}") from None
         observed[reporting_day].add(_projected_row(table, row))
         quarter_end = _next_period(_period_floor(reporting_day, "quarter"), "quarter") - DAY == reporting_day
-        irregular = irregular or not quarter_end
+        if not quarter_end and irregular_day is None:
+            irregular_day = reporting_day
         if start <= reporting_day <= end:
             inside.append(row)
             if not quarter_end:
@@ -1297,7 +1400,25 @@ def _fetch_report_periods(client, profile, partition, raw, cancelled):
             raise IngestError(f"报告期 {stamp} 缺少原分片已返回的记录，无法核验覆盖范围")
         return rows
 
-    if irregular:
+    if irregular_day is not None:
+        try:
+            full = _verified_fund_history(client, profile, selectors, cancelled)
+            if full is not None:
+                try:
+                    verified = _validated_rows(profile, sample, full)
+                    witnesses = set().union(*observed.values())
+                    if witnesses.issubset(_projected_row(table, row) for row in verified):
+                        recovered = [row for row in verified if start <= _source_datetime(row.get(date_field)).date() <= end]
+                        return _FetchedPartition(recovered, _validated_rows(profile, partition, recovered), False, True)
+                except (IngestError, ValueError):
+                    pass
+            recovered = _verified_report_days(client, profile, partition, sample, selectors, observed, irregular_day,
+                                              table, cancelled)
+            if recovered is not None:
+                return _FetchedPartition(recovered, _validated_rows(profile, partition, recovered), False, False)
+        except RequestError as exc:
+            return _FetchedPartition(inside, [], False, False, verification_error=exc,
+                                     incomplete_reason="基金持仓报告期核验遇到接口异常，覆盖范围待核验")
         # Documented period values are quarter ends. Observed exceptional dates
         # can be saved and used to look up their announcements, but do not define
         # a complete reporting calendar.
@@ -1871,8 +1992,9 @@ def run_ingestion(
     unique_codes = list(dict.fromkeys(codes or []))
     scope = f"incremental:{today.isoformat()}" if mode == "incremental" else "history"
     snapshot_scope = f"snapshot:{today.isoformat()}"
-    universes: dict[tuple[str, str | None], list[str]] = {}
-    universe_failures: dict[tuple[str, str | None], tuple[str, float | None]] = {}
+    universes: dict[tuple[str, str | None, str | None], list[str]] = {}
+    universe_failures: dict[tuple[str, str | None, str | None], tuple[str, float | None]] = {}
+    universe_lifetimes = {}
     universe_locks = defaultdict(Lock)
     universe_lock = Lock()
 
@@ -1894,15 +2016,32 @@ def run_ingestion(
             return auditor.instrument_values(source, field, event_date=event_date)
         return store.instrument_values(source, field, event_date=event_date) if field or event_date else store.instrument_codes(source)
 
-    def verified_universe(source: str, field: str | None = None) -> list[str]:
+    def verified_universe(source: str, field: str | None = None, *, exchange: str | None = None,
+                          listed_on: date | None = None, suffix: str | None = None) -> list[str]:
         with universe_lock:
-            lock = universe_locks[source, field]
+            lock = universe_locks[source, field, exchange]
         with lock:
             _check_cancelled(should_stop)
-            return _load_universe(source, field)
+            values = _load_universe(source, field, exchange)
+            if suffix:
+                values = [code for code in values if code.endswith(suffix)]
+                if not values:
+                    raise IngestError(f"{source} 缺少 {exchange} 合约名录，无法核验拆分覆盖范围")
+            if listed_on is None or auditor is not None:
+                return values
+            if source not in universe_lifetimes:
+                universe_lifetimes[source] = store.instrument_lifetimes(source)
+            lifetimes = universe_lifetimes[source]
+            stamp = listed_on.isoformat()
+            active = []
+            for code in values:
+                first, last = lifetimes.get(code, (None, None))
+                if (not first or first <= stamp) and (not last or stamp <= last):
+                    active.append(code)
+            return active
 
-    def _load_universe(source: str, field: str | None) -> list[str]:
-        key = source, field
+    def _load_universe(source: str, field: str | None, exchange: str | None) -> list[str]:
+        key = source, field, exchange
         if key in universe_failures:
             message, retry_at = universe_failures[key]
             if retry_at is None or time.monotonic() < retry_at:
@@ -1938,15 +2077,18 @@ def run_ingestion(
             source_profile = profiles.get(source, {})
             source_request = source_profile.get("request", {})
             strategy = source_request.get("strategy")
-            if strategy not in ("snapshot", "parameter_grid") or not all(
+            selectors = [params for params in _grid(source_request)
+                         if exchange is None or params.get("exchange") == exchange]
+            if strategy not in ("snapshot", "parameter_grid") or not selectors or not all(
                 partition_verified(
                     source,
                     _partition_id(source_profile, Partition(params), snapshot_scope),
                     row_limit=source_profile.get("row_limit"),
                 )
-                for params in _grid(source_request)
+                for params in selectors
             ):
-                raise IngestError(f"缺少本日完整标的名录，请先成功同步 {source}")
+                hint = f"（{exchange}）" if exchange else ""
+                raise IngestError(f"缺少本日完整标的名录，请先成功同步 {source}{hint}")
             values = instrument_values(source, field)
             if source_request.get("require_nonempty"):
                 values = [value for value in values if value.strip()]
