@@ -6,7 +6,7 @@ from unittest.mock import patch
 import httpx
 
 from financedb.catalog import load_profiles
-from financedb.ingest import IngestCancelled, RateLimiter, TushareClient, run_ingestion
+from financedb.ingest import IngestCancelled, RateLimiter, RequestError, TushareClient, run_ingestion
 from financedb.storage import Store
 
 
@@ -42,12 +42,55 @@ class IngestionMetricsTest(unittest.TestCase):
         limiter.acquire(self.profiles["anns_d"])
         self.assertEqual(self.clock.now, 60)
 
-        limiter = RateLimiter(500, endpoint_per_minute=500)
-        for _ in range(30):
-            limiter.acquire(self.profiles["stk_factor_pro"])
-        before = self.clock.now
-        limiter.acquire(self.profiles["stk_factor_pro"])
-        self.assertEqual(self.clock.now - before, 60)
+        for dataset_id in ("stk_factor_pro", "top10_cb_holders"):
+            with self.subTest(dataset_id=dataset_id):
+                limiter = RateLimiter(500, endpoint_per_minute=500)
+                before = self.clock.now
+                for _ in range(30):
+                    limiter.acquire(self.profiles[dataset_id])
+                self.assertEqual(self.clock.now, before)
+                limiter.acquire(self.profiles[dataset_id])
+                self.assertEqual(self.clock.now - before, 60)
+
+    def test_business_minute_limit_pauses_before_retrying_same_request(self):
+        requests = []
+
+        def respond(request):
+            requests.append((self.clock.now, json.loads(request.content)["params"]))
+            if len(requests) == 1:
+                return httpx.Response(200, json={
+                    "code": 40203,
+                    "msg": "您访问接口(top10_cb_holders)频率超限(30次/分钟)",
+                })
+            return httpx.Response(200, json={"code": 0, "data": {"fields": [], "items": []}})
+
+        profile = self.profiles["top10_cb_holders"]
+        params = {"ts_code": "110059.SH"}
+        with TushareClient("fixture", attempts=2, transport=httpx.MockTransport(respond)) as client:
+            self.assertEqual(client.query(profile, params), [])
+            self.assertEqual(client.metrics["retries"], 1)
+        self.assertEqual(requests, [(0, params), (60, params)])
+
+    def test_exhausted_request_shares_lower_limit_without_deferring_unrelated_endpoints(self):
+        limiter = RateLimiter()
+        limited = httpx.MockTransport(lambda _: httpx.Response(200, json={
+            "code": 40203, "msg": "访问频率超限(2 次 / 分钟)",
+        }))
+        healthy = httpx.MockTransport(lambda _: httpx.Response(
+            200, json={"code": 0, "data": {"fields": [], "items": []}},
+        ))
+        profile = self.profiles["top10_cb_holders"]
+        with TushareClient("fixture", attempts=1, limiter=limiter, transport=limited) as client:
+            with self.assertRaisesRegex(RequestError, "40203"):
+                client.query(profile, {})
+        with TushareClient("fixture", limiter=limiter, transport=healthy) as peer:
+            self.assertEqual(peer.query(self.profiles["cb_issue"], {}), [])
+            self.assertEqual(self.clock.now, 0)
+            for _ in range(2):
+                self.assertEqual(peer.query(profile, {}), [])
+                self.assertEqual(self.clock.now, 60)
+            self.assertEqual(peer.query(profile, {}), [])
+            self.assertEqual(self.clock.now, 120)
 
     def test_lower_configured_endpoint_budget_and_daily_cap_are_preserved(self):
         limiter = RateLimiter(500, per_day=2, endpoint_per_minute=1)

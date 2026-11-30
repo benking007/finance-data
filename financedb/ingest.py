@@ -102,6 +102,14 @@ class GatewayError(RequestError):
     """An HTTP gateway or service availability failure."""
 
 
+class EndpointQuotaError(RequestError):
+    """Tushare returned an explicit per-minute limit for the endpoint."""
+
+    def __init__(self, message: str, per_minute: int) -> None:
+        super().__init__(message, status="blocked", retryable=True, stop_dataset=True)
+        self.per_minute = per_minute
+
+
 class MissingSourceData(RequestError):
     """Tushare reported no data for a request that still needs scope validation."""
 
@@ -145,6 +153,7 @@ class RateLimiter:
         self.account = (per_minute, per_day)
         self.endpoint_per_minute = endpoint_per_minute
         self._calls: dict[tuple[str, int], deque[float]] = defaultdict(deque)
+        self._reported_limits: dict[str, tuple[int, float]] = {}
         self._lock = Lock()
 
     @classmethod
@@ -163,23 +172,36 @@ class RateLimiter:
             endpoint_per_minute=positive("FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE", 50),
         )
 
+    @staticmethod
+    def _endpoint(profile: Mapping[str, Any]) -> str:
+        group = profile.get("quota", {}).get("group", profile["api_name"])
+        return f"endpoint:{group}"
+
+    def defer_endpoint(self, profile: Mapping[str, Any], per_minute: int) -> None:
+        endpoint = self._endpoint(profile)
+        with self._lock:
+            previous_limit, _ = self._reported_limits.get(endpoint, (per_minute, 0))
+            self._reported_limits[endpoint] = (min(previous_limit, per_minute), time.monotonic() + 60)
+
     def acquire(
         self, profile: Mapping[str, Any], cancelled: Cancelled | None = None
     ) -> None:
         quota = profile.get("quota", {})
-        group = quota.get("group", profile["api_name"])
-        buckets = [
-            ("account", 60, self.account[0]),
-            ("account", 86400, self.account[1]),
-            (f"endpoint:{group}", 60, min(quota.get("per_minute", self.endpoint_per_minute), self.endpoint_per_minute)),
-            (f"endpoint:{group}", 86400, quota.get("per_day")),
-        ]
-        buckets = [(name, period, int(cap)) for name, period, cap in buckets if cap]
+        endpoint = self._endpoint(profile)
+        configured_limit = min(quota.get("per_minute", self.endpoint_per_minute), self.endpoint_per_minute)
         while True:
             _check_cancelled(cancelled)
             with self._lock:
                 now = time.monotonic()
-                wait = 0.0
+                reported_limit, cooldown_until = self._reported_limits.get(endpoint, (configured_limit, now))
+                buckets = [
+                    ("account", 60, self.account[0]),
+                    ("account", 86400, self.account[1]),
+                    (endpoint, 60, min(configured_limit, reported_limit)),
+                    (endpoint, 86400, quota.get("per_day")),
+                ]
+                buckets = [(name, period, int(cap)) for name, period, cap in buckets if cap]
+                wait = max(0.0, cooldown_until - now)
                 for name, period, cap in buckets:
                     calls = self._calls[name, period]
                     while calls and calls[0] <= now - period:
@@ -313,6 +335,8 @@ class TushareClient:
                 finally:
                     self._add_metrics(dataset_id, http_seconds=time.monotonic() - started)
             except RequestError as exc:
+                if isinstance(exc, EndpointQuotaError):
+                    self._limiter.defer_endpoint(profile, exc.per_minute)
                 if not exc.retryable or exc.retry_after > 120:
                     raise
                 backoff = (2 ** attempt) + random.uniform(0, 0.5)
@@ -409,6 +433,9 @@ class TushareClient:
         )
         quota = any(word in lowered for word in ("频次", "限流", "频率", "rate limit", "too many"))
         if quota:
+            minute_limit = re.search(r"([1-9][0-9]*)\s*次\s*[/／]\s*分钟", message[:350])
+            if code_text == "40203" and minute_limit:
+                return EndpointQuotaError(detail, int(minute_limit.group(1)))
             return RequestError(detail, status="blocked", retryable=True, stop_dataset=True)
         if invalid_token or str(code) == "2002" or any(
             word in lowered for word in ("无权", "权限", "permission")
@@ -1132,6 +1159,7 @@ def _collect_pages(client, profile, params, pagination, cancelled, *, capped_fir
     offset = pagination.get("initial_offset", 0)
     offset_name = pagination.get("offset_param", "offset")
     limit_name = pagination.get("limit_param", "limit")
+    verify_end = pagination.get("verify_end", False)
 
     def fetch(position):
         _check_cancelled(cancelled)
@@ -1153,14 +1181,66 @@ def _collect_pages(client, profile, params, pagination, cancelled, *, capped_fir
         if len(markers) < overlap or markers[:overlap] != previous[-overlap:]:
             raise PaginationError(f"分页 {offset_name}={position} 未接上前页边界，无法核验分页")
         fresh = set(markers[overlap:]) - seen
-        if not fresh and (len(page) >= size or (capped_first is not None and page_number == 1)):
+        if not fresh and (len(page) >= size or (capped_first is not None and page_number == 1 and not verify_end)):
             raise PaginationError(f"分页 {offset_name}={position} 未提供可核验的新记录，无法核验分页")
         rows.extend(page[overlap:])
         if len(page) < size:
+            if verify_end and fetch(offset + len(rows)):
+                raise PaginationError("短页之后仍有记录，无法核验分页末尾")
             return rows
         seen.update(fresh)
         previous = markers
     raise PaginationError("达到分页安全上限，无法核验完整性")
+
+
+def _verified_explicit_capped_pages(client, profile, partition, first_page, cancelled):
+    """Prove explicit offset semantics without assuming the unpaged sample's order."""
+    def fetch(offset, limit):
+        _check_cancelled(cancelled)
+        rows = client.query(profile, {**partition.params, "offset": offset, "limit": limit}, cancelled=cancelled)
+        _check_cancelled(cancelled)
+        return rows
+
+    head_size = min(2, profile["row_limit"])
+    try:
+        zero = _page_fingerprints(fetch(0, head_size))
+    except RequestError as exc:
+        if exc.retryable or exc.status == "blocked" or exc.network_unavailable or exc.stop_dataset:
+            raise
+        zero = []
+    try:
+        one = _page_fingerprints(fetch(1, head_size))
+        if one and (not zero or zero[0] == one[0]):
+            offset, head = 1, one
+        elif one and len(zero) > 1 and zero[1] == one[0]:
+            offset, head = 0, zero
+        else:
+            raise PaginationError("起始偏移未验证，接口可能忽略 offset")
+
+        cap = profile["row_limit"]
+        initial = fetch(offset, cap)
+        if len(initial) <= 1 or len(initial) > cap or _page_fingerprints(initial[:len(head)]) != head:
+            raise PaginationError("分页首批没有复现已核验的起始记录")
+        rows = _collect_pages(client, profile, partition.params, {
+            "page_size": len(initial), "max_pages": 101, "initial_offset": offset, "verify_end": True,
+        }, cancelled, capped_first=initial)
+        validated = _validated_rows(profile, partition, rows)
+        keys = {tuple(row[name] for name in profile["key"]) for row in validated}
+        if len(keys) != len(rows):
+            raise PaginationError("分页含重复业务键")
+        if not set(_page_fingerprints(first_page)).issubset(_page_fingerprints(rows)):
+            raise PaginationError("分页缺少触顶样本中的已知记录")
+        if len(rows) <= len(first_page):
+            raise PaginationError("分页未返回触顶样本以外的记录，无法验证覆盖范围")
+    except RequestError as exc:
+        if exc.retryable or exc.status == "blocked" or exc.network_unavailable or exc.stop_dataset:
+            raise
+        raise PaginationError(f"接口拒绝分页请求（{exc}）") from exc
+    except IngestError as exc:
+        if isinstance(exc, (PaginationError, IngestCancelled)):
+            raise
+        raise PaginationError(f"分页记录校验失败（{exc}）") from exc
+    return rows
 
 
 def _verified_capped_pages(client, profile, partition, first_page, cancelled):
@@ -1168,6 +1248,23 @@ def _verified_capped_pages(client, profile, partition, first_page, cancelled):
     if (request.get("cap_prefer_date_split") and partition.start is not None
             and partition.end is not None and partition.start.date() < partition.end.date()):
         return None
+    if request.get("verify_explicit_capped_pagination"):
+        try:
+            return _verified_explicit_capped_pages(client, profile, partition, first_page, cancelled)
+        except PaginationError as exc:
+            params = dict(partition.params)
+            day = params.pop(request.get("date_param", "trade_date"), None)
+            if not day:
+                raise
+            # Tushare documents both date forms. Reopen the same day without
+            # changing the original partition or its persisted checkpoint.
+            params.update({request.get("start_param", "start_date"): day,
+                           request.get("end_param", "end_date"): day})
+            try:
+                return _verified_explicit_capped_pages(client, profile, replace(partition, params=params),
+                                                       first_page, cancelled)
+            except PaginationError:
+                raise exc from None
     for initial_offset in request.get("capped_pagination_offsets", (0,)):
         options = {"page_size": profile["row_limit"], "max_pages": 101, "initial_offset": initial_offset}
         if request.get("capped_pagination_observed_size"):
@@ -1260,6 +1357,7 @@ class _FetchedPartition:
     verification_error: RequestError | None = None
     probe_needs_daily: bool = False
     incomplete_reason: str | None = None
+    pagination_error: str | None = None
 
 
 def _verified_fund_history(client, profile, selectors, cancelled):
@@ -1472,6 +1570,7 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     request = profile["request"]
     cap = profile.get("row_limit")
     paginated = bool(request.get("pagination"))
+    pagination_error = None
     raw = _fetch_partition(client, request_profile, partition.params, cancelled)
     _check_cancelled(cancelled)
     capped = bool(cap and len(raw) >= cap and not paginated)
@@ -1482,6 +1581,8 @@ def fetch_validated_partition(client, profile, partition, cancelled):
             if request.get("retain_capped_rows"):
                 return _FetchedPartition(raw, [], True, False, verification_error=exc)
             raise
+        except PaginationError as exc:
+            verified, pagination_error = None, str(exc)
         if verified is not None:
             raw, capped, paginated = verified, False, True
     try:
@@ -1490,7 +1591,7 @@ def fetch_validated_partition(client, profile, partition, cancelled):
         if not request.get("fallback_report_period"):
             raise
         return _fetch_report_periods(client, request_profile, partition, raw, cancelled)
-    return _FetchedPartition(raw, rows, capped, paginated)
+    return _FetchedPartition(raw, rows, capped, paginated, pagination_error=pagination_error)
 
 
 class _DatasetPull:
@@ -1763,7 +1864,7 @@ class _DatasetPull:
         self._gateway_failures = 0
 
         if result.capped or result.probe_needs_daily:
-            coverage_gaps = []
+            coverage_gaps = [f"续页未通过验证（{result.pagination_error}）"] if result.pagination_error else []
             try:
                 children = partition.probe_children if result.probe_needs_daily else list(
                     _split(self.profile, partition, self.universe, self.dated_universe, raw, coverage_gaps=coverage_gaps)
@@ -1772,7 +1873,7 @@ class _DatasetPull:
                 raise
             except IngestError as exc:
                 if request.get("retain_capped_rows"):
-                    self._save_partial(partition_id, partition, raw, str(exc))
+                    self._save_partial(partition_id, partition, raw, "。".join([*coverage_gaps, str(exc)]))
                 else:
                     self._failure(partition_id, partition, exc)
                 return False

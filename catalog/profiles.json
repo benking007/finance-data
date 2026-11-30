@@ -8136,7 +8136,7 @@
         ],
         "cap_candidate_code_sources": ["us_basic", "us_etf_basic"],
         "verify_capped_pagination": true,
-        "capped_pagination_offsets": [0, 1],
+        "verify_explicit_capped_pagination": true,
         "retain_capped_rows": true,
         "history_empty_probe": {
           "days": 180,
@@ -17388,6 +17388,9 @@
       "description": "按官方数据字典采集可转债十大持有人，保留字段及其原始单位。",
       "api_name": "top10_cb_holders",
       "mode": "history",
+      "quota": {
+        "per_minute": 30
+      },
       "key": [
         "ts_code",
         "end_date",
