@@ -145,6 +145,8 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
             fetched = fetch_validated_partition(client, profile, partition, cancelled)
             if fetched.verification_error:
                 raise fetched.verification_error
+            if fetched.incomplete_reason:
+                raise IngestError(fetched.incomplete_reason)
             if fetched.capped:
                 raise IngestError("该分片已无法验证完整性，请重新走查")
             differences = store.compare_business_rows(profile, fetched.rows)

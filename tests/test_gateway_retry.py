@@ -81,6 +81,24 @@ class GatewayRetryTest(unittest.TestCase):
         self.assertEqual((report["status"], report["failed"]), ("failed", 3))
         self.assertEqual(calls, [FIRST] * 3 + [SECOND] * 3 + [THIRD] * 3)
 
+    def test_index_weekly_has_one_longer_retry_after_gateway_errors(self):
+        profile = load_profiles()["index_weekly"]
+        calls = []
+
+        def respond(request):
+            calls.append(json.loads(request.content)["params"])
+            if len(calls) <= 3:
+                return httpx.Response(502)
+            return httpx.Response(200, json={"code": 0, "data": {"fields": [], "items": []}})
+
+        with patch("financedb.ingest._wait") as wait, TushareClient(
+            "fixture", attempts=3, transport=httpx.MockTransport(respond),
+        ) as client:
+            self.assertEqual(client.query(profile, {"ts_code": "000001.SH"}), [])
+        self.assertEqual(calls, [{"ts_code": "000001.SH"}] * 4)
+        self.assertEqual(wait.call_count, 3)
+        self.assertGreaterEqual(wait.call_args.args[0], 8)
+
     def test_retry_after_still_stops_other_requests_for_the_dataset(self):
         profile = load_profiles()["etf_sh_cons"]
         calls = []

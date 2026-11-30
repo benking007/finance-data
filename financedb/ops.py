@@ -292,7 +292,7 @@ class JobManager:
                 offline = self._runs.get("offline")
                 previous = offline.job if offline and offline.job.get("is_full") else self._full_job
                 if (previous and previous.get("recent_history")
-                        and previous["status"] in {"cancelled", "interrupted"}):
+                        and previous["status"] in {"cancelled", "interrupted", "partial"}):
                     first, last = _date_input(previous["start"]), _date_input(previous["end"])
                 else:
                     first, last = recent_history_range(datetime.now(LOCAL_ZONE).date())

@@ -8134,7 +8134,10 @@
         "cap_split": [
           "ts_code"
         ],
-        "cap_code_source": "us_basic",
+        "cap_candidate_code_sources": ["us_basic", "us_etf_basic"],
+        "verify_capped_pagination": true,
+        "capped_pagination_offsets": [0, 1],
+        "retain_capped_rows": true,
         "history_empty_probe": {
           "days": 180,
           "control_start": "2019-09-03",
@@ -11652,6 +11655,7 @@
         "code_source": "index_basic",
         "window_days": 365,
         "sample_days": 100,
+        "gateway_extra_retry_seconds": 8,
         "sample_codes": [
           "000001.SH",
           "399001.SZ"
@@ -15744,7 +15748,7 @@
       "category": "期货数据",
       "doc_id": 468,
       "doc_url": "https://tushare.pro/document/2?doc_id=468",
-      "description": "按官方数据字典采集南华期货指数日线行情，保留字段及其原始单位。",
+      "description": "按 Tushare 接口列出的南华指数代码和日期区间采集日线行情。",
       "api_name": "fut_index_daily",
       "mode": "history",
       "key": [
@@ -15822,11 +15826,19 @@
         }
       },
       "request": {
-        "strategy": "date",
-        "date_param": "trade_date",
+        "strategy": "code_window",
+        "window_days": 92,
         "sample_days": 30,
-        "trading_days": true,
-        "exchange": "SSE"
+        "incremental_days": 7,
+        "empty_verified_code_window": true,
+        "fixed_codes": [
+          "NHAI.NH", "NHCI.NH", "NHECI.NH", "NHFI.NH", "NHII.NH", "NHMI.NH", "NHNFI.NH", "NHPMI.NH",
+          "A.NH", "AG.NH", "AL.NH", "AP.NH", "AU.NH", "BB.NH", "BU.NH", "C.NH", "CF.NH", "CS.NH", "CU.NH",
+          "CY.NH", "ER.NH", "FB.NH", "FG.NH", "FU.NH", "HC.NH", "I.NH", "J.NH", "JD.NH", "JM.NH", "JR.NH",
+          "L.NH", "LR.NH", "M.NH", "ME.NH", "NI.NH", "P.NH", "PB.NH", "PP.NH", "RB.NH", "RM.NH", "RO.NH",
+          "RS.NH", "RU.NH", "SC.NH", "SF.NH", "SM.NH", "SN.NH", "SP.NH", "SR.NH", "TA.NH", "TC.NH", "V.NH",
+          "WR.NH", "WS.NH", "Y.NH", "ZN.NH"
+        ]
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -21875,7 +21887,9 @@
         "strategy": "code_window",
         "window_days": 31,
         "code_param": "ts_code",
-        "code_source": "stock_basic"
+        "code_source": "stock_basic",
+        "code_pattern": "(?:6(?!89)[0-9]{5}\\.SH|[03][0-9]{5}\\.SZ|(?:[48][0-9]{5}|92[0-9]{4})\\.BJ)",
+        "empty_verified_code_window": true
       },
       "date_field": "trade_date",
       "code_field": "ts_code",

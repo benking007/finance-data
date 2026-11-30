@@ -359,7 +359,7 @@ class WorkflowTest(unittest.TestCase):
     def test_history_plans_every_configured_dataset_without_dates(self):
         class InstrumentStore:
             def instrument_codes(self, dataset_id):
-                return ["TEST", "801003.SI"]
+                return ["TEST", "801003.SI", "600000.SH"]
 
             def instrument_values(self, dataset_id, field=None, *, event_date=None):
                 return self.instrument_codes(dataset_id)

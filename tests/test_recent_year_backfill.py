@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from financedb.business_tables import business_tables
 from financedb.catalog import load_profiles
-from financedb.ingest import run_ingestion
+from financedb.ingest import RequestError, run_ingestion
 from financedb.ops import ACTIVE, FULL_JOB_OPERATION, JobManager
 from financedb.storage import Store
 from financedb.web import create_app
@@ -37,6 +37,12 @@ class LeapDay(datetime):
     @classmethod
     def now(cls, tz=None):
         return cls(2028, 2, 29, 12, tzinfo=tz)
+
+
+class FollowingDay(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2028, 3, 1, 12, tzinfo=tz)
 
 
 class RecentYearBackfillTest(unittest.TestCase):
@@ -70,7 +76,7 @@ class RecentYearBackfillTest(unittest.TestCase):
         response = browser.post("/auth/register", headers=HEADERS, json=account)
         self.assertEqual(response.status_code, 200, response.text)
 
-    def completed_job(self, browser, started):
+    def completed_job(self, browser, started, *, status="complete"):
         self.assertEqual(started.status_code, 202, started.text)
         job_id = started.json()["job"]["id"]
         deadline = monotonic() + 7
@@ -78,7 +84,7 @@ class RecentYearBackfillTest(unittest.TestCase):
             state = browser.get("/ops/state").json()
             job = state["job"]
             if job and job["id"] == job_id and job["status"] not in ACTIVE:
-                self.assertEqual(job["status"], "complete", job)
+                self.assertEqual(job["status"], status, job)
                 return state
             sleep(0.03)
         self.fail("历史任务未结束")
@@ -169,6 +175,42 @@ class RecentYearBackfillTest(unittest.TestCase):
                 self.assertEqual(calls["factor_value"], [{
                     "ts_code": "000001.SZ", "start_date": "20280130", "end_date": "20280220",
                 }])
+
+    def test_partial_full_job_replays_only_missing_partitions_after_restart(self):
+        calls = []
+        daily = self.daily | {"history_start": "2028-02-26"}
+        failed = {"20280227"}
+
+        def query(dataset_id, params):
+            stamp = params["trade_date"]
+            calls.append(stamp)
+            if stamp in failed:
+                raise RequestError("Tushare HTTP 502")
+            if stamp == "20280228":
+                return []  # A successfully verified empty shard also survives a retry.
+            return [{"ts_code": "000001.SZ", "trade_date": stamp, "close": "12"}]
+
+        with patch("financedb.ops.datetime", LeapDay):
+            manager = self.manager(query, profiles={"daily": daily})
+            with self.browser(manager) as browser:
+                self.register(browser)
+                started = browser.post("/ops/jobs", headers=HEADERS, json={"mode": "history"})
+                initial = self.completed_job(browser, started, status="partial")["full_job"]
+        self.assertEqual(calls, ["20280226", "20280227", "20280228"])
+        manager.close()
+        failed.clear()
+        calls.clear()
+
+        with patch("financedb.ops.datetime", FollowingDay):
+            manager = self.manager(query, profiles={"daily": daily})
+            with self.browser(manager) as browser:
+                self.assertEqual(browser.post("/auth/login", headers=HEADERS, json=ADMIN).status_code, 200)
+                started = browser.post("/ops/jobs", headers=HEADERS, json={"mode": "history"})
+                retried = self.completed_job(browser, started)["full_job"]
+                self.assertEqual((retried["start"], retried["end"]), (initial["start"], initial["end"]))
+                self.assertEqual(retried["datasets"][0]["skipped"], 2)
+                self.assertEqual(manager.store.row_count("daily"), 2)
+        self.assertEqual(calls, ["20280227"])
 
     def test_table_catalog_and_backfill_validate_permissions_and_parameters(self):
         def query(dataset_id, params):

@@ -323,6 +323,21 @@ def _matching_rows(conn, table, fields, values, *, columns=None, lock=False):
         else:
             complete.append(values_tuple)
     step = min(250, 900 // len(selectors))
+    if table.name == "factor_value" and tuple(fields) == ("factor_name", "ts_code", "trade_date"):
+        # A tuple IN starting with the unindexed factor name can scan this
+        # entire table. Restrict the lookup with the existing code/date index.
+        by_code = defaultdict(lambda: defaultdict(set))
+        for entry in complete:
+            _, code, day = entry
+            by_code[code][day].add(entry)
+        for code, keys_by_day in by_code.items():
+            dates = list(keys_by_day)
+            for offset in range(0, len(dates), 16):
+                batch_days = dates[offset:offset + 16]
+                keys = set().union(*(keys_by_day[day] for day in batch_days))
+                query = statement.where(table.c.ts_code == code, table.c.trade_date.in_(batch_days))
+                yield from _exact_matches(conn, query, fields, keys)
+        complete = []
     for offset in range(0, len(complete), step):
         batch = complete[offset:offset + step]
         condition = (selectors[0].in_([value[0] for value in batch]) if len(selectors) == 1
@@ -534,10 +549,10 @@ class Store:
             found = _matching_rows(conn, table, key_fields, expected, columns=[table.c[field] for field in key_fields])
             return expected.issubset(tuple(row.values()) for row in found)
 
-    def date_probe_checkpoints(self, dataset_id, partition_ids, *, row_limit=None):
+    def date_probe_checkpoints(self, dataset_id, partition_ids, *, row_limit=None, split_scope=None):
         with self._read_connection() as conn:
             rows = conn.execute(select(partitions.c.status, partitions.c.source_count,
-                                       self._completed_partition(row_limit).label("done")).where(
+                                       self._completed_partition(row_limit, split_scope).label("done")).where(
                 partitions.c.dataset_id == dataset_id, partitions.c.partition_id.in_(partition_ids),
             )).all()
         return sum(bool(done) for _, _, done in rows), any(status == "complete" or count for status, count, _ in rows)

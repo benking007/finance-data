@@ -1,5 +1,6 @@
 import unittest
 
+from financedb.audit import repair_category
 from financedb.catalog import load_profiles
 from financedb.ingest import run_ingestion
 from financedb.storage import Store
@@ -15,13 +16,16 @@ def holding(day, symbol="600845.SH"):
 
 
 class HoldingsClient:
-    def __init__(self, wide, exact=None):
+    def __init__(self, wide, exact=None, announced=None):
         self.wide = wide
         self.exact = exact or {}
+        self.announced = announced or {}
         self.calls = []
 
     def query(self, profile, params, *, cancelled=None):
         self.calls.append(params.copy())
+        if "ann_date" in params:
+            return self.announced.get(params["ann_date"], [])
         return self.exact.get(params["period"], []) if "period" in params else self.wide
 
 
@@ -95,4 +99,46 @@ class FundHoldingsRecoveryTest(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertIn("非季度末的报告日期", report["message"])
         self.assertEqual(len(client.calls), 1)
+        self.assertEqual(self.store.row_count("fund_portfolio"), 0)
+
+    def test_mixed_periods_keep_only_verified_rows_and_leave_window_partial(self):
+        irregular, announcement = "20260330", "20260425"
+        known = holding(irregular)
+        extra = holding(irregular, "600596.SH")
+        client = HoldingsClient(
+            [known, holding(OUTSIDE), holding(QUARTER)],
+            {QUARTER: [holding(QUARTER)]},
+            {announcement: [known, extra, holding(OUTSIDE)]},
+        )
+        report = self.collect(client)
+        self.assertEqual(report["status"], "partial", report)
+        self.assertIn("非季度末", report["message"])
+        self.assertEqual(client.calls, [
+            {"ts_code": CODE, "start_date": START, "end_date": END},
+            {"ts_code": CODE, "period": QUARTER},
+            {"ts_code": CODE, "ann_date": announcement},
+        ])
+        self.assertCountEqual(self.store.query_rows(self.profile)["rows"], [known, extra, holding(QUARTER)])
+        checkpoint, = self.store.list_partitions("fund_portfolio")
+        self.assertEqual(checkpoint["status"], "partial")
+
+    def test_ignored_announcement_filter_does_not_store_unverified_holdings(self):
+        known = holding("20260330")
+        suspect = holding("20260330", "600596.SH") | {"ann_date": "20260426"}
+        client = HoldingsClient([known, holding(OUTSIDE)], announced={"20260425": [suspect]})
+        self.assertEqual(self.collect(client)["status"], "partial")
+        self.assertEqual(self.store.query_rows(self.profile)["rows"], [known])
+
+    def test_incomplete_report_window_cannot_write_an_approved_audit_repair(self):
+        self.store.initialize()
+        client = HoldingsClient([holding(OUTSIDE), holding("20260330")])
+        plan = {
+            "dataset_id": "fund_portfolio",
+            "params": {"ts_code": CODE, "start_date": START, "end_date": END},
+            "start": "2026-03-01T00:00:00", "end": "2026-05-30T23:59:59", "code": CODE, "api_name": None,
+        }
+        outcome = repair_category(self.store, {"fund_portfolio": self.profile}, [plan], client=client,
+                                  cancelled=lambda: False, notify=lambda _: None)
+        self.assertEqual((outcome["written"], outcome["failed"]), (0, 1))
+        self.assertIn("完整覆盖待核验", outcome["message"])
         self.assertEqual(self.store.row_count("fund_portfolio"), 0)

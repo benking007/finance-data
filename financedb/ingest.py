@@ -10,6 +10,7 @@ import json
 import math
 import os
 import random
+import re
 import tempfile
 import time
 from collections import defaultdict, deque
@@ -99,6 +100,10 @@ class RequestError(IngestError):
 
 class GatewayError(RequestError):
     """An HTTP gateway or service availability failure."""
+
+
+class MissingSourceData(RequestError):
+    """Tushare reported no data for a request that still needs scope validation."""
 
 
 def _check_cancelled(cancelled: Cancelled | None) -> None:
@@ -291,7 +296,8 @@ class TushareClient:
         cancelled: Cancelled | None = None,
     ) -> list[dict[str, Any]]:
         dataset_id = profile.get("id") or profile["api_name"]
-        for attempt in range(self._attempts):
+        gateway_cooldown = profile.get("request", {}).get("gateway_extra_retry_seconds", 0)
+        for attempt in range(self._attempts + bool(gateway_cooldown)):
             started = time.monotonic()
             try:
                 self._limiter.acquire(profile, cancelled)
@@ -307,11 +313,13 @@ class TushareClient:
                 finally:
                     self._add_metrics(dataset_id, http_seconds=time.monotonic() - started)
             except RequestError as exc:
-                if not exc.retryable or attempt + 1 == self._attempts:
-                    raise
-                if exc.retry_after > 120:
+                if not exc.retryable or exc.retry_after > 120:
                     raise
                 backoff = (2 ** attempt) + random.uniform(0, 0.5)
+                if attempt + 1 >= self._attempts:
+                    if attempt + 1 != self._attempts or not gateway_cooldown or not isinstance(exc, GatewayError):
+                        raise
+                    backoff = max(backoff, gateway_cooldown)
                 self._add_metrics(dataset_id, retries=1)
                 started = time.monotonic()
                 try:
@@ -391,6 +399,9 @@ class TushareClient:
         code_text = str(code)
         display_code = code_text if len(code_text) < 8 and code_text.lstrip("-").isdigit() else "未知"
         detail = f"Tushare 业务状态 {display_code}，{message[:350]}"
+        if (code_text == "50101"
+                and message.replace(",", "，").replace(" ", "").rstrip("!！。") == "指定数据不存在，请确认参数"):
+            return MissingSourceData(detail, stop_dataset=True)
         lowered = message.casefold()
         invalid_token = (
             "token" in lowered
@@ -630,15 +641,21 @@ def _codes(
     mode: str,
     universe: Universe | None,
 ) -> list[str]:
+    fixed = request.get("fixed_codes", ())
+    pattern = request.get("code_pattern")
     if explicit:
+        if (fixed and not set(explicit).issubset(fixed)) or (
+            pattern and any(re.fullmatch(pattern, code) is None for code in explicit)
+        ):
+            raise IngestError("指定证券代码不在该接口已配置的标的范围内")
         return list(dict.fromkeys(explicit))
     if mode == "sample" and request.get("sample_codes"):
         return list(request["sample_codes"])
     source = request.get("code_source")
     field = request.get("code_source_field")
     lookup = universe or store.instrument_codes
-    values = []
-    if source:
+    values = list(fixed)
+    if source and not fixed:
         if field:
             values = universe(source, field) if universe else store.instrument_values(source, field)
         else:
@@ -646,6 +663,8 @@ def _codes(
     suffix = request.get("code_suffix")
     if suffix:
         values = [value for value in values if value.endswith(suffix)]
+    if pattern:
+        values = [value for value in values if re.fullmatch(pattern, value)]
     if not values:
         raise IngestError("缺少标的范围，请先同步主数据或明确指定标的")
     return values[: int(request.get("sample_code_count", 3))] if mode == "sample" else values
@@ -1225,6 +1244,7 @@ class _FetchedPartition:
     paginated: bool
     verification_error: RequestError | None = None
     probe_needs_daily: bool = False
+    incomplete_reason: str | None = None
 
 
 def _fetch_report_periods(client, profile, partition, raw, cancelled):
@@ -1236,15 +1256,25 @@ def _fetch_report_periods(client, profile, partition, raw, cancelled):
     table = business_tables[profile.get("id") or profile["api_name"]]
     sample = replace(partition, start=None, end=None, expected_keys=frozenset(), expected_rows=frozenset())
     observed = defaultdict(set)
+    inside = []
+    announcements = set()
+    irregular = False
     for row in _validated_rows(profile, sample, raw):
         try:
             reporting_day = _source_datetime(row.get(date_field)).date()
         except ValueError:
             raise IngestError(f"无法解析来源日期字段 {date_field}") from None
         observed[reporting_day].add(_projected_row(table, row))
-
-    if any(_next_period(_period_floor(day, "quarter"), "quarter") - DAY != day for day in observed):
-        raise IngestError("原分片含有非季度末的报告日期，无法按季度核验覆盖范围")
+        quarter_end = _next_period(_period_floor(reporting_day, "quarter"), "quarter") - DAY == reporting_day
+        irregular = irregular or not quarter_end
+        if start <= reporting_day <= end:
+            inside.append(row)
+            if not quarter_end:
+                try:
+                    announced = _date(row.get("ann_date"))
+                except (ValueError, TypeError):
+                    continue
+                announcements.add(announced.strftime("%Y%m%d"))
     periods = [last for _, last in _dates(None, {"unit": "quarter"}, start, end, "history")]
     range_parameters = {request.get("start_param", "start_date"), request.get("end_param", "end_date")}
     selectors = {name: value for name, value in partition.params.items() if name not in range_parameters}
@@ -1267,12 +1297,51 @@ def _fetch_report_periods(client, profile, partition, raw, cancelled):
             raise IngestError(f"报告期 {stamp} 缺少原分片已返回的记录，无法核验覆盖范围")
         return rows
 
+    if irregular:
+        # Documented period values are quarter ends. Observed exceptional dates
+        # can be saved and used to look up their announcements, but do not define
+        # a complete reporting calendar.
+        def fetch_announcement(stamp):
+            exact = replace(sample, params={**selectors, "ann_date": stamp})
+            _check_cancelled(cancelled)
+            response = _fetch_partition(client, profile, exact.params, cancelled)
+            _check_cancelled(cancelled)
+            rows = _validated_rows(profile, exact, response)
+            try:
+                if any(_date(row.get("ann_date")).strftime("%Y%m%d") != stamp for row in rows):
+                    raise IngestError("来源未按公告日期筛选基金持仓")
+                return [row for row in rows if start <= _source_datetime(row.get(date_field)).date() <= end]
+            except (ValueError, TypeError):
+                raise IngestError("来源返回了无效的基金持仓日期") from None
+
+        checks = [(fetch_period, day) for day in periods]
+        checks.extend((fetch_announcement, stamp) for stamp in sorted(announcements))
+        recovered = {_projected_row(table, row): row for row in inside}
+        error = None
+        for fetch, value in checks:
+            try:
+                recovered.update((_projected_row(table, row), row) for row in fetch(value))
+            except IngestCancelled:
+                raise
+            except RequestError as exc:
+                if exc.retryable or exc.status == "blocked" or exc.network_unavailable:
+                    error = exc
+                    break
+            except IngestError:
+                continue
+        reason = "原分片含有非季度末的报告日期，完整覆盖待核验"
+        if recovered:
+            reason += "，已保留可核验持仓"
+        return _FetchedPartition(list(recovered.values()), [], False, False, verification_error=error,
+                                 incomplete_reason=reason)
+
     recovered = [row for day in periods for row in fetch_period(day)]
     if periods and not recovered:
         # Verify the period selector against an observed report before accepting
         # an otherwise uncorroborated empty response for the requested window.
         fetch_period(max(observed))
-    return recovered
+    return _FetchedPartition(recovered, _validated_rows(profile, partition, recovered), False,
+                             bool(request.get("pagination")))
 
 
 def fetch_validated_partition(client, profile, partition, cancelled):
@@ -1299,8 +1368,7 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     except PartitionDateMismatch:
         if not request.get("fallback_report_period"):
             raise
-        raw = _fetch_report_periods(client, request_profile, partition, raw, cancelled)
-        rows = _validated_rows(profile, partition, raw)
+        return _fetch_report_periods(client, request_profile, partition, raw, cancelled)
     return _FetchedPartition(raw, rows, capped, paginated)
 
 
@@ -1334,6 +1402,7 @@ class _DatasetPull:
         self._range_verified = None
         self._range_lock = Lock()
         self._gateway_failures = 0
+        self._exhausted_writes = 0
 
     def _stored(self, operation, *args, **kwargs):
         started = time.monotonic()
@@ -1438,7 +1507,8 @@ class _DatasetPull:
         known_data = False
         if not done and partition.probe_children:
             child_ids = [_partition_id(self.profile, child, self.scope) for child in partition.probe_children]
-            finished, known_data = self._stored(self.store.date_probe_checkpoints, self.meter.dataset_id, child_ids, row_limit=cap)
+            finished, known_data = self._stored(self.store.date_probe_checkpoints, self.meter.dataset_id, child_ids,
+                                               row_limit=cap, split_scope=split_scope)
             done = finished == len(child_ids)
         if done:
             self.meter.skipped += 1
@@ -1494,19 +1564,52 @@ class _DatasetPull:
         if partition.probe_children:
             empty = not probe_needs_daily and self._probe_empty_range(partition, self.profile)
             return _FetchedPartition([], [], False, False, probe_needs_daily=not empty)
-        return fetch_validated_partition(self.client, self.profile, partition, self._network_cancelled)
+        try:
+            return fetch_validated_partition(self.client, self.profile, partition, self._network_cancelled)
+        except MissingSourceData:
+            if not self._verified_empty_code_window(partition):
+                raise
+            return _FetchedPartition([], [], False, False)
+
+    def _verified_empty_code_window(self, partition):
+        request = self.profile["request"]
+        if (not request.get("empty_verified_code_window") or request["strategy"] != "code_window"
+                or not partition.code or partition.start is None or partition.end is None
+                or partition.start > partition.end or partition.params.get(request.get("code_param", "ts_code")) != partition.code
+                or _bounds(partition, request).params != partition.params):
+            return False
+        if request.get("fixed_codes"):
+            return partition.code in request["fixed_codes"]
+        source = request.get("code_source")
+        if not source:
+            return False
+        # Explicit codes bypass the directory during planning. An unverifiable
+        # code must not turn an ambiguous provider error into a completed shard.
+        try:
+            return partition.code in self.universe(source)
+        except IngestCancelled:
+            raise
+        except IngestError:
+            return False
 
     def _record(self, partition_id, partition, rows, *, status, source_count, message=""):
         if self.auditor is not None:
             return self._stored(self.auditor.observe, self.profile, partition_id, partition, rows,
                                 status=status, source_count=source_count)
         try:
-            return self._stored(self.store.commit_partition, self.profile, partition_id, partition.params, rows,
-                                status=status, source_count=source_count, message=message)
+            saved = self._stored(self.store.commit_partition, self.profile, partition_id, partition.params, rows,
+                                 status=status, source_count=source_count, message=message)
         except SQLAlchemyError as exc:
-            detail, _ = storage_error_details(exc, getattr(self.store, "backend", None))
+            detail, retryable = storage_error_details(exc, getattr(self.store, "backend", None))
             self._mark_issue(partition_id, partition, "failed", detail, 0)
-            raise
+            self._exhausted_writes += 1
+            if not retryable or self._exhausted_writes >= 3:
+                raise
+            # The failed transaction has no usable checkpoint. Keep this
+            # shard eligible for rerun while allowing later shards to commit.
+            return None
+        self._exhausted_writes = 0
+        return saved
 
     def _apply(self, partition, prepared, fetch):
         partition_id, split_scope, _ = prepared
@@ -1525,10 +1628,15 @@ class _DatasetPull:
             return False
 
         raw, rows = result.raw, result.rows
-        if result.verification_error:
-            error = result.verification_error
-            self._save_partial(partition_id, partition, raw, f"核验续页时发生错误，已保留触顶样本 · {error}")
-            if self._stop_after_error(error):
+        error = result.verification_error
+        if error or result.incomplete_reason:
+            if error is None:
+                self._gateway_failures = 0
+            message = result.incomplete_reason or "核验续页时发生错误，已保留触顶样本"
+            if error:
+                message = f"{message} · {error}"
+            self._save_partial(partition_id, partition, raw, message)
+            if error and self._stop_after_error(error):
                 raise error
             return False
         self._gateway_failures = 0
@@ -1578,7 +1686,8 @@ class _DatasetPull:
                 ))
                 return False
             if children_complete:
-                self._record(partition_id, partition, [], status="complete", source_count=0, message=split_scope or "")
+                return self._record(partition_id, partition, [], status="complete", source_count=0,
+                                    message=split_scope or "") is not None
             elif request.get("retain_capped_rows"):
                 self._save_partial(partition_id, partition, raw, "已保留触顶样本，拆分后仍有未完成的子分片")
             elif self.auditor is None:
@@ -1593,6 +1702,8 @@ class _DatasetPull:
                                  message=PAGINATION_VERIFIED_MESSAGE if result.paginated else "")
         except BusinessFieldError as exc:
             self._failure(partition_id, partition, IngestError(str(exc)))
+            return False
+        if saved is None:
             return False
         count = saved.get("row_count", len(rows))
         self.meter.completed += 1
@@ -1612,7 +1723,8 @@ class _DatasetPull:
         except (IngestError, BusinessFieldError) as exc:
             self._failure(partition_id, partition, IngestError(str(exc)))
             return
-        self._mark_issue(partition_id, partition, "partial", message, saved["row_count"])
+        if saved is not None:
+            self._mark_issue(partition_id, partition, "partial", message, saved["row_count"])
 
     def _failure(self, partition_id: str, partition: Partition, exc: IngestError) -> None:
         status = exc.status if isinstance(exc, RequestError) else "failed"

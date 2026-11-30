@@ -919,8 +919,9 @@ function renderFullJob(state) {
   const blocked = jobBlockedReason(state, "offline");
   button.disabled = Boolean(blocked);
   button.title = blocked;
-  button.textContent = ["cancelled", "interrupted"].includes(status) ? "继续采集"
-    : status && !jobActive(status) ? "重新执行" : "启动离线";
+  button.textContent = status === "partial" ? "补跑未完成分片"
+    : ["cancelled", "interrupted"].includes(status) ? "继续采集"
+      : status && !jobActive(status) ? "重新执行" : "启动离线";
   element("job-blocked").textContent = jobActive(current?.status) ? "" : blocked;
   const stop = element("job-stop");
   stop.hidden = !jobActive(current?.status);
