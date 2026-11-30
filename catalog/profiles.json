@@ -9333,6 +9333,7 @@
     },
     {
       "id": "anns_d",
+      "offline_enabled": false,
       "title": "上市公司公告",
       "category": "大模型语料",
       "doc_id": 176,
@@ -9413,6 +9414,7 @@
     },
     {
       "id": "news",
+      "offline_enabled": false,
       "title": "新闻快讯（短讯）",
       "category": "大模型语料",
       "doc_id": 143,
@@ -9492,6 +9494,7 @@
     },
     {
       "id": "major_news",
+      "offline_enabled": false,
       "title": "新闻通讯（长篇）",
       "category": "大模型语料",
       "doc_id": 195,
@@ -9550,6 +9553,7 @@
     },
     {
       "id": "cctv_news",
+      "offline_enabled": false,
       "title": "新闻联播文字稿",
       "category": "大模型语料",
       "doc_id": 154,
@@ -31568,6 +31572,7 @@
     },
     {
       "id": "npr",
+      "offline_enabled": false,
       "title": "国家政策库",
       "category": "大模型语料",
       "doc_id": 406,
@@ -31634,6 +31639,7 @@
     },
     {
       "id": "research_report",
+      "offline_enabled": false,
       "title": "券商研究报告",
       "category": "大模型语料",
       "doc_id": 415,
@@ -31723,6 +31729,7 @@
     },
     {
       "id": "monetary_policy",
+      "offline_enabled": false,
       "title": "央行货币政策执行报告",
       "category": "大模型语料",
       "doc_id": 465,
@@ -31784,6 +31791,7 @@
     },
     {
       "id": "irm_qa_sh",
+      "offline_enabled": false,
       "title": "上证e互动问答",
       "category": "大模型语料",
       "doc_id": 366,
@@ -31849,6 +31857,7 @@
     },
     {
       "id": "irm_qa_sz",
+      "offline_enabled": false,
       "title": "深证易互动问答",
       "category": "大模型语料",
       "doc_id": 367,
@@ -31920,6 +31929,7 @@
     },
     {
       "id": "fintech_award",
+      "offline_enabled": false,
       "title": "金融科技发展奖获奖",
       "category": "大模型语料",
       "doc_id": 534,

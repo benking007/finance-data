@@ -22,7 +22,7 @@ PROFILES = {
 
 FULL_DATASETS = (
     "stock_basic", "index_basic", "fund_basic", "etf_basic", "fut_basic", "opt_basic", "cb_basic",
-    "sge_basic", "fx_obasic", "hk_basic", "us_basic", "factor_list", "cn_gdp", "anns_d",
+    "sge_basic", "fx_obasic", "hk_basic", "us_basic", "factor_list", "cn_gdp",
 )
 
 
@@ -134,7 +134,7 @@ class CategorySchedulerTest(unittest.TestCase):
         categories = {profile["category"] for profile in profiles.values()}
         self.assertGreaterEqual(len(categories), 12)
         barrier = Barrier(len(profiles), timeout=5)
-        stalled = "anns_d"
+        stalled = "cn_gdp"
         release = Event()
         lock = Lock()
         calls = []

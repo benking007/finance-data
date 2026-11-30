@@ -34,7 +34,8 @@ class NoMinuteOfflineTest(unittest.TestCase):
                 manager.close()
 
         snapshot = catalog_snapshot()
-        excluded = {dataset_id for entry in snapshot["entries"] if entry["collection_status"] == "offline_excluded"
+        excluded = {dataset_id for entry in snapshot["entries"]
+                    if entry["collection_status"] == "offline_excluded" and entry["category"] != "大模型语料"
                     for dataset_id in entry["profile_ids"]}
         self.assertEqual(excluded, MINUTE_DATASETS)
 

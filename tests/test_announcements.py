@@ -58,7 +58,9 @@ class AnnouncementTest(unittest.TestCase):
         self.store = Store("sqlite://")
         self.addCleanup(self.store.close)
         self.profiles = load_profiles()
-        self.profile = self.profiles["anns_d"]
+        # Keep regression coverage of the announcement ingest logic with a synthetic enabled profile.
+        self.profile = self.profiles["anns_d"] | {"offline_enabled": True}
+        self.profiles["anns_d"] = self.profile
 
     def ingest(self, client, *, start="2026-11-24", end="2026-11-24"):
         return run_ingestion(self.store, self.profiles, ["anns_d"], client=client,

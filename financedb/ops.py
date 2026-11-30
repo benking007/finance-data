@@ -268,7 +268,7 @@ class JobManager:
             defaults = available
             if mode == "sample":
                 smoke = {"trade_cal", "stock_basic", "daily", "daily_basic", "adj_factor", "income", "index_daily",
-                         "fund_nav", "hk_daily", "us_daily", "cn_cpi", "anns_d", "news", "factor_value"}
+                         "fund_nav", "hk_daily", "us_daily", "cn_cpi", "factor_value"}
                 defaults = available & smoke or available
             result = defaults
         else:
