@@ -217,7 +217,12 @@
           </form>
         </div>
         <div class="ops-card-body">
-          <p class="muted">回补最近 1 年并同步基础名录。已入库的更早记录继续保留，重跑时会跳过已完成分片。</p>
+          <p class="muted">首次初始化分类时回补最近 1 年并同步基础名录。全库离线会跳过已初始化的分类，未完成的分类继续按分片续跑。</p>
+          <div id="job-initialization-actions" class="job-initialization-actions" hidden>
+            <p id="job-initialization-list" class="muted fine"></p>
+            <button class="button" id="job-initialization-submit" type="button" aria-describedby="job-initialization-list" disabled>标记本批已初始化</button>
+          </div>
+          <p id="job-initialization-feedback" class="feedback" role="status"></p>
           <p id="job-message" class="muted fine" hidden></p>
           <p id="job-blocked" class="feedback" role="status"></p>
           <div class="overall-progress">

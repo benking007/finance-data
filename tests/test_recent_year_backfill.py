@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
@@ -178,11 +179,18 @@ class RecentYearBackfillTest(unittest.TestCase):
 
     def test_partial_full_job_replays_only_missing_partitions_after_restart(self):
         calls = []
+        selected = []
         daily = self.daily | {"history_start": "2028-02-26"}
+        fx_daily = self.profiles["fx_daily"] | {"history_start": "2028-02-26", "request": self.daily["request"]}
+        profiles = {"daily": daily, "stock_basic": self.stock, "fx_daily": fx_daily}
         failed = {"20280227"}
 
         def query(dataset_id, params):
+            if dataset_id == "stock_basic":
+                return [{"ts_code": "000001.SZ"}]
             stamp = params["trade_date"]
+            if dataset_id == "fx_daily":
+                return [{"ts_code": "EURUSD", "trade_date": stamp, "close": "1.2"}]
             calls.append(stamp)
             if stamp in failed:
                 raise RequestError("Tushare HTTP 502")
@@ -190,27 +198,136 @@ class RecentYearBackfillTest(unittest.TestCase):
                 return []  # A successfully verified empty shard also survives a retry.
             return [{"ts_code": "000001.SZ", "trade_date": stamp, "close": "12"}]
 
+        def runner(store, current_profiles, datasets, **options):
+            selected.append(set(datasets))
+            return run_ingestion(store, current_profiles, datasets, **options)
+
         with patch("financedb.ops.datetime", LeapDay):
-            manager = self.manager(query, profiles={"daily": daily})
+            manager = self.manager(query, profiles=profiles, runner=runner)
             with self.browser(manager) as browser:
                 self.register(browser)
                 started = browser.post("/ops/jobs", headers=HEADERS, json={"mode": "history"})
-                initial = self.completed_job(browser, started, status="partial")["full_job"]
+                state = self.completed_job(browser, started, status="partial")
+                initial = state["full_job"]
+                self.assertEqual(state["initialized_categories"], ["外汇数据"])
         self.assertEqual(calls, ["20280226", "20280227", "20280228"])
         manager.close()
         failed.clear()
         calls.clear()
 
         with patch("financedb.ops.datetime", FollowingDay):
-            manager = self.manager(query, profiles={"daily": daily})
+            manager = self.manager(query, profiles=profiles, runner=runner)
             with self.browser(manager) as browser:
                 self.assertEqual(browser.post("/auth/login", headers=HEADERS, json=ADMIN).status_code, 200)
+                self.assertEqual(browser.get("/ops/state").json()["initialized_categories"], ["外汇数据"])
                 started = browser.post("/ops/jobs", headers=HEADERS, json={"mode": "history"})
-                retried = self.completed_job(browser, started)["full_job"]
+                state = self.completed_job(browser, started)
+                retried = state["full_job"]
                 self.assertEqual((retried["start"], retried["end"]), (initial["start"], initial["end"]))
-                self.assertEqual(retried["datasets"][0]["skipped"], 2)
+                daily_entry = next(item for item in retried["datasets"] if item["dataset_id"] == "daily")
+                self.assertEqual(daily_entry["skipped"], 2)
+                fx_group = next(item for item in retried["categories"] if item["name"] == "外汇数据")
+                self.assertEqual((fx_group["status"], fx_group["datasets_finished"], fx_group["partitions_done"]),
+                                 ("initialized", 1, 0))
+                self.assertCountEqual(state["initialized_categories"], ["股票数据", "外汇数据"])
                 self.assertEqual(manager.store.row_count("daily"), 2)
+
+                next_full = self.completed_job(browser, browser.post("/ops/jobs", headers=HEADERS, json={"mode": "history"}))
+                self.assertTrue(all(group["status"] == "initialized" for group in next_full["full_job"]["categories"]))
+        self.assertEqual(selected, [{"daily", "stock_basic", "fx_daily"}, {"daily", "stock_basic"}])
         self.assertEqual(calls, ["20280227"])
+
+    def test_completed_category_is_saved_while_another_category_is_running(self):
+        factor = self.profiles["factor_list"]
+        daily = self.daily | {"history_start": "2028-02-28"}
+        collecting_daily = Event()
+        release_daily = Event()
+
+        def query(dataset_id, params):
+            if dataset_id == "factor_list":
+                return [{"factor_name": "test_factor", "asset_type": "STK"}]
+            collecting_daily.set()
+            release_daily.wait(6)
+            return []
+
+        with patch("financedb.ops.datetime", LeapDay):
+            manager = self.manager(query, profiles={"factor_list": factor, "daily": daily}, runner=run_ingestion)
+            try:
+                with self.browser(manager) as browser:
+                    self.register(browser)
+                    started = browser.post("/ops/jobs", headers=HEADERS, json={"mode": "history"})
+                    self.assertTrue(collecting_daily.wait(4))
+                    state = browser.get("/ops/state").json()
+                    self.assertEqual(state["initialized_categories"], ["量化因子库"])
+                    stop = browser.post("/ops/jobs/stop", headers=HEADERS)
+                    self.assertEqual(stop.status_code, 200, stop.text)
+                    release_daily.set()
+                    state = self.completed_job(browser, started, status="cancelled")
+                    self.assertEqual(state["initialized_categories"], ["量化因子库"])
+            finally:
+                release_daily.set()
+        manager.close()
+        restored = self.manager(query, profiles={"factor_list": factor, "daily": daily})
+        self.assertEqual(restored.state()["initialized_categories"], ["量化因子库"])
+
+    def test_legacy_completed_categories_and_manual_markers_stay_with_current_database(self):
+        completed_groups = [{"name": name, "status": "complete", "datasets_total": 1, "datasets_finished": 1,
+                             "partitions_done": 1, "partitions_failed": 0}
+                            for name in ("外汇数据", "股票数据")]
+        incomplete_group = {"name": "债券专题", "status": "partial", "datasets_total": 1, "datasets_finished": 0,
+                            "partitions_done": 0, "partitions_failed": 1}
+        legacy = {"id": "legacy-full", "is_full": True, "recent_history": True, "mode": "history", "status": "partial",
+                  "start": "2027-02-28", "end": "2028-02-28", "categories": [*completed_groups, incomplete_group]}
+        store = Store(self.database_url)
+        try:
+            store.initialize()
+            store.write_operation(FULL_JOB_OPERATION, legacy)
+        finally:
+            store.close()
+
+        requests = []
+        def query(dataset_id, params):
+            requests.append((dataset_id, params))
+            return []
+
+        fx_daily = self.profiles["fx_daily"] | {"request": self.daily["request"] | {"incremental_days": 1}}
+        profiles = {"daily": self.daily, "fx_daily": fx_daily, "cb_daily": self.profiles["cb_daily"]}
+        simulated_target = self.database_url.rsplit("/", 1)[0] + "/simulated_category_mysql.sqlite3"
+        mysql_config = {"host": "127.0.0.1", "port": 3306, "database": "finance", "username": "collector",
+                        "password": "fixture-category-db-password"}
+
+        def open_simulated_target(*args, **kwargs):
+            store = Store(simulated_target)
+            store.initialize()
+            return store
+
+        with patch("financedb.ops.datetime", LeapDay), patch("financedb.targets.open_mysql_store", side_effect=open_simulated_target):
+            manager = self.manager(query, profiles=profiles)
+            with self.browser(manager) as browser:
+                self.register(browser)
+                self.assertEqual(browser.get("/ops/state").json()["initialized_categories"], ["外汇数据"])
+                marked = browser.put("/ops/full-history/initialized-categories", headers=HEADERS,
+                                     json={"categories": ["债券专题"]})
+                self.assertEqual(marked.status_code, 200, marked.text)
+                self.assertCountEqual(browser.get("/ops/state").json()["initialized_categories"], ["外汇数据", "债券专题"])
+                self.assertEqual(requests, [])
+
+                target_endpoint = "/ops/database-target"
+                switched = browser.post(target_endpoint, headers=HEADERS, json={"kind": "mysql", "mysql": mysql_config})
+                self.assertEqual(switched.status_code, 200, switched.text)
+                self.assertEqual(browser.get("/ops/state").json()["initialized_categories"], [])
+                switched = browser.post(target_endpoint, headers=HEADERS, json={"kind": "sqlite"})
+                self.assertEqual(switched.status_code, 200, switched.text)
+                self.assertCountEqual(browser.get("/ops/state").json()["initialized_categories"], ["外汇数据", "债券专题"])
+
+                started = browser.post("/ops/category-jobs", headers=HEADERS, json={"category": "外汇数据"})
+                incremental = self.completed_job(browser, started)["incremental_job"]
+                self.assertEqual((incremental["category"], incremental["categories"][0]["status"]), ("外汇数据", "complete"))
+                body = {"dataset_id": "fx_daily", "start": "2028-02-15", "end": "2028-02-15"}
+                started = browser.post(BACKFILL_ENDPOINT, headers=HEADERS, json=body)
+                self.assertEqual(self.completed_job(browser, started)["history_backfill"]["dataset_id"], "fx_daily")
+                self.assertIn(("fx_daily", {"trade_date": "20280215"}), requests)
+                self.assertGreaterEqual(len(requests), 2)
 
     def test_table_catalog_and_backfill_validate_permissions_and_parameters(self):
         def query(dataset_id, params):

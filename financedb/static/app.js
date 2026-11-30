@@ -39,7 +39,7 @@ const jobModes = {sample: "样本验证", history: "历史回补", incremental: 
 const statuses = {
   waiting: "等待", waiting_token: "等待 Token", pending: "等待", running: "运行中", queued: "排队中", starting: "正在启动",
   stopping: "正在停止", cancelling: "正在停止", stopped: "已停止", cancelled: "已停止",
-  completed: "已完成", complete: "已完成", success: "成功", failed: "失败",
+  completed: "已完成", complete: "已完成", initialized: "已初始化", success: "成功", failed: "失败",
   partial: "部分完成", skipped: "已跳过", blocked: "受阻", interrupted: "已中断", unsupported: "未适配",
   unstarted: "待开始", done: "已完成", empty: "无新增", idle: "待开始",
 };
@@ -803,6 +803,7 @@ function targetIdentity(target) {
 
 function resetForDatabaseTarget(state) {
   app.fullJob = null;
+  feedback("job-initialization-feedback");
   feedback("history-backfill-feedback");
   void loadHistoryTableCoverage(state);
   for (const card of app.scheduleCards.values()) card.panel.remove();
@@ -830,7 +831,7 @@ function statusKind(status) {
   if (jobActive(status)) return "busy";
   if (["failed", "blocked", "interrupted"].includes(status)) return "error";
   if (["partial", "waiting_token"].includes(status)) return "warning";
-  if (["completed", "complete", "success", "done", "empty", "skipped"].includes(status)) return "ok";
+  if (["completed", "complete", "initialized", "success", "done", "empty", "skipped"].includes(status)) return "ok";
   return "";
 }
 
@@ -845,7 +846,9 @@ function sumGroups(groups, calculate) {
 }
 
 function processedDatasets(groups, datasets, total) {
-  if (datasets.length !== total) return sumGroups(groups, (group) => group.datasets_finished);
+  if (datasets.length !== total) {
+    return sumGroups(groups, (group) => group.status === "initialized" ? group.datasets_total : group.datasets_finished);
+  }
   const unprocessed = ["queued", "pending", "waiting", "unstarted", "cancelled", "stopped", "interrupted", "running", "starting", "stopping"];
   return datasets.filter((dataset) => dataset.status && !unprocessed.includes(dataset.status)).length;
 }
@@ -906,20 +909,44 @@ function isFullJob(entry) {
   return entry?.is_full ?? (entry?.mode === "history" && !entry.start && !entry.end);
 }
 
+function pendingInitializationBatch(state) {
+  const initialized = new Set(state?.initialized_categories || []);
+  return (state?.initialization_batch_categories || []).filter((category) => !initialized.has(category));
+}
+
 function renderFullJob(state) {
   const offline = collectionJob(state, "offline");
   const current = isFullJob(offline) ? offline : null;
   const job = current || state.full_job || app.fullJob || (state.history || []).find(isFullJob);
   if (job) app.fullJob = job;
-  const status = job?.status;
   const groups = job?.categories || [];
   const datasets = job?.datasets || [];
+  const initialized = new Set(state.initialized_categories || []);
+  const scheduleTotals = new Map(schedulesFrom(state).map(({category, datasets_total}) => [category, datasets_total]));
+  const fullCategories = state.full_history_categories || [...scheduleTotals.keys()];
+  const stages = new Map(fullCategories.map((name) => [name, {name, status: "idle", datasets_total: scheduleTotals.get(name)}]));
+  for (const group of groups) {
+    if (!state.full_history_categories || stages.has(group.name)) stages.set(group.name, group);
+  }
+  for (const name of initialized) {
+    if (!stages.has(name)) stages.set(name, {name});
+  }
+  const allInitialized = state.all_categories_initialized ?? (stages.size > 0
+    && [...stages.values()].every((group) => initialized.has(group.name) || group.status === "initialized"));
+  const initializedView = allInitialized && !jobActive(current?.status);
+  const status = initializedView ? "initialized" : job?.status;
+  const pendingBatch = pendingInitializationBatch(state);
+  const mark = element("job-initialization-submit");
+  element("job-initialization-actions").hidden = !pendingBatch.length || app.config.demo;
+  element("job-initialization-list").textContent = pendingBatch.length
+    ? `在当前目标库标记 ${pendingBatch.join("、")}，下次全库离线时生效。` : "";
+  mark.disabled = app.config.demo || !pendingBatch.length || !databaseReady(state);
   pill("job-state", status ? jobLabel(status) : "待开始", statusKind(status));
   const button = element("job-submit");
-  const blocked = jobBlockedReason(state, "offline");
+  const blocked = initializedView ? "当前目标库的所有分类均已初始化。" : jobBlockedReason(state, "offline");
   button.disabled = Boolean(blocked);
   button.title = blocked;
-  button.textContent = status === "partial" ? "补跑未完成分片"
+  button.textContent = initializedView ? "启动离线" : status === "partial" ? "补跑未完成分类"
     : ["cancelled", "interrupted"].includes(status) ? "继续采集"
       : status && !jobActive(status) ? "重新执行" : "启动离线";
   element("job-blocked").textContent = jobActive(current?.status) ? "" : blocked;
@@ -932,10 +959,15 @@ function renderFullJob(state) {
   element("job-timing").hidden = !timing.length;
   element("job-message").textContent = job?.message || "";
   element("job-message").hidden = !job?.message;
-  drawProgress(element("job-overall-progress"), element("job-overall-percent"), progressOf(groups, datasets, status), status);
+  const progress = initializedView ? {done: 1, total: 1} : progressOf(groups, datasets, status);
+  drawProgress(element("job-overall-progress"), element("job-overall-percent"), progress, status);
 
-  const stages = groups.length ? groups : schedulesFrom(state).map((item) => ({name: item.category, status: "idle", datasets_total: item.datasets_total}));
-  asTable(element("job-progress"), ["阶段", "状态", "进度 / 结果"], stages.map((group) => {
+  asTable(element("job-progress"), ["阶段", "状态", "进度 / 结果"], [...stages.values()].map((group) => {
+    if (group.status === "initialized" || (initialized.has(group.name)
+      && (!jobActive(current?.status) || group.status === "complete"))) {
+      const details = group.status === "complete" ? resultDetails(group) : node("span", "全库离线时跳过");
+      return [group.name, badge("initialized"), details];
+    }
     const entries = datasets.filter((dataset) => dataset.category === group.name);
     const currentDataset = group.current_dataset ?? entries.find((dataset) => dataset.status === "running")?.dataset_id;
     const waiting = group.status === "queued" && !group.waiting_for?.length
@@ -1540,6 +1572,12 @@ element("job-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (element("job-submit").disabled) return;
   await performOperation("/ops/jobs", "POST", {mode: "history"}, "最近 1 年离线任务已提交。");
+});
+element("job-initialization-submit").addEventListener("click", async () => {
+  const categories = pendingInitializationBatch(app.ops);
+  if (!categories.length || element("job-initialization-submit").disabled) return;
+  await performOperation("/ops/full-history/initialized-categories", "PUT", {categories},
+    `已标记 ${categories.join("、")}，后续全库离线将跳过这些分类。`, "job-initialization-feedback");
 });
 element("history-backfill-start").addEventListener("input", updateHistoryBackfillControls);
 element("history-backfill-end").addEventListener("input", updateHistoryBackfillControls);

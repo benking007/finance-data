@@ -127,6 +127,10 @@ class CategoryJobInput(BaseModel):
     category: str = Field(min_length=1, max_length=40)
 
 
+class InitializedCategoriesInput(BaseModel):
+    categories: list[str] = Field(min_length=1, max_length=30)
+
+
 class CategoryScheduleInput(ScheduleInput, CategoryJobInput):
     pass
 
@@ -729,6 +733,11 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         @app.post("/ops/jobs", status_code=202, include_in_schema=False)
         def ops_start_job(input_data: JobInput, request: Request):
             run_operation(editable_operations(request).start_job, **input_data.model_dump())
+            return ops_state(request)
+
+        @app.put("/ops/full-history/initialized-categories", include_in_schema=False)
+        def ops_mark_initialized(input_data: InitializedCategoriesInput, request: Request):
+            run_operation(editable_operations(request).mark_initialized_categories, categories=input_data.categories)
             return ops_state(request)
 
         @app.get("/ops/history-datasets", include_in_schema=False)

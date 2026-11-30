@@ -13,8 +13,8 @@ import random
 import re
 import tempfile
 import time
-from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as time_of_day, timedelta
@@ -945,6 +945,7 @@ def _split(
             candidate_sources = request.get("cap_candidate_code_sources", ())
             source_exchange = request.get("cap_code_source_exchange")
             suffix = request.get("cap_code_suffix")
+            dated_sources = {}
             if candidate_sources:
                 values = []
                 unavailable = []
@@ -960,9 +961,12 @@ def _split(
                     if unavailable:
                         coverage_gaps.append(f"尚无完整名录（{', '.join(unavailable)}）")
             elif source_exchange and partition.start:
+                dated_sources = {
+                    source_id: universe(source_id, exchange=source_exchange, listed_on=partition.start.date(), suffix=suffix)
+                    for source_id in sources
+                }
                 values = list(dict.fromkeys(
-                    code for source_id in sources
-                    for code in universe(source_id, exchange=source_exchange, listed_on=partition.start.date(), suffix=suffix)
+                    code for codes in dated_sources.values() for code in codes
                 ))
             elif date_source and dated_universe and partition.start:
                 values = dated_universe(date_source, partition.start.date(), field)
@@ -981,6 +985,21 @@ def _split(
             if response_field and request.get("validate_code", True):
                 observed = _cap_groups(profile, partition, raw, response_field, verify_rows=verify_rows)
                 outside = set(observed) - set(values)
+                if outside and dated_sources and request.get("cap_recheck_contract_lifetimes"):
+                    expanded_sources = {}
+                    resolved = set()
+                    for source_id in dated_sources:
+                        complete_roster = universe(source_id, exchange=source_exchange, suffix=suffix)
+                        matches = outside.intersection(complete_roster)
+                        if matches:
+                            expanded_sources[source_id] = complete_roster
+                            resolved.update(matches)
+                    if outside <= resolved:
+                        # Listing dates are inconsistent with the observed data.
+                        # Scan the complete directory for the affected sources.
+                        dated_sources.update(expanded_sources)
+                        values = list(dict.fromkeys(code for codes in dated_sources.values() for code in codes))
+                        outside = set(observed) - set(values)
                 if outside:
                     example = ", ".join(str(code)[:128] for code in sorted(outside, key=str)[:5])
                     detail = f"名录外 {code_param} 共 {len(outside)} 个（{example}）"
@@ -1150,7 +1169,7 @@ def _page_fingerprints(rows):
         raise PaginationError("来源记录无法生成分页校验指纹") from None
 
 
-def _collect_pages(client, profile, params, pagination, cancelled, *, capped_first=None):
+def _collect_pages(client, profile, params, pagination, cancelled, *, capped_first=None, confirming=False):
     configured = pagination["page_size"]
     size = min(configured, profile.get("row_limit") or configured)
     max_response_size = max(size, pagination.get("observed_page_size", size))
@@ -1182,7 +1201,8 @@ def _collect_pages(client, profile, params, pagination, cancelled, *, capped_fir
         if len(markers) < overlap or markers[:overlap] != previous[-overlap:]:
             raise PaginationError(f"分页 {offset_name}={position} 未接上前页边界，无法核验分页")
         fresh = set(markers[overlap:]) - seen
-        if not fresh and (len(page) >= size or (capped_first is not None and page_number == 1 and not verify_end)):
+        if (not confirming and not fresh
+                and (len(page) >= size or (capped_first is not None and page_number == 1 and not verify_end))):
             raise PaginationError(f"分页 {offset_name}={position} 未提供可核验的新记录，无法核验分页")
         rows.extend(page[overlap:])
         if len(page) < size:
@@ -1202,7 +1222,9 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         _check_cancelled(cancelled)
         return rows
 
-    head_size = min(2, profile["row_limit"])
+    cap = profile["row_limit"]
+    confirm_repeats = profile["request"].get("confirm_repeated_pagination_rows", False)
+    head_size = min(2, cap)
     try:
         zero = _page_fingerprints(fetch(0, head_size))
     except RequestError as exc:
@@ -1211,14 +1233,23 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         zero = []
     try:
         one = _page_fingerprints(fetch(1, head_size))
+        if confirm_repeats and len(zero) > 1 and len(one) > 1 and zero[0] == zero[1] == one[0] == one[1]:
+            # Identical leading records can make a zero-based source look
+            # like offset 0 was clamped to 1. Look for a distinct witness.
+            head_size = min(32, cap)
+            if len(zero) < head_size or len(one) < head_size:
+                zero = _page_fingerprints(fetch(0, head_size))
+                one = _page_fingerprints(fetch(1, head_size))
+            if zero[:head_size] == one[:head_size] and len(set(zero[:head_size])) < 2:
+                raise PaginationError("分页开头的重复记录无法判定起始偏移")
+        shifted = zero[1:head_size]
         if one and (not zero or zero[:head_size] == one[:head_size]):
             offset, head = 1, one
-        elif one and len(zero) > 1 and zero[1] == one[0]:
+        elif shifted and shifted == one[:len(shifted)]:
             offset, head = 0, zero
         else:
             raise PaginationError("起始偏移未验证，接口可能忽略 offset")
 
-        cap = profile["row_limit"]
         initial = fetch(offset, cap)
         observed_ceiling = max(cap, len(first_page))
         if len(initial) > observed_ceiling:
@@ -1227,18 +1258,32 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
             raise PaginationError("分页首批没有复现已核验的起始记录")
         # The endpoint may honor offsets while returning more than the
         # requested limit. Bound subsequent batches by the first explicit page.
-        rows = _collect_pages(client, profile, partition.params, {
+        options = {
             "page_size": len(initial), "observed_page_size": len(initial), "max_pages": 101,
             "initial_offset": offset, "verify_end": True,
-        }, cancelled, capped_first=initial)
+        }
+        rows = _collect_pages(client, profile, partition.params, options, cancelled, capped_first=initial)
         _validated_rows(profile, partition, rows)
-        markers = set(_page_fingerprints(rows))
-        if len(markers) != len(rows):
-            raise PaginationError("分页含重复来源记录")
-        if not set(_page_fingerprints(first_page)).issubset(markers):
+        markers = _page_fingerprints(rows)
+        counts = Counter(markers)
+        if Counter(_page_fingerprints(first_page)) - counts:
             raise PaginationError("分页缺少触顶样本中的已知记录")
         if len(rows) <= len(first_page):
             raise PaginationError("分页未返回触顶样本以外的记录，无法验证覆盖范围")
+        if len(counts) != len(rows):
+            size = min(len(initial), cap)
+            if size < 3 or not confirm_repeats:
+                raise PaginationError("分页含重复来源记录")
+            # Re-read the first page and move the page boundaries. Identical
+            # raw rows can be genuine only when their positions are repeatable.
+            alternate_overlap = 1 if size == 3 else min(7, size - 1)
+            try:
+                repeated = _collect_pages(client, profile, partition.params,
+                                          options | {"overlap": alternate_overlap}, cancelled, confirming=True)
+            except PaginationError as exc:
+                raise PaginationError(f"重复记录的交叉分页未通过核验（{exc}）") from exc
+            if _page_fingerprints(repeated) != markers:
+                raise PaginationError("重复记录的两轮分页结果不一致")
     except RequestError as exc:
         if exc.retryable or exc.status == "blocked" or exc.network_unavailable or exc.stop_dataset:
             raise
@@ -1250,28 +1295,34 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
     return rows
 
 
+def _verified_explicit_date_pages(client, profile, partition, first_page, cancelled):
+    try:
+        return _verified_explicit_capped_pages(client, profile, partition, first_page, cancelled)
+    except PaginationError as exc:
+        request = profile["request"]
+        params = dict(partition.params)
+        day = params.pop(request.get("date_param", "trade_date"), None)
+        if not day:
+            raise
+        # Retry the same day through the documented range selector without
+        # changing the partition or its persisted checkpoint.
+        params.update({request.get("start_param", "start_date"): day,
+                       request.get("end_param", "end_date"): day})
+        try:
+            return _verified_explicit_capped_pages(client, profile, replace(partition, params=params),
+                                                   first_page, cancelled)
+        except PaginationError:
+            raise exc from None
+
+
 def _verified_capped_pages(client, profile, partition, first_page, cancelled):
     request = profile["request"]
     if (request.get("cap_prefer_date_split") and partition.start is not None
             and partition.end is not None and partition.start.date() < partition.end.date()):
         return None
-    if request.get("verify_explicit_capped_pagination"):
-        try:
-            return _verified_explicit_capped_pages(client, profile, partition, first_page, cancelled)
-        except PaginationError as exc:
-            params = dict(partition.params)
-            day = params.pop(request.get("date_param", "trade_date"), None)
-            if not day:
-                raise
-            # Tushare documents both date forms. Reopen the same day without
-            # changing the original partition or its persisted checkpoint.
-            params.update({request.get("start_param", "start_date"): day,
-                           request.get("end_param", "end_date"): day})
-            try:
-                return _verified_explicit_capped_pages(client, profile, replace(partition, params=params),
-                                                       first_page, cancelled)
-            except PaginationError:
-                raise exc from None
+    explicit = request.get("verify_explicit_capped_pagination")
+    if explicit and not request.get("capped_pagination_prefer_implicit"):
+        return _verified_explicit_date_pages(client, profile, partition, first_page, cancelled)
     for initial_offset in request.get("capped_pagination_offsets", (0,)):
         options = {"page_size": profile["row_limit"], "max_pages": 101, "initial_offset": initial_offset}
         if request.get("capped_pagination_observed_size"):
@@ -1283,7 +1334,7 @@ def _verified_capped_pages(client, profile, partition, first_page, cancelled):
         except RequestError as exc:
             if exc.retryable or exc.status == "blocked" or exc.network_unavailable:
                 raise
-            return None
+            break
         except PaginationError:
             continue
         try:
@@ -1291,6 +1342,12 @@ def _verified_capped_pages(client, profile, partition, first_page, cancelled):
         except IngestError:
             continue
         return rows
+    if explicit:
+        try:
+            return _verified_explicit_date_pages(client, profile, partition, first_page, cancelled)
+        except PaginationError:
+            # A documented complete directory can still prove the split.
+            return None
     return None
 
 
@@ -1985,14 +2042,14 @@ class _DatasetPull:
 
 
 def _ordered_targets(
-    profiles: Mapping[str, Mapping[str, Any]], dataset_ids: Iterable[str]
+    profiles: Mapping[str, Mapping[str, Any]], dataset_ids: Iterable[str], excluded: Collection[str],
 ) -> list[str]:
-    remaining = dict.fromkeys(dataset_ids)
+    remaining = dict.fromkeys(dataset_id for dataset_id in dataset_ids if dataset_id not in excluded)
     for dataset_id in tuple(remaining):
         request = profiles.get(dataset_id, {}).get("request", {})
         for field in ("date_code_source", "date_cap_code_source"):
             source_id = request.get(field)
-            if source_id in profiles:
+            if source_id in profiles and source_id not in excluded:
                 remaining.setdefault(source_id, None)
     ordered = []
 
@@ -2065,6 +2122,7 @@ def run_ingestion(
     auditor=None,
     recent_history: bool = False,
     history_policy_today: date | None = None,
+    initialized_datasets: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Run ready datasets by category and commit each dataset in plan order."""
     if mode not in ("sample", "history", "incremental"):
@@ -2104,6 +2162,7 @@ def run_ingestion(
     unique_codes = list(dict.fromkeys(codes or []))
     scope = f"incremental:{today.isoformat()}" if mode == "incremental" else "history"
     snapshot_scope = f"snapshot:{today.isoformat()}"
+    initialized = (initialized_datasets or {}) if recent_history else {}
     universes: dict[tuple[str, str | None, str | None], list[str]] = {}
     universe_failures: dict[tuple[str, str | None, str | None], tuple[str, float | None]] = {}
     universe_lifetimes = {}
@@ -2191,15 +2250,18 @@ def run_ingestion(
             strategy = source_request.get("strategy")
             selectors = [params for params in _grid(source_request)
                          if exchange is None or params.get("exchange") == exchange]
-            if strategy not in ("snapshot", "parameter_grid") or not selectors or not all(
-                partition_verified(
-                    source,
-                    _partition_id(source_profile, Partition(params), snapshot_scope),
-                    row_limit=source_profile.get("row_limit"),
-                )
-                for params in selectors
-            ):
+            initial_day = initialized.get(source)
+            scopes = (snapshot_scope,) if initial_day is None else dict.fromkeys((snapshot_scope, f"snapshot:{initial_day}"))
+            valid_source = strategy in ("snapshot", "parameter_grid") and bool(selectors)
+            verified = valid_source and any(
+                all(partition_verified(source, _partition_id(source_profile, Partition(params), candidate),
+                                       row_limit=source_profile.get("row_limit")) for params in selectors)
+                for candidate in scopes
+            )
+            if not verified:
                 hint = f"（{exchange}）" if exchange else ""
+                if source in initialized:
+                    raise IngestError(f"已初始化分类的本地标的名录待核验，请先补齐 {source}{hint}")
                 raise IngestError(f"缺少本日完整标的名录，请先成功同步 {source}{hint}")
             values = instrument_values(source, field)
             if source_request.get("require_nonempty"):
@@ -2308,7 +2370,7 @@ def run_ingestion(
         meter.emit("dataset_finished")
         return meter.summary()
 
-    targets = _ordered_targets(profiles, dataset_ids)
+    targets = _ordered_targets(profiles, dataset_ids, initialized)
     if category_workers > 1:
         reports = _pull_by_category(targets, profiles, category_workers, pull, abort)
     else:
@@ -2317,7 +2379,7 @@ def run_ingestion(
     was_cancelled = stopped.is_set() or bool(cancelled and cancelled())
     if was_cancelled:
         status = "cancelled"
-    elif statuses == {"complete"}:
+    elif statuses == {"complete"} or (initialized and not targets):
         status = "complete"
     elif statuses.intersection({"complete", "partial"}):
         status = "partial"

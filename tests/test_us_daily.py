@@ -67,6 +67,19 @@ class ExplicitDailyClient(DailyClient):
         return self.explicit_rows[offset:offset + size]
 
 
+class ChangingExplicitDailyClient(ExplicitDailyClient):
+    def __init__(self, rows, other_rows):
+        super().__init__(rows, page_size=4)
+        self.other_rows = other_rows
+        self.walks = 0
+
+    def query(self, profile, params, *, cancelled=None):
+        if profile["id"] == "us_daily" and (params.get("offset"), params.get("limit")) == (0, self.page_size):
+            self.walks += 1
+            self.explicit_rows = self.rows if self.walks % 2 else self.other_rows
+        return super().query(profile, params, cancelled=cancelled)
+
+
 class USDailyCapTest(unittest.TestCase):
     def setUp(self):
         self.store = Store("sqlite://")
@@ -283,20 +296,51 @@ class USDailyCapTest(unittest.TestCase):
         self.assertCountEqual(self.variants(first["ts_code"]), [first, alternate])
         self.assertEqual(self.variants("AAPL"), [])
         self.assertFalse(any("ts_code" in params for params in client.daily_calls()))
+        self.assertEqual(client.daily_calls().count({"trade_date": DAY, "offset": 0, "limit": 4}), 1)
 
-    def test_identical_row_repeated_outside_overlap_keeps_partition_partial(self):
-        client = ExplicitDailyClient(self.rows, page_size=4)
-        client.explicit_rows = self.rows[:4] + [self.rows[1]] + self.rows[4:]
+    def test_identical_row_repeated_outside_overlap_passes_two_consistent_walks(self):
+        repeated = self.rows[4]
+        rows = [*self.rows[:4], repeated, *self.rows[4:]]
+        client = ExplicitDailyClient(rows, page_size=4)
         result = self.collect(client)
-        self.assertEqual(result["status"], "partial", result)
-        self.assertIn("分页含重复来源记录", self.day_checkpoint()["message"])
 
-    def test_identical_first_rows_do_not_turn_zero_based_paging_into_one_based(self):
-        client = ExplicitDailyClient(self.rows, page_size=4)
-        client.explicit_rows = [self.rows[0], *self.rows]
+        self.assertEqual(result["status"], "complete", result)
+        checkpoint = self.day_checkpoint()
+        self.assertEqual(checkpoint["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assertEqual((checkpoint["source_count"], checkpoint["row_count"]), (len(rows), len(self.rows)))
+        self.assertEqual(client.daily_calls().count({"trade_date": DAY, "offset": 0, "limit": 4}), 2)
+        self.assertEqual(self.store.query_rows(self.profile, code=repeated["ts_code"])["rows"], [repeated])
+        self.assertEqual(self.variants(repeated["ts_code"]), [])
+
+    def test_three_identical_first_rows_do_not_turn_zero_based_paging_into_one_based(self):
+        rows = [self.rows[0], self.rows[0], *self.rows]
+        client = ExplicitDailyClient(rows, page_size=4)
         result = self.collect(client)
+
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(self.day_checkpoint()["source_count"], len(rows))
+        self.assertEqual(self.day_checkpoint()["message"], PAGINATION_VERIFIED_MESSAGE)
+
+    def test_duplicate_walks_with_different_order_keep_partition_partial(self):
+        rows = [*self.rows[:4], self.rows[4], *self.rows[4:]]
+        other_rows = [*rows[:-2], rows[-1], rows[-2]]
+        client = ChangingExplicitDailyClient(rows, other_rows)
+        result = self.collect(client)
+
         self.assertEqual(result["status"], "partial", result)
-        self.assertIn("分页含重复来源记录", self.day_checkpoint()["message"])
+        checkpoint = self.day_checkpoint()
+        self.assertEqual(checkpoint["status"], "partial")
+        self.assertEqual(client.daily_calls().count({"trade_date": DAY, "offset": 0, "limit": 4}), 2)
+        self.assertIn("两轮分页结果不一致", checkpoint["message"])
+        self.assertIn("已保留触顶样本", checkpoint["message"])
+
+    def test_paged_rows_must_cover_multiple_copies_in_unpaged_sample(self):
+        client = ExplicitDailyClient([*self.rows, self.rows[-1]], page_size=4)
+        client.explicit_rows = self.rows
+        result = self.collect(client)
+
+        self.assertEqual(result["status"], "partial", result)
+        self.assertIn("分页缺少触顶样本中的已知记录", self.day_checkpoint()["message"])
 
     def test_early_history_probe_rechecks_unverified_split_marker_but_skips_normal_day(self):
         complete, unchecked = "20180102", "20180103"

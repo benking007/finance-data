@@ -23,6 +23,7 @@ class ContractClient:
         self.first_page = first_page
         self.verified_offset = verified_offset
         self.ignore_limit = ignore_limit
+        self.verified_range_offset = False
         self.calls = []
         self.rows_by_code = {}
 
@@ -31,11 +32,20 @@ class ContractClient:
         if "ts_code" in params:
             code = params["ts_code"]
             return self.rows_by_code.get(code, [row for row in self.rows if row["fut_code"] == code])
+        if self.verified_range_offset and "start_date" in params and "offset" in params:
+            self.assert_range(params)
+            offset = params["offset"]
+            return list(reversed(self.rows))[offset:offset + params["limit"]]
         if self.verified_offset and "offset" in params:
             offset = params["offset"]
             size = self.first_page if self.ignore_limit else params["limit"]
             return self.rows[offset:offset + size]
         return self.rows[:self.first_page]
+
+    @staticmethod
+    def assert_range(params):
+        if (params["start_date"], params["end_date"]) != (STAMP, STAMP) or "trade_date" in params:
+            raise AssertionError(f"错误的同日范围参数 {params}")
 
 
 class GfexTradeParamsTest(unittest.TestCase):
@@ -46,7 +56,7 @@ class GfexTradeParamsTest(unittest.TestCase):
         self.profiles = load_profiles()
         self.profile = self.profiles["fut_trade_param_gfe"]
 
-    def seed_scope(self, *, with_options=True):
+    def seed_scope(self, *, with_options=True, extra_options=(), extra_futures=()):
         def snapshot(dataset, params, rows):
             profile = self.profiles[dataset]
             checkpoint = _partition_id(profile, Partition(params), f"snapshot:{TODAY}")
@@ -55,6 +65,7 @@ class GfexTradeParamsTest(unittest.TestCase):
         snapshot("fut_basic", {"exchange": "GFEX", "fut_type": "1"}, [
             {"ts_code": FUTURE, "list_date": "20260101", "delist_date": "20270115"},
             {"ts_code": "M2701.DCE"},
+            *extra_futures,
         ])
         snapshot("fut_basic", {"exchange": "GFEX", "fut_type": "2"}, [])
         if with_options:
@@ -64,6 +75,7 @@ class GfexTradeParamsTest(unittest.TestCase):
                 {"ts_code": "LC2610-C-100000.GFE", "list_date": "20260101", "delist_date": "20261031"},
                 {"ts_code": "LC2801-C-110000.GFE", "list_date": "20270101"},
                 {"ts_code": "M2701-C-2200.DCE", "list_date": "20260101", "delist_date": "20270115"},
+                *extra_options,
             ])
 
     def collect(self, client):
@@ -88,6 +100,41 @@ class GfexTradeParamsTest(unittest.TestCase):
         self.assertEqual(self.store.row_count("fut_trade_param_gfe"), len(rows))
         self.assertEqual([call.get("offset") for call in client.calls], [None, 4998, 9996])
         self.assertTrue(all(call.get("limit", 3000) == 3000 for call in client.calls))
+
+    def test_resumes_partial_day_with_independently_verified_date_range_pagination(self):
+        self.profile = self.profile | {"row_limit": 3}
+        rows = [trade_row(CALL), trade_row(PUT), trade_row(FUTURE), trade_row("LC2709-C-154000.GFE")]
+        client = ContractClient(rows, first_page=3)
+        self.assertEqual(self.collect(client)["status"], "partial")
+        old, = self.store.list_partitions("fut_trade_param_gfe")
+
+        client.calls.clear()
+        client.verified_range_offset = True
+        self.assertEqual(self.collect(client)["status"], "complete")
+        updated, = self.store.list_partitions("fut_trade_param_gfe")
+        self.assertEqual(updated["partition_id"], old["partition_id"])
+        self.assertEqual(updated["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assertEqual(self.store.row_count("fut_trade_param_gfe"), len(rows))
+        self.assertFalse(any("ts_code" in call for call in client.calls))
+
+    def test_known_options_outside_lifetime_expand_only_affected_roster(self):
+        self.profile = self.profile | {"row_limit": 3}
+        call, put = "LC2709-C-154000.GFE", "LC2709-P-154000.GFE"
+        next_day = "20261130"
+        inactive_future = "LC2802.GFE"
+        self.seed_scope(extra_options=[{"ts_code": option, "list_date": next_day} for option in (call, put)],
+                        extra_futures=[{"ts_code": inactive_future, "list_date": next_day}])
+        hidden = "LC2801-C-110000.GFE"
+        rows = [trade_row(call), trade_row(put), trade_row(CALL), trade_row(PUT), trade_row(FUTURE), trade_row(hidden)]
+        client = ContractClient(rows, first_page=3)
+
+        self.assertEqual(self.collect(client)["status"], "complete")
+        queried = {params["ts_code"] for params in client.calls if "ts_code" in params}
+        self.assertTrue({call, put, hidden}.issubset(queried))
+        self.assertNotIn(inactive_future, queried)
+        day, = [shard for shard in self.store.list_partitions("fut_trade_param_gfe") if "ts_code" not in shard["params"]]
+        self.assertEqual(day["message"], split_scope_message(self.profile, day["params"]))
+        self.assertEqual(self.store.row_count("fut_trade_param_gfe"), len(rows))
 
     def test_failed_pagination_uses_active_futures_and_options_and_verifies_sample_variants(self):
         self.profile = self.profile | {"row_limit": 3}

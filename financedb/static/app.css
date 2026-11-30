@@ -166,6 +166,7 @@ tr:nth-child(even) td { background: #f9fbff; }
 #database-target-current { overflow-wrap: anywhere; min-width: 0; }
 #database-target-feedback { margin-bottom: 0; }
 .job-form { align-items: center; }
+.job-initialization-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; margin-top: .7rem; }
 .history-backfill-catalog { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; margin-top: .65rem; }
 .history-backfill-form { display: grid; gap: .65rem; margin-top: .65rem; }
 .history-backfill-path { display: flex; flex-wrap: wrap; gap: .65rem; }

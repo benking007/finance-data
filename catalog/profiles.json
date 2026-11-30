@@ -8138,6 +8138,7 @@
         "cap_candidate_code_sources": ["us_basic", "us_etf_basic"],
         "verify_capped_pagination": true,
         "verify_explicit_capped_pagination": true,
+        "confirm_repeated_pagination_rows": true,
         "retain_capped_rows": true,
         "history_empty_probe": {
           "days": 180,
@@ -16431,11 +16432,14 @@
         "cap_code_sources": ["fut_basic", "opt_basic"],
         "cap_code_source_exchange": "GFEX",
         "cap_code_suffix": ".GFE",
+        "cap_recheck_contract_lifetimes": true,
         "cap_verify_observed_rows": true,
         "cap_include_observed": true,
         "verify_capped_pagination": true,
         "capped_pagination_offsets": [0, 1],
         "capped_pagination_observed_size": true,
+        "verify_explicit_capped_pagination": true,
+        "capped_pagination_prefer_implicit": true,
         "retain_capped_rows": true,
         "wire_fields": [],
         "field_aliases": {

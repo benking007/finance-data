@@ -35,6 +35,8 @@ DEFAULT_SCHEDULE = {
 }
 CATEGORY_OPERATION = "category_incremental"
 FULL_JOB_OPERATION = "latest_full_history"
+INITIALIZED_CATEGORIES_OPERATION = "full_history_initialized_categories"
+INITIALIZATION_BATCH = ("期权数据", "港股数据", "量化因子库", "债券专题", "宏观经济", "外汇数据", "现货数据")
 BACKFILL_OPERATION = "latest_history_backfill"
 DATA_AUDIT_OPERATION = "latest_data_audit"
 
@@ -151,6 +153,7 @@ class JobManager:
         backfill_job = None
         history = []
         audit = {}
+        initialized = None
         if store is not None:
             schedule = store.read_operation("schedule", schedule)
             category_plans = store.read_operation(CATEGORY_OPERATION, category_plans)
@@ -158,8 +161,10 @@ class JobManager:
             backfill_job = store.read_operation(BACKFILL_OPERATION)
             history = store.read_operation("job_history", history)
             audit = store.read_operation(DATA_AUDIT_OPERATION, {}) or {}
+            initialized = store.read_operation(INITIALIZED_CATEGORIES_OPERATION)
         return {"store": store, "_runs": {}, "_stats": [], "_stats_at": float("-inf"),
                 "_schedule": schedule, "_category_plans": category_plans, "_full_job": full_job, "_backfill_job": backfill_job,
+                "_initialized_categories": initialized,
                 "_history": history, "_target_reachable": store is not None,
                 "_data_audit": audit.get("report"), "_audit_plan": audit.get("plan", [])}
 
@@ -280,6 +285,30 @@ class JobManager:
             raise ValueError("请选择至少一个可采集的数据集")
         return dataset_order(result)
 
+    def _full_history_categories(self):
+        categories = defaultdict(list)
+        for key, profile in self.profiles.items():
+            if runnable(profile, "history"):
+                categories[profile.get("category", "其他")].append(key)
+        return categories
+
+    def _remember_initialized_categories(self, categories):
+        previous = self._initialized_categories or {}
+        updated = previous | {name: day for name, day in categories.items()
+                              if name not in previous or (previous[name] is None and day is not None)}
+        if updated != previous:
+            self.store.write_operation(INITIALIZED_CATEGORIES_OPERATION, updated)
+            self._initialized_categories = updated
+
+    def mark_initialized_categories(self, *, categories):
+        with self._lock:
+            self.query_store()
+            if not categories or set(categories) - self._full_history_categories().keys():
+                raise ValueError("请选择可全库离线的数据分类")
+            previous = next((job for job in self._history if job.get("is_full")), self._full_job)
+            day = self._initialization_day(previous) if previous else None
+            self._remember_initialized_categories(dict.fromkeys(categories, day))
+
     def start_job(self, *, mode, datasets=None, start=None, end=None):
         if mode not in {"sample", "history", "incremental"}:
             raise ValueError("未知采集模式")
@@ -288,7 +317,11 @@ class JobManager:
             raise ValueError("开始日期必须早于或等于结束日期")
         with self._lock:
             is_full = mode == "history" and datasets is None and first is None and last is None
+            initialized = {}
             if is_full:
+                saved = self._initialized_categories or {}
+                initialized = {key: saved[category] for category, members in self._full_history_categories().items()
+                               if category in saved for key in members}
                 offline = self._runs.get("offline")
                 previous = offline.job if offline and offline.job.get("is_full") else self._full_job
                 if (previous and previous.get("recent_history")
@@ -296,7 +329,8 @@ class JobManager:
                     first, last = _date_input(previous["start"]), _date_input(previous["end"])
                 else:
                     first, last = recent_history_range(datetime.now(LOCAL_ZONE).date())
-            return self._launch(mode, self._selected(datasets, mode), first, last, "manual", is_full=is_full)
+            return self._launch(mode, self._selected(datasets, mode), first, last, "manual", is_full=is_full,
+                                initialized_datasets=initialized)
 
     def start_history_backfill(self, *, dataset_id, start, end):
         profile = self.profiles.get(dataset_id, {})
@@ -347,11 +381,14 @@ class JobManager:
                             scheduled_categories=scheduled_categories, display_scope=visible)
 
     def _launch(self, mode, datasets, first, last, trigger, *, category=None, scheduled_target=None,
-                scheduled_categories=None, is_full=False, display_scope=None, backfill_dataset=None):
+                scheduled_categories=None, is_full=False, display_scope=None, backfill_dataset=None,
+                initialized_datasets=None):
         self.query_store()
+        initialized_datasets = initialized_datasets or {}
+        work = [key for key in datasets if key not in initialized_datasets]
         if self._shutdown.is_set():
             raise RuntimeError("采集服务正在关闭")
-        if not self._token:
+        if work and not self._token:
             raise ValueError("请先设置 Tushare Token")
         if self._repair_active():
             raise RuntimeError("当前数据补齐结束后可启动采集")
@@ -362,7 +399,9 @@ class JobManager:
             raise RuntimeError(f"已有{label}采集任务正在运行")
         visible = set(datasets if display_scope is None else display_scope)
         entries = {key: {"dataset_id": key, "category": self.profiles[key].get("category", "其他"), "dependency": key not in visible,
-                         "status": "queued", "planned": None, "completed": 0, "skipped": 0, "failed": 0, "rows": 0}
+                         "status": "initialized" if key in initialized_datasets else "queued",
+                         "planned": 0 if key in initialized_datasets else None, "completed": 0,
+                         "skipped": 0, "failed": 0, "rows": 0}
                    for key in datasets}
         job = {"id": uuid4().hex, "mode": mode, "status": "starting", "trigger": trigger,
                "started_at": timestamp(), "finished_at": None, "message": None,
@@ -383,7 +422,7 @@ class JobManager:
         self._runs.pop(kind, None)
         self._runs[kind] = run
         self._history = history
-        run.worker = Thread(target=self._run, args=(run, datasets, first, last, self._token),
+        run.worker = Thread(target=self._run, args=(run, work, first, last, self._token, initialized_datasets),
                             name=f"finance-ingestion-{kind}", daemon=True)
         try:
             run.worker.start()
@@ -569,10 +608,42 @@ class JobManager:
                 run.job["current_dataset"] = dataset_id
             elif kind == "dataset_finished":
                 entry["status"] = progress.get("status", old_status)
+                category = entry["category"]
+                if (run.job.get("is_full") and entry["status"] in COMPLETE_DATASET
+                        and (self._initialized_categories or {}).get(category) is None
+                        and all(item["status"] in COMPLETE_DATASET and not item["failed"]
+                                for item in run.datasets.values() if item["category"] == category)):
+                    try:
+                        self._remember_initialized_categories({category: self._initialization_day(run.job)})
+                    except SQLAlchemyError:
+                        LOGGER.warning("Could not save category initialization during collection")
             elif kind == "partition_progress" and progress.get("partition_status") == "blocked":
                 entry["status"] = "blocked"
 
+    @staticmethod
+    def _initialization_day(job):
+        end = _date_input(job.get("end"))
+        return (end + timedelta(days=1)).isoformat() if end and job.get("recent_history") else None
+
+    def _completed_initializations(self, job, categories):
+        if not job or not job.get("is_full"):
+            return {}
+        return {group["name"]: self._initialization_day(job) for group in job.get("categories", ())
+                if group["name"] in categories and group["status"] == "complete"
+                and group["datasets_finished"] == group["datasets_total"] == len(categories[group["name"]])
+                and not group.get("partitions_failed")}
+
     def _recover_latest_run(self):
+        if self.store is None:
+            return
+        if self._initialized_categories is None:
+            available = {name: members for name, members in self._full_history_categories().items()
+                         if name in INITIALIZATION_BATCH}
+            completed = {}
+            for job in [*self._history, self._full_job]:
+                for name, day in self._completed_initializations(job, available).items():
+                    completed.setdefault(name, day)
+            self._remember_initialized_categories(completed)
         scheduled_datasets = self._schedule.get("datasets")
         if scheduled_datasets is not None:
             eligible = [key for key in scheduled_datasets if runnable(self.profiles.get(key, {}), "incremental")]
@@ -644,7 +715,7 @@ class JobManager:
                                   "last_target": target, "progress": progress}
         self._save_category_plans(data)
 
-    def _run(self, run, datasets, first, last, token):
+    def _run(self, run, datasets, first, last, token, initialized_datasets):
         job = run.job
         final_status, message = "failed", "采集任务未完成"
         with self._lock:
@@ -652,8 +723,13 @@ class JobManager:
                 job["status"] = "running"
         client = None
         try:
+            if not datasets:
+                final_status, message = "complete", "所有分类均已初始化，本次跳过全库离线。"
+                return
             client = self._client_factory(token)
             options = self._runner_options.copy()
+            if initialized_datasets:
+                options["initialized_datasets"] = initialized_datasets
             today = datetime.now(LOCAL_ZONE).date()
             if job.get("recent_history"):
                 options["recent_history"] = True
@@ -666,7 +742,8 @@ class JobManager:
                                   progress=lambda event: self._progress(run, event), cancelled=run.stop.is_set,
                                   today=today, **options)
             with self._lock:
-                statuses = {entry["status"] for entry in run.datasets.values() if not entry["dependency"]}
+                statuses = {entry["status"] for entry in run.datasets.values()
+                            if not entry["dependency"] and entry["status"] != "initialized"}
             if statuses <= COMPLETE_DATASET:
                 final_status, message = "complete", "任务完成。"
             elif statuses & (COMPLETE_DATASET | {"partial"}):
@@ -707,6 +784,10 @@ class JobManager:
                         record["datasets"] = job_state["datasets"]
                     self.store.write_operation("job_history", self._history)
                     self._persist_job_views(job_state)
+                    if job.get("is_full"):
+                        self._remember_initialized_categories(
+                            self._completed_initializations(job_state, self._full_history_categories())
+                        )
                     if job["trigger"] == "schedule":
                         self._schedule.update(last_status=final_status, last_message=message)
                         if final_status == "interrupted":
@@ -896,11 +977,13 @@ class JobManager:
         summary = []
         active = job["status"] in ACTIVE
         for name, entries in categories.items():
-            finished = sum(entry["status"] in COMPLETE_DATASET for entry in entries)
+            finished = sum(entry["status"] in COMPLETE_DATASET or entry["status"] == "initialized" for entry in entries)
             planned = [entry["planned"] for entry in entries]
             states = {entry["status"] for entry in entries}
             current_dataset = next((entry["dataset_id"] for entry in entries if entry["status"] == "running"), None)
-            if states <= COMPLETE_DATASET:
+            if states == {"initialized"}:
+                status = "initialized"
+            elif states <= COMPLETE_DATASET:
                 status = "complete"
             elif active and states & {"queued", "running"}:
                 status = "running" if current_dataset else "queued"
@@ -952,9 +1035,14 @@ class JobManager:
             backfill_job = offline if offline and offline.get("trigger") == "history_backfill" else deepcopy(self._backfill_job)
             category_schedules = [self._category_state(category, plan, now, incremental)
                                   for category, plan in self._plans_for_display().items()]
+            categories = self._full_history_categories()
+            initialized = [name for name in categories if name in (self._initialized_categories or {})]
             return {"has_token": bool(self._token), "token_saved": self._token_saved, "job": job, "full_job": full_job,
                     "history_backfill": backfill_job, "active_jobs": active_jobs,
                     "offline_job": offline, "incremental_job": incremental,
                     "schedule": self._schedule_state(now, self._schedule), "category_schedules": category_schedules,
                     "history": deepcopy(self._history), "database": deepcopy(self._stats), "target": self.target_state(),
-                    "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets)}
+                    "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
+                    "full_history_categories": list(categories), "initialized_categories": initialized,
+                    "all_categories_initialized": bool(categories) and len(initialized) == len(categories),
+                    "initialization_batch_categories": [name for name in INITIALIZATION_BATCH if name in categories]}

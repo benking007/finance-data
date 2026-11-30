@@ -10,8 +10,9 @@ from unittest.mock import patch
 import httpx
 
 from financedb.catalog import load_profiles
-from financedb.ingest import IngestCancelled, RateLimiter, TushareClient
+from financedb.ingest import IngestCancelled, Partition, RateLimiter, TushareClient, _partition_id, run_ingestion
 from financedb.ops import ACTIVE, JobManager
+from financedb.storage import Store
 
 
 PROFILES = {
@@ -178,8 +179,11 @@ class CategorySchedulerTest(unittest.TestCase):
 
         self.assertCountEqual(calls, [*profiles, stalled])
         for item in final["datasets"]:
-            self.assertEqual((item["completed"], item["skipped"]),
-                             (1, 0) if item["dataset_id"] == stalled else (0, 1))
+            if item["dataset_id"] == stalled:
+                self.assertEqual((item["status"], item["completed"], item["skipped"]), ("complete", 1, 0))
+            else:
+                self.assertEqual((item["status"], item["planned"], item["completed"], item["skipped"]),
+                                 ("initialized", 0, 0, 0))
 
     def test_slow_shared_dependency_does_not_hold_independent_data_in_its_category(self):
         source = "stock_basic"
@@ -313,6 +317,72 @@ class CategorySchedulerTest(unittest.TestCase):
         state = self.await_state(manager, lambda state: state["job"]["status"] == "cancelled")
         group = state["job"]["categories"][0]
         self.assertEqual((group["datasets_finished"], group["datasets_total"], group["status"]), (1, 2, "partial"))
+
+
+class InitializedDependencyTest(unittest.TestCase):
+    def setUp(self):
+        self.store = Store("sqlite://")
+        self.addCleanup(self.store.close)
+        self.store.initialize()
+        self.calls = []
+
+    def query(self, profile, params, *, cancelled):
+        self.calls.append((profile["id"], params))
+        return []
+
+    def run_history(self, profiles, targets, initialized):
+        return run_ingestion(self.store, profiles, targets, client=self, mode="history", recent_history=True,
+                             start="2026-11-25", end="2026-11-25", today="2026-11-26",
+                             initialized_datasets=initialized)
+
+    def test_remaining_category_uses_the_initialized_snapshot_scope(self):
+        source, target = "stock_basic", "index_daily"
+        profiles = snapshot_profiles(source, target)
+        profiles[target]["request"] = {"strategy": "code_snapshot", "code_source": source}
+        snapshot_day = "2026-11-01"
+        checkpoint = _partition_id(profiles[source], Partition({}), f"snapshot:{snapshot_day}")
+        self.store.commit_partition(profiles[source], checkpoint, {}, [{"ts_code": "000001.SZ"}])
+
+        report = self.run_history(profiles, [source, target], {source: snapshot_day})
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(self.calls, [(target, {"ts_code": "000001.SZ"})])
+
+    def test_manually_initialized_snapshot_requires_verified_local_scope(self):
+        source, target = "stock_basic", "index_daily"
+        profiles = snapshot_profiles(source, target)
+        profiles[target]["request"] = {"strategy": "code_snapshot", "code_source": source}
+        report = self.run_history(profiles, [source, target], {source: None})
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("本地标的名录待核验", report["datasets"][0]["message"])
+        self.assertEqual(self.calls, [])
+
+        rows = [{"ts_code": "000001.SZ"}]
+        self.store.apply_business_rows(profiles[source], rows)
+        report = self.run_history(profiles, [source, target], {source: None})
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("本地标的名录待核验", report["datasets"][0]["message"])
+        self.assertEqual(self.calls, [])
+
+        checkpoint = _partition_id(profiles[source], Partition({}), "snapshot:2026-11-26")
+        self.store.commit_partition(profiles[source], checkpoint, {}, rows)
+        report = self.run_history(profiles, [source, target], {source: None})
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(self.calls, [(target, {"ts_code": "000001.SZ"})])
+
+    def test_initialized_dated_dependency_is_never_added_to_the_plan(self):
+        registry = load_profiles()
+        source, target = "dc_index", "dc_member"
+        profiles = {name: registry[name] for name in (source, target)}
+        profiles[source]["request"] = {"strategy": "date", "date_param": "trade_date"}
+        date_params = {"trade_date": "20261125"}
+        checkpoint = _partition_id(profiles[source], Partition(date_params), "history")
+        self.store.commit_partition(profiles[source], checkpoint, date_params,
+                                    [{**date_params, "ts_code": "BK0001.DC", "idx_type": "行业板块"}])
+
+        report = self.run_history(profiles, [target], {source: "2026-11-01"})
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual([item["dataset_id"] for item in report["datasets"]], [target])
+        self.assertEqual(self.calls, [(target, {**date_params, "ts_code": "BK0001.DC"})])
 
 
 def snapshot_profiles(*datasets):
