@@ -1300,6 +1300,8 @@ def _verified_explicit_date_pages(client, profile, partition, first_page, cancel
         return _verified_explicit_capped_pages(client, profile, partition, first_page, cancelled)
     except PaginationError as exc:
         request = profile["request"]
+        if not request.get("capped_pagination_date_range", True):
+            raise
         params = dict(partition.params)
         day = params.pop(request.get("date_param", "trade_date"), None)
         if not day:

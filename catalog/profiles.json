@@ -26426,6 +26426,11 @@
           "requested_market": "market",
           "requested_hot_type": "hot_type"
         },
+        "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "capped_pagination_date_range": false,
+        "confirm_repeated_pagination_rows": true,
+        "retain_capped_rows": true,
         "incremental_include_today": true,
         "incremental_release_time": "22:30",
         "date_param": "trade_date",
@@ -28365,9 +28370,10 @@
       "category": "美股数据",
       "doc_id": 338,
       "doc_url": "https://tushare.pro/document/2?doc_id=338",
-      "description": "按官方接口采集美股复权行情。",
+      "description": "按官方接口采集美股复权行情，同一代码、交易日和交易所的冲突记录保留供核查。",
       "api_name": "us_daily_adj",
       "mode": "history",
+      "retain_conflicting_rows": true,
       "key": [
         "ts_code",
         "trade_date",
@@ -28499,6 +28505,9 @@
         ],
         "cap_code_source": "us_basic",
         "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "confirm_repeated_pagination_rows": true,
+        "retain_capped_rows": true,
         "dimensions": {
           "exchange": [
             "NAS",
