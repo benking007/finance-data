@@ -102,12 +102,11 @@ class Accounts:
             pass
         else:
             os.close(fd)
+        with self._connection() as conn:
+            self._assert_isolated_schema(conn)
+            conn.execute("PRAGMA journal_mode = WAL").fetchone()
         with self._connection(write=True) as conn:
-            tables = {row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
-            )}
-            if tables - {"account_users", "account_sessions"}:
-                raise ValueError("账号库必须使用独立的 SQLite 文件")
+            self._assert_isolated_schema(conn)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS account_users (
                     id INTEGER PRIMARY KEY,
@@ -131,17 +130,31 @@ class Accounts:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS account_sessions_expiry ON account_sessions (expires_at)")
 
+    @staticmethod
+    def _assert_isolated_schema(conn):
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
+        )}
+        if tables - {"account_users", "account_sessions"}:
+            raise ValueError("账号库必须使用独立的 SQLite 文件")
+
     @contextmanager
     def _connection(self, *, write=False):
         conn = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout = 15000")
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA synchronous = NORMAL")
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
             if write:
                 conn.commit()
+        except BaseException:
+            if write and conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
 

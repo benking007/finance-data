@@ -12,7 +12,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from .credential_vault import CredentialVault
-from .storage import DEFAULT_DATABASE_URL, SchemaMismatch, Store, operations
+from .storage import DEFAULT_DATABASE_URL, SchemaMismatch, Store, mysql_timeouts, operations
 
 
 TARGET_OPERATION = "database_target"
@@ -61,15 +61,20 @@ class MysqlSettings:
 
     @classmethod
     def from_url(cls, url):
-        tls = any(key.startswith("ssl_") and key != "ssl_disabled" for key in url.query)
+        tls = any(
+            (key == "ssl" or key.startswith("ssl_"))
+            and key != "ssl_disabled"
+            and str(url.query.get(key, "")).strip().lower() not in {"0", "false", "no", "off"}
+            for key in url.query
+        )
         return cls.from_values({"host": url.host or "localhost", "port": url.port or 3306,
                                 "database": url.database, "username": url.username, "tls": tls})
 
     def url(self, password):
+        timeouts = {name: str(value) for name, value in mysql_timeouts().items()}
         return URL.create("mysql+pymysql", username=self.username, password=password,
                           host=self.host, port=self.port, database=self.database,
-                          query={"charset": "utf8mb4", "connect_timeout": "5",
-                                 "read_timeout": "12", "write_timeout": "12"})
+                          query={"charset": "utf8mb4", **timeouts})
 
     def credential_context(self):
         return f"mysql:{json.dumps(asdict(self), sort_keys=True)}"
@@ -118,13 +123,24 @@ def open_mysql_store(url, *, verify_tls=False, create_missing=False):
     """Open an initialized private destination, returning only sanitized errors."""
     if url.drivername == "mysql":
         url = url.set(drivername="mysql+pymysql")
+    if "ssl" in url.query and str(url.query.get("ssl", "")).strip().lower() in {
+        "1", "true", "yes", "on", "0", "false", "no", "off",
+    }:
+        url = url.set(query={key: value for key, value in url.query.items() if key != "ssl"})
     try:
-        connect_args = {"ssl": ssl.create_default_context()} if verify_tls else {}
+        default_ssl = ssl.create_default_context() if verify_tls else None
+        connect_args = {"ssl": default_ssl} if default_ssl is not None else {}
         for attempt in range(2 if create_missing else 1):
             store = Store(url)
-            if connect_args:
+            if default_ssl is not None:
                 def verified_connect(dialect, record, args, params):
-                    params.update(connect_args)
+                    existing_ssl = params.get("ssl")
+                    if isinstance(existing_ssl, dict) and any(
+                        key in existing_ssl for key in ("ca", "capath", "cert", "key")
+                    ):
+                        existing_ssl.setdefault("check_hostname", True)
+                    elif not isinstance(existing_ssl, ssl.SSLContext):
+                        params["ssl"] = default_ssl
 
                 event.listen(store.engine, "do_connect", verified_connect)
             try:
@@ -178,7 +194,7 @@ class DatabaseTargets:
             # Keep socket and transport options for compatible CLI environments.
             explicit_url = configured if password is None else configured.set(password=password)
             try:
-                self.store = open_mysql_store(explicit_url)
+                self.store = open_mysql_store(explicit_url, verify_tls=self.settings.tls)
             except (RuntimeError, ValueError) as error:
                 self.status = "unavailable"
                 self.error = str(error)

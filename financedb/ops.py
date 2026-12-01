@@ -1,6 +1,7 @@
 """Private job control, resumable job history, and incremental scheduling."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as clock_time, timedelta, timezone
@@ -174,6 +175,17 @@ class JobManager:
                 raise RuntimeError("请先连接并初始化目标数据库")
             return self.store
 
+    @contextmanager
+    def borrow_store(self):
+        with self._lock:
+            if self.store is None:
+                raise RuntimeError("请先连接并初始化目标数据库")
+            store = self.store._acquire_borrow()
+        try:
+            yield store
+        finally:
+            store._release_ref(suppress_errors=True)
+
     def _active_runs(self):
         return [run for run in self._runs.values() if run.job["status"] in ACTIVE]
 
@@ -186,6 +198,7 @@ class JobManager:
             return state
 
     def initialize_target(self, *, kind, mysql=None):
+        retired_to_close = None
         with self._lock:
             if self._audit_active():
                 raise RuntimeError("请先停止当前走查或补齐再切换数据库")
@@ -213,11 +226,14 @@ class JobManager:
             self._stats_at = float("-inf")
             self._wake.set()
             if retired is not None and retired is not store and retired is not self._targets.local:
-                try:
-                    retired.close()
-                except SQLAlchemyError:
-                    LOGGER.warning("Former collection database pool could not be closed")
-            return self.target_state()
+                retired_to_close = retired
+            state = self.target_state()
+        if retired_to_close is not None:
+            try:
+                retired_to_close.close()
+            except SQLAlchemyError:
+                LOGGER.warning("Former collection database pool could not be closed")
+        return state
 
     def close(self):
         with self._lock:

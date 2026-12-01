@@ -211,7 +211,9 @@ def reference_index(datasets, *, auth_required, rate_limit, local, admin, csv_al
         {"status": 422, "description": "查询参数、日期范围、字段或分页游标无效。"},
         {"status": 503, "description": "目标数据库尚未连接，或暂时无法查询。"},
     ]
-    if rate_limit is not None:
+    if rate_limit is not None and daily_limit is not None:
+        errors.insert(-1, {"status": 429, "description": "达到当前账户或密钥的分钟请求上限（等待 Retry-After 秒后重试），或已用完今日额度（北京时间 00:00 重置）。"})
+    elif rate_limit is not None:
         errors.insert(-1, {"status": 429, "description": "达到当前密钥的分钟请求上限，等待 Retry-After 指定的秒数后重试。"})
     elif daily_limit is not None:
         errors.insert(-1, {"status": 429, "description": "已用完账户今日额度，北京时间 00:00 重置。"})

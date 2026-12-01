@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -43,6 +43,7 @@ STATIC = Path(__file__).with_name("static")
 API_KEY = APIKeyHeader(name=API_KEY_HEADER, auto_error=False)
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 SESSION_COOKIE = "financedb_session"
+DEFAULT_ACCOUNT_REQUESTS_PER_MINUTE = 120
 AUDIT = logging.getLogger("uvicorn.error.financedb_api")
 
 
@@ -89,6 +90,18 @@ def read_policies(value: str, known_datasets: set[str]) -> list[KeyPolicy]:
             raise ValueError("API 密钥的 csv 和 admin 必须为布尔值")
         policies.append(KeyPolicy(label, key, frozenset(datasets), csv_allowed, admin, rate))
     return policies
+
+
+def parse_account_rate_limit(value: str | None) -> int:
+    if value is None or not value.strip():
+        return DEFAULT_ACCOUNT_REQUESTS_PER_MINUTE
+    try:
+        rate = int(value)
+        if 1 <= rate <= 10000:
+            return rate
+    except ValueError:
+        pass
+    raise ValueError("FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE 必须为 1 至 10000 的整数")
 
 
 class TokenInput(BaseModel):
@@ -148,6 +161,61 @@ class MySQLTargetInput(BaseModel):
 class DatabaseTargetInput(BaseModel):
     kind: Literal["sqlite", "mysql"]
     mysql: MySQLTargetInput | None = None
+
+
+def _parse_ip(value: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not value:
+        return None
+    candidate = value.strip()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        return ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+
+
+def parse_trusted_proxies(
+    value: str | None, *, default_loopback: bool
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    if value is None:
+        if not default_loopback:
+            return ()
+        return (ipaddress.ip_network("127.0.0.1/32"), ipaddress.ip_network("::1/128"))
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in value.split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        if entry.startswith("[") and entry.endswith("]"):
+            entry = entry[1:-1]
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            raise ValueError("FINANCEDB_TRUSTED_PROXIES 必须为有效的 IP 地址或 CIDR 网段列表") from None
+    return tuple(networks)
+
+
+def resolve_client_ip(
+    request: Request,
+    trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> tuple[str, bool]:
+    peer_raw = request.client.host if request.client else ""
+    peer_ip = _parse_ip(peer_raw)
+    if peer_ip is None or not trusted_proxies or not any(peer_ip in net for net in trusted_proxies):
+        return (str(peer_ip) if peer_ip else (peer_raw or "unknown")), False
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        for hop in reversed(forwarded.split(",")):
+            hop_ip = _parse_ip(hop)
+            if hop_ip is None:
+                break
+            if not any(hop_ip in net for net in trusted_proxies):
+                return str(hop_ip), False
+    real_ip = _parse_ip(request.headers.get("x-real-ip"))
+    if real_ip is not None and not any(real_ip in net for net in trusted_proxies):
+        return str(real_ip), False
+    return str(peer_ip), True
 
 
 def require_loopback(request: Request) -> None:
@@ -218,6 +286,10 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
     if site_origin and (site_url.scheme not in {"http", "https"} or not site_url.hostname or site_url.username
                         or site_url.path or site_url.query or site_url.fragment):
         raise ValueError("FINANCEDB_SITE_ORIGIN 必须是站点域名及协议，例如 https://finance.example.com")
+    trusted_proxies = parse_trusted_proxies(
+        os.getenv("FINANCEDB_TRUSTED_PROXIES"), default_loopback=bool(site_origin),
+    )
+    account_rate_limit = parse_account_rate_limit(os.getenv("FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE"))
     accounts = Accounts(accounts_path)
     private_url = database_url or os.getenv("FINANCEDB_DATABASE_URL") or DEFAULT_DATABASE_URL
     private_address = make_url(private_url)
@@ -352,28 +424,76 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         return JSONResponse(status_code=503, content={"detail": "数据库暂时无法查询"})
 
     request_lock = threading.Lock()
-    usage: dict[str, deque] = defaultdict(deque)
+    usage: dict[str, deque] = {}
     credential_usage: dict[str, deque] = {}
 
-    def limit_credential_attempts(request: Request):
-        host = request.client.host if request.client else "unknown"
+    def reserve_rate_slot(label: str, limit_per_minute: int) -> float | None:
+        if limit_per_minute <= 0:
+            return None
+        now = time.monotonic()
+        with request_lock:
+            if len(usage) >= 4096:
+                for bucket_key, entries in list(usage.items()):
+                    if not entries or now - entries[-1] >= 60:
+                        del usage[bucket_key]
+            if label not in usage and len(usage) >= 4096:
+                raise HTTPException(429, "请求过多，请稍后重试", headers={"Retry-After": "60"})
+            history = usage.setdefault(label, deque())
+            while history and now - history[0] >= 60:
+                history.popleft()
+            if len(history) >= limit_per_minute:
+                wait = max(1, int(61 - (now - history[0])))
+                raise HTTPException(429, "请求频率超限", headers={"Retry-After": str(wait)})
+            history.append(now)
+            return now
+
+    def release_rate_slot(label: str, token_time: float | None) -> None:
+        if token_time is None:
+            return
+        with request_lock:
+            history = usage.get(label)
+            if history:
+                try:
+                    history.remove(token_time)
+                except ValueError:
+                    pass
+
+    def limit_credential_attempts(request: Request, username: str, *, action: str):
+        client_ip, unattributed_proxy = resolve_client_ip(request, trusted_proxies)
+        account_key = username.strip().lower()[:32]
+        if unattributed_proxy:
+            if action == "register":
+                limits = [(f"proxy-register:{client_ip}", 12)]
+            else:
+                limits = [(f"proxy-login:{client_ip}:{account_key}", 12), (f"user:{account_key}", 24)]
+        elif action == "login":
+            limits = [(f"ip:{client_ip}", 12), (f"user:{account_key}", 24)]
+        else:
+            limits = [(f"ip:{client_ip}", 12)]
         now = time.monotonic()
         with request_lock:
             if len(credential_usage) >= 4096:
-                for address, attempts in list(credential_usage.items()):
+                for bucket_key, attempts in list(credential_usage.items()):
                     if not attempts or now - attempts[-1] >= 60:
-                        del credential_usage[address]
-            if host not in credential_usage and len(credential_usage) >= 4096:
+                        del credential_usage[bucket_key]
+            missing_buckets = sum(bucket_key not in credential_usage for bucket_key, _ in limits)
+            if missing_buckets and len(credential_usage) + missing_buckets > 4096:
                 raise HTTPException(429, "请求过多，请稍后重试", headers={"Retry-After": "60"})
-            attempts = credential_usage.setdefault(host, deque())
-            while attempts and now - attempts[0] >= 60:
-                attempts.popleft()
-            if len(attempts) >= 12:
-                wait = max(1, int(61 - (now - attempts[0])))
-                raise HTTPException(429, "登录或注册尝试过多，请稍后重试", headers={"Retry-After": str(wait)})
-            attempts.append(now)
+            buckets: list[deque] = []
+            for bucket_key, cap in limits:
+                attempts = credential_usage.get(bucket_key)
+                if attempts is not None:
+                    while attempts and now - attempts[0] >= 60:
+                        attempts.popleft()
+                    if len(attempts) >= cap:
+                        wait = max(1, int(61 - (now - attempts[0])))
+                        raise HTTPException(429, "登录或注册尝试过多，请稍后重试", headers={"Retry-After": str(wait)})
+            for bucket_key, _ in limits:
+                buckets.append(credential_usage.setdefault(bucket_key, deque()))
+            for attempts in buckets:
+                attempts.append(now)
 
-    def resolve_access(request: Request, key: str | None) -> KeyPolicy:
+    def resolve_access(request: Request, key: str | None, *, enforce_rate_limit: bool) -> KeyPolicy:
         require_site(request)
         policy = next(
             (candidate for candidate in policies if key and key.isascii()
@@ -381,46 +501,53 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             None,
         )
         if policy is not None:
+            if enforce_rate_limit:
+                reserve_rate_slot(policy.label, policy.requests_per_minute)
             return policy
+        token = session_token(request) if not key else ""
+        user = accounts.api_user(key, consume=False) if key else accounts.session_user(token, consume=False)
+        if user is None:
+            raise HTTPException(401, "请先登录或使用有效的 API 密钥", headers={"WWW-Authenticate": API_KEY_HEADER})
+        label = f"user:{user['id']}"
+        rate = 0 if user["is_admin"] else account_rate_limit
+        reserved = reserve_rate_slot(label, rate) if enforce_rate_limit else None
         try:
-            user = accounts.api_user(key, consume=True) if key else accounts.session_user(session_token(request), consume=True)
+            consumed = accounts.api_user(key, consume=True) if key else accounts.session_user(token, consume=True)
         except QuotaExceeded as error:
+            release_rate_slot(label, reserved)
             raise HTTPException(429, "已达到今日 API 调用上限，北京时间 00:00 重置",
                                 headers={"Retry-After": str(error.retry_after)}) from None
-        if user is not None:
-            return KeyPolicy(f"user:{user['id']}", "", frozenset(allowed_datasets), False, user["is_admin"], 0, user["daily_limit"])
-        raise HTTPException(401, "请先登录或使用有效的 API 密钥", headers={"WWW-Authenticate": API_KEY_HEADER})
+        if consumed is None:
+            release_rate_slot(label, reserved)
+            raise HTTPException(401, "请先登录或使用有效的 API 密钥", headers={"WWW-Authenticate": API_KEY_HEADER})
+        return KeyPolicy(label, "", frozenset(allowed_datasets), False, consumed["is_admin"], rate, consumed["daily_limit"])
 
     def access(request: Request, key: str | None = Security(API_KEY)) -> KeyPolicy:
-        policy = resolve_access(request, key)
-        if not policy.key:
-            return policy
-        now = time.monotonic()
-        with request_lock:
-            history = usage[policy.label]
-            while history and now - history[0] >= 60:
-                history.popleft()
-            if len(history) >= policy.requests_per_minute:
-                wait = max(1, int(61 - (now - history[0])))
-                raise HTTPException(429, "请求频率超限", headers={"Retry-After": str(wait)})
-            history.append(now)
-        return policy
+        return resolve_access(request, key, enforce_rate_limit=True)
 
     def reference_access(request: Request, key: str | None = Security(API_KEY)) -> KeyPolicy:
-        return resolve_access(request, key)
+        return resolve_access(request, key, enforce_rate_limit=False)
 
     def accessible_profile(dataset_id: str, policy: KeyPolicy) -> dict:
         if dataset_id not in policy.datasets or dataset_id not in allowed_datasets:
             raise HTTPException(404, "数据集不存在或未开放")
         return profiles[dataset_id]
 
-    def active_store(request: Request) -> Store:
+    @contextmanager
+    def borrow_active_store(request: Request):
         if fixed_store is not None:
-            return fixed_store
+            with fixed_store.borrow() as store:
+                yield store
+            return
         try:
-            return request.app.state.jobs.query_store()
+            with request.app.state.jobs.borrow_store() as store:
+                yield store
         except RuntimeError:
             raise HTTPException(503, "目标数据库未连接，请在数据运营页面初始化") from None
+
+    def active_store(request: Request):
+        with borrow_active_store(request) as store:
+            yield store
 
     def describe(dataset_id: str, profile: dict, stats: dict, policy: KeyPolicy) -> dict:
         columns = published_fields.get(dataset_id)
@@ -501,9 +628,9 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         user = accounts.session_user(session_token(request))
         return {"user": user, "registration_enabled": True, "operations": bool(user and user["is_admin"] and not published)}
 
-    def issue_session(request, authenticate, form):
+    def issue_session(request, authenticate, form, *, action: str):
         require_browser_origin(request)
-        limit_credential_attempts(request)
+        limit_credential_attempts(request, form.username, action=action)
         try:
             user, token = authenticate(form.username, form.password.get_secret_value())
         except AccountConflict as error:
@@ -520,11 +647,11 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
     @app.post("/auth/register", include_in_schema=False)
     def register(form: AccountInput, request: Request):
-        return issue_session(request, accounts.register, form)
+        return issue_session(request, accounts.register, form, action="register")
 
     @app.post("/auth/login", include_in_schema=False)
     def login(form: AccountInput, request: Request):
-        return issue_session(request, accounts.login, form)
+        return issue_session(request, accounts.login, form, action="login")
 
     @app.post("/auth/logout", status_code=204, include_in_schema=False)
     def logout(request: Request):
@@ -575,7 +702,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         entries = [reference_entry(dataset_id, profile, policy)
                    for dataset_id, profile in profiles.items() if dataset_id in allowed]
         return reference_index(entries, auth_required=True, daily_limit=policy.requests_per_day,
-                               rate_limit=policy.requests_per_minute if policy.key else None, local=not published,
+                               rate_limit=policy.requests_per_minute or None, local=not published,
                                admin=not published and policy.admin, csv_allowed=policy.csv)
 
     @app.get("/v1/api-reference/datasets/{dataset_id}", summary="查看数据集的调用参数和字段文档", tags=["API 参考"])
@@ -750,7 +877,8 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             require_user(request, admin=True)
             if not historical_table(profiles.get(dataset_id, {})):
                 raise HTTPException(422, "该数据表不支持按日期回刷历史")
-            return {"dataset_id": dataset_id, **active_store(request).dataset_date_coverage(dataset_id)}
+            with borrow_active_store(request) as store:
+                return {"dataset_id": dataset_id, **store.dataset_date_coverage(dataset_id)}
 
         @app.post("/ops/jobs/history-backfill", status_code=202, include_in_schema=False)
         def ops_history_backfill(input_data: HistoryBackfillInput, request: Request):

@@ -7,16 +7,20 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 import json
+import logging
+import os
 from pathlib import Path
 import sqlite3
-from threading import RLock
+from threading import Lock, RLock
 
 from sqlalchemy import (
     BigInteger, Column, Index, Integer, MetaData, String, Table, Text,
     and_, cast, create_engine, event, func, inspect, literal, null, or_, select, tuple_,
 )
 from sqlalchemy.dialects import mysql, sqlite
-from sqlalchemy.exc import DBAPIError, OperationalError, ProgrammingError, TimeoutError as PoolTimeoutError
+from sqlalchemy.exc import (
+    DBAPIError, OperationalError, ProgrammingError, SQLAlchemyError, TimeoutError as PoolTimeoutError,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import StaticPool
 
@@ -28,7 +32,32 @@ from .business_tables import BusinessFieldError, business_columns, business_meta
 
 
 DEFAULT_DATABASE_URL = "sqlite:///data/finance-v2.sqlite3"
+DEFAULT_MYSQL_CONNECT_TIMEOUT = 10
+DEFAULT_MYSQL_READ_TIMEOUT = 120
+DEFAULT_MYSQL_WRITE_TIMEOUT = 120
 SCHEMA_VERSION = 3
+LOGGER = logging.getLogger(__name__)
+
+
+def _positive_timeout(name, default, *, maximum):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+        if 1 <= value <= maximum:
+            return value
+    except ValueError:
+        pass
+    raise ValueError(f"{name} 必须为 1 至 {maximum} 的整数")
+
+
+def mysql_timeouts():
+    return {
+        "connect_timeout": _positive_timeout("FINANCEDB_MYSQL_CONNECT_TIMEOUT", DEFAULT_MYSQL_CONNECT_TIMEOUT, maximum=300),
+        "read_timeout": _positive_timeout("FINANCEDB_MYSQL_READ_TIMEOUT", DEFAULT_MYSQL_READ_TIMEOUT, maximum=86400),
+        "write_timeout": _positive_timeout("FINANCEDB_MYSQL_WRITE_TIMEOUT", DEFAULT_MYSQL_WRITE_TIMEOUT, maximum=86400),
+    }
 PAGINATION_VERIFIED_MESSAGE = "分页完整性已核验"
 metadata = MetaData()
 long_text = Text().with_variant(mysql.LONGTEXT(), "mysql")
@@ -413,6 +442,9 @@ class Store:
         self.read_only = read_only
         self.backend = backend
         self.identity = (backend, url.host, url.port or 3306, url.database)
+        self._ref_lock = Lock()
+        self._refs = 1
+        self._closed = False
         self._read_lock = nullcontext()
         self._write_lock = nullcontext()
         if backend == "sqlite":
@@ -433,7 +465,11 @@ class Store:
             self.engine = create_engine(url, **engine_options)
             event.listen(self.engine, "connect", self._configure_sqlite)
         else:
-            self.engine = create_engine(url, pool_pre_ping=True, pool_recycle=1800)
+            defaults = mysql_timeouts()
+            connect_args = {name: value for name, value in defaults.items() if name not in url.query}
+            self.engine = create_engine(
+                url, pool_pre_ping=True, pool_recycle=1800, connect_args=connect_args,
+            )
 
     def _configure_sqlite(self, connection, _):
         cursor = connection.cursor()
@@ -443,16 +479,60 @@ class Store:
             cursor.execute("PRAGMA query_only = ON")
         cursor.close()
 
+    def _acquire_borrow(self):
+        with self._ref_lock:
+            if self._closed or self._refs <= 0:
+                raise RuntimeError("数据库连接已关闭")
+            self._refs += 1
+        return self
+
+    def _enter_operation(self):
+        with self._ref_lock:
+            if self._refs <= 0:
+                raise RuntimeError("数据库连接已关闭")
+            self._refs += 1
+
+    def _release_ref(self, *, suppress_errors=False):
+        dispose = False
+        with self._ref_lock:
+            if self._refs > 0:
+                self._refs -= 1
+                dispose = self._refs == 0
+        if dispose:
+            try:
+                with self._write_lock:
+                    self.engine.dispose()
+            except SQLAlchemyError:
+                if not suppress_errors:
+                    raise
+                LOGGER.warning("Retired database pool could not be cleanly disposed")
+
+    @contextmanager
+    def borrow(self):
+        self._acquire_borrow()
+        try:
+            yield self
+        finally:
+            self._release_ref(suppress_errors=True)
+
     @contextmanager
     def _read_connection(self):
-        with self._read_lock, self.engine.connect() as conn:
-            yield conn
+        self._enter_operation()
+        try:
+            with self._read_lock, self.engine.connect() as conn:
+                yield conn
+        finally:
+            self._release_ref(suppress_errors=True)
 
     @contextmanager
     def _write_transaction(self):
         # SQLite permits one writer. Queue writes before checking out a connection.
-        with self._write_lock, self.engine.begin() as conn:
-            yield conn
+        self._enter_operation()
+        try:
+            with self._write_lock, self.engine.begin() as conn:
+                yield conn
+        finally:
+            self._release_ref(suppress_errors=True)
 
     def initialize(self, *, upgrade=False):
         if self.read_only:
@@ -472,8 +552,16 @@ class Store:
             raise SchemaMismatch("请先初始化业务数据库")
 
     def close(self):
-        with self._write_lock:
-            self.engine.dispose()
+        dispose = False
+        with self._ref_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._refs -= 1
+            dispose = self._refs == 0
+        if dispose:
+            with self._write_lock:
+                self.engine.dispose()
 
     def _upsert(self, conn, table, values, update_columns, *, guard=None):
         if self.read_only:

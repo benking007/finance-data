@@ -106,9 +106,17 @@ class AccountsTest(unittest.TestCase):
             self.assertEqual(sum(pool.map(request, range(18))), 5)
         self.assertEqual(self.accounts.session_user(session)["used_today"], 5)
 
-    def test_account_store_rejects_business_database(self):
+    def test_account_store_uses_wal_and_rejects_business_database_untouched(self):
+        with sqlite3.connect(self.path) as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
+
         other = self.path.parent / "business.sqlite3"
         with sqlite3.connect(other) as conn:
+            conn.execute("PRAGMA journal_mode = DELETE")
             conn.execute("CREATE TABLE schema_versions (version INTEGER PRIMARY KEY)")
         with self.assertRaisesRegex(ValueError, "独立的 SQLite 文件"):
             Accounts(other)
+        with sqlite3.connect(other) as conn:
+            other_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(other_mode.lower(), "delete")
