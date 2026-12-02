@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from hashlib import sha256
+from uuid import uuid4
 
 from sqlalchemy import select
 
@@ -136,11 +137,13 @@ def build_release(source_url, target_url, allowed_fields):
                 if count:
                     with target.engine.connect() as conn:
                         summary = dict(conn.execute(target.business_summary(table)).mappings().one())
+                    if summary["row_count"] != count:
+                        raise RuntimeError(f"发布快照行数校验失败：{dataset_id}")
                     summaries.append({"dataset_id": dataset_id, **summary})
         with target.engine.begin() as conn:
             if summaries:
                 conn.execute(dataset_counts.insert(), summaries)
-            manifest = {"type": "financedb-release-v1", "created_at": released_at,
+            manifest = {"type": "financedb-release-v1", "release_id": uuid4().hex, "created_at": released_at,
                         "fields": allowed_fields, "rows": count_by_dataset}
             conn.execute(operations.insert().values(name="release_manifest", payload=json_text(manifest)))
         return count_by_dataset
