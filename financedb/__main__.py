@@ -38,9 +38,7 @@ def main():
     transfer.add_argument("--target-url", default=os.getenv("FINANCEDB_TARGET_DATABASE_URL"))
     publish = commands.add_parser("build-release", help="Copy approved dataset fields into an empty release database")
     publish.add_argument("--target-url", default=os.getenv("FINANCEDB_PUBLISH_DATABASE_URL"))
-    fields = publish.add_mutually_exclusive_group(required=True)
-    fields.add_argument("--fields", type=Path)
-    fields.add_argument("--all-fields", action="store_true", help="Publish every registered business dataset and field")
+    publish.add_argument("--fields", required=True, type=Path)
     add_public_commands(commands)
     args = parser.parse_args()
 
@@ -77,11 +75,7 @@ def main():
             if args.command == "migrate":
                 result = migrate(args.database_url, args.target_url)
             else:
-                if args.all_fields:
-                    from .business_tables import business_tables
-                    allowed = {dataset_id: list(table.c.keys()) for dataset_id, table in business_tables.items()}
-                else:
-                    allowed = json.loads(args.fields.read_text(encoding="utf-8"))
+                allowed = json.loads(args.fields.read_text(encoding="utf-8"))
                 result = build_release(args.database_url, args.target_url, allowed)
         else:
             result = database_command(args, parser)

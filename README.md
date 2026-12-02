@@ -167,28 +167,24 @@ LIMIT 20;
 
 ## 个人 API、官网与在线说明书
 
-个人部署使用三个独立入口。官网和说明书读取字段清单、展示合成示例。数据接口只读发布快照，使用内部签发的 Ed25519 凭证逐请求签名。完整方案见 [产品实现说明书](金融数据库对外%20API%20产品实现说明书.md)。
+个人部署使用三个独立入口。官网和说明书使用项目自带的业务数据目录，并展示合成示例。数据 API 直接查询现有业务库，仅提供 GET 接口，使用内部签发的 Ed25519 凭证逐请求签名。完整方案见 [产品实现说明书](金融数据库对外%20API%20产品实现说明书.md)。
 
-### 构建发布快照和签发凭证
+### 配置数据库连接和签发凭证
 
-在内部环境运行以下命令。示例使用 SQLite，MySQL 可以设置对应的数据库连接 URL。`--all-fields` 包含当前登记的所有业务数据集和业务字段。按需裁剪时可用 `--fields` 指定 JSON 清单。
+将 API 的 `FINANCEDB_DATABASE_URL` 指向现有采集库。也可在 `serve-public` 前通过全局选项 `--database-url` 传入连接。生产建议使用独立 MySQL 账号，只授予业务表及 `dataset_counts`、`schema_versions` 的 SELECT 权限。官网和说明书启动时只需要站点地址。
 
 ```sh
-export FINANCEDB_DATABASE_URL='sqlite:///data/finance-v2.sqlite3'
-export FINANCEDB_PUBLISH_DATABASE_URL='sqlite:///data/personal-release-v1.sqlite3'
+export FINANCEDB_DATABASE_URL='mysql+pymysql://USER:PASSWORD@HOST:3306/DATABASE?charset=utf8mb4'
 export FINANCEDB_PUBLIC_AUTH_DB='data/personal-api-auth.sqlite3'
-export FINANCEDB_PUBLIC_MANIFEST='data/personal-api-manifest.json'
-.venv/bin/python -m financedb build-release --all-fields
-.venv/bin/python -m financedb public-manifest > "$FINANCEDB_PUBLIC_MANIFEST"
 mkdir -p "$HOME/.config/financedb"
 .venv/bin/python -m financedb api-key issue --output "$HOME/.config/financedb/key.json"
 ```
 
-私钥文件在内部生成且仅允许文件所有者访问。API 进程使用独立状态库中的公钥验签。`api-key list` 查看凭证元数据，`api-key revoke KEY_ID` 撤销。`issue` 可指定 `--scopes`、`--csv`、`--per-minute`、`--per-day` 和 `--valid-days`。权限文件示例为 `{"daily":["ts_code","trade_date","close"],"fund_nav":null}`，`null` 表示该数据集的全部发布字段。
+私钥文件在内部生成且仅允许文件所有者访问。API 进程使用独立状态库中的公钥验签。`api-key list` 查看凭证元数据，`api-key revoke KEY_ID` 撤销。`issue` 可指定 `--scopes`、`--csv`、`--per-minute`、`--per-day` 和 `--valid-days`。权限文件示例为 `{"daily":["ts_code","trade_date","close"],"fund_nav":null}`，`null` 表示该数据集的全部业务字段。
 
 ### 本地启动与生产接入
 
-将以下三条启动命令分别放在独立终端。`--preview` 允许本机环回 HTTP。官网、文档和 API 的默认端口分别为 8770、8771、8772。
+将以下三条启动命令分别放在独立终端。`--preview` 允许本机环回 HTTP。官网、文档和 API 的默认端口分别为 8770、8771、8772。本地预览可将 API 的连接指向用 `financedb demo` 生成的 SQLite 演示库。
 
 ```sh
 .venv/bin/python -m financedb serve-public website --preview
@@ -202,7 +198,7 @@ mkdir -p "$HOME/.config/financedb"
 
 使用 `api-sign` 也可生成 `Signature-Input` 和 `Signature` 供其他 HTTP 客户端发送。签名绑定最终发送的 URI，每次请求及重试重新生成签名。验签并接纳的请求计入额度，包括缓存命中和后续参数校验失败的请求。凭证状态、已使用的 nonce 和额度保存在独立 SQLite 文件中，首版部署于单台主机。备份鉴权状态库须限制访问。恢复时确认撤销状态和权限完整，若近期已使用签名的记录无法确认，先保持入口关闭直到旧签名全部过期。
 
-更新数据时构建新快照，重新导出字段清单，切换 API 的发布库配置并重启。可通过 `FINANCEDB_PREVIOUS_RELEASE_URL` 挂载上一版以承接仍有效的游标。新查询读当前版本，旧版本只提供当前字段清单允许的数据。去掉上一版后，旧游标返回 `409`，调用端从第一页开始。
+缓存未命中时，API 读取业务库当前可见的数据。JSON 数据页缓存 30 秒，目录和数据集定义缓存 5 分钟。分页期间采集可继续写入，后续页面可能反映新数据。游标有效期为 30 分钟，过期或服务重启后从第一页重新查询。
 
 ## 旧版发布模式
 

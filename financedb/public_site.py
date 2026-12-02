@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .api_reference import dataset_entry, dataset_paths, reference_dataset
+from .business_tables import business_tables
 from .catalog import catalog_snapshot, load_profiles
 from .web import fields_for
 
@@ -70,14 +71,14 @@ def _website(entries, docs):
 <h2>一次查询如何完成</h2>
 <ol><li><strong>自有程序签名</strong><span>使用内部签发的凭证</span></li>
 <li><strong>HTTPS 接入</strong><span>校验签名、权限与额度</span></li>
-<li><strong>返回查询结果</strong><span>命中内存缓存或读取只读发布库</span></li></ol>
+<li><strong>返回查询结果</strong><span>命中内存缓存或直接查询业务库</span></li></ol>
 </aside></div></section>
-<section id="scope" class="frame section"><div class="section-heading"><h2>数据范围</h2><p>以下分类来自当前发布清单。具体表、字段和筛选条件见说明书。</p></div>
+<section id="scope" class="frame section"><div class="section-heading"><h2>数据范围</h2><p>具体数据集、字段和筛选条件见说明书。</p></div>
 <div class="markets">{catalog}</div></section>
 <section class="frame section boundaries"><div class="section-heading"><h2>接入方式</h2><p>本人及自有程序使用签名凭证读取数据。公开页面展示接口说明和合成示例。</p></div>
 <div class="facts"><div><h3>签名凭证</h3><p>私钥由内部工具签发，存放在调用端，用于生成短时请求签名。</p></div>
-<div><h3>只读发布库</h3><p>API 按发布快照提供查询和分页，采集写入由内部服务处理。</p></div>
-<div><h3>查询缓存</h3><p>同版本、同权限的相同查询可复用内存结果，每次请求均校验凭证。</p></div></div></section>
+<div><h3>只读查询</h3><p>API 直接读取已入库的数据，采集写入由内部服务处理。</p></div>
+<div><h3>查询缓存</h3><p>同权限的相同查询可短时复用内存结果，每次请求均校验凭证。</p></div></div></section>
 """
 
 
@@ -132,13 +133,14 @@ curl --fail-with-body --globoff --path-as-is \\
 
 def _docs_index(entries, api):
     return f"""<div class="frame docs-layout">{_sidebar(entries)}<article class="documentation">
-<h1>API 说明书</h1><p class="lead">查询本人数据库的发布快照。目录中的每个数据集提供调用方法、字段说明和合成示例。</p>
+<h1>API 说明书</h1><p class="lead">直接查询已入库的金融数据。每个数据集均提供调用方法、字段说明和合成示例。</p>
 <div class="actions"><a class="button secondary" href="/openapi.json" download="financedb-openapi.json">下载 OpenAPI</a></div>
 <dl class="api-origin"><dt>API 地址</dt><dd><code>{escape(api)}</code></dd></dl>
 <section id="quickstart"><h2>快速开始</h2><ol>
 <li>在内部管理环境生成凭证，将私钥文件放在权限受控的位置。</li>
 <li>在本地运行下方命令。工具会对实际发送的 URL 签名，并使用 <code>Signature-Input</code> 和 <code>Signature</code> 请求头。</li>
 <li>从目录挑选数据集，通过记录接口获取数据。把 <code>next_cursor</code> 传给下一次调用，并保持查询条件和字段顺序一致。</li></ol>
+<p>分页期间，后续页面可能反映采集服务新写入的数据。</p>
 {_command(api + '/v1/datasets')}
 <p>使用其他 HTTP 客户端时，可用 <code>api-sign</code> 生成签名头。每次请求或重试需使用新签名。</p>
 {_client_examples(api + '/v1/datasets')}</section>
@@ -150,7 +152,7 @@ def _docs_index(entries, api):
 <section><h2>响应状态</h2><div class="table-scroll"><table><thead><tr><th scope="col">状态</th><th scope="col">处理方式</th></tr></thead><tbody>
 <tr><td>401</td><td>检查凭证、签名和时间，再生成新签名。</td></tr>
 <tr><td>403 / 404</td><td>检查操作权限或当前凭证可访问的数据集。</td></tr>
-<tr><td>409</td><td>分页快照或游标已不可用，从第一页重新开始。</td></tr>
+<tr><td>409</td><td>游标已失效，从第一页重新开始。</td></tr>
 <tr><td>422</td><td>检查查询参数、字段和分页条件。</td></tr>
 <tr><td>429</td><td>请求达到额度，按 <code>Retry-After</code> 等待后重试。</td></tr>
 <tr><td>503</td><td>服务暂不可用，等待后使用新签名重试。</td></tr>
@@ -193,15 +195,14 @@ def _dataset_page(entries, doc, api):
 {''.join(_operation(api, operation) for operation in doc['operations'])}</article></div>"""
 
 
-def create_public_site(role, *, manifest, website_url, docs_url, api_url, openapi):
+def create_public_site(role, *, website_url, docs_url, api_url, openapi):
     if role not in {"website", "docs"}:
         raise ValueError("公开页面服务只支持 website 或 docs")
     website, docs, api = map(_origin, (website_url, docs_url, api_url))
     profiles = load_profiles()
     paths = dataset_paths(catalog_snapshot(profiles))
-    published_fields = manifest["fields"]
-    entries = {key: dataset_entry(profile, paths.get(key), columns=published_fields[key], csv_allowed=True)
-               for key, profile in profiles.items() if key in published_fields}
+    entries = {key: dataset_entry(profile, paths.get(key), columns=business_tables[key].c.keys(), csv_allowed=True)
+               for key, profile in profiles.items() if key in business_tables}
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.get("/assets/public.css", include_in_schema=False)
@@ -236,8 +237,8 @@ def create_public_site(role, *, manifest, website_url, docs_url, api_url, openap
                 return HTMLResponse(_page("数据集未开放 · 金融数据库", role,
                     '<section class="frame section"><h1>找不到该数据集</h1><p><a href="/">返回 API 说明书</a></p></section>',
                     website, docs), status_code=404)
-            available = {field["name"]: field for field in fields_for(profiles[dataset_id])}
-            fields = [available[name] for name in published_fields[dataset_id]]
+            columns = business_tables[dataset_id].c.keys()
+            fields = [field for field in fields_for(profiles[dataset_id]) if field["name"] in columns]
             detail = reference_dataset(entries[dataset_id], fields, local=False, admin=False)
             return _page(f"{detail['title']} · API 说明书", role, _dataset_page(entries, detail, api), website, docs)
 

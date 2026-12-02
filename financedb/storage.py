@@ -895,6 +895,14 @@ class Store:
     def dataset_stats(self, dataset_id):
         return self.list_stats_for(dataset_id)
 
+    def dataset_count_summaries(self, dataset_id=None):
+        """Read stored business coverage without scanning rows or ingestion checkpoints."""
+        query = select(dataset_counts)
+        if dataset_id is not None:
+            query = query.where(dataset_counts.c.dataset_id == dataset_id)
+        with self._read_connection() as conn:
+            return {row["dataset_id"]: dict(row) for row in conn.execute(query).mappings()}
+
     def dataset_date_coverage(self, dataset_id):
         """Read the first stored business date without scanning managed tables."""
         totals = select(dataset_counts.c.row_count, dataset_counts.c.min_date).where(

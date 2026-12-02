@@ -1,7 +1,7 @@
 """Separate HTTPS data service for signed personal clients."""
 
 from collections import Counter
-from contextlib import asynccontextmanager, ExitStack
+from contextlib import asynccontextmanager, closing
 import ipaddress
 from pathlib import Path
 from threading import Lock
@@ -15,8 +15,8 @@ from starlette.exceptions import HTTPException
 
 from .catalog import load_profiles
 from .public_auth import PublicAuth, PublicAuthError, normalize_authority
-from .public_query import PublicQuery, PublicQueryError, cursor_release
-from .public_release import open_release
+from .public_query import PublicQuery, PublicQueryError
+from .storage import Store
 
 
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
@@ -80,10 +80,6 @@ def _routes(app):
                 if not active[policy.key_id]:
                     del active[policy.key_id]
 
-    def mark_release(request, query):
-        request.state.release_id = query.release_id
-        return query
-
     @app.get("/healthz", include_in_schema=False)
     def health():
         return {"status": "ok"}
@@ -91,12 +87,12 @@ def _routes(app):
     @app.get("/v1/datasets", summary="可读取的数据目录", openapi_extra={"parameters": SIGNING_HEADERS})
     def datasets(request: Request, policy=Depends(authenticated)):
         _query_params(request, set())
-        return mark_release(request, request.app.state.current).datasets(policy)
+        return request.app.state.query.datasets(policy)
 
     @app.get("/v1/datasets/{dataset_id}", summary="数据集定义和覆盖范围", openapi_extra={"parameters": SIGNING_HEADERS})
     def dataset(dataset_id: str, request: Request, policy=Depends(authenticated)):
         _query_params(request, set())
-        return mark_release(request, request.app.state.current).dataset(dataset_id, policy)
+        return request.app.state.query.dataset(dataset_id, policy)
 
     @app.get("/v1/datasets/{dataset_id}/rows", summary="筛选并分页读取业务记录", openapi_extra={"parameters": SIGNING_HEADERS})
     def rows(
@@ -111,13 +107,8 @@ def _routes(app):
         policy=Depends(authenticated),
     ):
         _query_params(request, {"code", "start", "end", "fields", "cursor", "limit", "format"})
-        current = request.app.state.current
-        query = current
-        if cursor is not None:
-            version = cursor_release(cursor, request.app.state.cursor_secret)
-            query = request.app.state.releases.get(version, current)
-        return mark_release(request, query).rows(dataset_id, policy, code=code, start=start, end=end,
-                                                 fields=fields, cursor=cursor, limit=limit, file_format=file_format)
+        return request.app.state.query.rows(dataset_id, policy, code=code, start=start, end=end,
+                                           fields=fields, cursor=cursor, limit=limit, file_format=file_format)
 
 
 def _new_app(origin, lifespan=None):
@@ -135,63 +126,39 @@ def personal_openapi(origin):
     for path, methods in schema["paths"].items():
         responses = methods["get"]["responses"]
         responses["200"]["headers"] = {
-            "X-Data-Version": {"schema": {"type": "string"}, "description": "响应所用发布版本"},
             "X-Request-ID": {"schema": {"type": "string"}, "description": "请求编号"},
         }
         if path.endswith("/rows"):
             responses["200"]["content"]["text/csv"] = {"schema": {"type": "string"}}
         for code, description in ((401, "凭证缺失、无效或已过期"), (403, "操作未授权"),
-                                  (404, "数据集未开放"), (409, "分页版本或游标已失效"),
+                                  (404, "数据集未开放"), (409, "分页游标已失效"),
                                   (422, "查询参数无效"), (429, "达到请求额度"), (503, "服务暂不可用")):
             responses[str(code)] = {"description": description, "content": {"application/json": {"schema": error}}}
     return schema
 
 
-def create_public_api(*, origin, release_url, auth_path, source_url=None, previous_url=None, preview=False):
+def create_public_api(*, origin, database_url, auth_path, preview=False):
     authority = public_authority(origin, preview)
     scheme = urlsplit(origin).scheme
     http_preview = scheme == "http"
 
     @asynccontextmanager
     async def lifespan(app):
-        with ExitStack() as cleanup:
-            stores = []
-            for url in (release_url, previous_url):
-                if not url:
-                    continue
-                store, manifest = open_release(url, source_url)
-                cleanup.callback(store.close)
-                if store.backend == "sqlite":
-                    state_path = Path(auth_path).resolve()
-                    if state_path == store.identity[1] or state_path.exists() and state_path.samefile(store.identity[1]):
-                        raise ValueError("鉴权状态库必须与发布库分开")
-                stores.append((store, manifest))
-            current_fields = stores[0][1]["fields"]
-            profiles = load_profiles()
+        with closing(Store(database_url, read_only=True)) as store:
+            store.validate_schema()
+            if store.backend == "sqlite":
+                state_path = Path(auth_path).resolve()
+                data_path = store.identity[1]
+                if state_path == data_path or state_path.exists() and state_path.samefile(data_path):
+                    raise ValueError("鉴权状态库必须与业务库分开")
             auth = PublicAuth(auth_path)
             auth.initialize()
-            secret = auth.cursor_secret()
-            releases = {}
-            for store, manifest in stores:
-                release_id = manifest["release_id"]
-                if release_id in releases:
-                    raise ValueError("当前发布版本与上一版必须不同")
-                fields = {dataset: [name for name in columns if name in current_fields.get(dataset, ())]
-                          for dataset, columns in manifest["fields"].items() if dataset in current_fields}
-                fields = {dataset: columns for dataset, columns in fields.items() if columns}
-                query = PublicQuery(store, profiles, fields, release_id, secret,
-                                    cache_bytes=(256 * 1024 * 1024) // len(stores), max_db_queries=8 // len(stores))
-                cleanup.callback(query.close)
-                releases[release_id] = query
-            app.state.auth = auth
-            app.state.authority = authority
-            app.state.cursor_secret = secret
-            app.state.releases = releases
-            app.state.current = next(iter(releases.values()))
-            yield
+            with closing(PublicQuery(store, load_profiles(), auth.cursor_secret())) as query:
+                app.state.auth = auth
+                app.state.authority = authority
+                app.state.query = query
+                yield
 
-    if not release_url:
-        raise ValueError("请指定独立发布库")
     app = _new_app(origin, lifespan)
 
     @app.middleware("http")
@@ -216,8 +183,6 @@ def create_public_api(*, origin, release_url, auth_path, source_url=None, previo
             response = await call_next(request)
         response.headers.update({"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
                                  "X-Request-ID": request.state.request_id})
-        if response.status_code < 400 and hasattr(request.state, "release_id"):
-            response.headers["X-Data-Version"] = request.state.release_id
         return response
 
     @app.exception_handler(PublicAuthError)

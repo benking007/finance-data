@@ -7,11 +7,10 @@ from unittest.mock import patch
 from sqlalchemy.exc import SQLAlchemyError
 
 from financedb.catalog import load_profiles
-from financedb.public_query import PublicQuery, PublicQueryError, cursor_release
+from financedb.public_query import PublicQuery, PublicQueryError
 from financedb.storage import Store
 
 
-COLUMNS = {"daily": ("ts_code", "trade_date", "close", "open")}
 SECRET = b"x" * 32
 FULL = SimpleNamespace(scopes=None, csv=True)
 LIMITED = SimpleNamespace(scopes={"daily": ("ts_code", "close")}, csv=False)
@@ -35,19 +34,16 @@ class QueryStore:
         return {"rows": [{"ts_code": "AAC.U!AA", "trade_date": "20261124", "open": "12.75", "close": "12.5"}],
                 "next_cursor": None}
 
-    def list_stats(self):
-        return [{"dataset_id": "daily", "row_count": 1, "min_date": "2026-11-24", "max_date": "2026-11-24"}]
-
-    def dataset_stats(self, dataset_id):
-        return self.list_stats()[0]
+    def dataset_count_summaries(self, dataset_id=None):
+        return {"daily": {"dataset_id": "daily", "row_count": 1, "min_date": "2026-11-24", "max_date": "2026-11-24"}}
 
 
 class PublicQueryTest(unittest.TestCase):
     def setUp(self):
         self.profiles = load_profiles()
 
-    def query(self, store, *, version="test-release", **kwargs):
-        service = PublicQuery(store, self.profiles, COLUMNS, version, SECRET, **kwargs)
+    def query(self, store, **kwargs):
+        service = PublicQuery(store, self.profiles, SECRET, **kwargs)
         self.addCleanup(service.close)
         return service
 
@@ -62,6 +58,7 @@ class PublicQueryTest(unittest.TestCase):
         equivalent = service.rows("daily", FULL, code="AAC.U!AA", start="2026-11-24", fields="close,ts_code")
         self.assertEqual(equivalent["rows"][0], {"close": "12.5", "ts_code": "AAC.U!AA"})
         self.assertEqual(len(store.calls), 1)
+        self.assertIsNone(store.calls[0]["visible_fields"])
 
         self.assertIsNotNone(service.dataset("daily", FULL)["min_date"])
         limited = service.dataset("daily", LIMITED)
@@ -81,11 +78,12 @@ class PublicQueryTest(unittest.TestCase):
         projected = service.rows("daily", LIMITED)
         self.assertEqual(projected["rows"][0], {"ts_code": "AAC.U!AA", "close": "12.5"})
         self.assertEqual(len(store.calls), 2)
+        self.assertEqual(store.calls[1]["visible_fields"], ("ts_code", "close"))
         exported = service.rows("daily", FULL, fields="close", file_format="csv")
         self.assertEqual(exported.body.decode(), "\ufeffclose\r\n12.5\r\n")
         self.assertEqual(len(store.calls), 3)
 
-    def test_cursor_binds_release_and_complete_query_and_rejects_tampering(self):
+    def test_cursor_binds_service_and_complete_query_and_rejects_tampering(self):
         store = Store("sqlite://")
         self.addCleanup(store.close)
         store.initialize()
@@ -93,18 +91,17 @@ class PublicQueryTest(unittest.TestCase):
         store.apply_business_rows(profile, [
             {"ts_code": "000001.SZ", "trade_date": day, "close": "1.5"} for day in ("20261123", "20261124")
         ])
-        current = self.query(store, version="current", cursor_seconds=10)
-        next_release = self.query(store, version="next")
+        current = self.query(store, cursor_seconds=10)
+        restarted = self.query(store)
         with patch("financedb.public_query.time", return_value=100):
             first = current.rows("daily", FULL, fields="trade_date,close", limit=1)
             cursor = first["next_cursor"]
-            self.assertEqual(cursor_release(cursor, SECRET), "current")
             second = current.rows("daily", FULL, fields="trade_date,close", limit=1, cursor=cursor)
             self.assertEqual([first["rows"][0]["trade_date"], second["rows"][0]["trade_date"]], ["20261124", "20261123"])
             self.assertIsNone(second["next_cursor"])
             for token, service, fields, status in (
                 (cursor, current, "close,trade_date", 422),
-                (cursor, next_release, "trade_date,close", 409),
+                (cursor, restarted, "trade_date,close", 409),
                 (cursor[:-1] + ("A" if not cursor.endswith("A") else "B"), current, "trade_date,close", 422),
             ):
                 with self.assertRaises(PublicQueryError) as error:
@@ -112,7 +109,7 @@ class PublicQueryTest(unittest.TestCase):
                 self.assertEqual(error.exception.status, status)
         with patch("financedb.public_query.time", return_value=110):
             with self.assertRaises(PublicQueryError) as error:
-                cursor_release(cursor, SECRET)
+                current.rows("daily", FULL, fields="trade_date,close", limit=1, cursor=cursor)
             self.assertEqual(error.exception.status, 409)
 
     def test_concurrent_misses_share_one_read_and_bound_unrelated_work(self):

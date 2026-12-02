@@ -1,13 +1,12 @@
 """Administrative and client commands for the personal API deployment."""
 
-from contextlib import closing
 import json
 import os
 from pathlib import Path
 import sys
 
 
-PUBLIC_COMMANDS = {"serve-public", "public-manifest", "api-key", "api-sign", "api-get"}
+PUBLIC_COMMANDS = {"serve-public", "api-key", "api-sign", "api-get"}
 ROLE_PORTS = {"website": 8770, "docs": 8771, "api": 8772}
 
 
@@ -18,13 +17,7 @@ def add_public_commands(commands):
     serve.add_argument("--api-url", default=os.getenv("FINANCEDB_PUBLIC_API_URL"))
     serve.add_argument("--website-url", default=os.getenv("FINANCEDB_PUBLIC_WEBSITE_URL"))
     serve.add_argument("--docs-url", default=os.getenv("FINANCEDB_PUBLIC_DOCS_URL"))
-    serve.add_argument("--release-url", default=os.getenv("FINANCEDB_PUBLISH_DATABASE_URL"))
-    serve.add_argument("--previous-release-url", default=os.getenv("FINANCEDB_PREVIOUS_RELEASE_URL"))
-    serve.add_argument("--manifest", type=Path, default=os.getenv("FINANCEDB_PUBLIC_MANIFEST"))
     serve.add_argument("--preview", action="store_true", help="Allow HTTP requests from loopback for local preview")
-
-    manifest = commands.add_parser("public-manifest", help="Export field metadata for the website and documentation")
-    manifest.add_argument("--release-url", default=os.getenv("FINANCEDB_PUBLISH_DATABASE_URL"))
 
     keys = commands.add_parser("api-key", help="Manage signing credentials locally")
     actions = keys.add_subparsers(dest="key_action", required=True)
@@ -66,20 +59,16 @@ def _serve(args):
 
     api_url = origin("api", args.api_url)
     if args.role == "api":
-        app = create_public_api(origin=api_url, release_url=args.release_url, previous_url=args.previous_release_url,
-                                auth_path=_auth_path(), source_url=args.database_url, preview=args.preview)
+        app = create_public_api(origin=api_url, database_url=args.database_url, auth_path=_auth_path(),
+                                preview=args.preview)
     else:
-        from .public_release import public_manifest
         from .public_site import create_public_site
 
         website_url = origin("website", args.website_url)
         docs_url = origin("docs", args.docs_url)
         if len({website_url, docs_url, api_url}) != 3:
             raise ValueError("官网、在线文档和个人 API 需要使用独立入口")
-        if not args.manifest:
-            raise ValueError("请用 public-manifest 导出发布清单并指定 --manifest")
-        manifest = public_manifest(json.loads(args.manifest.read_text(encoding="utf-8")))
-        app = create_public_site(args.role, manifest=manifest, website_url=website_url, docs_url=docs_url,
+        app = create_public_site(args.role, website_url=website_url, docs_url=docs_url,
                                  api_url=api_url, openapi=personal_openapi(api_url))
     uvicorn.run(app, host="127.0.0.1", port=port, workers=1, proxy_headers=True,
                 forwarded_allow_ips="127.0.0.1,::1", access_log=False,
@@ -90,15 +79,7 @@ def _serve(args):
 def run_public_command(args):
     if args.command == "serve-public":
         return _serve(args)
-    if args.command == "public-manifest":
-        from .public_release import read_release
-        from .storage import Store
-
-        if not args.release_url:
-            raise ValueError("请指定 --release-url 对应的发布快照")
-        with closing(Store(args.release_url, read_only=True)) as store:
-            data = read_release(store)
-    elif args.command == "api-key":
+    if args.command == "api-key":
         from .public_auth import PublicAuth
 
         auth = PublicAuth(_auth_path())

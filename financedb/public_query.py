@@ -4,19 +4,20 @@ import base64
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import csv
-from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import io
 import json
 from threading import Lock
 from time import monotonic, time
+from uuid import uuid4
 
 from fastapi import HTTPException
 from fastapi.responses import Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from .api_reference import MAX_QUERY_YEARS
+from .business_tables import business_tables
 from .web import csv_cell, fields_for, parse_date_filter
 
 
@@ -55,20 +56,15 @@ def _open_cursor(token, secret):
         expected = hmac.digest(secret, payload.encode("ascii"), "sha256")
         if not hmac.compare_digest(_decode(signature), expected):
             raise ValueError
-        version, release_id, scope, expiry, cursor = json.loads(_decode(payload))
-        if (version != 1 or not isinstance(release_id, str) or not isinstance(scope, str)
+        version, generation, scope, expiry, cursor = json.loads(_decode(payload))
+        if (version != 1 or not isinstance(generation, str) or not isinstance(scope, str)
                 or type(expiry) is not int or not isinstance(cursor, str)):
             raise ValueError
     except (ValueError, TypeError):
         raise PublicQueryError("invalid_cursor", "筛选条件或分页游标无效", 422) from None
     if expiry <= int(time()):
         raise PublicQueryError("cursor_expired", "分页已失效，请从第一页重新查询", 409)
-    return release_id, scope, cursor
-
-
-def cursor_release(cursor, secret):
-    """Read the pinned release from a valid, unexpired public page cursor."""
-    return _open_cursor(cursor, secret)[0]
+    return generation, scope, cursor
 
 
 class _QueryCache:
@@ -117,7 +113,7 @@ class _QueryCache:
                 return payload
             return result
         except (SQLAlchemyError, RuntimeError) as exc:
-            raise PublicQueryError("database_unavailable", "发布库暂时不可用", 503) from exc
+            raise PublicQueryError("database_unavailable", "业务库暂时不可用", 503) from exc
         finally:
             self._finish(key, ttl, payload)
 
@@ -151,18 +147,15 @@ class _QueryCache:
 
 
 class PublicQuery:
-    def __init__(self, store, profiles, published_fields, release_id, cursor_secret, *,
+    def __init__(self, store, profiles, cursor_secret, *,
                  cache_bytes=256 * 1024**2, cache_entries=8192, cache_entry_bytes=512 * 1024,
                  max_db_queries=8, wait_seconds=5, cursor_seconds=1800):
         if not isinstance(cursor_secret, bytes) or len(cursor_secret) < 32 or not 1 <= cursor_seconds <= 86400:
             raise ValueError("分页签名密钥或有效期无效")
-        if not isinstance(release_id, str) or not release_id or len(release_id) > 128:
-            raise ValueError("发布版本 ID 无效")
         self.store = store
         self.profiles = profiles
-        self.published_fields = {key: tuple(fields) for key, fields in published_fields.items()}
-        self.release_id = release_id
-        self._generation = _digest(release_id)
+        self.business_fields = {name: tuple(table.c.keys()) for name, table in business_tables.items()}
+        self._generation = uuid4().hex
         self._cursor_secret = cursor_secret
         self._cursor_seconds = cursor_seconds
         self._cache = _QueryCache(max_bytes=cache_bytes, max_entries=cache_entries,
@@ -173,13 +166,13 @@ class PublicQuery:
         self._cache.close()
 
     def _columns(self, dataset_id, policy, *, required=True):
-        published = self.published_fields.get(dataset_id)
+        registered = self.business_fields.get(dataset_id)
         scopes = policy.scopes
-        if not published or scopes is not None and dataset_id not in scopes:
+        if not registered or scopes is not None and dataset_id not in scopes:
             visible = ()
         else:
             allowed = scopes[dataset_id] if scopes is not None else None
-            visible = published if allowed is None else tuple(name for name in published if name in allowed)
+            visible = registered if allowed is None else tuple(name for name in registered if name in allowed)
         if not visible and required:
             raise PublicQueryError("dataset_not_found", "数据集不存在或未开放", 404)
         return visible
@@ -200,7 +193,7 @@ class PublicQuery:
             "row_count": stats.get("row_count", 0),
             "min_date": stats.get("min_date") if date_field in columns else None,
             "max_date": stats.get("max_date") if date_field in columns else None,
-            "last_sync": stats.get("last_sync"),
+            "last_sync": None,
             "queryable": True,
             "can_export": csv_allowed,
         }
@@ -211,11 +204,11 @@ class PublicQuery:
             return {"datasets": []}
 
         def load():
-            stats = {item["dataset_id"]: item for item in self.store.list_stats()}
+            stats = self.store.dataset_count_summaries()
             return {"datasets": [self._describe(name, columns, stats.get(name, {}), policy.csv)
                                  for name, columns in visible]}
 
-        key = _digest([self._generation, "datasets", visible, policy.csv])
+        key = _digest(["datasets", visible, policy.csv])
         return self._cache.read(key, 300, load)
 
     def dataset(self, dataset_id, policy):
@@ -223,23 +216,24 @@ class PublicQuery:
         profile = self.profiles[dataset_id]
 
         def load():
+            stats = self.store.dataset_count_summaries(dataset_id).get(dataset_id, {})
             return {
-                **self._describe(dataset_id, columns, self.store.dataset_stats(dataset_id), policy.csv),
+                **self._describe(dataset_id, columns, stats, policy.csv),
                 "fields": [field for field in fields_for(profile) if field["name"] in columns],
                 "key": [name for name in profile.get("key", []) if name in columns],
             }
 
-        key = _digest([self._generation, "dataset", dataset_id, columns, policy.csv])
+        key = _digest(["dataset", dataset_id, columns, policy.csv])
         return self._cache.read(key, 300, load)
 
     def _sign_cursor(self, query, cursor):
-        payload = _encode(_json([1, self.release_id, query, int(time()) + self._cursor_seconds, cursor]))
+        payload = _encode(_json([1, self._generation, query, int(time()) + self._cursor_seconds, cursor]))
         signature = hmac.digest(self._cursor_secret, payload.encode("ascii"), "sha256")
         return f"{payload}.{_encode(signature)}"
 
     def _read_cursor(self, query, token):
-        release_id, scope, cursor = _open_cursor(token, self._cursor_secret)
-        if release_id != self.release_id:
+        generation, scope, cursor = _open_cursor(token, self._cursor_secret)
+        if generation != self._generation:
             raise PublicQueryError("cursor_expired", "分页已失效，请从第一页重新查询", 409)
         if scope != query:
             raise PublicQueryError("invalid_cursor", "筛选条件或分页游标无效", 422)
@@ -277,11 +271,12 @@ class PublicQuery:
         query = _digest([dataset_id, code, first.isoformat() if first else None, last.isoformat() if last else None,
                          columns, requested, limit, policy.csv])
         marker = None if cursor is None else self._read_cursor(query, cursor)
+        visible_fields = None if columns == self.business_fields[dataset_id] else columns
 
         def load():
             try:
                 result = self.store.query_rows(profile, code=code, start=first, end=last, cursor=marker,
-                                               limit=limit, fields=requested, visible_fields=columns)
+                                               limit=limit, fields=requested, visible_fields=visible_fields)
             except (ValueError, TypeError):
                 raise PublicQueryError("invalid_cursor", "筛选条件或分页游标无效", 422) from None
             rows = [{name: row.get(name) for name in requested} for row in result["rows"]]
@@ -296,10 +291,8 @@ class PublicQuery:
             writer.writerows([csv_cell(row[name]) for name in requested] for row in result["rows"])
             return Response("\ufeff" + payload.getvalue(), media_type="text/csv",
                             headers={"Content-Disposition": f'attachment; filename="{dataset_id}.csv"'})
-        today = datetime.now(timezone(timedelta(hours=8))).date()
-        ttl = 600 if last and last < today - timedelta(days=7) else 30
-        key = _digest([self._generation, "rows", query, marker])
-        result = self._cache.read(key, ttl, load)
+        key = _digest(["rows", query, marker])
+        result = self._cache.read(key, 30, load)
         if result["next_cursor"]:
             result["next_cursor"] = self._sign_cursor(query, result["next_cursor"])
         return result
