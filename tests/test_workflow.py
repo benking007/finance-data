@@ -1,6 +1,6 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -606,7 +606,8 @@ class WorkflowTest(unittest.TestCase):
             schedule = browser.put("/ops/schedule", headers=ORIGIN_HEADER, json={"enabled": True, "time": "21:30"})
             self.assertEqual(schedule.status_code, 200, schedule.text)
             self.assertEqual(schedule.json()["schedule"]["timezone"], "Asia/Shanghai")
-        self.assertTrue(self.manager.store.read_operation("schedule")["enabled"])
+        with closing(Store(self.database_url, read_only=True)) as reopened:
+            self.assertTrue(reopened.read_operation("schedule")["enabled"])
         self.assertNotIn(secret.encode(), Path(self.temp.name, "测试 私有.sqlite3").read_bytes())
 
     def test_account_roles_api_key_and_daily_limit_on_the_same_site(self):
