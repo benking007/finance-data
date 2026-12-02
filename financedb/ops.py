@@ -111,6 +111,11 @@ def _category_lane(category):
     return FAST_INCREMENTAL if category in {US_DAILY, "量化因子库"} else SLOW_INCREMENTAL
 
 
+def _category_targets(job):
+    category = job.get("category")
+    return job.get("scheduled_categories") or ({category: job.get("scheduled_target")} if category else {})
+
+
 @dataclass
 class _CollectionRun:
     job: dict
@@ -202,6 +207,17 @@ class JobManager:
 
     def _active_runs(self):
         return [run for run in self._runs.values() if run.job["status"] in ACTIVE]
+
+    def _conflicting_run(self, lane, categories, datasets):
+        for run in self._active_runs():
+            if run.job["lane"] != lane:
+                continue
+            if lane != SLOW_INCREMENTAL or any(
+                not entry["dependency"] and (key in datasets or entry["category"] in categories)
+                for key, entry in run.datasets.items()
+            ):
+                return run
+        return None
 
     def target_state(self):
         with self._lock:
@@ -431,10 +447,6 @@ class JobManager:
         if self._repair_active():
             raise RuntimeError("当前数据补齐结束后可启动采集")
         kind = lane or _job_kind(mode)
-        previous = self._runs.get(kind)
-        if previous and previous.job["status"] in ACTIVE:
-            label = {FAST_INCREMENTAL: "快速增量", SLOW_INCREMENTAL: "慢速增量"}.get(kind, "离线")
-            raise RuntimeError(f"已有{label}采集任务正在运行")
         visible = set(datasets if display_scope is None else display_scope)
         groups = display_groups or {}
         entries = {key: {"dataset_id": key, "category": groups.get(key, self.profiles[key].get("category", "其他")),
@@ -443,6 +455,12 @@ class JobManager:
                          "planned": 0 if key in initialized_datasets else None, "completed": 0,
                          "skipped": 0, "failed": 0, "rows": 0}
                    for key in datasets}
+        categories = {entries[key]["category"] for key in visible}
+        if self._conflicting_run(kind, categories, visible):
+            if kind == SLOW_INCREMENTAL:
+                raise RuntimeError("已有相同分类或数据集的慢速增量任务正在运行")
+            label = "快速增量" if kind == FAST_INCREMENTAL else "离线"
+            raise RuntimeError(f"已有{label}采集任务正在运行")
         job = {"id": uuid4().hex, "mode": mode, "status": "starting", "trigger": trigger,
                "lane": kind,
                "started_at": timestamp(), "finished_at": None, "message": None,
@@ -456,12 +474,19 @@ class JobManager:
         history = [job.copy(), *self._history]
         # A long offline run may still be active after many incremental runs.
         if len(history) > 60:
-            oldest_finished = next(i for i in range(len(history) - 1, 0, -1) if history[i]["status"] not in ACTIVE)
-            history.pop(oldest_finished)
+            oldest_finished = next((i for i in range(len(history) - 1, 0, -1)
+                                    if history[i]["status"] not in ACTIVE), None)
+            if oldest_finished is not None:
+                history.pop(oldest_finished)
         self.store.write_operation("job_history", history)
         run = _CollectionRun(job, entries)
-        self._runs.pop(kind, None)
-        self._runs[kind] = run
+        if kind == SLOW_INCREMENTAL:
+            for key, prior in list(self._runs.items()):
+                if prior.job["lane"] == kind and prior.job["status"] not in ACTIVE:
+                    del self._runs[key]
+        else:
+            self._runs.pop(kind, None)
+        self._runs[job["id"] if kind == SLOW_INCREMENTAL else kind] = run
         self._history = history
         run.worker = Thread(target=self._run, args=(run, work, first, last, self._token, initialized_datasets),
                             name=f"finance-ingestion-{kind}", daemon=True)
@@ -713,17 +738,22 @@ class JobManager:
             if any(job.get("trigger") == "schedule" for job in interrupted):
                 self._schedule.update(last_status="interrupted", last_message="服务中断，已提交的分片保留。", last_target=None)
                 self.store.write_operation("schedule", self._schedule)
-        latest = {}
+        offline_recovered = False
+        recovered_categories = set()
         for job in self._history:
-            latest.setdefault(job.get("lane") or _job_kind(job.get("mode")), job)
-        for job in latest.values():
-            self._persist_job_views(job)
+            if not offline_recovered and _job_kind(job.get("mode")) == "offline":
+                self._persist_job_views(job)
+                offline_recovered = True
+            categories = _category_targets(job).keys() - recovered_categories
+            if categories:
+                self._persist_job_views(job, categories=categories)
+                recovered_categories.update(categories)
 
     def _save_category_plans(self, data):
         self.store.write_operation(CATEGORY_OPERATION, data)
         self._category_plans = data
 
-    def _persist_job_views(self, job):
+    def _persist_job_views(self, job, *, categories=None):
         if job.get("is_full") and (self._full_job or {}).get("id") != job["id"]:
             state = job | {"categories": job.get("categories", []), "datasets": job.get("datasets", [])}
             self.store.write_operation(FULL_JOB_OPERATION, state)
@@ -733,10 +763,9 @@ class JobManager:
             self.store.write_operation(BACKFILL_OPERATION, state)
             self._backfill_job = state
         scheduled = job.get("scheduled_categories") or {}
-        category = job.get("category")
-        targets = scheduled or ({category: job.get("scheduled_target")} if category is not None else {})
-        pending = {name: target for name, target in targets.items()
-                   if self._category_plans["runs"].get(name, {}).get("id") != job["id"]}
+        pending = {name: target for name, target in _category_targets(job).items()
+                   if (categories is None or name in categories)
+                   and self._category_plans["runs"].get(name, {}).get("id") != job["id"]}
         if not pending:
             return
         data = deepcopy(self._category_plans)
@@ -949,7 +978,8 @@ class JobManager:
             plans[category] = self._configured_plan(plans[category], enabled, time)
             self._save_category_plans(self._category_plans | {"plans": plans})
             self._wake.set()
-            incremental = self._job_state(self._runs.get(_category_lane(category)))
+            incumbent = self._conflicting_run(_category_lane(category), {category}, set(self._category_scope(category, plans[category])))
+            incremental = self._job_state(incumbent)
             return self._category_state(category, plans[category], datetime.now(LOCAL_ZONE), incremental)
 
     def _target(self, now, plan):
@@ -1003,10 +1033,12 @@ class JobManager:
     def _category_state(self, category, plan, now, job):
         run = self._category_plans["runs"].get(category, {})
         effective = self._effective_category_plan(category, plan)
+        scope = self._category_scope(category, plan)
         state = deepcopy(effective) | {
-            "category": category, "datasets_total": len(self._category_scope(category, plan)),
+            "category": category, "datasets_total": len(scope),
             "last_finished_at": run.get("last_finished_at"), "last_trigger": run.get("last_trigger"),
             "progress": run.get("progress"), "queued": False, "timezone": LOCAL_ZONE.key,
+            "start_blocked": self._conflicting_run(effective["lane"], {category}, set(scope)) is not None,
             "next_run": self._next_category_target(now, effective).isoformat() if plan["enabled"] else None,
         }
         if run:
@@ -1014,14 +1046,14 @@ class JobManager:
         target = self._due_category_target(now, effective)
         active = job is not None and job["status"] in ACTIVE
         scheduled = job.get("scheduled_categories", {}) if active else {}
-        owns_job = active and (job.get("category") == category or category in scheduled)
+        progress = next((group for group in job["categories"] if group["name"] == category), None) if active else None
+        owns_job = progress is not None
         if target is not None:
             state.update(next_run=target.isoformat(), queued=bool(self._token and not owns_job))
             if not self._token:
                 state.update(last_status="waiting_token", last_message="当前到期任务等待设置 Tushare Token。")
         if owns_job:
             state["active_job_id"] = job["id"]
-            progress = next((group for group in job["categories"] if group["name"] == category), None)
             status = job["status"]
             if progress and status == "running":
                 status = progress["status"]
@@ -1057,9 +1089,6 @@ class JobManager:
                 self._save_category_plans(self._category_plans | {"plans": plans})
             if self._category_plans["plans"] is not None:
                 for lane in (FAST_INCREMENTAL, SLOW_INCREMENTAL):
-                    incumbent = self._runs.get(lane)
-                    if incumbent and incumbent.job["status"] in ACTIVE:
-                        continue
                     scopes = {}
                     scheduled = {}
                     for category, plan in plans.items():
@@ -1067,23 +1096,28 @@ class JobManager:
                             continue
                         target = self._due_category_target(now, self._effective_category_plan(category, plan))
                         scope = self._category_scope(category, plan)
-                        if target is not None and scope:
+                        if target is not None and scope and not self._conflicting_run(lane, {category}, set(scope)):
                             scopes[category] = scope
                             scheduled[category] = target.date().isoformat()
-                    if US_FINANCIAL_WEEKLY in scopes:
+                    weekly = scopes.pop(US_FINANCIAL_WEEKLY, None)
+                    if weekly:
                         # An explicit 430-day range belongs only to the weekly plan.
-                        scopes = {US_FINANCIAL_WEEKLY: scopes[US_FINANCIAL_WEEKLY]}
-                        scheduled = {US_FINANCIAL_WEEKLY: scheduled[US_FINANCIAL_WEEKLY]}
+                        self._launch_categories({US_FINANCIAL_WEEKLY: weekly}, "category_schedule",
+                                                scheduled_categories={US_FINANCIAL_WEEKLY: scheduled.pop(US_FINANCIAL_WEEKLY)})
+                        weekly_datasets = set(weekly)
+                        scopes = {category: scope for category, scope in scopes.items() if weekly_datasets.isdisjoint(scope)}
                     if scopes:
-                        self._launch_categories(scopes, "category_schedule", scheduled_categories=scheduled)
-                return
-            incremental = self._runs.get(SLOW_INCREMENTAL)
-            if incremental and incremental.job["status"] in ACTIVE:
+                        self._launch_categories(scopes, "category_schedule",
+                                                scheduled_categories={category: scheduled[category] for category in scopes})
                 return
             target = self._target(now, self._schedule)
             if not self._schedule["enabled"] or not self._due(now, target, self._schedule):
                 return
             datasets = self._selected(self._schedule.get("datasets"), "incremental")
+            categories = {self.profiles[key].get("category", "其他") for key in datasets}
+            if (any(run.job["trigger"] == "schedule" for run in self._active_runs())
+                    or self._conflicting_run(SLOW_INCREMENTAL, categories, set(datasets))):
+                return
             self._launch("incremental", datasets, None, None, "schedule")
             self._schedule.update(last_target=target.date().isoformat(), last_started_at=timestamp(), last_status="running", last_message=None)
             self.store.write_operation("schedule", self._schedule)
@@ -1158,7 +1192,9 @@ class JobManager:
             job = active_jobs[0] if active_jobs else next(iter(jobs.values()), None)
             full_job = offline if offline and offline.get("is_full") else deepcopy(self._full_job)
             backfill_job = offline if offline and offline.get("trigger") == "history_backfill" else deepcopy(self._backfill_job)
-            category_schedules = [self._category_state(category, plan, now, jobs.get(_category_lane(category)))
+            category_jobs = {(active["lane"], group["name"]): active for active in active_jobs
+                             if active["mode"] == "incremental" for group in active["categories"]}
+            category_schedules = [self._category_state(category, plan, now, category_jobs.get((_category_lane(category), category)))
                                   for category, plan in self._plans_for_display().items()]
             categories = self._full_history_categories()
             initialized = [name for name in categories if name in (self._initialized_categories or {})]

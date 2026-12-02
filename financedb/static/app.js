@@ -745,13 +745,14 @@ function collectionUnavailableReason(state) {
   return "";
 }
 
-function jobBlockedReason(state, lane) {
+function jobBlockedReason(state, lane, startBlocked) {
   const audit = state.data_audit;
   if (audit?.status === "repairing" || (audit?.status === "stopping" && audit.repair)) return "当前补齐结束后可启动。";
   if (lane === "offline" && jobActive(collectionJob(state, lane)?.status)) return "当前离线任务结束后可启动。";
-  if (lane && lane !== "offline" && incrementalJobs(state)
-    .some((job) => (job.lane || "incremental") === lane && jobActive(job.status))) {
-    return `当前${scheduleLaneLabel(lane)}结束后可启动。`;
+  if (lane && lane !== "offline") {
+    const busy = startBlocked ?? incrementalJobs(state)
+      .some((job) => (job.lane || "incremental") === lane && jobActive(job.status));
+    if (busy) return lane === "incremental_fast" ? "当前快任务结束后可启动。" : "相关慢任务结束后可启动。";
   }
   if (!lane && collectionActive(state)) return "当前采集任务结束后可启动。";
   return collectionUnavailableReason(state);
@@ -1221,7 +1222,7 @@ function updateScheduleCard(card, schedule, state, viewOnly) {
   pill(card.summary, status ? jobLabel(status) : fallback, statusKind(status));
   const lane = schedule.lane || "incremental";
   const laneLabel = scheduleLaneLabel(lane);
-  const blocked = jobBlockedReason(state, lane);
+  const blocked = jobBlockedReason(state, lane, schedule.start_blocked);
   card.start.hidden = activeHere;
   card.start.disabled = viewOnly || Boolean(blocked);
   card.start.title = blocked;
@@ -1240,7 +1241,7 @@ function updateScheduleCard(card, schedule, state, viewOnly) {
   const dependencies = activeHere && group?.waiting_for || [];
   const result = issue || (currentDataset ? `正在采集 ${currentDataset}`
     : dependencies.length ? `等待依赖 ${dependencies.join("、")}`
-    : queued ? `已到执行时间，等待${laneLabel}通道空闲。` : schedule.last_message);
+    : queued ? "已到执行时间，等待启动。" : schedule.last_message);
   card.result.textContent = result || "";
   card.result.hidden = !result;
   card.result.classList.toggle("stage-issue", Boolean(issue));
