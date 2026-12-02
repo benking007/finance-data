@@ -25,6 +25,9 @@ def main():
     runs.add_argument("--end")
     runs.add_argument("--code", action="append", dest="codes")
     runs.add_argument("--max-partitions", type=int)
+    probe = commands.add_parser("probe-factor-cross-section", help="Fetch one upstream factor-day cross-section without writing data")
+    probe.add_argument("--factor-name", required=True)
+    probe.add_argument("--trade-date", required=True, help="Completed trading date in YYYYMMDD format")
     tick = commands.add_parser("import-tick", help="Import authorized futures Tick CSV files")
     tick.add_argument("files", nargs="+", type=Path)
     web = commands.add_parser("serve", help="Run the local dashboard and versioned API")
@@ -48,6 +51,19 @@ def main():
         if args.command == "catalog":
             from .catalog import catalog_snapshot
             result = catalog_snapshot()
+        elif args.command == "probe-factor-cross-section":
+            from .catalog import load_profiles
+            from .ingest import IngestError, TushareClient, probe_factor_cross_section
+
+            token = os.getenv("TUSHARE_TOKEN")
+            if not token:
+                parser.error("请通过安全环境变量设置 TUSHARE_TOKEN 后试取")
+            try:
+                with TushareClient(token, attempts=1, workers=1) as client:
+                    result = probe_factor_cross_section(client, load_profiles()["factor_value"],
+                                                        args.factor_name, args.trade_date)
+            except IngestError as exc:
+                raise ValueError(str(exc)) from exc
         elif args.command in {"migrate", "build-release"}:
             from .transfer import build_release, migrate
             if not args.target_url:
@@ -60,6 +76,8 @@ def main():
         else:
             result = database_command(args, parser)
         print(json.dumps(result, ensure_ascii=False, default=str, indent=2))
+        if args.command == "probe-factor-cross-section" and result["capped"]:
+            return 2
         if args.command in {"ingest", "import-tick"} and isinstance(result, dict):
             reports = result.get("datasets", {})
             outcomes = reports.values() if isinstance(reports, dict) else reports

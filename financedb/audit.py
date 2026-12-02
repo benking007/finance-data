@@ -7,7 +7,10 @@ from hashlib import sha256
 from sqlalchemy.exc import SQLAlchemyError
 
 from .business_tables import BusinessFieldError, business_tables, project_fields
-from .ingest import IngestCancelled, IngestError, Partition, RequestError, fetch_validated_partition, run_ingestion
+from .ingest import (
+    IngestCancelled, IngestError, Partition, RequestError, fetch_validated_partition,
+    profile_for_mode, roster_filter_key, run_ingestion,
+)
 from .storage import json_text, normalize_date
 
 
@@ -50,17 +53,21 @@ class _Audit:
         self.plan = []
         self._codes = {key: profiles[key].get("code_field") for key in targets}
         self._fields = defaultdict(set)
+        self._filters = defaultdict(set)
         self._dated = set()
         self._verified = defaultdict(set)
         self._values = defaultdict(set)
         for key in targets:
-            request = profiles[key]["request"]
+            request = profile_for_mode(profiles[key], "incremental")["request"]
             for selector in ("code_source", "cap_code_source", "date_code_source", "date_cap_code_source"):
                 source = request.get(selector)
                 if source in self._codes:
                     field = request.get(f"{selector}_field") or self._codes[source]
                     if field:
                         self._fields[source].add(field)
+                        filters = request.get("code_source_filters") if selector == "code_source" else None
+                        if filters:
+                            self._filters[source].add(roster_filter_key(filters))
                     if selector.startswith("date_"):
                         self._dated.add(source)
             sources = (*request.get("cap_code_sources", ()), *request.get("cap_candidate_code_sources", ()))
@@ -74,8 +81,9 @@ class _Audit:
     def has_partition(self, source, partition_id):
         return partition_id in self._verified[source]
 
-    def instrument_values(self, source, field, *, event_date=None):
-        return sorted(self._values[source, field or self._codes[source], event_date and event_date.isoformat()])
+    def instrument_values(self, source, field, *, event_date=None, filters=None):
+        return sorted(self._values[source, field or self._codes[source], event_date and event_date.isoformat(),
+                                   roster_filter_key(filters)])
 
     def observe(self, profile, partition_id, partition, rows, *, status, source_count):
         dataset_id = profile.get("id") or profile["api_name"]
@@ -105,12 +113,15 @@ class _Audit:
         if self.has_source(dataset_id):
             for row in rows:
                 day = normalize_date(row.get(profile.get("date_field"))) if dataset_id in self._dated else None
+                filters = [(), *(scope for scope in self._filters[dataset_id]
+                                 if all(row.get(name) in accepted for name, accepted in scope))]
                 for field in self._fields[dataset_id]:
                     value = row.get(field)
                     if value not in (None, ""):
-                        self._values[dataset_id, field, None].add(str(value))
-                        if day:
-                            self._values[dataset_id, field, day].add(str(value))
+                        for scope in filters:
+                            self._values[dataset_id, field, None, scope].add(str(value))
+                            if day:
+                                self._values[dataset_id, field, day, scope].add(str(value))
             self._verified[dataset_id].add(partition_id)
         return {"row_count": len(rows)}
 
@@ -148,6 +159,10 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
             progress["failed"] += 1
             continue
         profile = profiles[dataset_id]
+        effective = profile_for_mode(profile, "incremental")
+        code_param = effective["request"].get("code_param", "ts_code")
+        if code_param == profile["request"].get("code_param", "ts_code") or code_param in item["params"]:
+            profile = effective
         if not profile.get("offline_enabled", True):
             progress["skipped"] += 1
             progress["processed"] += 1

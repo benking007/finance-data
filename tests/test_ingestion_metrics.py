@@ -80,10 +80,10 @@ class IngestionMetricsTest(unittest.TestCase):
             200, json={"code": 0, "data": {"fields": [], "items": []}},
         ))
         profile = self.profiles["top10_cb_holders"]
-        with TushareClient("fixture", attempts=1, limiter=limiter, transport=limited) as client:
+        with TushareClient("fixture", attempts=1, limiter=limiter, quota_lane="history", transport=limited) as client:
             with self.assertRaisesRegex(RequestError, "40203"):
                 client.query(profile, {})
-        with TushareClient("fixture", limiter=limiter, transport=healthy) as peer:
+        with TushareClient("fixture", limiter=limiter, quota_lane="incremental_fast", transport=healthy) as peer:
             self.assertEqual(peer.query(self.profiles["cb_issue"], {}), [])
             self.assertEqual(self.clock.now, 0)
             for _ in range(2):
@@ -91,6 +91,22 @@ class IngestionMetricsTest(unittest.TestCase):
                 self.assertEqual(self.clock.now, 60)
             self.assertEqual(peer.query(profile, {}), [])
             self.assertEqual(self.clock.now, 120)
+
+    def test_each_lane_keeps_its_reserve_within_the_configured_account_ceiling(self):
+        profile = {"api_name": "fixture"}
+        for account_limit, lane_limits in ((200, (50, 100, 50)), (8, (2, 4, 2))):
+            with self.subTest(account_limit=account_limit):
+                limiter = RateLimiter(account_limit, endpoint_per_minute=account_limit)
+                for lane, limit in zip(("history", "incremental_fast", "incremental_slow"), lane_limits, strict=True):
+                    for _ in range(limit):
+                        limiter.acquire(profile, lane=lane)
+                    with patch("financedb.ingest._wait", side_effect=IngestCancelled("stopped")):
+                        with self.assertRaises(IngestCancelled):
+                            limiter.acquire(profile, lane=lane)
+                self.assertEqual(self.clock.now, 0)
+                limiter.acquire({"api_name": "other"})
+                self.assertEqual(self.clock.now, 60)
+                self.clock.now = 0
 
     def test_lower_configured_endpoint_budget_and_daily_cap_are_preserved(self):
         limiter = RateLimiter(500, per_day=2, endpoint_per_minute=1)

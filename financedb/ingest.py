@@ -57,6 +57,23 @@ def request_dependencies(request: Mapping[str, Any]) -> Iterator[str]:
     yield from request.get("cap_candidate_code_sources", ())
 
 
+def profile_for_mode(profile: Mapping[str, Any], mode: str, *, codes: Sequence[str] = ()) -> Mapping[str, Any]:
+    override = profile.get("incremental_request")
+    if mode != "incremental" or not override:
+        return profile
+    request = profile["request"]
+    # Explicit CLI codes still identify instruments when an automatic plan
+    # changes the primary request selector to a different kind of identifier.
+    selector = request.get("code_param", "ts_code")
+    if codes and override.get("code_param", selector) != selector:
+        return profile
+    return {**profile, "request": {**request, **override}}
+
+
+def roster_filter_key(filters):
+    return tuple((name, tuple(values)) for name, values in sorted((filters or {}).items()))
+
+
 class IngestError(Exception):
     """An error that can be recorded without embedding an upstream request."""
 
@@ -152,6 +169,12 @@ class RateLimiter:
             raise ValueError("request quotas must be positive")
         self.account = (per_minute, per_day)
         self.endpoint_per_minute = endpoint_per_minute
+        history = min(50, max(1, per_minute // 4))
+        # Under a very small account limit each lane can still make progress.
+        # The account bucket enforces the shared ceiling in that case.
+        incremental = max(2, per_minute - history)
+        slow = max(1, incremental // 3)
+        self._lane_limits = {"history": history, "incremental_fast": incremental - slow, "incremental_slow": slow}
         self._calls: dict[tuple[str, int], deque[float]] = defaultdict(deque)
         self._reported_limits: dict[str, tuple[int, float]] = {}
         self._lock = Lock()
@@ -184,8 +207,10 @@ class RateLimiter:
             self._reported_limits[endpoint] = (min(previous_limit, per_minute), time.monotonic() + 60)
 
     def acquire(
-        self, profile: Mapping[str, Any], cancelled: Cancelled | None = None
+        self, profile: Mapping[str, Any], cancelled: Cancelled | None = None, *, lane: str | None = None,
     ) -> None:
+        if lane is not None and lane not in self._lane_limits:
+            raise ValueError("未知的 Tushare 请求配额通道")
         quota = profile.get("quota", {})
         endpoint = self._endpoint(profile)
         configured_limit = min(quota.get("per_minute", self.endpoint_per_minute), self.endpoint_per_minute)
@@ -200,6 +225,8 @@ class RateLimiter:
                     (endpoint, 60, min(configured_limit, reported_limit)),
                     (endpoint, 86400, quota.get("per_day")),
                 ]
+                if lane is not None:
+                    buckets.append((f"lane:{lane}", 60, self._lane_limits[lane]))
                 buckets = [(name, period, int(cap)) for name, period, cap in buckets if cap]
                 wait = max(0.0, cooldown_until - now)
                 for name, period, cap in buckets:
@@ -223,6 +250,7 @@ class TushareClient:
         timeout: float = 25,
         attempts: int = 3,
         limiter: RateLimiter | None = None,
+        quota_lane: str | None = None,
         transport: httpx.BaseTransport | None = None,
         workers: int | None = None,
     ) -> None:
@@ -233,6 +261,7 @@ class TushareClient:
             raise ValueError("attempts must be positive")
         self._attempts = attempts
         self._limiter = limiter or RateLimiter.from_environment()
+        self._quota_lane = quota_lane
         self.workers = _worker_count(os.getenv("FINANCEDB_INGEST_WORKERS", "4") if workers is None else workers)
         self._metrics_lock = Lock()
         self.metrics = {"requests": 0, "response_rows": 0, "retries": 0,
@@ -322,7 +351,7 @@ class TushareClient:
         for attempt in range(self._attempts + bool(gateway_cooldown)):
             started = time.monotonic()
             try:
-                self._limiter.acquire(profile, cancelled)
+                self._limiter.acquire(profile, cancelled, lane=self._quota_lane)
             finally:
                 self._add_metrics(dataset_id, rate_wait_seconds=time.monotonic() - started)
             try:
@@ -680,10 +709,14 @@ def _codes(
         return list(request["sample_codes"])
     source = request.get("code_source")
     field = request.get("code_source_field")
+    filters = request.get("code_source_filters")
     lookup = universe or store.instrument_codes
     values = list(fixed)
     if source and not fixed:
-        if field:
+        if filters:
+            select_values = universe or store.instrument_values
+            values = select_values(source, field, filters=filters)
+        elif field:
             values = universe(source, field) if universe else store.instrument_values(source, field)
         else:
             values = lookup(source)
@@ -738,6 +771,7 @@ def plan_partitions(
     report_size: Callable[[int], None] | None = None,
     allow_range_probes: bool = True,
 ) -> Iterator[Partition]:
+    profile = profile_for_mode(profile, mode, codes=codes)
     request = profile["request"]
     strategy = request["strategy"]
     variants = math.prod(len(values) for values in request.get("dimensions", {}).values())
@@ -768,6 +802,9 @@ def plan_partitions(
         date_param = request.get("date_param", "trade_date")
         periods = _dates(store, request, start, end, mode)
         date_source = request.get("date_code_source")
+        selected = codes
+        if request.get("code_source") and not date_source:
+            selected = _codes(store, request, codes, mode, universe)
         if use_probes and unit == "day" and not date_source:
             daily = (Partition({date_param: _format_date(datetime.combine(day, time_of_day.min), fmt)},
                                datetime.combine(day, time_of_day.min), datetime.combine(day, time_of_day.max))
@@ -785,7 +822,7 @@ def plan_partitions(
             variants_with_starts.append((variant, max(bounds, default=None)))
         if report_size and not date_source:
             periods = list(periods)
-            count = len(codes) if codes and request.get("code_param") else 1
+            count = len(selected) if selected and request.get("code_param") else 1
             eligible = len(periods) * variants
             if start_by_param:
                 eligible = sum(first is None or upper >= first for _, upper in periods for _, first in variants_with_starts)
@@ -793,7 +830,7 @@ def plan_partitions(
         for lower, upper in periods:
             value = upper if request.get("period_anchor", "end") == "end" else lower
             stamp = _format_date(datetime.combine(value, time_of_day.min), fmt)
-            selected_codes = codes
+            selected_codes = selected
             if date_source and not selected_codes:
                 field = request.get("date_code_source_field")
                 selected_codes = (dated_universe(date_source, value, field) if dated_universe
@@ -1629,6 +1666,26 @@ def _fetch_report_periods(client, profile, partition, raw, cancelled):
                              bool(request.get("pagination")))
 
 
+def probe_factor_cross_section(client, profile, factor_name: str, trade_date: str) -> dict[str, Any]:
+    """Check one factor-day request without reading or writing local data."""
+    name = factor_name.strip()
+    if not name:
+        raise ValueError("请输入因子名称")
+    day = _date(trade_date)
+    stamp = day.strftime("%Y%m%d")
+    profile = profile_for_mode(profile, "incremental")
+    params = {"factor_name": name, "trade_date": stamp}
+    partition = Partition(params, datetime.combine(day, time_of_day.min),
+                          datetime.combine(day, time_of_day.max), name)
+    rows = _validated_rows(profile, partition, client.query(profile, params))
+    stocks = len({row["ts_code"] for row in rows})
+    if stocks < 2:
+        raise IngestError("试取未返回多个证券的因子横截面，请使用已更新的交易日和有数据的因子")
+    limit = profile["row_limit"]
+    return {"factor_name": name, "trade_date": stamp, "rows": len(rows), "stocks": stocks,
+            "row_limit": limit, "capped": len(rows) >= limit}
+
+
 def fetch_validated_partition(client, profile, partition, cancelled):
     """Use the same validation and cap rules in collection and approved repair."""
     _check_cancelled(cancelled)
@@ -2049,7 +2106,10 @@ def _ordered_targets(
     remaining = dict.fromkeys(dataset_id for dataset_id in dataset_ids if dataset_id not in excluded)
     for dataset_id in tuple(remaining):
         request = profiles.get(dataset_id, {}).get("request", {})
-        for field in ("date_code_source", "date_cap_code_source"):
+        fields = ("date_code_source", "date_cap_code_source")
+        if request.get("strategy") == "date":
+            fields += ("code_source",)
+        for field in fields:
             source_id = request.get(field)
             if source_id in profiles and source_id not in excluded:
                 remaining.setdefault(source_id, None)
@@ -2162,11 +2222,13 @@ def run_ingestion(
     network_unavailable = Event()
     progress_lock = Lock()
     unique_codes = list(dict.fromkeys(codes or []))
+    if mode == "incremental":
+        profiles = {key: profile_for_mode(profile, mode, codes=unique_codes) for key, profile in profiles.items()}
     scope = f"incremental:{today.isoformat()}" if mode == "incremental" else "history"
     snapshot_scope = f"snapshot:{today.isoformat()}"
     initialized = (initialized_datasets or {}) if recent_history else {}
-    universes: dict[tuple[str, str | None, str | None], list[str]] = {}
-    universe_failures: dict[tuple[str, str | None, str | None], tuple[str, float | None]] = {}
+    universes: dict[tuple, list[str]] = {}
+    universe_failures: dict[tuple, tuple[str, float | None]] = {}
     universe_lifetimes = {}
     universe_locks = defaultdict(Lock)
     universe_lock = Lock()
@@ -2184,18 +2246,22 @@ def run_ingestion(
             return auditor.has_partition(source, partition_id)
         return store.partition_done(source, partition_id, row_limit=row_limit)
 
-    def instrument_values(source, field=None, *, event_date=None):
+    def instrument_values(source, field=None, *, event_date=None, filters=None):
+        if filters:
+            lookup = auditor.instrument_values if auditor is not None and auditor.has_source(source) else store.instrument_values
+            return lookup(source, field, event_date=event_date, filters=filters)
         if auditor is not None and auditor.has_source(source):
             return auditor.instrument_values(source, field, event_date=event_date)
         return store.instrument_values(source, field, event_date=event_date) if field or event_date else store.instrument_codes(source)
 
     def verified_universe(source: str, field: str | None = None, *, exchange: str | None = None,
-                          listed_on: date | None = None, suffix: str | None = None) -> list[str]:
+                          listed_on: date | None = None, suffix: str | None = None, filters=None) -> list[str]:
+        key = source, field, exchange, roster_filter_key(filters)
         with universe_lock:
-            lock = universe_locks[source, field, exchange]
+            lock = universe_locks[key]
         with lock:
             _check_cancelled(should_stop)
-            values = _load_universe(source, field, exchange)
+            values = _load_universe(source, field, exchange, key, filters)
             if suffix:
                 values = [code for code in values if code.endswith(suffix)]
                 if not values:
@@ -2213,8 +2279,7 @@ def run_ingestion(
                     active.append(code)
             return active
 
-    def _load_universe(source: str, field: str | None, exchange: str | None) -> list[str]:
-        key = source, field, exchange
+    def _load_universe(source: str, field: str | None, exchange: str | None, key, filters) -> list[str]:
         if key in universe_failures:
             message, retry_at = universe_failures[key]
             if retry_at is None or time.monotonic() < retry_at:
@@ -2265,7 +2330,7 @@ def run_ingestion(
                 if source in initialized:
                     raise IngestError(f"已初始化分类的本地标的名录待核验，请先补齐 {source}{hint}")
                 raise IngestError(f"缺少本日完整标的名录，请先成功同步 {source}{hint}")
-            values = instrument_values(source, field)
+            values = instrument_values(source, field, filters=filters)
             if source_request.get("require_nonempty"):
                 values = [value for value in values if value.strip()]
                 if not values:

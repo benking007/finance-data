@@ -379,17 +379,28 @@ def _matching_rows(conn, table, fields, values, *, columns=None, lock=False):
     if table.name == "factor_value" and tuple(fields) == ("factor_name", "ts_code", "trade_date"):
         # A tuple IN starting with the unindexed factor name can scan this
         # entire table. Restrict the lookup with the existing code/date index.
-        by_code = defaultdict(lambda: defaultdict(set))
-        for entry in complete:
-            _, code, day = entry
-            by_code[code][day].add(entry)
-        for code, keys_by_day in by_code.items():
-            dates = list(keys_by_day)
-            for offset in range(0, len(dates), 16):
-                batch_days = dates[offset:offset + 16]
-                keys = set().union(*(keys_by_day[day] for day in batch_days))
-                query = statement.where(table.c.ts_code == code, table.c.trade_date.in_(batch_days))
-                yield from _exact_matches(conn, query, fields, keys)
+        factor_days = {(factor, day) for factor, _, day in complete}
+        if len(factor_days) == 1 and len(complete) > 1:
+            # Daily factor slices typically contain thousands of distinct
+            # stocks. Batch them instead of issuing a SELECT per stock.
+            (factor, day), = factor_days
+            for offset in range(0, len(complete), step):
+                batch = complete[offset:offset + step]
+                query = statement.where(table.c.trade_date == day, table.c.factor_name == factor,
+                                        table.c.ts_code.in_([entry[1] for entry in batch]))
+                yield from _exact_matches(conn, query, fields, batch)
+        else:
+            by_code = defaultdict(lambda: defaultdict(set))
+            for entry in complete:
+                _, code, day = entry
+                by_code[code][day].add(entry)
+            for code, keys_by_day in by_code.items():
+                dates = list(keys_by_day)
+                for offset in range(0, len(dates), 16):
+                    batch_days = dates[offset:offset + 16]
+                    keys = set().union(*(keys_by_day[day] for day in batch_days))
+                    query = statement.where(table.c.ts_code == code, table.c.trade_date.in_(batch_days))
+                    yield from _exact_matches(conn, query, fields, keys)
         complete = []
     for offset in range(0, len(complete), step):
         batch = complete[offset:offset + step]
@@ -977,7 +988,7 @@ class Store:
     def instrument_codes(self, dataset_id):
         return self.instrument_values(dataset_id)
 
-    def instrument_values(self, dataset_id, field=None, *, event_date=None):
+    def instrument_values(self, dataset_id, field=None, *, event_date=None, filters=None):
         table = business_tables.get(dataset_id)
         if table is None:
             return []
@@ -985,6 +996,10 @@ class Store:
         if column is None:
             return []
         query = select(column).distinct()
+        if filters:
+            if not set(filters) <= set(table.c.keys()):
+                return []
+            query = query.where(*(table.c[name].in_(values) for name, values in filters.items()))
         if event_date is not None:
             stored_date = event_date_column(table, table.info, self.backend)
             normalized = normalize_date(event_date)

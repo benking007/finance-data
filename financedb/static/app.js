@@ -714,8 +714,19 @@ function collectionJob(state, lane) {
   return state?.[`${lane}_job`] ?? (legacyLane === lane ? legacy : null);
 }
 
+function incrementalJobs(state) {
+  if (Array.isArray(state?.incremental_jobs)) return state.incremental_jobs;
+  const legacy = collectionJob(state, "incremental");
+  return legacy ? [legacy] : [];
+}
+
 function collectionActive(state) {
-  return state?.active_jobs?.some((job) => jobActive(job.status)) ?? jobActive(state?.job?.status);
+  const jobs = state?.active_jobs ?? [collectionJob(state, "offline"), ...incrementalJobs(state)];
+  return jobs.some((job) => jobActive(job?.status));
+}
+
+function scheduleLaneLabel(lane) {
+  return lane === "incremental_fast" ? "快任务" : "慢任务";
 }
 
 function databaseReady(state) {
@@ -737,8 +748,11 @@ function collectionUnavailableReason(state) {
 function jobBlockedReason(state, lane) {
   const audit = state.data_audit;
   if (audit?.status === "repairing" || (audit?.status === "stopping" && audit.repair)) return "当前补齐结束后可启动。";
-  if (lane === "incremental" && jobActive(collectionJob(state, lane)?.status)) return "当前增量任务结束后可启动。";
   if (lane === "offline" && jobActive(collectionJob(state, lane)?.status)) return "当前离线任务结束后可启动。";
+  if (lane && lane !== "offline" && incrementalJobs(state)
+    .some((job) => (job.lane || "incremental") === lane && jobActive(job.status))) {
+    return `当前${scheduleLaneLabel(lane)}结束后可启动。`;
+  }
   if (!lane && collectionActive(state)) return "当前采集任务结束后可启动。";
   return collectionUnavailableReason(state);
 }
@@ -1166,7 +1180,8 @@ function createScheduleCard(category) {
   body.append(description, progressLine, result, form, meta, status);
   panel.append(header, body);
 
-  const card = {panel, summary, start, stop, description, progress, percent, result, enable, time, save, meta, status, saved: null, dirty: false};
+  const card = {panel, summary, start, stop, description, progress, percent, result, enable, time, save, meta, status,
+    saved: null, dirty: false, activeJob: null};
   form.addEventListener("input", () => { card.dirty = !card.saved || enable.checked !== card.saved.enabled || time.value !== card.saved.time; });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1176,35 +1191,47 @@ function createScheduleCard(category) {
   });
   start.addEventListener("click", () => performOperation("/ops/category-jobs", "POST", {category}, "增量任务已提交。", status));
   stop.addEventListener("click", () => {
-    if (!stop.disabled) stopCollection(categoryCollectionJob(app.ops, category), "已请求停止。", status);
+    if (!stop.disabled) stopCollection(card.activeJob, "已请求停止。", status);
   });
   return card;
 }
 
-function categoryCollectionJob(state, category) {
-  const job = collectionJob(state, "incremental");
-  return job?.categories?.some((group) => group.name === category) ? job : null;
+function categoryCollectionJob(state, schedule) {
+  const jobs = incrementalJobs(state);
+  const {category, active_job_id: activeJobId} = schedule;
+  if (activeJobId) {
+    const current = jobs.find((job) => job.id === activeJobId);
+    if (current) return current;
+  }
+  const belongsToCategory = (job) => job.category === category
+    || Object.hasOwn(job.scheduled_categories || {}, category)
+    || job.categories?.some((group) => group.name === category);
+  return jobs.find((job) => jobActive(job.status) && belongsToCategory(job)) || jobs.find(belongsToCategory);
 }
 
 function updateScheduleCard(card, schedule, state, viewOnly) {
-  const current = categoryCollectionJob(state, schedule.category);
+  const current = categoryCollectionJob(state, schedule);
   const activeHere = jobActive(current?.status);
+  card.activeJob = activeHere ? current : null;
   const queued = !activeHere && schedule.queued;
-  const group = activeHere ? current.categories.find((item) => item.name === schedule.category) : schedule.progress;
+  const group = (activeHere && current.categories?.find((item) => item.name === schedule.category)) || schedule.progress;
   const status = activeHere ? (current.status === "running" ? group?.status || current.status : current.status)
     : queued ? "queued" : schedule.last_status;
   const fallback = schedule.enabled ? "待执行" : "未启用";
   pill(card.summary, status ? jobLabel(status) : fallback, statusKind(status));
-  const blocked = jobBlockedReason(state, "incremental");
+  const lane = schedule.lane || "incremental";
+  const laneLabel = scheduleLaneLabel(lane);
+  const blocked = jobBlockedReason(state, lane);
   card.start.hidden = activeHere;
-  card.start.disabled = Boolean(blocked);
+  card.start.disabled = viewOnly || Boolean(blocked);
   card.start.title = blocked;
   const batch = current?.categories?.length > 1;
   card.stop.textContent = batch ? "停止本批" : "停止";
   card.stop.setAttribute("aria-label", batch ? "停止本批分类增量采集" : `停止${schedule.category}增量采集`);
   card.stop.hidden = !activeHere || !jobActive(status);
   card.stop.disabled = viewOnly || !["queued", "starting", "running"].includes(current?.status);
-  card.description.textContent = `增量更新 ${number.format(schedule.datasets_total || 0)} 个已配置数据集。`;
+  const cadence = schedule.cadence === "weekly" ? "每周六" : "每日";
+  card.description.textContent = `${cadence} · ${laneLabel} · 更新 ${number.format(schedule.datasets_total || 0)} 个数据集`;
   const progress = group && !queued ? [group] : [];
   const datasetProgress = current?.datasets?.filter((item) => item.category === schedule.category) || [];
   drawProgress(card.progress, card.percent, progressOf(progress, datasetProgress, queued ? null : status), status);
@@ -1213,7 +1240,7 @@ function updateScheduleCard(card, schedule, state, viewOnly) {
   const dependencies = activeHere && group?.waiting_for || [];
   const result = issue || (currentDataset ? `正在采集 ${currentDataset}`
     : dependencies.length ? `等待依赖 ${dependencies.join("、")}`
-    : queued ? "已到执行时间，等待增量任务启动。" : schedule.last_message);
+    : queued ? `已到执行时间，等待${laneLabel}通道空闲。` : schedule.last_message);
   card.result.textContent = result || "";
   card.result.hidden = !result;
   card.result.classList.toggle("stage-issue", Boolean(issue));
@@ -1243,7 +1270,7 @@ function schedulesFrom(state) {
 function renderScheduleCards(state) {
   const target = element("category-schedule-grid");
   const viewOnly = app.config.demo || !Array.isArray(state.category_schedules);
-  const schedules = schedulesFrom(state);
+  const schedules = [...schedulesFrom(state)].sort((a, b) => Number(b.lane === "incremental_fast") - Number(a.lane === "incremental_fast"));
   const active = new Set(schedules.map((item) => item.category));
   for (const [category, card] of app.scheduleCards) {
     if (!active.has(category)) {
@@ -1369,7 +1396,9 @@ function jobHistoryTitle(entry) {
     return `单表回刷 · ${label}`;
   }
   if (entry.trigger === "category_schedule") {
-    return `定时增量（${number.format(Object.keys(entry.scheduled_categories || {}).length)} 类）`;
+    const categories = Object.keys(entry.scheduled_categories || {});
+    if (categories.length === 1) return `${categories[0]} · 定时增量`;
+    return `定时增量（${number.format(categories.length)} 类）`;
   }
   if (entry.category) return `${entry.category}增量`;
   return isFullJob(entry) ? "全库离线" : jobModes[entry.mode] || entry.mode;

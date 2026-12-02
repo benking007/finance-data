@@ -117,7 +117,7 @@
       <header class="page-header">
         <div>
           <h1>数据运营</h1>
-          <p>管理上游凭证、离线采集、数据走查和每日增量。</p>
+          <p>管理上游凭证、离线采集、数据走查和定时增量。</p>
         </div>
         <button type="button" id="ops-refresh" class="button">刷新状态</button>
       </header>
@@ -273,7 +273,7 @@
 
       <section class="schedule-section" aria-labelledby="schedule-heading">
         <header class="section-header">
-          <div><h2 id="schedule-heading">分类定时增量</h2><p class="muted fine">各分类可独立启用和设置时间，按北京时间执行。增量可与离线任务并行。</p></div>
+          <div><h2 id="schedule-heading">分类定时增量</h2><p class="muted fine">快慢任务独立排队，计划按北京时间执行。离线和增量使用各自的请求额度。</p></div>
         </header>
         <p id="category-schedule-feedback" class="feedback" role="status"></p>
         <div id="category-schedule-grid" class="category-schedule-grid" aria-label="分类增量任务"></div>

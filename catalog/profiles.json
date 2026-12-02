@@ -9606,7 +9606,7 @@
       "category": "量化因子库",
       "doc_id": 490,
       "doc_url": "https://tushare.pro/document/2?doc_id=490",
-      "description": "按证券及日期窗口采集可用因子，单一证券与日期的结果保留每个因子的记录。",
+      "description": "日常增量按因子和交易日期采集全市场截面，历史回补按证券和日期窗口采集。",
       "api_name": "factor_value",
       "mode": "history",
       "key": [
@@ -9651,6 +9651,22 @@
         "sample_codes": [
           "600000.SH"
         ]
+      },
+      "incremental_request": {
+        "strategy": "date",
+        "code_source": "factor_list",
+        "code_source_filters": {
+          "asset_type": ["STK"]
+        },
+        "code_param": "factor_name",
+        "partition_code_field": "factor_name",
+        "incremental_days": 2,
+        "trading_days": true,
+        "exchange": "SSE",
+        "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "confirm_repeated_pagination_rows": true,
+        "retain_capped_rows": true
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -28516,6 +28532,10 @@
           ]
         }
       },
+      "incremental_request": {
+        "trading_days": true,
+        "calendar_dataset": "us_tradecal"
+      },
       "date_field": "trade_date",
       "code_field": "ts_code",
       "row_limit": 8000,
@@ -28859,10 +28879,16 @@
         "code_source": "us_basic",
         "window_days": 366,
         "sample_days": 460,
-        "incremental_days": 430,
+        "incremental_days": 120,
         "sample_codes": [
           "AAPL"
         ]
+      },
+      "incremental_request": {
+        "code_source_filters": {
+          "classify": ["EQ"],
+          "exchange": ["NASDAQ", "NYSE", "AMEX"]
+        }
       },
       "date_field": "end_date",
       "code_field": "ts_code",
@@ -28941,10 +28967,16 @@
         "code_source": "us_basic",
         "window_days": 366,
         "sample_days": 460,
-        "incremental_days": 430,
+        "incremental_days": 120,
         "sample_codes": [
           "AAPL"
         ]
+      },
+      "incremental_request": {
+        "code_source_filters": {
+          "classify": ["EQ"],
+          "exchange": ["NASDAQ", "NYSE", "AMEX"]
+        }
       },
       "date_field": "end_date",
       "code_field": "ts_code",
@@ -29023,10 +29055,16 @@
         "code_source": "us_basic",
         "window_days": 366,
         "sample_days": 460,
-        "incremental_days": 430,
+        "incremental_days": 120,
         "sample_codes": [
           "AAPL"
         ]
+      },
+      "incremental_request": {
+        "code_source_filters": {
+          "classify": ["EQ"],
+          "exchange": ["NASDAQ", "NYSE", "AMEX"]
+        }
       },
       "date_field": "end_date",
       "code_field": "ts_code",
@@ -29476,10 +29514,16 @@
         "code_source": "us_basic",
         "window_days": 366,
         "sample_days": 460,
-        "incremental_days": 430,
+        "incremental_days": 120,
         "sample_codes": [
           "AAPL"
         ]
+      },
+      "incremental_request": {
+        "code_source_filters": {
+          "classify": ["EQ"],
+          "exchange": ["NASDAQ", "NYSE", "AMEX"]
+        }
       },
       "date_field": "end_date",
       "code_field": "ts_code",
