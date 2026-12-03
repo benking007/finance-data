@@ -1,3 +1,5 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from fastapi.testclient import TestClient
@@ -9,50 +11,54 @@ from financedb.public_site import create_public_site
 WEBSITE = "https://www.example.test"
 DOCS = "https://docs.example.test"
 API = "https://api.example.test"
-CLIENT_DOWNLOAD = "/downloads/financedb_client.py"
 
 
 class PublicSiteTest(unittest.TestCase):
+    def setUp(self):
+        self.accounts_path = Path(self.enterContext(TemporaryDirectory())) / "public-accounts.sqlite3"
+
     def app(self, role):
         return create_public_site(role, website_url=WEBSITE, docs_url=DOCS, api_url=API,
-                                  openapi=personal_openapi(API))
+                                  openapi=personal_openapi(API), accounts_path=self.accounts_path)
 
-    def test_website_only_serves_presentation_and_allowlisted_assets(self):
+    def test_website_serves_accounts_without_exposing_data_or_acquisition(self):
         with TestClient(self.app("website"), base_url=WEBSITE) as browser:
             homepage = browser.get("/")
             self.assertEqual(homepage.status_code, 200)
             self.assertIn("金融数据库", homepage.text)
             self.assertIn(DOCS, homepage.text)
-            self.assertIn(f'href="{CLIENT_DOWNLOAD}" download>下载签名客户端', homepage.text)
+            self.assertIn('href="/register"', homepage.text)
+            self.assertIn(f'href="{WEBSITE}/account"', homepage.text)
             self.assertIn("connect-src 'none'", homepage.headers["Content-Security-Policy"])
-            download = browser.get(CLIENT_DOWNLOAD)
-            self.assertEqual(download.status_code, 200)
-            self.assertEqual(download.headers["Content-Disposition"], 'attachment; filename="financedb_client.py"')
-            self.assertIn("def sign_headers(", download.text)
-            for asset in ("public.css", "public.js"):
+            register = browser.get("/register")
+            self.assertEqual(register.status_code, 200)
+            self.assertIn("connect-src 'self'", register.headers["Content-Security-Policy"])
+            self.assertIn("no-store", register.headers["Cache-Control"])
+            for asset in ("public.css", "public.js", "account.css", "account.js", "app.css"):
                 self.assertEqual(browser.get(f"/assets/{asset}").status_code, 200, asset)
-            for path in ("/assets/key.json", "/downloads/key.json", "/openapi.json", "/v1/datasets", "/account/api-key"):
+            for path in ("/assets/key.json", "/downloads/financedb_client.py", "/openapi.json", "/v1/datasets",
+                         "/operations", "/app-config"):
                 self.assertEqual(browser.get(path).status_code, 404, path)
 
     def test_docs_only_describe_schema_and_synthetic_examples(self):
         with TestClient(self.app("docs"), base_url=DOCS) as browser:
             index = browser.get("/")
             self.assertEqual(index.status_code, 200)
-            self.assertIn("Signature-Input", index.text)
-            self.assertIn(f'href="{CLIENT_DOWNLOAD}"', index.text)
-            self.assertIn(".venv/bin/python financedb_client.py --key-file", index.text)
-            self.assertNotIn("python -m financedb", index.text)
-            download = browser.get(CLIENT_DOWNLOAD)
-            self.assertEqual(download.status_code, 200)
-            self.assertEqual(download.headers["Content-Disposition"], 'attachment; filename="financedb_client.py"')
-            self.assertIn("def sign_headers(", download.text)
+            self.assertIn("X-API-Key", index.text)
+            self.assertIn(f'href="{WEBSITE}/register"', index.text)
+            self.assertIn("FINANCEDB_API_KEY", index.text)
+            self.assertIn("curl --fail-with-body", index.text)
+            self.assertNotIn("Signature-Input", index.text)
+            for path in ("/register", "/account", "/downloads/financedb_client.py"):
+                self.assertEqual(browser.get(path).status_code, 404, path)
+            self.assertFalse(self.accounts_path.exists())
             self.assertIn("/datasets/daily", index.text)
             self.assertIn("/datasets/fund_nav", index.text)
             daily = browser.get("/datasets/daily")
             self.assertEqual(daily.status_code, 200)
             self.assertIn("/v1/datasets/daily/rows", daily.text)
             self.assertIn("合成响应示例", daily.text)
-            self.assertIn(".venv/bin/python financedb_client.py --key-file", daily.text)
+            self.assertIn("X-API-Key", daily.text)
             self.assertIn("<code>close</code>", daily.text)
             self.assertIn("<code>open</code>", daily.text)
             self.assertEqual(browser.get("/datasets/fund_nav").status_code, 200)
@@ -61,3 +67,5 @@ class PublicSiteTest(unittest.TestCase):
             schema = browser.get("/openapi.json").json()
             self.assertEqual(schema["servers"], [{"url": API}])
             self.assertEqual(set(schema["paths"]), {"/v1/datasets", "/v1/datasets/{dataset_id}", "/v1/datasets/{dataset_id}/rows"})
+            self.assertTrue(any(scheme.get("name") == "X-API-Key" and scheme.get("in") == "header"
+                                for scheme in schema["components"]["securitySchemes"].values()))

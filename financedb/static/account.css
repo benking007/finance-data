@@ -13,6 +13,7 @@
 .account-panel { padding: 1.15rem; }
 .account-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
 .account-panel-heading h2 { margin-bottom: .4rem; }
+.account-key-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
 .account-key-issued { padding: .85rem; margin-top: .85rem; border: 1px solid #b9d5fb; border-radius: .55rem; background: var(--accent-light); }
 .account-key-issued div { display: flex; align-items: center; gap: .6rem; margin-top: .5rem; }
 .account-key-issued code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; }

@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 
 DEFAULT_ACCOUNTS_PATH = "data/accounts.sqlite3"
+DEFAULT_PUBLIC_ACCOUNTS_PATH = "data/public-accounts.sqlite3"
 DEFAULT_DAILY_LIMIT = 3000
 MAX_DAILY_LIMIT = 2_147_483_647
 MAX_USER_ID = 9_223_372_036_854_775_807
@@ -49,6 +50,10 @@ class QuotaExceeded(RuntimeError):
 
 def _now():
     return datetime.now(SHANGHAI)
+
+
+def public_accounts_path():
+    return Path(os.getenv("FINANCEDB_PUBLIC_ACCOUNTS_PATH") or DEFAULT_PUBLIC_ACCOUNTS_PATH).expanduser().resolve()
 
 
 def _username(value):
@@ -95,6 +100,7 @@ def _account(row, today, *, used=None):
 class Accounts:
     def __init__(self, path=None):
         self.path = Path(path or os.getenv("FINANCEDB_ACCOUNTS_PATH") or DEFAULT_ACCOUNTS_PATH).expanduser().resolve()
+        self._uri = self.path.as_uri() + "?mode=rw"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -140,7 +146,7 @@ class Accounts:
 
     @contextmanager
     def _connection(self, *, write=False):
-        conn = sqlite3.connect(self.path, timeout=15, isolation_level=None)
+        conn = sqlite3.connect(self._uri, uri=True, timeout=15, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout = 15000")
@@ -179,7 +185,7 @@ class Accounts:
                      (_token_hash(token), user_id, issued_at + SESSION_SECONDS))
         return token
 
-    def register(self, username, password):
+    def register(self, username, password, *, first_is_admin=True):
         username = _username(username)
         encoded = _password_bytes(password)
         salt = token_bytes(16)
@@ -187,11 +193,11 @@ class Accounts:
         with self._connection(write=True) as conn:
             if conn.execute("SELECT 1 FROM account_users WHERE username = ?", (username,)).fetchone():
                 raise AccountConflict("用户名已经注册")
-            first = conn.execute("SELECT 1 FROM account_users LIMIT 1").fetchone() is None
+            is_admin = first_is_admin and conn.execute("SELECT 1 FROM account_users LIMIT 1").fetchone() is None
             user_id = conn.execute("""
                 INSERT INTO account_users (username, password_hash, password_salt, is_admin, daily_limit)
                 VALUES (?, ?, ?, ?, ?)
-            """, (username, proof, salt, first, DEFAULT_DAILY_LIMIT)).lastrowid
+            """, (username, proof, salt, is_admin, DEFAULT_DAILY_LIMIT)).lastrowid
             now = _now()
             token = self._issue_session(conn, user_id, now)
             return _account(self._find_user(conn, user_id), now.date().isoformat()), token
@@ -242,6 +248,15 @@ class Accounts:
                 raise AccountNotFound("账号不存在")
             return key, _account(self._find_user(conn, user_id), _now().date().isoformat())
 
+    def revoke_api_key(self, user_id):
+        _validate_user_id(user_id)
+        with self._connection(write=True) as conn:
+            result = conn.execute("UPDATE account_users SET api_key_hash = NULL, api_key_suffix = NULL WHERE id = ?",
+                                  (user_id,))
+            if not result.rowcount:
+                raise AccountNotFound("账号不存在")
+            return _account(self._find_user(conn, user_id), _now().date().isoformat())
+
     def api_user(self, key, *, consume=False):
         if not isinstance(key, str) or not API_TOKEN.fullmatch(key):
             return None
@@ -269,6 +284,16 @@ class Accounts:
         with self._connection() as conn:
             self._require_admin(conn, admin_id)
             return [_account(row, today) for row in conn.execute("SELECT * FROM account_users ORDER BY id")]
+
+    def promote_user(self, username):
+        username = _username(username)
+        with self._connection(write=True) as conn:
+            row = conn.execute("SELECT id FROM account_users WHERE username = ?", (username,)).fetchone()
+            if row is None:
+                raise AccountNotFound("账号不存在")
+            user_id = row["id"]
+            conn.execute("UPDATE account_users SET is_admin = 1 WHERE id = ?", (user_id,))
+            return _account(self._find_user(conn, user_id), _now().date().isoformat())
 
     def set_daily_limit(self, admin_id, user_id, daily_limit):
         if type(daily_limit) is not int or not 0 <= daily_limit <= MAX_DAILY_LIMIT:

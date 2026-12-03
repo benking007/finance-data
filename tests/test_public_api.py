@@ -6,14 +6,19 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from financedb.accounts import Accounts
 from financedb.catalog import load_profiles
+from financedb.public_accounts import SESSION_COOKIE
 from financedb.public_api import create_public_api, personal_openapi
-from financedb.public_auth import PublicAuth, sign_headers
+from financedb.public_site import create_public_site
 from financedb.storage import Store
 
 
 ORIGIN = "https://api.example.test"
+WEBSITE = "https://www.example.test"
+DOCS = "https://docs.example.test"
 ROWS = "/v1/datasets/daily/rows"
+PASSWORD = "fixture-only-password"
 
 
 class PublicApiTest(unittest.TestCase):
@@ -21,11 +26,10 @@ class PublicApiTest(unittest.TestCase):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.database_path = self.directory / "source.sqlite3"
         self.database_url = f"sqlite:///{self.database_path}"
-        self.auth_path = self.directory / "auth.sqlite3"
-        self.auth = PublicAuth(self.auth_path)
-        self.auth.initialize()
-        self.key_file = self.directory / "full.credentials.key"
-        self.key_id = self.auth.issue(self.key_file, csv=True)["key_id"]
+        self.accounts_path = self.directory / "accounts.sqlite3"
+        self.accounts = Accounts(self.accounts_path)
+        self.user, self.session = self.accounts.register("reader", PASSWORD)
+        self.key, _ = self.accounts.generate_api_key(self.user["id"])
         self.profiles = load_profiles()
         self.profile = self.profiles["daily"]
         with closing(Store(self.database_url)) as store:
@@ -36,60 +40,105 @@ class PublicApiTest(unittest.TestCase):
             ])
 
     def app(self, *, origin=ORIGIN, preview=False):
-        return create_public_api(origin=origin, database_url=self.database_url, auth_path=self.auth_path,
+        return create_public_api(origin=origin, database_url=self.database_url, accounts_path=self.accounts_path,
                                  preview=preview)
 
-    def get(self, browser, path, key_file=None):
-        url = str(browser.base_url).rstrip("/") + path
-        return browser.get(url, headers=sign_headers(key_file or self.key_file, url))
+    def get(self, browser, path, key=None):
+        return browser.get(path, headers={"X-API-Key": self.key if key is None else key})
 
-    def test_signed_transport_cache_and_revocation_have_no_legacy_bypass(self):
+    def test_api_key_header_transport_and_read_only_routes(self):
         with TestClient(self.app(), base_url=ORIGIN) as browser:
             self.assertEqual(browser.get("/healthz").status_code, 200)
-            for path in ("/register", "/account/api-key", "/ops/state", "/docs", "/openapi.json"):
-                self.assertEqual(browser.get(path).status_code, 404, path)
+            for path in ("/register", "/account/api-key", "/auth/session", "/ops/state", "/docs", "/openapi.json"):
+                self.assertEqual(self.get(browser, path).status_code, 404, path)
             for method in ("POST", "PUT", "PATCH", "DELETE"):
-                self.assertEqual(browser.request(method, ROWS).status_code, 405, method)
-            self.assertEqual(browser.get(ROWS, headers={"X-API-Key": "raw"}).status_code, 401)
-            self.assertEqual(browser.get(ROWS, headers={"Cookie": "financedb_session=legacy"}).status_code, 401)
+                self.assertEqual(browser.request(method, ROWS, headers={"X-API-Key": self.key}).status_code, 405, method)
+            rejected = browser.get(ROWS, params={"api_key": self.key},
+                                   headers={"Cookie": f"financedb_session={self.session}"})
+            self.assertEqual(rejected.status_code, 401)
+            self.assertEqual(rejected.json()["error_code"], "invalid_api_key")
+            self.assertEqual(self.get(browser, ROWS, "raw").status_code, 401)
+            duplicate = [("X-API-Key", self.key), ("X-API-Key", self.key)]
+            self.assertEqual(browser.get(ROWS, headers=duplicate).status_code, 401)
+            self.assertEqual(self.get(browser, "http://api.example.test" + ROWS).status_code, 400)
+            self.assertEqual(self.get(browser, "https://other.example.test" + ROWS).status_code, 400)
+        self.assertEqual(self.accounts.api_user(self.key)["used_today"], 0)
 
-            filters = ROWS + "?code=000001.SZ&limit=1&fields=ts_code,trade_date,close"
-            signed = sign_headers(self.key_file, ORIGIN + filters)
-            self.assertEqual(browser.get(filters + "&format=csv", headers=signed).status_code, 401)
-            response = browser.get(filters, headers=signed)
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()["rows"], [{"ts_code": "000001.SZ", "trade_date": "20261124", "close": "11.3"}])
-            self.assertEqual(response.headers["Cache-Control"], "private, no-store")
-            self.assertEqual(browser.get(filters, headers=signed).status_code, 401)
-            again = self.get(browser, filters)
-            self.assertEqual(response.json()["rows"], again.json()["rows"])
-            self.assertNotEqual(again.headers["X-Request-ID"], response.headers["X-Request-ID"])
-            self.auth.revoke(self.key_id)
-            self.assertEqual(self.get(browser, filters).status_code, 401)
+    def test_daily_quota_counts_cached_reads_and_rotation_preserves_usage(self):
+        self.accounts.set_daily_limit(self.user["id"], self.user["id"], 3)
+        path = ROWS + "?code=000001.SZ&limit=1&fields=ts_code,trade_date,close"
+        with TestClient(self.app(), base_url=ORIGIN) as browser:
+            first = self.get(browser, path)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.json()["rows"], [{"ts_code": "000001.SZ", "trade_date": "20261124", "close": "11.3"}])
+            self.assertEqual(first.headers["Cache-Control"], "private, no-store")
+            with patch.object(Store, "query_rows", side_effect=AssertionError("expected cached rows")):
+                cached = self.get(browser, path)
+                self.assertEqual(cached.json()["rows"], first.json()["rows"])
+                self.assertNotEqual(cached.headers["X-Request-ID"], first.headers["X-Request-ID"])
+                self.assertEqual(self.accounts.api_user(self.key)["used_today"], 2)
 
-    def test_projection_signing_errors_and_csv_permissions(self):
-        restricted = self.directory / "restricted.credentials.key"
-        self.auth.issue(restricted, scopes={"daily": ["trade_date", "close"]})
+                rotated, account = self.accounts.generate_api_key(self.user["id"])
+                self.assertEqual(account["remaining_today"], 1)
+                self.assertEqual(self.get(browser, path).status_code, 401)
+                self.assertEqual(self.get(browser, path, rotated).status_code, 200)
+                rejected = self.get(browser, path, rotated)
+                self.assertEqual(rejected.status_code, 429)
+                self.assertEqual(rejected.json()["error_code"], "quota_exceeded")
+                self.assertGreater(int(rejected.headers["Retry-After"]), 0)
+        self.assertEqual(self.accounts.api_user(rotated)["used_today"], 3)
+        with TestClient(self.app(), base_url=ORIGIN) as browser:
+            self.assertEqual(self.get(browser, path, rotated).status_code, 429)
+
+    def test_minute_quota_is_per_account_and_preserved_on_key_rotation(self):
+        other, _ = self.accounts.register("other-reader", PASSWORD)
+        other_key, _ = self.accounts.generate_api_key(other["id"])
+        with patch.dict("os.environ", {"FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE": "1"}):
+            with TestClient(self.app(), base_url=ORIGIN) as browser:
+                self.assertEqual(self.get(browser, ROWS).status_code, 200)
+                rotated, _ = self.accounts.generate_api_key(self.user["id"])
+                rejected = self.get(browser, ROWS, rotated)
+                self.assertEqual(rejected.status_code, 429)
+                self.assertEqual(rejected.json()["error_code"], "quota_exceeded")
+                self.assertEqual(self.get(browser, ROWS, other_key).status_code, 200)
+        self.assertEqual(self.accounts.api_user(rotated)["used_today"], 1)
+        self.assertEqual(self.accounts.api_user(other_key)["used_today"], 1)
+
+    def test_business_catalog_projection_and_csv(self):
         with TestClient(self.app(), base_url=ORIGIN) as browser:
             catalog = self.get(browser, "/v1/datasets").json()["datasets"]
             self.assertEqual({row["id"] for row in catalog}, set(self.profiles))
             for name in ("operation_state", "dataset_counts", "schema_versions"):
                 self.assertEqual(self.get(browser, f"/v1/datasets/{name}/rows").status_code, 404)
-            self.assertEqual(self.get(browser, "/v1/datasets/daily", restricted).json()["code_field"], None)
-            self.assertEqual(self.get(browser, "/v1/datasets/us_daily", restricted).status_code, 404)
-            self.assertEqual(self.get(browser, ROWS + "?limit=1", restricted).json()["fields"], ["trade_date", "close"])
-            self.assertEqual(self.get(browser, ROWS + "?fields=ts_code", restricted).status_code, 422)
-            self.assertEqual(self.get(browser, ROWS + "?format=csv", restricted).status_code, 403)
-            csv = self.get(browser, ROWS + "?format=csv")
+            self.assertEqual(self.get(browser, "/v1/datasets/daily").json()["code_field"], "ts_code")
+            self.assertEqual(self.get(browser, "/v1/datasets/us_daily").status_code, 200)
+            filtered = self.get(browser, ROWS + "?fields=close,trade_date&limit=1")
+            self.assertEqual(filtered.json()["fields"], ["close", "trade_date"])
+            self.assertEqual(self.get(browser, ROWS + "?fields=operation_state").status_code, 422)
+            csv = self.get(browser, ROWS + "?format=csv&fields=close,trade_date")
             self.assertEqual(csv.status_code, 200, csv.text)
-            self.assertIn("11.3", csv.text)
+            self.assertIn("11.3,20261124", csv.text)
             self.assertEqual(self.get(browser, ROWS + "?limit=1&limit=2").status_code, 422)
             self.assertEqual(self.get(browser, ROWS + "?unknown=1").status_code, 422)
-            headers = sign_headers(self.key_file, ORIGIN + ROWS)
-            duplicate = [*headers.items(), ("Signature", headers["Signature"])]
-            self.assertEqual(browser.get(ROWS, headers=duplicate).status_code, 401)
-            self.assertEqual(browser.get("http://api.example.test" + ROWS, headers=headers).status_code, 400)
-            self.assertEqual(browser.get("https://other.example.test" + ROWS, headers=headers).status_code, 400)
+
+    def test_key_issued_on_website_is_accepted_by_separate_api(self):
+        site = create_public_site("website", website_url=WEBSITE, docs_url=DOCS, api_url=ORIGIN,
+                                  openapi=personal_openapi(ORIGIN), accounts_path=self.accounts_path)
+        headers = {"Origin": WEBSITE}
+        with TestClient(site, base_url=WEBSITE) as browser:
+            result = browser.post("/auth/register", json={"username": "website-reader", "password": PASSWORD},
+                                  headers=headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            created = browser.post("/account/api-key", headers=headers)
+            self.assertEqual(created.status_code, 200, created.text)
+            key = created.json()["api_key"]
+            with TestClient(self.app(), base_url=ORIGIN) as api:
+                cookie = f"{SESSION_COOKIE}={browser.cookies[SESSION_COOKIE]}"
+                self.assertEqual(api.get(ROWS, headers={"Cookie": cookie}).status_code, 401)
+                self.assertEqual(self.get(api, ROWS, key).status_code, 200)
+                self.assertEqual(browser.get("/auth/session").json()["user"]["used_today"], 1)
+                self.assertEqual(browser.delete("/account/api-key", headers=headers).status_code, 200)
+                self.assertEqual(self.get(api, ROWS, key).status_code, 401)
 
     def test_live_database_updates_are_visible_after_cache_expiry(self):
         with TestClient(self.app(), base_url=ORIGIN) as browser:
@@ -110,8 +159,8 @@ class PublicApiTest(unittest.TestCase):
             metadata = self.get(browser, "/v1/datasets/daily").json()
             self.assertEqual((metadata["row_count"], metadata["max_date"]), (3, "2026-11-25"))
 
-    def test_live_pagination_and_early_auth_failure(self):
-        auth_backup = self.directory / "auth-unavailable.sqlite3"
+    def test_live_pagination_and_early_accounts_database_failure(self):
+        accounts_backup = self.directory / "accounts-unavailable.sqlite3"
         with TestClient(self.app(), base_url=ORIGIN) as browser:
             first = self.get(browser, ROWS + "?limit=1")
             self.assertEqual(first.status_code, 200, first.text)
@@ -121,19 +170,24 @@ class PublicApiTest(unittest.TestCase):
             page = self.get(browser, next_page)
             self.assertEqual(page.status_code, 200, page.text)
             self.assertEqual(page.json()["rows"][0]["trade_date"], "20261123")
-            self.auth_path.rename(auth_backup)
+            self.accounts_path.rename(accounts_backup)
             try:
                 self.assertEqual(self.get(browser, next_page).status_code, 503)
             finally:
-                auth_backup.rename(self.auth_path)
+                accounts_backup.rename(self.accounts_path)
         with TestClient(self.app(), base_url=ORIGIN) as browser:
             self.assertEqual(self.get(browser, next_page).status_code, 409)
 
     def test_openapi_and_explicit_loopback_preview(self):
         doc = personal_openapi(ORIGIN)
         self.assertEqual(doc["servers"], [{"url": ORIGIN}])
+        self.assertEqual(doc["components"]["securitySchemes"],
+                         {"ApiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}})
+        for methods in doc["paths"].values():
+            self.assertEqual(set(methods), {"get"})
+            self.assertEqual(methods["get"]["security"], [{"ApiKey": []}])
         params = doc["paths"][ROWS.replace("daily", "{dataset_id}")]["get"]["parameters"]
-        self.assertTrue({"Signature", "Signature-Input", "limit"} <= {item["name"] for item in params})
+        self.assertIn("limit", {item["name"] for item in params})
         here = "http://127.0.0.1:8772"
         with self.assertRaises(ValueError):
             self.app(origin=here)
@@ -142,8 +196,8 @@ class PublicApiTest(unittest.TestCase):
         with TestClient(self.app(origin=here, preview=True), base_url=here, client=("192.0.2.1", 49000)) as browser:
             self.assertEqual(self.get(browser, ROWS).status_code, 400)
 
-    def test_auth_state_cannot_use_the_business_database_file(self):
-        app = create_public_api(origin=ORIGIN, database_url=self.database_url, auth_path=self.database_path)
-        with self.assertRaisesRegex(ValueError, "鉴权状态库"):
+    def test_accounts_cannot_use_the_business_database_file(self):
+        app = create_public_api(origin=ORIGIN, database_url=self.database_url, accounts_path=self.database_path)
+        with self.assertRaisesRegex(ValueError, "账号库"):
             with TestClient(app, base_url=ORIGIN):
                 pass

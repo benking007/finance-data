@@ -165,22 +165,20 @@ LIMIT 20;
 
 在支持分表的同版本数据库之间复制时，将 `FINANCEDB_TARGET_DATABASE_URL` 指向空库，保持 `FINANCEDB_DATABASE_URL` 指向源库，运行 `.venv/bin/python -m financedb migrate`。复制读取一致性快照，核对行数和表摘要。切换时暂停采集并执行最后一次复制，核对后修改查询和采集的连接配置。复制失败可指向新的空库重跑。
 
-## 个人 API、官网与在线说明书
+## 对外 API、官网与在线说明书
 
-个人部署使用三个独立入口。官网和说明书使用项目自带的业务数据目录，并展示合成示例。数据 API 直接查询现有业务库，仅提供 GET 接口，使用内部签发的 Ed25519 凭证逐请求签名。完整方案见 [产品实现说明书](金融数据库对外%20API%20产品实现说明书.md)。
+公开服务使用三个独立入口。用户在官网注册并登录，在「我的账户」生成、重置或撤销 API Key，并查看今日已用和剩余额度。API 通过 `X-API-Key` 请求头鉴权，直接查询现有业务库。在线说明书提供字段字典、合成示例和 OpenAPI 文件。详细设计见 [产品实现说明书](金融数据库对外%20API%20产品实现说明书.md)。
 
-### 配置数据库连接和签发凭证
+### 配置业务库和账号库
 
-将 API 的 `FINANCEDB_DATABASE_URL` 指向现有采集库。也可在 `serve-public` 前通过全局选项 `--database-url` 传入连接。生产建议使用独立 MySQL 账号，只授予业务表及 `dataset_counts`、`schema_versions` 的 SELECT 权限。官网和说明书启动时只需要站点地址。
+将 API 的 `FINANCEDB_DATABASE_URL` 指向现有采集库。也可在 `serve-public` 前通过全局选项 `--database-url` 传入连接。生产建议使用独立 MySQL 账号，只授予业务表及 `dataset_counts`、`schema_versions` 的 SELECT 权限。官网与 API 运行在同一主机，使用相同的 `FINANCEDB_PUBLIC_ACCOUNTS_PATH` 绝对路径，默认 `data/public-accounts.sqlite3`。将该文件所在目录放在持久化卷中。说明书只需要站点地址。
 
 ```sh
 export FINANCEDB_DATABASE_URL='mysql+pymysql://USER:PASSWORD@HOST:3306/DATABASE?charset=utf8mb4'
-export FINANCEDB_PUBLIC_AUTH_DB='data/personal-api-auth.sqlite3'
-mkdir -p "$HOME/.config/financedb"
-.venv/bin/python -m financedb api-key issue --output "$HOME/.config/financedb/key.json"
+export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite3'
 ```
 
-私钥文件在内部生成且仅允许文件所有者访问。API 进程使用独立状态库中的公钥验签。`api-key list` 查看凭证元数据，`api-key revoke KEY_ID` 撤销。`issue` 可指定 `--scopes`、`--csv`、`--per-minute`、`--per-day` 和 `--valid-days`。权限文件示例为 `{"daily":["ts_code","trade_date","close"],"fund_nav":null}`，`null` 表示该数据集的全部业务字段。
+公开注册创建普通账户。运营人员可先注册账户，再在服务器上使用相同的账号库运行 `.venv/bin/python -m financedb public-admin USERNAME`。该账户重新进入官网后可打开「管理用户」，查看各用户的今日用量并调整每日额度。普通账户默认每天 3,000 次，额度在北京时间 00:00 重置。API 默认每账户每分钟最多 120 次，可用 `FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE` 调整。
 
 ### 本地启动与生产接入
 
@@ -190,24 +188,19 @@ mkdir -p "$HOME/.config/financedb"
 .venv/bin/python -m financedb serve-public website --preview
 .venv/bin/python -m financedb serve-public docs --preview
 .venv/bin/python -m financedb serve-public api --preview
-.venv/bin/python -m financedb api-get --key-file "$HOME/.config/financedb/key.json" \
-  'http://127.0.0.1:8772/v1/datasets/daily/rows?code=000001.SZ&limit=10'
 ```
 
-生产使用 `FINANCEDB_PUBLIC_WEBSITE_URL`、`FINANCEDB_PUBLIC_DOCS_URL` 和 `FINANCEDB_PUBLIC_API_URL` 指定三套 HTTPS 源地址，启动时省略 `--preview`。服务绑定环回接口，使用同机反向代理对外监听。代理启用 TLS 1.3，关闭 0-RTT 和业务响应缓存，设置请求速率、连接与请求头大小限制。转发时保留原始 `Host` 和请求目标，包括查询串的编码与顺序。代理覆盖 `X-Forwarded-Proto` 为 `https`，并按可信入口设置 `X-Forwarded-For`。保持签名相关头及 URL 查询参数脱离代理日志。 [Nginx TLS 配置](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_protocols) · [Nginx 代理 URI 行为](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)
+生产使用 `FINANCEDB_PUBLIC_WEBSITE_URL`、`FINANCEDB_PUBLIC_DOCS_URL` 和 `FINANCEDB_PUBLIC_API_URL` 指定三套 HTTPS 源地址，启动时省略 `--preview`。服务绑定环回接口，由同机反向代理对外监听。代理启用 TLS，关闭业务响应缓存，设置请求速率、连接及请求体大小限制。转发时保留 `Host`，覆盖 `X-Forwarded-Proto` 为 `https`，并妥善设置 `X-Forwarded-For`。代理和应用日志应屏蔽 `X-API-Key`、登录 Cookie 和账户响应内容。 [Nginx TLS 配置](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_protocols)
 
 ### 在其他机器调用 API
 
-从官网首页或在线说明书的「快速开始」下载独立签名客户端 [financedb_client.py](financedb/financedb_client.py)。调用机器只需 Python 3.11 或更高版本和签名依赖 `cryptography`。通过安全渠道取得内部签发的私钥文件，并存放在 `~/.config/financedb/key.json`。以下命令在 macOS 或 Linux 的脚本下载目录执行。将示例域名替换为实际的 API 地址。
+在官网生成 API Key，完整值在生成时显示一次。将密钥设置为调用端的 `FINANCEDB_API_KEY` 环境变量。使用以下命令，或在自己的程序里直接发 HTTPS 请求。将示例域名替换为实际的 API 地址。
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install "cryptography>=41"
-chmod 600 "$HOME/.config/financedb/key.json"
-.venv/bin/python financedb_client.py --key-file "$HOME/.config/financedb/key.json" 'https://api.example.com/v1/datasets'
+printf 'X-API-Key: %s\n' "$FINANCEDB_API_KEY" | curl --fail-with-body -H @- 'https://api.example.com/v1/datasets'
 ```
 
-使用 `financedb_client.py --sign-only` 可生成 `Signature-Input` 和 `Signature` 供其他 HTTP 客户端发送。签名绑定最终发送的 URI，每次请求及重试重新生成签名。验签并接纳的请求计入额度，包括缓存命中和后续参数校验失败的请求。凭证状态、已使用的 nonce 和额度保存在独立 SQLite 文件中，首版部署于单台主机。备份鉴权状态库须限制访问。恢复时确认撤销状态和权限完整，若近期已使用签名的记录无法确认，先保持入口关闭直到旧签名全部过期。
+每个账号最多有一枚有效密钥。重置或撤销会立即停用旧密钥，每日已用额度继续累积。登录 Cookie 只用于官网账户操作。每个接纳的查询计入调用额度，包括缓存命中。此前使用逐请求签名的程序应在官网创建 API Key，并改用 `X-API-Key` 请求头。
 
 缓存未命中时，API 读取业务库当前可见的数据。JSON 数据页缓存 30 秒，目录和数据集定义缓存 5 分钟。分页期间采集可继续写入，后续页面可能反映新数据。游标有效期为 30 分钟，过期或服务重启后从第一页重新查询。
 

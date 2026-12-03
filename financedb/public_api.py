@@ -1,48 +1,37 @@
-"""Separate HTTPS data service for signed personal clients."""
+"""Separate read-only HTTPS data service authenticated by API keys."""
 
-from collections import Counter
+from collections import Counter, deque
 from contextlib import asynccontextmanager, closing
-import ipaddress
+import os
 from pathlib import Path
+from secrets import token_bytes
+import sqlite3
 from threading import Lock
-from urllib.parse import urlsplit
+from time import monotonic
+from types import SimpleNamespace
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request, Security
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from starlette.exceptions import HTTPException
 
+from .accounts import Accounts, QuotaExceeded
+from .api_reference import API_KEY_HEADER
 from .catalog import load_profiles
-from .public_auth import PublicAuth, PublicAuthError, normalize_authority
 from .public_query import PublicQuery, PublicQueryError
+from .public_transport import matches_public_origin, public_authority
 from .storage import Store
+from .web import parse_account_rate_limit
 
 
-LOOPBACK = {"localhost", "127.0.0.1", "::1"}
-SIGNING_HEADERS = [
-    {"in": "header", "name": "Signature-Input", "required": True, "schema": {"type": "string"},
-     "description": "按 RFC 9421 生成的签名参数，包含凭证 ID、时间窗及 nonce。"},
-    {"in": "header", "name": "Signature", "required": True, "schema": {"type": "string"},
-     "description": "由内部签发的 Ed25519 凭证在调用端计算。"},
-]
-
-
-def public_authority(origin, preview=False):
-    try:
-        value = urlsplit(origin)
-        if (not value.hostname or value.username is not None or value.path not in ("", "/")
-                or value.query or value.fragment):
-            raise ValueError
-        if value.scheme != "https" and not (preview and value.scheme == "http" and value.hostname in LOOPBACK):
-            raise ValueError
-        return normalize_authority(value.netloc, scheme=value.scheme)
-    except (ValueError, TypeError):
-        raise ValueError("请配置 HTTPS API 源地址，HTTP 只用于显式启用的环回预览") from None
+API_KEY = APIKeyHeader(name=API_KEY_HEADER, scheme_name="ApiKey", auto_error=False)
+QUERY_POLICY = SimpleNamespace(scopes=None, csv=True)
 
 
 def _problem(request, status, code, message, retry_after=None):
-    headers = {"WWW-Authenticate": 'Signature realm="financedb"'} if status == 401 else {}
+    headers = {"WWW-Authenticate": API_KEY_HEADER} if status == 401 else {}
     if retry_after is not None:
         headers["Retry-After"] = str(retry_after)
     return JSONResponse({"error_code": code, "message": message, "request_id": request.state.request_id},
@@ -57,44 +46,60 @@ def _query_params(request, allowed):
 
 def _routes(app):
     active = Counter()
+    attempts = {}
     guard = Lock()
 
-    def authenticated(request: Request):
-        headers = [request.headers.getlist(name) for name in ("signature-input", "signature")]
-        if any(len(values) != 1 for values in headers):
-            raise HTTPException(401, "请求需要有效签名")
-        policy = request.app.state.auth.authenticate(
-            request.method, request.app.state.authority, request.scope["raw_path"],
-            request.scope["query_string"], headers[0][0], headers[1][0],
-            scheme=request.scope["scheme"],
-        )
+    def authenticated(request: Request, key: str | None = Security(API_KEY)):
+        if len(request.headers.getlist(API_KEY_HEADER)) != 1:
+            raise HTTPException(401, "请求需要有效的 API Key")
+        accounts = request.app.state.accounts
+        account = accounts.api_user(key)
+        if account is None:
+            raise HTTPException(401, "请求需要有效的 API Key")
+        user_id = account["id"]
         with guard:
-            if active[policy.key_id] >= 8:
-                raise PublicAuthError(429, "quota_exceeded", "此凭证的并发请求已达上限", retry_after=1)
-            active[policy.key_id] += 1
+            if active[user_id] >= 8:
+                raise HTTPException(429, "此账户的并发请求已达上限", headers={"Retry-After": "1"})
+            now = monotonic()
+            if len(attempts) >= 4096:
+                for label, recent in list(attempts.items()):
+                    if now - recent[-1] >= 60:
+                        del attempts[label]
+                if user_id not in attempts and len(attempts) >= 4096:
+                    raise HTTPException(429, "请求过多，请稍后重试", headers={"Retry-After": "60"})
+            history = attempts.setdefault(user_id, deque())
+            while history and now - history[0] >= 60:
+                history.popleft()
+            if len(history) >= request.app.state.requests_per_minute:
+                retry_after = max(1, int(61 - (now - history[0])))
+                raise HTTPException(429, "请求频率超限", headers={"Retry-After": str(retry_after)})
+            history.append(now)
+            active[user_id] += 1
         try:
-            yield policy
+            if accounts.api_user(key, consume=True) is None:
+                raise HTTPException(401, "请求需要有效的 API Key")
+            yield QUERY_POLICY
         finally:
             with guard:
-                active[policy.key_id] -= 1
-                if not active[policy.key_id]:
-                    del active[policy.key_id]
+                active[user_id] -= 1
+                if not active[user_id]:
+                    del active[user_id]
 
     @app.get("/healthz", include_in_schema=False)
     def health():
         return {"status": "ok"}
 
-    @app.get("/v1/datasets", summary="可读取的数据目录", openapi_extra={"parameters": SIGNING_HEADERS})
+    @app.get("/v1/datasets", summary="可读取的数据目录")
     def datasets(request: Request, policy=Depends(authenticated)):
         _query_params(request, set())
         return request.app.state.query.datasets(policy)
 
-    @app.get("/v1/datasets/{dataset_id}", summary="数据集定义和覆盖范围", openapi_extra={"parameters": SIGNING_HEADERS})
+    @app.get("/v1/datasets/{dataset_id}", summary="数据集定义和覆盖范围")
     def dataset(dataset_id: str, request: Request, policy=Depends(authenticated)):
         _query_params(request, set())
         return request.app.state.query.dataset(dataset_id, policy)
 
-    @app.get("/v1/datasets/{dataset_id}/rows", summary="筛选并分页读取业务记录", openapi_extra={"parameters": SIGNING_HEADERS})
+    @app.get("/v1/datasets/{dataset_id}/rows", summary="筛选并分页读取业务记录")
     def rows(
         dataset_id: str, request: Request,
         code: str | None = Query(None, max_length=128),
@@ -112,8 +117,8 @@ def _routes(app):
 
 
 def _new_app(origin, lifespan=None):
-    app = FastAPI(title="金融数据库个人 API", version="1.0", docs_url=None, redoc_url=None, openapi_url=None,
-                  description="只读数据接口。使用内部签发凭证按 RFC 9421 计算逐请求签名。",
+    app = FastAPI(title="金融数据库 API", version="1.0", docs_url=None, redoc_url=None, openapi_url=None,
+                  description="只读数据接口。登录官网生成 API Key，通过 X-API-Key 请求头提交。",
                   servers=[{"url": origin.rstrip("/")}], lifespan=lifespan, redirect_slashes=False)
     _routes(app)
     return app
@@ -130,32 +135,29 @@ def personal_openapi(origin):
         }
         if path.endswith("/rows"):
             responses["200"]["content"]["text/csv"] = {"schema": {"type": "string"}}
-        for code, description in ((401, "凭证缺失、无效或已过期"), (403, "操作未授权"),
+        for code, description in ((401, "API Key 缺失、无效或已撤销"), (403, "操作未授权"),
                                   (404, "数据集未开放"), (409, "分页游标已失效"),
                                   (422, "查询参数无效"), (429, "达到请求额度"), (503, "服务暂不可用")):
             responses[str(code)] = {"description": description, "content": {"application/json": {"schema": error}}}
     return schema
 
 
-def create_public_api(*, origin, database_url, auth_path, preview=False):
+def create_public_api(*, origin, database_url, accounts_path, preview=False):
     authority = public_authority(origin, preview)
-    scheme = urlsplit(origin).scheme
-    http_preview = scheme == "http"
+    requests_per_minute = parse_account_rate_limit(os.getenv("FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE"))
 
     @asynccontextmanager
     async def lifespan(app):
         with closing(Store(database_url, read_only=True)) as store:
             store.validate_schema()
             if store.backend == "sqlite":
-                state_path = Path(auth_path).resolve()
+                state_path = Path(accounts_path).expanduser().resolve()
                 data_path = store.identity[1]
                 if state_path == data_path or state_path.exists() and state_path.samefile(data_path):
-                    raise ValueError("鉴权状态库必须与业务库分开")
-            auth = PublicAuth(auth_path)
-            auth.initialize()
-            with closing(PublicQuery(store, load_profiles(), auth.cursor_secret())) as query:
-                app.state.auth = auth
-                app.state.authority = authority
+                    raise ValueError("账号库必须与业务库分开")
+            app.state.accounts = Accounts(accounts_path)
+            app.state.requests_per_minute = requests_per_minute
+            with closing(PublicQuery(store, load_profiles(), token_bytes(32))) as query:
                 app.state.query = query
                 yield
 
@@ -164,14 +166,8 @@ def create_public_api(*, origin, database_url, auth_path, preview=False):
     @app.middleware("http")
     async def protocol(request: Request, call_next):
         request.state.request_id = uuid4().hex
-        hosts = request.headers.getlist("host")
-        try:
-            host_ok = len(hosts) == 1 and normalize_authority(hosts[0], scheme=scheme) == authority
-            peer_local = http_preview and request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
-        except ValueError:
-            host_ok, peer_local = False, False
         scope = request.scope
-        if not host_ok or scope["scheme"] != scheme or (http_preview and not peer_local):
+        if not matches_public_origin(request, origin, authority):
             response = _problem(request, 400, "invalid_transport", "请使用配置的 HTTPS API 地址")
         elif not scope.get("raw_path") or len(scope["raw_path"]) + len(scope["query_string"]) > 8192:
             response = _problem(request, 414, "invalid_target", "请求路径或参数长度无效")
@@ -185,9 +181,13 @@ def create_public_api(*, origin, database_url, auth_path, preview=False):
                                  "X-Request-ID": request.state.request_id})
         return response
 
-    @app.exception_handler(PublicAuthError)
-    async def auth_error(request, exc):
-        return _problem(request, exc.status, exc.code, str(exc), exc.retry_after)
+    @app.exception_handler(QuotaExceeded)
+    async def daily_quota_error(request, exc):
+        return _problem(request, 429, "quota_exceeded", str(exc), exc.retry_after)
+
+    @app.exception_handler(sqlite3.Error)
+    async def account_error(request, exc):
+        return _problem(request, 503, "auth_unavailable", "账号库暂时不可用", 2)
 
     @app.exception_handler(PublicQueryError)
     async def query_error(request, exc):
@@ -199,7 +199,8 @@ def create_public_api(*, origin, database_url, auth_path, preview=False):
 
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
-        codes = {401: "invalid_signature", 404: "not_found", 405: "method_not_allowed", 422: "invalid_query"}
+        codes = {401: "invalid_api_key", 404: "not_found", 405: "method_not_allowed",
+                 422: "invalid_query", 429: "quota_exceeded"}
         response = _problem(request, exc.status_code, codes.get(exc.status_code, "request_error"), str(exc.detail))
         if exc.headers:
             response.headers.update(exc.headers)

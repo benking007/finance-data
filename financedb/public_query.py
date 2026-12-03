@@ -48,23 +48,28 @@ def _decode(value):
     return data
 
 
-def _open_cursor(token, secret):
+def _open_cursor(token, secret, expected_generation):
     try:
         if not isinstance(token, str) or len(token) > 1200:
             raise ValueError
         payload, signature = token.split(".", 1)
-        expected = hmac.digest(secret, payload.encode("ascii"), "sha256")
-        if not hmac.compare_digest(_decode(signature), expected):
-            raise ValueError
         version, generation, scope, expiry, cursor = json.loads(_decode(payload))
         if (version != 1 or not isinstance(generation, str) or not isinstance(scope, str)
                 or type(expiry) is not int or not isinstance(cursor, str)):
+            raise ValueError
+        proof = _decode(signature)
+        if len(proof) != 32:
+            raise ValueError
+        if generation != expected_generation:
+            raise PublicQueryError("cursor_expired", "分页已失效，请从第一页重新查询", 409)
+        expected = hmac.digest(secret, payload.encode("ascii"), "sha256")
+        if not hmac.compare_digest(proof, expected):
             raise ValueError
     except (ValueError, TypeError):
         raise PublicQueryError("invalid_cursor", "筛选条件或分页游标无效", 422) from None
     if expiry <= int(time()):
         raise PublicQueryError("cursor_expired", "分页已失效，请从第一页重新查询", 409)
-    return generation, scope, cursor
+    return scope, cursor
 
 
 class _QueryCache:
@@ -232,9 +237,7 @@ class PublicQuery:
         return f"{payload}.{_encode(signature)}"
 
     def _read_cursor(self, query, token):
-        generation, scope, cursor = _open_cursor(token, self._cursor_secret)
-        if generation != self._generation:
-            raise PublicQueryError("cursor_expired", "分页已失效，请从第一页重新查询", 409)
+        scope, cursor = _open_cursor(token, self._cursor_secret, self._generation)
         if scope != query:
             raise PublicQueryError("invalid_cursor", "筛选条件或分页游标无效", 422)
         return cursor

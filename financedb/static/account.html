@@ -68,7 +68,10 @@
       <section class="panel account-panel" aria-labelledby="account-key-heading">
         <div class="account-panel-heading">
           <div><h2 id="account-key-heading">查询 API 密钥</h2><p id="account-key-status" class="muted fine">暂无密钥</p></div>
-          <button type="button" id="account-create-key" class="primary">生成密钥</button>
+          <div class="account-key-actions">
+            <button type="button" id="account-create-key" class="primary">生成密钥</button>
+            <button type="button" id="account-revoke-key" class="button" hidden>撤销密钥</button>
+          </div>
         </div>
         <div id="account-new-key" class="account-key-issued" hidden>
           <p>密钥仅在生成时显示，请立即复制保存。</p>

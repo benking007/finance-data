@@ -7,6 +7,7 @@ const nextPage = new URLSearchParams(location.search).get("next");
 const nextPaths = {operations: "/operations", users: "/admin/users"};
 const authSuffix = Object.hasOwn(nextPaths, nextPage) ? `?next=${nextPage}` : "";
 let viewer = null;
+let canRevokeApiKey = false;
 
 function showAccountStatus(id, message = "", failed = false) {
   const target = accountElement(id);
@@ -49,6 +50,7 @@ function renderAccount(user) {
   accountElement("account-used").textContent = quotaNumber.format(user.used_today);
   accountElement("account-remaining").textContent = quotaNumber.format(user.remaining_today);
   accountElement("account-create-key").textContent = user.has_api_key ? "重置密钥" : "生成密钥";
+  accountElement("account-revoke-key").hidden = !canRevokeApiKey || !user.has_api_key;
   accountElement("account-key-status").textContent = user.has_api_key
     ? `已启用 · ${user.api_key_mask || "••••"}` : "暂无密钥";
 }
@@ -162,7 +164,9 @@ accountElement("account-logout").addEventListener("click", async (event) => {
 accountElement("account-create-key").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   if (viewer.has_api_key && !window.confirm("重置会立即停用现有密钥。确定继续吗？")) return;
+  const revoke = accountElement("account-revoke-key");
   button.disabled = true;
+  revoke.disabled = true;
   clearIssuedKey();
   showAccountStatus("account-key-feedback", "正在生成密钥…");
   try {
@@ -176,6 +180,27 @@ accountElement("account-create-key").addEventListener("click", async (event) => 
     showAccountStatus("account-key-feedback", error.message, true);
   } finally {
     button.disabled = false;
+    revoke.disabled = false;
+  }
+});
+
+accountElement("account-revoke-key").addEventListener("click", async (event) => {
+  if (!window.confirm("撤销后，现有密钥将立即失效。确定继续吗？")) return;
+  const button = event.currentTarget;
+  const create = accountElement("account-create-key");
+  button.disabled = true;
+  create.disabled = true;
+  try {
+    const result = await accountRequest("/account/api-key", "DELETE");
+    viewer = result.user;
+    clearIssuedKey();
+    renderAccount(viewer);
+    showAccountStatus("account-key-feedback", "密钥已撤销。");
+  } catch (error) {
+    showAccountStatus("account-key-feedback", error.message, true);
+  } finally {
+    button.disabled = false;
+    create.disabled = false;
   }
 });
 
@@ -204,6 +229,7 @@ async function initializeAccount() {
   try {
     const session = await accountRequest("/auth/session");
     viewer = session.user;
+    canRevokeApiKey = Boolean(session.can_revoke_api_key);
     accountElement("account-nav").hidden = !viewer;
     if (accountPath === "/account") accountElement("account-nav").setAttribute("aria-current", "page");
     accountElement("account-logout").hidden = !viewer;

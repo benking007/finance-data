@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from financedb.accounts import (
-    AccountConflict, AccountForbidden, Accounts, InvalidCredentials, QuotaExceeded, SESSION_SECONDS, SHANGHAI,
+    AccountConflict, AccountForbidden, AccountNotFound, Accounts, InvalidCredentials, QuotaExceeded, SESSION_SECONDS,
+    SHANGHAI,
 )
 
 
@@ -105,6 +106,20 @@ class AccountsTest(unittest.TestCase):
 
             self.assertEqual(sum(pool.map(request, range(18))), 5)
         self.assertEqual(self.accounts.session_user(session)["used_today"], 5)
+
+    def test_public_registration_and_key_revocation(self):
+        reader, token = self.accounts.register("reader", PASSWORD, first_is_admin=False)
+        self.assertFalse(reader["is_admin"])
+        with self.assertRaises(AccountNotFound):
+            self.accounts.promote_user("unregistered")
+        self.assertTrue(self.accounts.promote_user(" READER ")["is_admin"])
+        self.assertTrue(self.accounts.session_user(token)["is_admin"])
+        key, _ = self.accounts.generate_api_key(reader["id"])
+        self.accounts.api_user(key, consume=True)
+        revoked = self.accounts.revoke_api_key(reader["id"])
+        self.assertFalse(revoked["has_api_key"])
+        self.assertEqual(revoked["used_today"], 1)
+        self.assertIsNone(self.accounts.api_user(key))
 
     def test_account_store_uses_wal_and_rejects_business_database_untouched(self):
         with sqlite3.connect(self.path) as conn:

@@ -1,17 +1,15 @@
-"""Administrative and client commands for the personal API deployment."""
+"""Commands for the public site, account administration, and data API."""
 
 import json
 import os
-from pathlib import Path
-import sys
 
 
-PUBLIC_COMMANDS = {"serve-public", "api-key", "api-sign", "api-get"}
+PUBLIC_COMMANDS = {"serve-public", "public-admin"}
 ROLE_PORTS = {"website": 8770, "docs": 8771, "api": 8772}
 
 
 def add_public_commands(commands):
-    serve = commands.add_parser("serve-public", help="Serve one independent website, documentation or signed data API")
+    serve = commands.add_parser("serve-public", help="Serve the independent website, documentation, or data API")
     serve.add_argument("role", choices=ROLE_PORTS)
     serve.add_argument("--port", type=int)
     serve.add_argument("--api-url", default=os.getenv("FINANCEDB_PUBLIC_API_URL"))
@@ -19,31 +17,15 @@ def add_public_commands(commands):
     serve.add_argument("--docs-url", default=os.getenv("FINANCEDB_PUBLIC_DOCS_URL"))
     serve.add_argument("--preview", action="store_true", help="Allow HTTP requests from loopback for local preview")
 
-    keys = commands.add_parser("api-key", help="Manage signing credentials locally")
-    actions = keys.add_subparsers(dest="key_action", required=True)
-    issue = actions.add_parser("issue", help="Generate a private signing key into a new owner-only file")
-    issue.add_argument("--output", type=Path, required=True)
-    issue.add_argument("--scopes", type=Path, help="Optional JSON dataset-to-fields map, with null for all fields")
-    issue.add_argument("--csv", action="store_true")
-    issue.add_argument("--per-minute", type=int, default=60)
-    issue.add_argument("--per-day", type=int, default=3000)
-    issue.add_argument("--valid-days", type=int, default=90)
-    actions.add_parser("list", help="List credential IDs, scopes and validity")
-    revoke = actions.add_parser("revoke", help="Revoke a credential by ID")
-    revoke.add_argument("key_id")
-    for command, help_text in (("api-sign", "Calculate short-lived headers"), ("api-get", "Send a signed GET request")):
-        client = commands.add_parser(command, help=help_text)
-        client.add_argument("--key-file", type=Path, required=True)
-        client.add_argument("url")
-
-
-def _auth_path():
-    return Path(os.getenv("FINANCEDB_PUBLIC_AUTH_DB", "data/personal-api-auth.sqlite3"))
+    admin = commands.add_parser("public-admin", help="Grant account management to an existing public account")
+    admin.add_argument("username")
 
 
 def _serve(args):
     import uvicorn
-    from .public_api import create_public_api, personal_openapi, public_authority
+    from .accounts import public_accounts_path
+    from .public_api import create_public_api, personal_openapi
+    from .public_transport import public_authority
 
     port = ROLE_PORTS[args.role] if args.port is None else args.port
     if not 1 <= port <= 65535:
@@ -59,7 +41,7 @@ def _serve(args):
 
     api_url = origin("api", args.api_url)
     if args.role == "api":
-        app = create_public_api(origin=api_url, database_url=args.database_url, auth_path=_auth_path(),
+        app = create_public_api(origin=api_url, database_url=args.database_url, accounts_path=public_accounts_path(),
                                 preview=args.preview)
     else:
         from .public_site import create_public_site
@@ -67,60 +49,24 @@ def _serve(args):
         website_url = origin("website", args.website_url)
         docs_url = origin("docs", args.docs_url)
         if len({website_url, docs_url, api_url}) != 3:
-            raise ValueError("官网、在线文档和个人 API 需要使用独立入口")
+            raise ValueError("官网、在线文档和数据 API 需要使用独立入口")
         app = create_public_site(args.role, website_url=website_url, docs_url=docs_url,
-                                 api_url=api_url, openapi=personal_openapi(api_url))
+                                 api_url=api_url, openapi=personal_openapi(api_url),
+                                 accounts_path=public_accounts_path(), preview=args.preview)
     uvicorn.run(app, host="127.0.0.1", port=port, workers=1, proxy_headers=True,
                 forwarded_allow_ips="127.0.0.1,::1", access_log=False,
-                limit_concurrency=128 if args.role == "api" else None)
+                limit_concurrency=128 if args.role in {"api", "website"} else None)
     return 0
 
 
 def run_public_command(args):
     if args.command == "serve-public":
         return _serve(args)
-    if args.command == "api-key":
-        from .public_auth import PublicAuth
+    from .accounts import AccountNotFound, Accounts, public_accounts_path
 
-        auth = PublicAuth(_auth_path())
-        auth.initialize()
-        if args.key_action == "issue":
-            scopes = json.loads(args.scopes.read_text(encoding="utf-8")) if args.scopes else None
-            if args.scopes and not isinstance(scopes, dict):
-                raise ValueError("指定的权限文件必须为数据集和字段映射")
-            if scopes:
-                from .business_tables import business_tables
-
-                for dataset, columns in scopes.items():
-                    if (dataset not in business_tables or columns is not None and (not isinstance(columns, list)
-                            or not all(isinstance(column, str) and column in business_tables[dataset].c for column in columns))):
-                        raise ValueError("权限文件包含未登记的业务数据集或字段")
-            data = auth.issue(args.output, scopes=scopes, csv=args.csv, per_minute=args.per_minute,
-                              per_day=args.per_day, valid_days=args.valid_days)
-        elif args.key_action == "list":
-            data = auth.list_keys()
-        else:
-            data = auth.revoke(args.key_id)
-    else:
-        import httpx
-        from .public_auth import sign_headers
-
-        if args.command == "api-sign":
-            data = sign_headers(args.key_file, args.url)
-        else:
-            with httpx.Client(timeout=15, follow_redirects=False, trust_env=False) as client:
-                request = client.build_request("GET", args.url)
-                request.headers.update(sign_headers(args.key_file, str(request.url)))
-                try:
-                    response = client.send(request)
-                except httpx.HTTPError:
-                    raise RuntimeError("个人 API 请求失败，请检查服务地址和连接") from None
-                if not response.is_success:
-                    print(f"个人 API 返回 HTTP {response.status_code} · {response.headers.get('X-Request-ID', '无请求编号')}",
-                          file=sys.stderr)
-                    return 1
-                sys.stdout.buffer.write(response.content)
-                sys.stdout.buffer.write(b"\n")
-                return 0
-    print(json.dumps(data, ensure_ascii=False, default=str, indent=2))
+    try:
+        user = Accounts(public_accounts_path()).promote_user(args.username)
+    except AccountNotFound:
+        raise ValueError("请先在官网注册该账户") from None
+    print(json.dumps({"username": user["username"], "is_admin": user["is_admin"]}, ensure_ascii=False))
     return 0
