@@ -60,20 +60,21 @@ def _routes(app):
         with guard:
             if active[user_id] >= 8:
                 raise HTTPException(429, "此账户的并发请求已达上限", headers={"Retry-After": "1"})
-            now = monotonic()
-            if len(attempts) >= 4096:
-                for label, recent in list(attempts.items()):
-                    if now - recent[-1] >= 60:
-                        del attempts[label]
-                if user_id not in attempts and len(attempts) >= 4096:
-                    raise HTTPException(429, "请求过多，请稍后重试", headers={"Retry-After": "60"})
-            history = attempts.setdefault(user_id, deque())
-            while history and now - history[0] >= 60:
-                history.popleft()
-            if len(history) >= request.app.state.requests_per_minute:
-                retry_after = max(1, int(61 - (now - history[0])))
-                raise HTTPException(429, "请求频率超限", headers={"Retry-After": str(retry_after)})
-            history.append(now)
+            if account["username"] not in request.app.state.unlimited_minute_users:
+                now = monotonic()
+                if len(attempts) >= 4096:
+                    for label, recent in list(attempts.items()):
+                        if now - recent[-1] >= 60:
+                            del attempts[label]
+                    if user_id not in attempts and len(attempts) >= 4096:
+                        raise HTTPException(429, "请求过多，请稍后重试", headers={"Retry-After": "60"})
+                history = attempts.setdefault(user_id, deque())
+                while history and now - history[0] >= 60:
+                    history.popleft()
+                if len(history) >= request.app.state.requests_per_minute:
+                    retry_after = max(1, int(61 - (now - history[0])))
+                    raise HTTPException(429, "请求频率超限", headers={"Retry-After": str(retry_after)})
+                history.append(now)
             active[user_id] += 1
         try:
             if accounts.api_user(key, consume=True) is None:
@@ -145,6 +146,11 @@ def personal_openapi(origin):
 def create_public_api(*, origin, database_url, accounts_path, preview=False):
     authority = public_authority(origin, preview)
     requests_per_minute = parse_account_rate_limit(os.getenv("FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE"))
+    unlimited_minute_users = {
+        username
+        for item in os.getenv("FINANCEDB_UNLIMITED_MINUTE_USERS", "").split(",")
+        if (username := item.strip().lower())
+    }
 
     @asynccontextmanager
     async def lifespan(app):
@@ -157,6 +163,7 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
                     raise ValueError("账号库必须与业务库分开")
             app.state.accounts = Accounts(accounts_path)
             app.state.requests_per_minute = requests_per_minute
+            app.state.unlimited_minute_users = unlimited_minute_users
             with closing(PublicQuery(store, load_profiles(), token_bytes(32))) as query:
                 app.state.query = query
                 yield

@@ -1,6 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier, Event
 import unittest
 from unittest.mock import patch
 
@@ -93,7 +95,8 @@ class PublicApiTest(unittest.TestCase):
     def test_minute_quota_is_per_account_and_preserved_on_key_rotation(self):
         other, _ = self.accounts.register("other-reader", PASSWORD)
         other_key, _ = self.accounts.generate_api_key(other["id"])
-        with patch.dict("os.environ", {"FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE": "1"}):
+        with patch.dict("os.environ", {"FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE": "1",
+                                       "FINANCEDB_UNLIMITED_MINUTE_USERS": ""}):
             with TestClient(self.app(), base_url=ORIGIN) as browser:
                 self.assertEqual(self.get(browser, ROWS).status_code, 200)
                 rotated, _ = self.accounts.generate_api_key(self.user["id"])
@@ -103,6 +106,59 @@ class PublicApiTest(unittest.TestCase):
                 self.assertEqual(self.get(browser, ROWS, other_key).status_code, 200)
         self.assertEqual(self.accounts.api_user(rotated)["used_today"], 1)
         self.assertEqual(self.accounts.api_user(other_key)["used_today"], 1)
+
+    def test_minute_exemption_matches_username_and_preserves_daily_quota(self):
+        exempt, _ = self.accounts.register("bulk-reader", PASSWORD)
+        exempt_key, _ = self.accounts.generate_api_key(exempt["id"])
+        self.accounts.set_daily_limit(self.user["id"], exempt["id"], 2)
+        self.assertFalse(exempt["is_admin"])
+        with patch.dict("os.environ", {"FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE": "1",
+                                       "FINANCEDB_UNLIMITED_MINUTE_USERS": " , Bulk-Reader , another-reader, "}):
+            with TestClient(self.app(), base_url=ORIGIN) as browser:
+                self.assertEqual(self.get(browser, ROWS, exempt_key).status_code, 200)
+                self.assertEqual(self.get(browser, ROWS, exempt_key).status_code, 200)
+                daily = self.get(browser, ROWS, exempt_key)
+                self.assertEqual(daily.status_code, 429)
+                self.assertEqual(daily.json()["message"], "今日查询额度已用完")
+                self.assertGreater(int(daily.headers["Retry-After"]), 0)
+                self.assertEqual(self.get(browser, ROWS).status_code, 200)
+                minute = self.get(browser, ROWS)
+                self.assertEqual(minute.status_code, 429)
+                self.assertEqual(minute.json()["message"], "请求频率超限")
+                self.assertGreater(int(minute.headers["Retry-After"]), 0)
+        self.assertEqual(self.accounts.api_user(exempt_key)["used_today"], 2)
+        self.assertEqual(self.accounts.api_user(self.key)["used_today"], 1)
+
+    def test_minute_exemption_preserves_concurrent_request_cap(self):
+        ready = Barrier(9, timeout=10)
+        release = Event()
+
+        def hold_query(policy):
+            ready.wait()
+            if not release.wait(timeout=10):
+                raise AssertionError("test did not release the active queries")
+            return {"datasets": []}
+
+        path = "/v1/datasets"
+        with patch.dict("os.environ", {"FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE": "1",
+                                       "FINANCEDB_UNLIMITED_MINUTE_USERS": self.user["username"]}):
+            app = self.app()
+            with TestClient(app, base_url=ORIGIN) as browser:
+                with patch.object(app.state.query, "datasets", side_effect=hold_query):
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        calls = [pool.submit(self.get, browser, path) for _ in range(8)]
+                        try:
+                            ready.wait()
+                            rejected = self.get(browser, path)
+                            self.assertEqual(rejected.status_code, 429)
+                            self.assertEqual(rejected.json()["message"], "此账户的并发请求已达上限")
+                            self.assertEqual(rejected.headers["Retry-After"], "1")
+                        finally:
+                            release.set()
+                        for call in calls:
+                            self.assertEqual(call.result(timeout=10).status_code, 200)
+                self.assertEqual(self.get(browser, path).status_code, 200)
+        self.assertEqual(self.accounts.api_user(self.key)["used_today"], 9)
 
     def test_business_catalog_projection_and_csv(self):
         with TestClient(self.app(), base_url=ORIGIN) as browser:

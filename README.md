@@ -180,6 +180,8 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite
 
 公开注册创建普通账户。运营人员可先注册账户，再在服务器上使用相同的账号库运行 `.venv/bin/python -m financedb public-admin USERNAME`。该账户重新进入官网后可打开「管理用户」，查看各用户的今日用量并调整每日额度。普通账户默认每天 3,000 次，额度在北京时间 00:00 重置。API 默认每账户每分钟最多 120 次，可用 `FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE` 调整。
 
+在公开 API 服务的环境配置中设置 `FINANCEDB_UNLIMITED_MINUTE_USERS`，可为指定账号取消分钟上限。多个用户名用逗号分隔，匹配时忽略大小写和首尾空格。留空时所有账号均使用默认分钟上限。名单内账号仍按原有每日额度计数，每个账号同时最多处理 8 个请求。修改后重启公开 API 服务即可生效。
+
 ### 本地启动与生产接入
 
 将以下三条启动命令分别放在独立终端。`--preview` 允许本机环回 HTTP。官网、文档和 API 的默认端口分别为 8770、8771、8772。本地预览可将 API 的连接指向用 `financedb demo` 生成的 SQLite 演示库。
