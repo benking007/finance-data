@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from financedb.catalog import load_profiles
 from financedb.freshness import inspect_freshness
+from financedb.ingest import _partition_id, plan_partitions, profile_for_mode, run_ingestion
 from financedb.ops import LOCAL_ZONE, JobManager
 from financedb.web import create_app
 
@@ -20,12 +21,23 @@ MEMBER = {"username": "freshness-reader", "password": "fixture-reader-password"}
 FRESHNESS = "/ops/freshness"
 REFRESH = "/ops/jobs/table-refresh"
 CATEGORY = "股票数据"
+SNAPSHOT_DATES = {
+    "index_basic": "2026-11-30",
+    "fund_basic": "2026-12-20",
+    "opt_basic": "2026-12-02",
+}
 
 
 class BeforeMondayRelease(datetime):
     @classmethod
     def now(cls, tz=None):
         return cls(2026, 12, 7, 12, tzinfo=tz)
+
+
+class AfterDailyCutoff(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 12, 7, 22, tzinfo=tz)
 
 
 class FreshnessTest(unittest.TestCase):
@@ -74,6 +86,30 @@ class FreshnessTest(unittest.TestCase):
             {"exchange": "SSE", "cal_date": day.isoformat(), "is_open": str(int(day.weekday() < 5))}
             for day in days
         ])
+
+    def add_snapshot_profiles(self):
+        profiles = load_profiles()
+        self.profiles.update({name: profiles[name] for name in SNAPSHOT_DATES})
+
+    @staticmethod
+    def snapshot_row(name, params):
+        return {
+            "ts_code": ".".join((name, *params.values())),
+            "list_date": SNAPSHOT_DATES[name],
+            **params,
+        }
+
+    def seed_snapshot(self, manager, name, day, *, omit_last=False, empty=False, receipt_time="21:45:00"):
+        profile = profile_for_mode(self.profiles[name], "incremental")
+        partitions = list(plan_partitions(manager.store, profile, mode="incremental", today=day))
+        if omit_last:
+            partitions = partitions[:-1]
+        with patch("financedb.storage.timestamp", return_value=f"{day.isoformat()}T{receipt_time}+08:00"):
+            for partition in partitions:
+                partition_id = _partition_id(profile, partition, f"snapshot:{day.isoformat()}")
+                rows = [] if empty else [self.snapshot_row(name, partition.params)]
+                manager.store.commit_partition(profile, partition_id, partition.params, rows,
+                                               status="empty" if empty else "complete")
 
     def refresh_jobs(self, browser):
         response = browser.get("/ops/state")
@@ -143,6 +179,170 @@ class FreshnessTest(unittest.TestCase):
                                    datetime(2026, 12, 7, 9, 15, tzinfo=LOCAL_ZONE))
         stale, = report["stale_tables"]
         self.assertEqual(stale["expected_date"], "2026-12-04")
+
+    def test_snapshot_freshness_uses_the_last_complete_snapshot_for_each_table(self):
+        self.add_snapshot_profiles()
+        manager = self.manager()
+        manager.mark_initialized_categories(categories=[self.profiles[name]["category"] for name in SNAPSHOT_DATES])
+        previous_complete = date(2026, 12, 2)
+        current = BeforeMondayRelease.now().date()
+        due_day = current - timedelta(days=1)
+        for name in SNAPSHOT_DATES:
+            self.seed_snapshot(manager, name, previous_complete)
+            self.seed_snapshot(manager, name, due_day, omit_last=True)
+            self.seed_snapshot(manager, name, current, empty=True, receipt_time="11:00:00")
+
+        browser = self.browser(manager)
+        self.register(browser)
+        response = browser.get(FRESHNESS)
+        self.assertEqual(response.status_code, 200, response.text)
+        report = response.json()
+        stale = {row["dataset_id"]: row for row in report["stale_tables"]}
+        self.assertEqual(set(stale), set(SNAPSHOT_DATES))
+        for name, business_date in SNAPSHOT_DATES.items():
+            with self.subTest(dataset=name):
+                self.assertEqual(stale[name]["basis"], "snapshot")
+                self.assertEqual(stale[name]["max_date"], business_date)
+                self.assertEqual(stale[name]["last_snapshot_date"], previous_complete.isoformat())
+                self.assertEqual(stale[name]["expected_date"], due_day.isoformat())
+
+        for name in SNAPSHOT_DATES:
+            self.seed_snapshot(manager, name, due_day)
+        report = browser.get(FRESHNESS).json()
+        self.assertEqual(report["fresh"], len(SNAPSHOT_DATES))
+        self.assertFalse(report["stale_tables"])
+        self.assertFalse(report["unknown_tables"])
+        snapshots = {row["dataset_id"]: row for row in report["snapshot_tables"]}
+        for name in SNAPSHOT_DATES:
+            self.assertEqual(snapshots[name]["last_snapshot_date"], due_day.isoformat())
+
+    def test_snapshot_expected_date_uses_enabled_category_schedule(self):
+        self.add_snapshot_profiles()
+        manager = self.manager()
+        name = "fund_basic"
+        category = self.profiles[name]["category"]
+        manager.mark_initialized_categories(categories=[category])
+        self.seed_snapshot(manager, name, date(2026, 12, 2))
+        browser = self.browser(manager)
+        self.register(browser)
+
+        class BeforeCategoryRelease(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 7, 8, tzinfo=tz)
+
+        with (patch("financedb.ops.datetime", BeforeCategoryRelease),
+              patch("financedb.ops.timestamp", return_value="2026-12-07T00:00:00Z")):
+            response = browser.put("/ops/category-schedules", json={
+                "category": category, "enabled": True, "time": "10:00",
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            stale, = browser.get(FRESHNESS).json()["stale_tables"]
+            self.assertEqual(stale["expected_date"], "2026-12-06")
+
+        stale, = browser.get(FRESHNESS).json()["stale_tables"]
+        self.assertEqual(stale["expected_date"], "2026-12-07")
+
+    def test_index_snapshot_must_be_synced_after_the_due_days_release(self):
+        self.add_snapshot_profiles()
+        manager = self.manager()
+        name = "index_basic"
+        manager.mark_initialized_categories(categories=[self.profiles[name]["category"]])
+        browser = self.browser(manager)
+        self.register(browser)
+        day = date(2026, 12, 7)
+        calls = []
+
+        class Client:
+            def query(client, profile, params, *, cancelled):
+                calls.append(params["market"])
+                return [] if params["market"] == "SW" else [self.snapshot_row(name, params)]
+
+        class BeforeIndexPublication(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 7, 17, 59, tzinfo=tz)
+
+        with patch("financedb.ops.datetime", AfterDailyCutoff):
+            with (patch("financedb.ingest.datetime", BeforeIndexPublication),
+                  patch("financedb.storage.timestamp", return_value="2026-12-07T18:01:00+08:00")):
+                original = run_ingestion(manager.store, self.profiles, [name], client=Client(),
+                                         today=day, mode="incremental")
+            self.assertEqual(original["status"], "complete")
+            self.assertCountEqual(calls, ["CSI", "SSE", "SZSE", "SW"])
+            calls.clear()
+            self.seed_snapshot(manager, name, day, omit_last=True, receipt_time="18:15:00")
+            stale, = browser.get(FRESHNESS).json()["stale_tables"]
+            self.assertEqual(stale["expected_date"], day.isoformat())
+            self.assertEqual(stale["last_snapshot_date"], day.isoformat())
+            self.assertEqual(stale["last_snapshot_at"], "2026-12-07T17:59:00+08:00")
+
+            with (patch("financedb.ingest.datetime", AfterDailyCutoff),
+                  patch("financedb.storage.timestamp", return_value="2026-12-07T22:00:00+08:00")):
+                result = run_ingestion(manager.store, self.profiles, [name], client=Client(),
+                                       today=day, mode="incremental")
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(calls, ["SW"])
+            report = browser.get(FRESHNESS).json()
+            self.assertEqual(report["fresh"], 1)
+            self.assertFalse(report["stale_tables"])
+
+    def test_empty_index_refresh_does_not_certify_previous_release(self):
+        self.add_snapshot_profiles()
+        name = "index_basic"
+
+        class Client:
+            def query(self, profile, params, *, cancelled):
+                return []
+
+        manager = self.manager(client=Client())
+        manager.set_token("fixture-job-token")
+        manager.mark_initialized_categories(categories=[self.profiles[name]["category"]])
+        self.seed_snapshot(manager, name, date(2026, 12, 7), receipt_time="17:59:00")
+        browser = self.browser(manager)
+        self.register(browser)
+        with (patch("financedb.ops.datetime", AfterDailyCutoff),
+              patch("financedb.storage.timestamp", return_value="2026-12-07T22:00:00+08:00")):
+            response = browser.post(REFRESH, json={"dataset_id": name})
+            self.assertEqual(response.status_code, 202, response.text)
+            self.wait_for_refresh(browser, name, "partial")
+            stale, = browser.get(FRESHNESS).json()["stale_tables"]
+        self.assertEqual(stale["last_snapshot_at"], "2026-12-07T17:59:00+08:00")
+
+    def test_table_refresh_completes_snapshot_when_business_date_does_not_change(self):
+        self.add_snapshot_profiles()
+        name = "fund_basic"
+        calls = []
+
+        class Client:
+            def query(client, profile, params, *, cancelled):
+                self.assertEqual(profile["id"], name)
+                calls.append(tuple(sorted(params.items())))
+                return [self.snapshot_row(name, params)]
+
+        manager = self.manager(client=Client())
+        manager.set_token("fixture-job-token")
+        manager.mark_initialized_categories(categories=[self.profiles[name]["category"]])
+        self.seed_snapshot(manager, name, date(2026, 12, 2))
+        browser = self.browser(manager)
+        self.register(browser)
+        previous, = browser.get(FRESHNESS).json()["stale_tables"]
+        self.assertEqual(previous["dataset_id"], name)
+        self.assertEqual(previous["max_date"], SNAPSHOT_DATES[name])
+
+        current = BeforeMondayRelease.now().date()
+        with patch("financedb.storage.timestamp", return_value=f"{current.isoformat()}T12:00:00+08:00"):
+            started = browser.post(REFRESH, json={"dataset_id": name})
+            self.assertEqual(started.status_code, 202, started.text)
+            self.wait_for_refresh(browser, name, "complete")
+
+        expected = list(plan_partitions(manager.store, self.profiles[name], mode="incremental", today=current))
+        self.assertCountEqual(calls, [tuple(sorted(partition.params.items())) for partition in expected])
+        report = browser.get(FRESHNESS).json()
+        self.assertFalse(report["stale_tables"])
+        latest, = report["snapshot_tables"]
+        self.assertEqual(latest["last_snapshot_date"], current.isoformat())
+        self.assertEqual(latest["max_date"], previous["max_date"])
 
     def test_detection_and_refresh_require_admin_and_refresh_checks_origin(self):
         manager = self.manager()

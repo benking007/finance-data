@@ -616,8 +616,11 @@ class Store:
                                          partitions.c.message == split_scope)
         return completed
 
-    def _save_partition(self, conn, values, *, keep_complete=False, row_limit=None, split_scope=None):
+    def _save_partition(self, conn, values, *, keep_complete=False, row_limit=None, split_scope=None, keep_empty=True):
         update_columns = ["params", "source_count", "row_count", "message", "updated_at", "status"]
+        protected = self._completed_partition(row_limit, split_scope)
+        if not keep_empty:
+            protected = protected & (partitions.c.status != "empty")
         if self.backend == "mysql" and keep_complete and (row_limit or split_scope):
             # MySQL evaluates upsert assignments left to right. Use a WHERE
             # clause so completeness is checked before any field is updated.
@@ -627,10 +630,10 @@ class Store:
             conn.execute(partitions.update().where(
                 partitions.c.dataset_id == values["dataset_id"],
                 partitions.c.partition_id == values["partition_id"],
-                ~self._completed_partition(row_limit, split_scope),
+                ~protected,
             ).values({name: values[name] for name in update_columns}))
             return
-        guard = (lambda incoming: ~self._completed_partition(row_limit, split_scope)) if keep_complete else None
+        guard = (lambda incoming: ~protected) if keep_complete else None
         self._upsert(conn, partitions, [values], update_columns, guard=guard)
 
     def partition_done(self, dataset_id, partition_id, *, row_limit=None, expected_keys=(), expected_rows=(),
@@ -680,6 +683,22 @@ class Store:
             )).all()
         return sum(bool(done) for _, _, done in rows), any(status == "complete" or count for status, count, _ in rows)
 
+    def completed_partition_bounds(self, dataset_id, *, row_limit=None):
+        with self._read_connection() as conn:
+            first, last = conn.execute(select(func.min(partitions.c.updated_at), func.max(partitions.c.updated_at)).where(
+                partitions.c.dataset_id == dataset_id, self._completed_partition(row_limit),
+            )).one()
+        return first, last
+
+    def completed_partition_receipts(self, dataset_id, partition_ids, *, row_limit=None):
+        with self._read_connection() as conn:
+            return {row.partition_id: (row.status, row.updated_at) for row in conn.execute(
+                select(partitions.c.partition_id, partitions.c.status, partitions.c.updated_at).where(
+                    partitions.c.dataset_id == dataset_id, partitions.c.partition_id.in_(partition_ids),
+                    self._completed_partition(row_limit),
+                )
+            )}
+
     def compare_business_rows(self, profile, rows):
         """Return the supplied rows that would insert or update a business record."""
         table = business_tables[_profile_id(profile)]
@@ -698,7 +717,8 @@ class Store:
                     result["missing" if old is None else "changed"].append(dict(source[identity]))
         return result
 
-    def commit_partition(self, profile, partition_id, params, rows, *, status="complete", source_count=None, message=""):
+    def commit_partition(self, profile, partition_id, params, rows, *, status="complete", source_count=None, message="",
+                         checkpoint_observed_at=None):
         dataset_id = _profile_id(profile)
         table = business_tables[dataset_id]
         observed_at = timestamp()
@@ -707,13 +727,14 @@ class Store:
         batch = {
             "dataset_id": dataset_id, "partition_id": partition_id, "params": json_text(params),
             "status": status, "source_count": len(rows) if source_count is None else int(source_count),
-            "row_count": len(current), "message": message[:1024], "updated_at": observed_at,
+            "row_count": len(current), "message": message[:1024], "updated_at": checkpoint_observed_at or observed_at,
         }
         with self._write_transaction() as conn:
             self._write_business_rows(conn, table, profile, key_fields, current, history)
-            # A concurrent empty response must not replace a verified checkpoint.
+            # A timed snapshot can renew its empty check while preserving verified data.
             self._save_partition(conn, batch, keep_complete=status in {"empty", "partial"}, row_limit=profile.get("row_limit"),
-                                 split_scope=split_scope_message(profile, params))
+                                 split_scope=split_scope_message(profile, params),
+                                 keep_empty=status != "empty" or checkpoint_observed_at is None)
         return {**batch, "params": params}
 
     def apply_business_rows(self, profile, rows):

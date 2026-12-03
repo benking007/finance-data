@@ -17,9 +17,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles
-from .freshness import inspect_freshness
+from .freshness import DEFAULT_SNAPSHOT_CUTOFF, TRACKED_SNAPSHOTS, inspect_freshness, snapshot_observations
 from .ingest import (
-    SNAPSHOT_STRATEGIES, CollectionRangeError, RateLimiter, TushareClient, category_worker_count,
+    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, CollectionRangeError, RateLimiter, TushareClient, category_worker_count,
     incremental_date_range, limit_history_days, profile_for_mode, recent_history_range, request_dependencies,
     run_ingestion,
 )
@@ -367,6 +367,22 @@ class JobManager:
         return (profile.get("category", "其他") in (self._initialized_categories or {})
                 and runnable(profile, "history") and runnable(profile, "incremental"))
 
+    def _snapshot_plans(self, profiles):
+        tracked = TRACKED_SNAPSHOTS & profiles.keys()
+        if not tracked:
+            return {}
+        plans = self._plans_for_display()
+        snapshots = {}
+        for dataset_id in tracked:
+            category = profiles[dataset_id]["category"]
+            plan = plans.get(category)
+            cutoff = DEFAULT_SNAPSHOT_CUTOFF
+            if plan and plan["enabled"] and dataset_id in self._category_scope(category, plan):
+                cutoff = clock_time.fromisoformat(plan["time"])
+            initialized_on = _date_input((self._initialized_categories or {}).get(category))
+            snapshots[dataset_id] = cutoff, initialized_on
+        return snapshots
+
     def freshness_report(self):
         with self.borrow_store() as store:
             with self._lock:
@@ -374,7 +390,8 @@ class JobManager:
                     raise RuntimeError("目标数据库已切换，请重新检测")
                 profiles = {key: profile for key, profile in self.profiles.items()
                             if self._table_refresh_eligible(profile)}
-            return inspect_freshness(store, profiles, datetime.now(LOCAL_ZONE))
+                snapshot_plans = self._snapshot_plans(profiles)
+            return inspect_freshness(store, profiles, datetime.now(LOCAL_ZONE), snapshot_plans=snapshot_plans)
 
     def start_table_refresh(self, *, dataset_id):
         with self._lock:
@@ -383,15 +400,18 @@ class JobManager:
             if not self._table_refresh_eligible(profile):
                 raise ValueError("仅支持刷新已初始化且可增量采集的数据表")
             now = datetime.now(LOCAL_ZONE)
-            report = inspect_freshness(store, {dataset_id: profile}, now)
+            profiles = {dataset_id: profile}
+            report = inspect_freshness(store, profiles, now, snapshot_plans=self._snapshot_plans(profiles))
             if not report["stale_tables"]:
                 raise RuntimeError("该表暂无已确认的待刷新数据，请重新检测")
             stale = report["stale_tables"][0]
-            latest, expected = _date_input(stale["max_date"]), _date_input(stale["expected_date"])
-            try:
-                first, last = incremental_date_range(profile, now, start_after=latest, end=expected)
-            except CollectionRangeError as exc:
-                raise ValueError(str(exc)) from None
+            first = last = None
+            if stale.get("basis") != "snapshot":
+                latest, expected = _date_input(stale["max_date"]), _date_input(stale["expected_date"])
+                try:
+                    first, last = incremental_date_range(profile, now, start_after=latest, end=expected)
+                except CollectionRangeError as exc:
+                    raise ValueError(str(exc)) from None
             datasets = self._with_dependencies([dataset_id])
             return self._launch("incremental", datasets, first, last, "table_refresh",
                                 display_scope=[dataset_id], lane=TABLE_REFRESH)
@@ -864,7 +884,8 @@ class JobManager:
             client = self._client_factory(token, quota_lane)
             if initialized_datasets:
                 options["initialized_datasets"] = initialized_datasets
-            today = datetime.now(LOCAL_ZONE).date()
+            now = datetime.now(LOCAL_ZONE)
+            today = now.date()
             if job.get("category") == US_FINANCIAL_WEEKLY and job.get("scheduled_target"):
                 today = _date_input(job["scheduled_target"])
             if job.get("recent_history"):
@@ -893,11 +914,20 @@ class JobManager:
                             "failed": "采集未能完成，请查看数据集进度。", "cancelled": "任务已暂停，可使用同一范围续跑。"}
                 final_status = result["status"]
                 message = outcomes[final_status]
-            if job["lane"] == TABLE_REFRESH and final_status == "complete" and last:
-                stored = self.store.dataset_count_summaries(job["dataset_id"]).get(job["dataset_id"], {})
-                latest = _date_input(stored.get("max_date"))
-                if latest is None or latest < last:
-                    final_status, message = "partial", "刷新请求已结束，目标日期的数据仍未入库。"
+            if job["lane"] == TABLE_REFRESH and final_status == "complete":
+                profile = self.profiles[job["dataset_id"]]
+                if job["dataset_id"] in TRACKED_SNAPSHOTS:
+                    observed = snapshot_observations(self.store, profile, [today]).get(today)
+                    release = SNAPSHOT_RELEASE_TIMES.get(job["dataset_id"])
+                    if not observed:
+                        final_status, message = "partial", "刷新已结束，尚无覆盖全部分片的有效快照。"
+                    elif release and now.time() >= release and observed < datetime.combine(today, release, LOCAL_ZONE):
+                        final_status, message = "partial", "刷新已结束，发布后仍有分片未验证。"
+                elif last:
+                    stored = self.store.dataset_count_summaries(job["dataset_id"]).get(job["dataset_id"], {})
+                    latest = _date_input(stored.get("max_date"))
+                    if latest is None or latest < last:
+                        final_status, message = "partial", "刷新请求已结束，目标日期的数据仍未入库。"
         except Exception as exc:
             final_status, message = "failed", f"任务发生错误（{type(exc).__name__}）。"
         finally:

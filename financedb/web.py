@@ -895,7 +895,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             jobs = request.app.state.jobs
             if jobs is None:
                 return {"checked_at": None, "total": 0, "checked": 0, "fresh": 0, "unknown": 0,
-                        "stale_tables": [], "unknown_tables": []}
+                        "stale_tables": [], "unknown_tables": [], "snapshot_tables": []}
             return run_operation(jobs.freshness_report)
 
         @app.post("/ops/jobs/table-refresh", status_code=202, include_in_schema=False)

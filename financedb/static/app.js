@@ -834,6 +834,7 @@ function resetForDatabaseTarget(state) {
   app.freshness = null;
   app.tableRefreshErrors.clear();
   renderFreshnessUnknown(null);
+  renderFreshnessSnapshots(null);
   feedback("freshness-feedback");
   feedback("job-initialization-feedback");
   feedback("history-backfill-feedback");
@@ -1317,6 +1318,18 @@ function freshnessTableName(row) {
   return name;
 }
 
+function freshnessDates(row) {
+  if (row.basis !== "snapshot") return [displayDate(row.max_date), displayDate(row.expected_date)];
+
+  const latest = node("div", undefined, "stage-result");
+  latest.append(node("span", row.last_snapshot_date ? `完整同步 ${displayDate(row.last_snapshot_date)}`
+    : "暂无完整同步"),
+    node("span", `最新业务日期 ${displayDate(row.max_date)}`, "muted fine"));
+  const expected = row.expected_date ? `应同步 ${displayDate(row.expected_date)}` : "—";
+  if (row.expected_at) return [latest, `${expected} ${row.expected_at.slice(11, 16)} 后`];
+  return [latest, expected];
+}
+
 function renderFreshnessUnknown(report) {
   const rows = report?.unknown_tables || [];
   const details = element("freshness-unknown");
@@ -1328,7 +1341,23 @@ function renderFreshnessUnknown(report) {
   }
   element("freshness-unknown-summary").textContent = `暂无法判断 · ${number.format(rows.length)} 张表`;
   asTable(element("freshness-unknown-results"), ["数据表", "当前最新日期", "预期最新日期", "原因"],
-    rows.map((row) => [freshnessTableName(row), displayDate(row.max_date), displayDate(row.expected_date), row.reason]));
+    rows.map((row) => [freshnessTableName(row), ...freshnessDates(row), row.reason]));
+}
+
+function renderFreshnessSnapshots(report) {
+  const rows = (report?.snapshot_tables || []).filter((row) => row.status === "fresh");
+  const details = element("freshness-snapshots");
+  const table = element("freshness-snapshot-results");
+  details.hidden = !rows.length;
+  if (!rows.length) {
+    details.open = false;
+    table.replaceChildren();
+    return;
+  }
+  element("freshness-snapshots-summary").textContent = `已同步快照 · ${number.format(rows.length)} 张表`;
+  asTable(table, ["数据表", "最新业务日期", "最近完整同步", "预期同步日期"],
+    rows.map((row) => [freshnessTableName(row), displayDate(row.max_date), displayDate(row.last_snapshot_date),
+      displayDate(row.expected_date)]));
 }
 
 function renderFreshness(state) {
@@ -1391,7 +1420,7 @@ function renderFreshness(state) {
     refresh.disabled = Boolean(refresh.title);
     refresh.addEventListener("click", () => void startTableRefresh(id));
     if (focusedDataset === id) focusedButton = refresh;
-    return [freshnessTableName(row), displayDate(row.max_date), displayDate(row.expected_date), row.reason || "—", progress, refresh];
+    return [freshnessTableName(row), ...freshnessDates(row), row.reason || "—", progress, refresh];
   }), report?.checked ? "本次检测未发现需要刷新的数据表。" : "暂无可判断新鲜度的已初始化数据表。");
   if (focusedButton && !focusedButton.disabled) focusedButton.focus({preventScroll: true});
 }
@@ -1409,6 +1438,7 @@ async function loadFreshness() {
     if (!controller.signal.aborted) {
       app.freshness = report;
       renderFreshnessUnknown(report);
+      renderFreshnessSnapshots(report);
     }
   } catch (error) {
     if (!controller.signal.aborted) feedback("freshness-feedback", error.message, true);

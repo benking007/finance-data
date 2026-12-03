@@ -17,7 +17,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time as time_of_day, timedelta
+from datetime import date, datetime, time as time_of_day, timedelta, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -44,6 +44,7 @@ Progress = Callable[[dict[str, Any]], None]
 Universe = Callable[..., list[str]]
 DatedUniverse = Callable[[str, date, str | None], list[str]]
 SNAPSHOT_STRATEGIES = {"snapshot", "parameter_grid", "code_snapshot"}
+SNAPSHOT_RELEASE_TIMES = {"index_basic": time_of_day(18)}
 CALENDAR_DATASETS = {"trade_cal", "fut_trade_cal", "hk_tradecal", "us_tradecal"}
 DEPENDENCY_FIELDS = ("code_source", "cap_code_source", "date_code_source", "date_cap_code_source", "calendar_dataset")
 
@@ -577,6 +578,8 @@ class Partition:
     expected_keys: frozenset[tuple[Any, ...]] = frozenset()
     expected_rows: frozenset[tuple[Any, ...]] = frozenset()
     probe_children: tuple[Partition, ...] = ()
+    batch_codes: tuple[str, ...] = ()
+    control_codes: frozenset[str] = frozenset()
 
 
 def _monthly_span_days(unit: str, mode: str) -> int:
@@ -1119,6 +1122,7 @@ def _validated_rows(
     request = profile.get("request", {})
     date_field = profile.get("date_field")
     code_field = request.get("partition_code_field", profile.get("code_field"))
+    requested_codes = frozenset(partition.batch_codes or ((partition.code,) if partition.code else ()))
     injected = request.get("inject_params", {})
     end_exclusive = None
     if partition.end:
@@ -1163,8 +1167,10 @@ def _validated_rows(
                           or not str(row[name]).strip()]
         if missing_fields:
             raise IngestError(f"来源记录缺少有效字段 {', '.join(missing_fields)}")
-        if request.get("validate_code", True) and partition.code and code_field and row.get(code_field) != partition.code:
-            raise IngestError("来源返回了分片标的以外的记录")
+        if request.get("validate_code", True) and requested_codes and code_field:
+            code = row.get(code_field)
+            if not isinstance(code, str) or code not in requested_codes:
+                raise IngestError("来源返回了分片标的以外的记录")
         for name, response_field, value in filters:
             if row.get(response_field) != value:
                 raise IngestError(f"来源返回了 {name}={value} 筛选范围以外的记录")
@@ -1707,6 +1713,8 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     raw = _fetch_partition(client, request_profile, partition.params, cancelled)
     _check_cancelled(cancelled)
     capped = bool(cap and len(raw) >= cap and not paginated)
+    if capped and partition.batch_codes:
+        raise IngestError(f"批量代码分片达到单次行数上限 {cap}，无法核验代码筛选和覆盖")
     if capped and request.get("verify_capped_pagination"):
         try:
             verified = _verified_capped_pages(client, request_profile, partition, raw, cancelled)
@@ -1724,6 +1732,9 @@ def fetch_validated_partition(client, profile, partition, cancelled):
         if not request.get("fallback_report_period"):
             raise
         return _fetch_report_periods(client, request_profile, partition, raw, cancelled)
+    if partition.control_codes:
+        code_field = request.get("partition_code_field", profile.get("code_field"))
+        rows = [row for row in rows if row[code_field] not in partition.control_codes]
     return _FetchedPartition(raw, rows, capped, paginated, pagination_error=pagination_error)
 
 
@@ -1741,6 +1752,8 @@ class _DatasetPull:
         dated_universe: DatedUniverse | None = None,
         auditor=None,
         force_refresh=False,
+        snapshot_release=None,
+        snapshot_observed_at=None,
     ) -> None:
         self.store = store
         self.client = client
@@ -1753,6 +1766,8 @@ class _DatasetPull:
         self.dated_universe = dated_universe
         self.auditor = auditor
         self.force_refresh = force_refresh
+        self.snapshot_release = snapshot_release
+        self.snapshot_observed_at = snapshot_observed_at
         self._executor = None
         self._workers = 1
         self._network_stopped = Event()
@@ -1854,6 +1869,10 @@ class _DatasetPull:
             self.store.partition_done, self.meter.dataset_id, partition_id, row_limit=cap,
             expected_keys=partition.expected_keys, expected_rows=partition.expected_rows, split_scope=split_scope,
         )
+        if done and self.snapshot_release:
+            receipt = self._stored(self.store.completed_partition_receipts, self.meter.dataset_id, [partition_id],
+                                   row_limit=cap).get(partition_id)
+            done = bool(receipt and datetime.fromisoformat(receipt[1]) >= self.snapshot_release)
         if done and self.profile["request"].get("require_nonempty") and self.profile.get("code_field"):
             # A restored checkpoint cannot supply a directory whose rows are missing.
             codes = self._stored(self.store.instrument_codes, self.meter.dataset_id)
@@ -1954,8 +1973,9 @@ class _DatasetPull:
             return self._stored(self.auditor.observe, self.profile, partition_id, partition, rows,
                                 status=status, source_count=source_count)
         try:
+            checkpoint = {"checkpoint_observed_at": self.snapshot_observed_at} if self.snapshot_observed_at else {}
             saved = self._stored(self.store.commit_partition, self.profile, partition_id, partition.params, rows,
-                                 status=status, source_count=source_count, message=message)
+                                 status=status, source_count=source_count, message=message, **checkpoint)
         except SQLAlchemyError as exc:
             detail, retryable = storage_error_details(exc, getattr(self.store, "backend", None))
             self._mark_issue(partition_id, partition, "failed", detail, 0)
@@ -1967,6 +1987,39 @@ class _DatasetPull:
             return None
         self._exhausted_writes = 0
         return saved
+
+    def _batch_code_partitions(self, children, size):
+        # Both ends of each selector carry a distinct code seen in the capped
+        # response. A provider ignoring or truncating the list cannot pass.
+        witnessed = [child for child in children if child.expected_keys]
+        if len(witnessed) < 2 or size < 3:
+            raise IngestError("触顶样本不足以核验多代码查询")
+        first, last = witnessed[:2]
+        controls = frozenset((first.code, last.code))
+        remaining = [child for child in children if child.code not in controls]
+
+        if self.auditor is None and not self.force_refresh:
+            # Earlier versions used single-code checkpoints with the same scope.
+            legacy = {_partition_id(self.profile, child, self.scope): child.code for child in remaining
+                      if not child.expected_keys and not child.expected_rows}
+            identifiers = list(legacy)
+            completed = set()
+            for offset in range(0, len(identifiers), 500):
+                _check_cancelled(self.cancelled)
+                receipts = self._stored(self.store.completed_partition_receipts, self.meter.dataset_id,
+                                        identifiers[offset:offset + 500], row_limit=self.profile.get("row_limit"))
+                completed.update(legacy[key] for key in receipts)
+            remaining = [child for child in remaining if child.code not in completed]
+
+        code_param = self.profile["request"].get("code_param", "ts_code")
+        batch_size = size - len(controls)
+        for offset in range(0, max(1, len(remaining)), batch_size):
+            group = [first, *remaining[offset:offset + batch_size], last]
+            codes = tuple(child.code for child in group)
+            yield replace(first, params={**first.params, code_param: ",".join(codes)}, code=None, batch_codes=codes,
+                          expected_keys=frozenset().union(*(child.expected_keys for child in group)),
+                          expected_rows=frozenset().union(*(child.expected_rows for child in group)),
+                          control_codes=controls if offset else frozenset())
 
     def _apply(self, partition, prepared, fetch):
         partition_id, split_scope, _ = prepared
@@ -2000,6 +2053,7 @@ class _DatasetPull:
 
         if result.capped or result.probe_needs_daily:
             coverage_gaps = []
+            code_batch_size = request.get("cap_code_batch_size") if result.capped else None
             if result.pagination_error:
                 stamp = partition.params.get(request.get("date_param", "trade_date"))
                 day = f" · {stamp}" if stamp else ""
@@ -2008,6 +2062,8 @@ class _DatasetPull:
                 children = partition.probe_children if result.probe_needs_daily else list(
                     _split(self.profile, partition, self.universe, self.dated_universe, raw, coverage_gaps=coverage_gaps)
                 )
+                if code_batch_size and children:
+                    children = list(self._batch_code_partitions(children, code_batch_size))
             except IngestCancelled:
                 raise
             except IngestError as exc:
@@ -2036,7 +2092,13 @@ class _DatasetPull:
                             else "按已知范围补采")
                 self._save_partial(partition_id, partition, raw,
                                    f"{'。'.join(coverage_gaps)}。已保留触顶样本，{recovery}，整日覆盖仍待核验")
-            _, children_complete = self._consume(children)
+            if code_batch_size:
+                # Prove that the provider honors a real batch before scheduling the rest.
+                _, children_complete = self._consume(children[:1])
+                if children_complete:
+                    _, children_complete = self._consume(children[1:])
+            else:
+                _, children_complete = self._consume(children)
             if result.probe_needs_daily or coverage_gaps:
                 return children_complete and not coverage_gaps
             if result.capped and request.get("cap_category_values") and "category" not in partition.params:
@@ -2398,10 +2460,23 @@ def run_ingestion(
                 meter.message = "该数据集通过文件、实时、派生或账户专用流程处理"
             else:
                 is_snapshot = request["strategy"] in SNAPSHOT_STRATEGIES
+                release_time = SNAPSHOT_RELEASE_TIMES.get(dataset_id)
+                snapshot_release = None
+                snapshot_observed_at = None
+                if is_snapshot and release_time:
+                    now = datetime.now(SHANGHAI)
+                    # A snapshot started before release may finish writing after it.
+                    snapshot_observed_at = now.astimezone(timezone.utc).isoformat(
+                        timespec="microseconds",
+                    ).replace("+00:00", "Z")
+                    if mode == "incremental" and today == now.date() and now.time() >= release_time:
+                        snapshot_release = datetime.combine(today, release_time, SHANGHAI)
                 runner = _DatasetPull(
                     store, client, profile, verified_universe,
                     snapshot_scope if is_snapshot else scope, meter, limits, should_stop, verified_date_universe, auditor,
                     force_refresh=dataset_id == refresh_dataset,
+                    snapshot_release=snapshot_release,
+                    snapshot_observed_at=snapshot_observed_at,
                 )
                 planning_day = today
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):

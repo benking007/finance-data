@@ -184,9 +184,9 @@ tr:nth-child(even) td { background: #f9fbff; }
 .freshness-results td:nth-child(4), .freshness-results td:nth-child(5) { min-width: 9rem; overflow-wrap: anywhere; }
 .freshness-results .empty { min-height: 4rem; }
 .freshness-results .button { min-height: 36px; }
-.freshness-unknown { margin-top: .8rem; }
-.freshness-unknown summary { color: var(--muted); cursor: pointer; font-size: .94rem; }
-.freshness-unknown .freshness-results { max-height: 18rem; }
+.freshness-details { margin-top: .8rem; }
+.freshness-details summary { color: var(--muted); cursor: pointer; font-size: .94rem; }
+.freshness-details .freshness-results { max-height: 18rem; }
 .data-audit-panel { margin-bottom: 1rem; }
 .data-audit-controls { margin-top: .7rem; }
 .data-audit-controls select { min-width: 12rem; }

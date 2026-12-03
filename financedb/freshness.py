@@ -1,12 +1,17 @@
-"""Inspect the current target's business dates using verified local calendars."""
+"""Inspect business dates and complete snapshots using local records."""
 
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 
-from .ingest import SNAPSHOT_STRATEGIES, CollectionRangeError, incremental_date_range, profile_for_mode
+from .ingest import (
+    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, CollectionRangeError, _partition_id, incremental_date_range,
+    plan_partitions, profile_for_mode,
+)
 from .storage import normalize_date
 
 
 DAY = timedelta(days=1)
+TRACKED_SNAPSHOTS = {"index_basic", "fund_basic", "opt_basic"}
+DEFAULT_SNAPSHOT_CUTOFF = time(21, 30)
 MARKET_DAILY_TABLES = {
     "stock_basic_history", "daily", "daily_basic", "adj_factor", "stk_premarket", "stk_limit",
     "margin", "margin_detail", "moneyflow", "moneyflow_ths", "moneyflow_dc", "stk_factor",
@@ -41,6 +46,60 @@ def _calendar_for(dataset_id, request):
     exchange = request.get("exchange") or ("SSE" if calendar == "trade_cal" else None)
     return CALENDAR_OVERRIDES.get(dataset_id, (calendar, exchange))
 
+
+def snapshot_observations(store, profile, days):
+    """Return the earliest verified selector receipt for each complete snapshot scope."""
+    profile = profile_for_mode(profile, "incremental")
+    selectors = tuple(plan_partitions(store, profile, mode="incremental", today=days[0]))
+    if not selectors:
+        return {}
+    groups = {day: [_partition_id(profile, selector, f"snapshot:{day.isoformat()}")
+                    for selector in selectors] for day in days}
+    receipts = store.completed_partition_receipts(
+        profile["id"], [key for keys in groups.values() for key in keys], row_limit=profile.get("row_limit"),
+    )
+    return {day: min(datetime.fromisoformat(receipts[key][1]) for key in keys)
+            for day, keys in groups.items()
+            if all(key in receipts for key in keys) and any(receipts[key][0] == "complete" for key in keys)}
+
+
+def _latest_snapshot(store, profile, now, initialized_on):
+    first_receipt, last_receipt = store.completed_partition_bounds(profile["id"], row_limit=profile.get("row_limit"))
+    if not last_receipt:
+        return None, None
+    # A resumed initialization may write receipts for its older snapshot scope.
+    first = datetime.fromisoformat(first_receipt).astimezone(now.tzinfo).date() - DAY
+    if initialized_on is not None:
+        first = min(first, initialized_on)
+    last = min(now.date(), datetime.fromisoformat(last_receipt).astimezone(now.tzinfo).date())
+    while last >= first:
+        days = [last - offset * DAY for offset in range(min(30, (last - first).days + 1))]
+        observations = snapshot_observations(store, profile, days)
+        if observations:
+            day = max(observations)
+            return day, observations[day].astimezone(now.tzinfo)
+        last = days[-1] - DAY
+    return None, None
+
+
+def _snapshot_result(store, profile, now, cutoff, initialized_on):
+    release = SNAPSHOT_RELEASE_TIMES.get(profile["id"])
+    cutoff = max(cutoff, release) if release else cutoff
+    expected = now.date() if now.time() >= cutoff else now.date() - DAY
+    last, synchronized_at = _latest_snapshot(store, profile, now, initialized_on)
+    release_at = datetime.combine(expected, release, tzinfo=now.tzinfo) if release else None
+    if last is None:
+        status, reason = "stale", "暂无覆盖全部配置分片的完整同步记录。"
+    elif last < expected:
+        status, reason = "stale", "最近完整同步早于应同步日期。"
+    elif release_at and synchronized_at < release_at:
+        status, reason = "stale", "指数名录发布后，尚未重新同步全部市场。"
+    else:
+        status, reason = "fresh", "已核验全部配置分片。"
+    return {"basis": "snapshot", "status": status, "reason": reason, "expected_date": expected.isoformat(),
+            "last_snapshot_date": last.isoformat() if last else None,
+            "last_snapshot_at": synchronized_at.isoformat() if synchronized_at else None,
+            "expected_at": release_at.isoformat() if release_at else None}
 
 def _daily_result(store, profile, dataset_id, latest, now, calendar_cache):
     request = profile_for_mode(profile, "incremental")["request"]
@@ -85,25 +144,31 @@ def _daily_result(store, profile, dataset_id, latest, now, calendar_cache):
     return "unknown", None, "本地交易日历的近期覆盖不足，无法核验最新应入库日期。"
 
 
-def inspect_freshness(store, profiles, now):
+def inspect_freshness(store, profiles, now, *, snapshot_plans=None):
     """Classify already initialized and refreshable profiles without calling upstream."""
     summaries = store.dataset_count_summaries() if profiles else {}
     calendar_cache = {}
-    stale_tables, unknown_tables = [], []
+    snapshot_plans = snapshot_plans or {}
+    stale_tables, unknown_tables, snapshot_tables = [], [], []
     fresh = 0
     for dataset_id, profile in profiles.items():
         latest = _business_date(summaries.get(dataset_id, {}).get("max_date"))
-        if latest is None and dataset_id in MARKET_DAILY_TABLES:
+        if latest is None and (dataset_id in MARKET_DAILY_TABLES or dataset_id in TRACKED_SNAPSHOTS):
             latest = _business_date(store.dataset_date_coverage(dataset_id)["max_date"])
-        status, expected, reason = _daily_result(store, profile, dataset_id, latest, now, calendar_cache)
+        row = {"dataset_id": dataset_id, "title": profile.get("title") or dataset_id,
+               "category": profile.get("category") or "其他", "max_date": latest.isoformat() if latest else None}
+        if dataset_id in TRACKED_SNAPSHOTS:
+            cutoff, initialized_on = snapshot_plans.get(dataset_id, (DEFAULT_SNAPSHOT_CUTOFF, None))
+            row.update(_snapshot_result(store, profile, now, cutoff, initialized_on))
+            snapshot_tables.append(row)
+        else:
+            status, expected, reason = _daily_result(store, profile, dataset_id, latest, now, calendar_cache)
+            row.update(status=status, reason=reason, expected_date=expected.isoformat() if expected else None)
+        status = row["status"]
         if status == "fresh":
             fresh += 1
             continue
-        row = {"dataset_id": dataset_id, "title": profile.get("title") or dataset_id,
-               "category": profile.get("category") or "其他", "status": status, "reason": reason,
-               "max_date": latest.isoformat() if latest else None,
-               "expected_date": expected.isoformat() if expected else None}
         (stale_tables if status == "stale" else unknown_tables).append(row)
     return {"checked_at": now.isoformat(), "total": len(profiles), "checked": fresh + len(stale_tables),
             "fresh": fresh, "unknown": len(unknown_tables), "stale_tables": stale_tables,
-            "unknown_tables": unknown_tables}
+            "unknown_tables": unknown_tables, "snapshot_tables": snapshot_tables}

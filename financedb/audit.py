@@ -96,12 +96,16 @@ class _Audit:
             diff = self.store.compare_business_rows(profile, rows)
             counts = {kind: len(diff[kind]) for kind in ("missing", "changed")}
             if any(counts.values()):
-                self.plan.append({"dataset_id": dataset_id, "partition_id": partition_id,
-                                  "params": partition.params, "code": partition.code, "api_name": partition.api_name,
-                                  "start": partition.start.isoformat() if partition.start else None,
-                                  "end": partition.end.isoformat() if partition.end else None,
-                                  "source_digest": _changes_digest(profile, {"source": rows}),
-                                  "digest": _changes_digest(profile, diff)})
+                item = {"dataset_id": dataset_id, "partition_id": partition_id,
+                        "params": partition.params, "code": partition.code, "api_name": partition.api_name,
+                        "start": partition.start.isoformat() if partition.start else None,
+                        "end": partition.end.isoformat() if partition.end else None,
+                        "source_digest": _changes_digest(profile, {"source": rows}),
+                        "digest": _changes_digest(profile, diff)}
+                if partition.batch_codes:
+                    item.update(batch_codes=list(partition.batch_codes), control_codes=sorted(partition.control_codes),
+                                expected_keys=[list(key) for key in sorted(partition.expected_keys, key=json_text)])
+                self.plan.append(item)
             if partition.start is not None:
                 start, end = partition.start.date().isoformat(), partition.end.date().isoformat()
                 result["start"] = min(result["start"] or start, start)
@@ -171,7 +175,10 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
             continue
         partition = Partition(item["params"], datetime.fromisoformat(item["start"]) if item["start"] else None,
                               datetime.fromisoformat(item["end"]) if item["end"] else None,
-                              item["code"], item["api_name"])
+                              item["code"], item["api_name"],
+                              expected_keys=frozenset(tuple(key) for key in item.get("expected_keys", ())),
+                              batch_codes=tuple(item.get("batch_codes", ())),
+                              control_codes=frozenset(item.get("control_codes", ())))
         try:
             fetched = fetch_validated_partition(client, profile, partition, cancelled)
             if fetched.verification_error:

@@ -6465,7 +6465,11 @@
         ],
         "verify_capped_pagination": true,
         "capped_pagination_offsets": [0, 1],
+        "verify_explicit_capped_pagination": true,
+        "capped_pagination_prefer_implicit": true,
         "cap_code_source": "fund_basic",
+        "cap_code_batch_size": 100,
+        "retain_capped_rows": true,
         "trading_days": true,
         "exchange": "SSE"
       },
