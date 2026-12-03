@@ -19,9 +19,9 @@ from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles
 from .freshness import DEFAULT_SNAPSHOT_CUTOFF, TRACKED_SNAPSHOTS, inspect_freshness, snapshot_observations
 from .ingest import (
-    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, CollectionRangeError, RateLimiter, TushareClient, category_worker_count,
-    incremental_date_range, limit_history_days, profile_for_mode, recent_history_range, request_dependencies,
-    run_ingestion,
+    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, US_DAILY_RELEASE_TIME, CollectionRangeError,
+    RateLimiter, TushareClient, category_worker_count, incremental_date_range, incremental_release_times,
+    limit_history_days, profile_for_mode, recent_history_range, request_dependencies, run_ingestion,
 )
 from .storage import timestamp
 from .targets import DatabaseTargets
@@ -50,9 +50,10 @@ US_CATEGORY = "美股数据"
 US_DAILY = "美股日线"
 US_FINANCIAL = "美股财报"
 US_FINANCIAL_WEEKLY = "美股财报周度回查"
-US_DAILY_IDS = {"us_daily", "us_daily_adj", "us_adjfactor", "us_etf_daily"}
 US_FINANCIAL_IDS = {"us_income", "us_balancesheet", "us_cashflow", "us_fina_indicator"}
-US_PLAN_TIMES = {US_DAILY: "06:40", US_FINANCIAL: "07:00", US_FINANCIAL_WEEKLY: "07:00"}
+US_PLAN_TIMES = {
+    US_DAILY: US_DAILY_RELEASE_TIME.strftime("%H:%M"), US_FINANCIAL: "07:00", US_FINANCIAL_WEEKLY: "07:00",
+}
 
 
 def runnable(profile, mode=None):
@@ -377,8 +378,10 @@ class JobManager:
             category = profiles[dataset_id]["category"]
             plan = plans.get(category)
             cutoff = DEFAULT_SNAPSHOT_CUTOFF
-            if plan and plan["enabled"] and dataset_id in self._category_scope(category, plan):
-                cutoff = clock_time.fromisoformat(plan["time"])
+            if plan and plan["enabled"]:
+                scope = self._category_scope(category, plan)
+                if dataset_id in scope:
+                    cutoff = clock_time.fromisoformat(self._release_aligned_plan(plan, scope)["time"])
             initialized_on = _date_input((self._initialized_categories or {}).get(category))
             snapshots[dataset_id] = cutoff, initialized_on
         return snapshots
@@ -1066,8 +1069,8 @@ class JobManager:
             self.query_store()
             if category == US_CATEGORY and US_DAILY in self._schedule_datasets():
                 category = US_DAILY
-            if enabled and category == US_DAILY and time < "06:30":
-                raise ValueError("美股日线请安排在北京时间 06:30 或之后")
+            if enabled and category == US_DAILY and time < US_PLAN_TIMES[US_DAILY]:
+                raise ValueError(f"美股日线请安排在北京时间 {US_PLAN_TIMES[US_DAILY]} 或之后")
             scope = self._category_scope(category)
             plans = self._plans_for_display()
             if not scope:
@@ -1107,6 +1110,8 @@ class JobManager:
         return target
 
     def _schedule_state(self, now, plan):
+        if plan["enabled"]:
+            plan = self._release_aligned_plan(plan, self._selected(plan.get("datasets"), "incremental"))
         result = deepcopy(plan)
         target = self._target(now, plan)
         due = self._due(now, target, plan)
@@ -1116,7 +1121,18 @@ class JobManager:
             result.update(last_status="waiting_token", last_message="当前到期任务等待设置 Tushare Token。")
         return result
 
-    def _effective_category_plan(self, category, plan):
+    def _release_aligned_plan(self, plan, scope):
+        cutoff = clock_time.fromisoformat(plan["time"])
+        for dataset_id in scope:
+            profile = profile_for_mode(self.profiles[dataset_id], "incremental")
+            for release in (*incremental_release_times(profile), SNAPSHOT_RELEASE_TIMES.get(dataset_id)):
+                if release is not None:
+                    cutoff = max(cutoff, release)
+        return plan | {"time": cutoff.strftime("%H:%M")}
+
+    def _effective_category_plan(self, category, plan, scope):
+        if plan["enabled"]:
+            plan = self._release_aligned_plan(plan, scope)
         run = self._category_plans["runs"].get(category, {})
         targets = [value for value in (plan.get("last_target"), run.get("last_target")) if value is not None]
         weekly = category == US_FINANCIAL_WEEKLY
@@ -1129,8 +1145,8 @@ class JobManager:
 
     def _category_state(self, category, plan, now, job):
         run = self._category_plans["runs"].get(category, {})
-        effective = self._effective_category_plan(category, plan)
         scope = self._category_scope(category, plan)
+        effective = self._effective_category_plan(category, plan, scope)
         state = deepcopy(effective) | {
             "category": category, "datasets_total": len(scope),
             "last_finished_at": run.get("last_finished_at"), "last_trigger": run.get("last_trigger"),
@@ -1191,8 +1207,8 @@ class JobManager:
                     for category, plan in plans.items():
                         if _category_lane(category) != lane:
                             continue
-                        target = self._due_category_target(now, self._effective_category_plan(category, plan))
                         scope = self._category_scope(category, plan)
+                        target = self._due_category_target(now, self._effective_category_plan(category, plan, scope))
                         if target is not None and scope and not self._conflicting_run(lane, {category}, set(scope)):
                             scopes[category] = scope
                             scheduled[category] = target.date().isoformat()
@@ -1207,10 +1223,13 @@ class JobManager:
                         self._launch_categories(scopes, "category_schedule",
                                                 scheduled_categories={category: scheduled[category] for category in scopes})
                 return
-            target = self._target(now, self._schedule)
-            if not self._schedule["enabled"] or not self._due(now, target, self._schedule):
+            if not self._schedule["enabled"]:
                 return
             datasets = self._selected(self._schedule.get("datasets"), "incremental")
+            plan = self._release_aligned_plan(self._schedule, datasets)
+            target = self._target(now, plan)
+            if not self._due(now, target, plan):
+                return
             categories = {self.profiles[key].get("category", "其他") for key in datasets}
             if (any(run.job["trigger"] == "schedule" for run in self._active_runs())
                     or self._conflicting_run(SLOW_INCREMENTAL, categories, set(datasets))):

@@ -1,10 +1,11 @@
-from datetime import date
+from datetime import date, datetime, time
 import unittest
+from unittest.mock import patch
 
 from sqlalchemy import event
 
 from financedb.catalog import load_profiles
-from financedb.ingest import plan_partitions, probe_factor_cross_section, run_ingestion
+from financedb.ingest import SHANGHAI, plan_partitions, probe_factor_cross_section, run_ingestion
 from financedb.storage import PAGINATION_VERIFIED_MESSAGE, Store
 
 
@@ -21,14 +22,23 @@ class FactorIncrementalTest(unittest.TestCase):
             def query(self, profile, params, *, cancelled=None):
                 return query(profile["id"], params)
 
-        return run_ingestion(self.store, self.profiles, ["factor_value"], client=Client(),
-                             mode="incremental", today=self.today)
+        evening = datetime.combine(self.today, time(20), SHANGHAI)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return evening.astimezone(tz) if tz else evening.replace(tzinfo=None)
+
+        with patch("financedb.ingest.datetime", Clock):
+            return run_ingestion(self.store, self.profiles, ["factor_value"], client=Client(), mode="incremental")
 
     def test_planner_preserves_stock_selector_for_explicit_incremental_and_history(self):
         profile = self.profiles["factor_value"]
         options = {"today": self.today, "codes": ["600000.SH"]}
-        daily, = plan_partitions(object(), profile, mode="incremental", **options)
-        self.assertEqual(daily.params, {"ts_code": "600000.SH", "start_date": "20261130", "end_date": "20261201"})
+        before, = plan_partitions(object(), profile, mode="incremental", current_time=time(19, 44), **options)
+        self.assertEqual(before.params, {"ts_code": "600000.SH", "start_date": "20261130", "end_date": "20261201"})
+        after, = plan_partitions(object(), profile, mode="incremental", current_time=time(19, 45), **options)
+        self.assertEqual(after.params, {"ts_code": "600000.SH", "start_date": "20261201", "end_date": "20261202"})
         history, = plan_partitions(object(), profile, mode="history", **options)
         self.assertEqual(history.params, {"ts_code": "600000.SH", "start_date": "20261102", "end_date": "20261201"})
 
@@ -69,7 +79,7 @@ class FactorIncrementalTest(unittest.TestCase):
         daily = [(params["factor_name"], params["trade_date"])
                  for dataset, params in calls if dataset == "factor_value" and "offset" not in params]
         self.assertCountEqual(daily, [(name, stamp) for name in ("MACD", "VOL")
-                                      for stamp in ("20261130", "20261201")])
+                                      for stamp in ("20261201", "20261202")])
         self.assertEqual(self.store.row_count("factor_value"), 11)
         partition = next(partition for partition in self.store.list_partitions("factor_value")
                          if partition["params"] == {"factor_name": "MACD", "trade_date": "20261201"})

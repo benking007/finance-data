@@ -174,6 +174,9 @@
           "description": "实控人企业性质"
         }
       },
+      "quota": {
+        "per_minute": 50
+      },
       "request": {
         "strategy": "snapshot",
         "dimensions": {
@@ -2113,7 +2116,8 @@
         "cap_code_source": "stock_basic",
         "trading_days": true,
         "exchange": "SSE",
-        "incremental_include_today": true
+        "incremental_include_today": true,
+        "incremental_release_time": "16:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -2260,7 +2264,8 @@
         "cap_code_source": "stock_basic",
         "trading_days": true,
         "exchange": "SSE",
-        "incremental_include_today": true
+        "incremental_include_today": true,
+        "incremental_release_time": "17:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -2314,7 +2319,8 @@
         "cap_code_source": "stock_basic",
         "trading_days": true,
         "exchange": "SSE",
-        "incremental_include_today": true
+        "incremental_include_today": true,
+        "incremental_release_time": "09:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -2391,7 +2397,8 @@
         "cap_code_source": "stock_basic",
         "trading_days": true,
         "exchange": "SSE",
-        "incremental_include_today": true
+        "incremental_include_today": true,
+        "incremental_release_time": "18:25"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -2465,7 +2472,9 @@
         "cap_split": [],
         "cap_code_source": "stock_basic",
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "09:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -5952,7 +5961,9 @@
         "cap_split": [
           "ts_code"
         ],
-        "cap_code_source": "stock_basic"
+        "cap_code_source": "stock_basic",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:15"
       },
       "date_field": "ann_date",
       "code_field": "ts_code",
@@ -6154,7 +6165,8 @@
           "399001.SZ",
           "000300.SH"
         ],
-        "incremental_include_today": true
+        "incremental_include_today": true,
+        "incremental_release_time": "18:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -6413,7 +6425,9 @@
         ],
         "cap_code_source": "etf_basic",
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -6471,7 +6485,9 @@
         "cap_code_batch_size": 100,
         "retain_capped_rows": true,
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "17:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -6931,7 +6947,9 @@
             "E",
             "O"
           ]
-        }
+        },
+        "incremental_include_today": true,
+        "incremental_release_time": "20:45"
       },
       "date_field": "nav_date",
       "code_field": "ts_code",
@@ -7076,7 +7094,9 @@
             "INE": "2018-03-01",
             "GFEX": "2022-12-01"
           }
-        }
+        },
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -7318,7 +7338,9 @@
             "SHFE": "2018-09-21",
             "CZCE": "2017-04-19"
           }
-        }
+        },
+        "incremental_include_today": true,
+        "incremental_release_time": "17:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -7560,7 +7582,9 @@
         ],
         "cap_code_source": "cb_basic",
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "17:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -7907,7 +7931,8 @@
           "control_end": "2019-09-04"
         },
         "trading_days": true,
-        "calendar_dataset": "hk_tradecal"
+        "calendar_dataset": "hk_tradecal",
+        "incremental_release_time": "19:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -9289,7 +9314,9 @@
       },
       "request": {
         "strategy": "window",
-        "window_days": 100
+        "window_days": 100,
+        "incremental_include_today": true,
+        "incremental_release_time": "12:15"
       },
       "date_field": "date",
       "row_limit": 2000,
@@ -9331,7 +9358,9 @@
       },
       "request": {
         "strategy": "window",
-        "window_days": 365
+        "window_days": 365,
+        "incremental_include_today": true,
+        "incremental_release_time": "12:15"
       },
       "date_field": "date",
       "row_limit": 4000,
@@ -9654,7 +9683,9 @@
         "sample_days": 3,
         "sample_codes": [
           "600000.SH"
-        ]
+        ],
+        "incremental_include_today": true,
+        "incremental_release_time": "19:45"
       },
       "incremental_request": {
         "strategy": "date",
@@ -10044,7 +10075,9 @@
         "cap_split": [
           "ts_code"
         ],
-        "cap_code_source": "stock_basic"
+        "cap_code_source": "stock_basic",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:15"
       },
       "date_field": "ann_date",
       "code_field": "ts_code",
@@ -10280,7 +10313,9 @@
           "days": 180,
           "control_start": "2018-12-26",
           "control_end": "2018-12-27"
-        }
+        },
+        "incremental_include_today": true,
+        "incremental_release_time": "21:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -10465,7 +10500,9 @@
           "days": 90,
           "control_start": "2019-04-25",
           "control_end": "2019-04-26"
-        }
+        },
+        "incremental_include_today": true,
+        "incremental_release_time": "19:15"
       },
       "date_field": "ann_date",
       "code_field": "ts_code",
@@ -10564,7 +10601,9 @@
       },
       "request": {
         "strategy": "window",
-        "window_days": 31
+        "window_days": 31,
+        "incremental_include_today": true,
+        "incremental_release_time": "19:15"
       },
       "date_field": "ipo_date",
       "code_field": "ts_code",
@@ -10638,7 +10677,8 @@
         "strategy": "date",
         "date_param": "trade_date",
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_next_day_release_time": "09:15"
       },
       "date_field": "trade_date",
       "code_field": "exchange_id",
@@ -10730,7 +10770,8 @@
         ],
         "cap_code_source": "stock_basic",
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_next_day_release_time": "09:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -10887,7 +10928,9 @@
         ],
         "cap_code_source": "stock_basic",
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "19:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -11011,7 +11054,9 @@
         ],
         "cap_code_source": "stock_basic",
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "20:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -11101,7 +11146,9 @@
         ],
         "cap_code_source": "stock_basic",
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "20:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -11305,7 +11352,8 @@
           "days": 180,
           "control_start": "2023-07-05",
           "control_end": "2023-07-06"
-        }
+        },
+        "incremental_release_time": "18:45"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -11685,7 +11733,9 @@
         "sample_codes": [
           "000001.SH",
           "399001.SZ"
-        ]
+        ],
+        "incremental_days": 14,
+        "incremental_cadence": "week"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -11784,7 +11834,9 @@
         "sample_codes": [
           "000001.SH",
           "399001.SZ"
-        ]
+        ],
+        "incremental_days": 65,
+        "incremental_cadence": "month"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -12667,7 +12719,9 @@
         "optional_response_fields": [
           "float_share",
           "turnover_rate"
-        ]
+        ],
+        "incremental_include_today": true,
+        "incremental_release_time": "09:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -12743,7 +12797,9 @@
         "cap_split": [
           "ts_code"
         ],
-        "cap_code_source": "etf_basic"
+        "cap_code_source": "etf_basic",
+        "incremental_include_today": true,
+        "incremental_release_time": "08:50"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -13325,7 +13381,7 @@
       "history_probe_start": "2000-01-01",
       "history_probe_basis": "公开接口文档未注明完整历史起点，使用早期探测下界。",
       "quota": {
-        "per_minute": 30
+        "per_minute": 500
       }
     },
     {
@@ -13410,7 +13466,8 @@
             "SSE",
             "SZSE"
           ]
-        }
+        },
+        "incremental_next_day_release_time": "09:00"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -13705,7 +13762,9 @@
         "date_param": "trade_date",
         "sample_days": 30,
         "trading_days": true,
-        "exchange": "SSE"
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -14643,7 +14702,7 @@
       "history_probe_start": "1990-01-01",
       "history_probe_basis": "公开接口文档未注明完整历史起点，使用早期探测下界。",
       "quota": {
-        "per_minute": 30
+        "per_minute": 500
       }
     },
     {
@@ -14905,7 +14964,9 @@
             "华证指数"
           ]
         },
-        "incremental_days": 2
+        "incremental_days": 2,
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30"
       },
       "date_field": "ann_date",
       "history_start": "2018-06-01",
@@ -15372,7 +15433,9 @@
             "INE": "2018-03-01",
             "GFEX": "2022-12-01"
           }
-        }
+        },
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -15640,7 +15703,9 @@
             "INE": "2018-03-01",
             "GFEX": "2022-12-01"
           }
-        }
+        },
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30"
       },
       "date_field": "trade_date",
       "code_field": "symbol",
@@ -15754,7 +15819,9 @@
             "CFFEX": "2010-01-01",
             "GFEX": "2022-12-01"
           }
-        }
+        },
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30"
       },
       "date_field": "trade_date",
       "code_field": "symbol",
@@ -18947,7 +19014,9 @@
         "trading_days": true,
         "exchange": "SSE",
         "date_param": "trade_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "09:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -19101,7 +19170,9 @@
           ]
         },
         "date_param": "trade_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "09:30"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -19610,7 +19681,8 @@
         "code_param": "ts_code",
         "code_source": "stock_basic",
         "sample_days": 125,
-        "incremental_days": 65
+        "incremental_days": 65,
+        "incremental_cadence": "week"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -19706,7 +19778,8 @@
         "code_param": "ts_code",
         "code_source": "stock_basic",
         "sample_days": 125,
-        "incremental_days": 65
+        "incremental_days": 65,
+        "incremental_cadence": "month"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -20091,7 +20164,8 @@
         "trading_days": true,
         "exchange": "SSE",
         "date_param": "trade_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_release_time": "20:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -21093,7 +21167,9 @@
         ],
         "cap_code_source": "stock_basic",
         "date_param": "end_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:15"
       },
       "date_field": "end_date",
       "code_field": "ts_code",
@@ -21614,7 +21690,9 @@
         ],
         "cap_code_source": "stock_basic",
         "date_param": "ann_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:15"
       },
       "date_field": "ann_date",
       "code_field": "ts_code",
@@ -21780,7 +21858,8 @@
           "ts_code"
         ],
         "cap_code_source": "stock_basic",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_next_day_release_time": "09:30"
       },
       "date_field": "report_date",
       "code_field": "ts_code",
@@ -21874,7 +21953,9 @@
         "strategy": "code_window",
         "window_days": 730,
         "code_param": "ts_code",
-        "code_source": "stock_basic"
+        "code_source": "stock_basic",
+        "incremental_include_today": true,
+        "incremental_release_time": "19:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -21929,7 +22010,9 @@
         "code_param": "ts_code",
         "code_source": "stock_basic",
         "code_pattern": "(?:6(?!89)[0-9]{5}\\.SH|[03][0-9]{5}\\.SZ|(?:[48][0-9]{5}|92[0-9]{4})\\.BJ)",
-        "empty_verified_code_window": true
+        "empty_verified_code_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "19:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -23622,7 +23705,7 @@
       "code_field": "ts_code",
       "row_limit": 10000,
       "quota": {
-        "per_minute": 30
+        "per_minute": 500
       },
       "history_probe_start": "1990-01-01",
       "history_probe_basis": "此处为覆盖国内现代股票市场开端的保守拉取下界，官网未给出准确起点。"
@@ -23911,7 +23994,9 @@
             "daily"
           ]
         },
-        "date_format": "%Y-%m-%d %H:%M:%S"
+        "date_format": "%Y-%m-%d %H:%M:%S",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -24005,7 +24090,9 @@
       "request": {
         "strategy": "date",
         "date_param": "trade_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "17:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -25175,7 +25262,9 @@
         "trading_days": true,
         "exchange": "SSE",
         "date_param": "trade_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "16:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -25648,7 +25737,9 @@
       "request": {
         "strategy": "date",
         "date_param": "trade_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -25715,6 +25806,9 @@
           "default": false,
           "description": "是否最新Y是N否"
         }
+      },
+      "quota": {
+        "per_minute": 200
       },
       "request": {
         "strategy": "code_snapshot",
@@ -26342,7 +26436,7 @@
           "requested_market": "market"
         },
         "incremental_include_today": true,
-        "incremental_release_time": "22:30",
+        "incremental_release_time": "22:40",
         "date_param": "trade_date",
         "code_param": "ts_code"
       },
@@ -26452,7 +26546,7 @@
         "confirm_repeated_pagination_rows": true,
         "retain_capped_rows": true,
         "incremental_include_today": true,
-        "incremental_release_time": "22:30",
+        "incremental_release_time": "22:40",
         "date_param": "trade_date",
         "code_param": "ts_code"
       },
@@ -27056,7 +27150,8 @@
         "trading_days": true,
         "exchange": "SSE",
         "date_param": "trade_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "incremental_next_day_release_time": "06:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -27569,7 +27664,8 @@
           "control_end": "2024-07-23"
         },
         "trading_days": true,
-        "calendar_dataset": "hk_tradecal"
+        "calendar_dataset": "hk_tradecal",
+        "incremental_release_time": "19:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -27632,7 +27728,8 @@
           "control_end": "2025-10-31"
         },
         "trading_days": true,
-        "calendar_dataset": "hk_tradecal"
+        "calendar_dataset": "hk_tradecal",
+        "incremental_release_time": "19:15"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -29726,7 +29823,9 @@
       },
       "request": {
         "strategy": "window",
-        "window_days": 90
+        "window_days": 90,
+        "incremental_include_today": true,
+        "incremental_release_time": "12:15"
       },
       "date_field": "date",
       "row_limit": 4000,

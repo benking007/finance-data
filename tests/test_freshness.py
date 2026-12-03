@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from financedb.catalog import load_profiles
 from financedb.freshness import inspect_freshness
-from financedb.ingest import _partition_id, plan_partitions, profile_for_mode, run_ingestion
+from financedb.ingest import _partition_id, incremental_date_range, plan_partitions, profile_for_mode, run_ingestion
 from financedb.ops import LOCAL_ZONE, JobManager
 from financedb.web import create_app
 
@@ -179,6 +179,28 @@ class FreshnessTest(unittest.TestCase):
                                    datetime(2026, 12, 7, 9, 15, tzinfo=LOCAL_ZONE))
         stale, = report["stale_tables"]
         self.assertEqual(stale["expected_date"], "2026-12-04")
+
+    def test_us_daily_freshness_waits_for_the_morning_publication(self):
+        manager = self.manager()
+        profiles = load_profiles()
+        us_daily = profiles["us_daily"]
+        manager.store.apply_business_rows(us_daily, [{"ts_code": "AAPL", "trade_date": "20261201"}])
+        manager.store.apply_business_rows(profiles["us_tradecal"], [{"cal_date": "20261202", "is_open": "1"}])
+        inspected = {"us_daily": us_daily}
+        before = inspect_freshness(manager.store, inspected, datetime(2026, 12, 3, 9, 29, tzinfo=LOCAL_ZONE))
+        self.assertEqual(before["fresh"], 1, before)
+        after = inspect_freshness(manager.store, inspected, datetime(2026, 12, 3, 9, 30, tzinfo=LOCAL_ZONE))
+        stale, = after["stale_tables"]
+        self.assertEqual(stale["expected_date"], "2026-12-02")
+
+    def test_next_day_publication_limits_only_implicit_end_dates(self):
+        profile = load_profiles()["etf_share_size"]
+        before = datetime(2026, 12, 3, 8, 59, tzinfo=LOCAL_ZONE)
+        after = datetime(2026, 12, 3, 9, 0, tzinfo=LOCAL_ZONE)
+        yesterday = date(2026, 12, 2)
+        self.assertEqual(incremental_date_range(profile, before)[1], date(2026, 12, 1))
+        self.assertEqual(incremental_date_range(profile, after)[1], yesterday)
+        self.assertEqual(incremental_date_range(profile, before, end=yesterday)[1], yesterday)
 
     def test_snapshot_freshness_uses_the_last_complete_snapshot_for_each_table(self):
         self.add_snapshot_profiles()

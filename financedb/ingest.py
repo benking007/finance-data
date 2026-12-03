@@ -44,9 +44,16 @@ Progress = Callable[[dict[str, Any]], None]
 Universe = Callable[..., list[str]]
 DatedUniverse = Callable[[str, date, str | None], list[str]]
 SNAPSHOT_STRATEGIES = {"snapshot", "parameter_grid", "code_snapshot"}
-SNAPSHOT_RELEASE_TIMES = {"index_basic": time_of_day(18)}
+SNAPSHOT_RELEASE_TIMES = {
+    "index_basic": time_of_day(18),
+    "cb_price_chg": time_of_day(18, 15),
+    "opt_basic": time_of_day(20, 15),
+}
+US_DAILY_IDS = {"us_daily", "us_daily_adj", "us_adjfactor", "us_etf_daily"}
+US_DAILY_RELEASE_TIME = time_of_day(9, 30)
 CALENDAR_DATASETS = {"trade_cal", "fut_trade_cal", "hk_tradecal", "us_tradecal"}
 DEPENDENCY_FIELDS = ("code_source", "cap_code_source", "date_code_source", "date_cap_code_source", "calendar_dataset")
+HIGH_TIER_REQUESTS_PER_MINUTE = 500
 
 
 def request_dependencies(request: Mapping[str, Any]) -> Iterator[str]:
@@ -165,12 +172,18 @@ def category_worker_count():
 class RateLimiter:
     """Concurrent callers share rolling request budgets, including retries."""
 
-    def __init__(self, per_minute: int = 200, per_day: int | None = None, *, endpoint_per_minute: int = 50) -> None:
+    def __init__(self, per_minute: int = HIGH_TIER_REQUESTS_PER_MINUTE, per_day: int | None = None, *,
+                 endpoint_per_minute: int = HIGH_TIER_REQUESTS_PER_MINUTE, history_per_minute: int | None = None) -> None:
         if per_minute < 1 or endpoint_per_minute < 1 or (per_day is not None and per_day < 1):
             raise ValueError("request quotas must be positive")
+        if history_per_minute is not None and not 1 <= history_per_minute <= per_minute:
+            raise ValueError("FINANCEDB_TUSHARE_HISTORY_REQUESTS_PER_MINUTE 必须介于 1 和账号总预算之间")
         self.account = (per_minute, per_day)
         self.endpoint_per_minute = endpoint_per_minute
-        history = min(50, max(1, per_minute // 4))
+        if history_per_minute is None:
+            history_per_minute = (per_minute // 2 if per_minute >= HIGH_TIER_REQUESTS_PER_MINUTE
+                                  else min(50, max(1, per_minute // 4)))
+        history = history_per_minute
         # Under a very small account limit each lane can still make progress.
         # The account bucket enforces the shared ceiling in that case.
         incremental = max(2, per_minute - history)
@@ -182,9 +195,12 @@ class RateLimiter:
 
     @classmethod
     def from_environment(cls) -> RateLimiter:
-        def positive(name, default):
+        def positive(name, default=None):
+            configured = os.environ.get(name)
+            if configured is None:
+                return default
             try:
-                value = int(os.environ.get(name, str(default)))
+                value = int(configured)
                 if value > 0:
                     return value
             except ValueError:
@@ -192,8 +208,9 @@ class RateLimiter:
             raise ValueError(f"{name} 必须为正整数")
 
         return cls(
-            positive("FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE", 200),
-            endpoint_per_minute=positive("FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE", 50),
+            positive("FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE", HIGH_TIER_REQUESTS_PER_MINUTE),
+            endpoint_per_minute=positive("FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE", HIGH_TIER_REQUESTS_PER_MINUTE),
+            history_per_minute=positive("FINANCEDB_TUSHARE_HISTORY_REQUESTS_PER_MINUTE"),
         )
 
     @staticmethod
@@ -587,6 +604,17 @@ def _monthly_span_days(unit: str, mode: str) -> int:
     return days.get(unit, 30 if mode == "sample" else 7)
 
 
+def incremental_release_times(profile: Mapping[str, Any]) -> tuple[time_of_day | None, time_of_day | None]:
+    """Read the declared same-day and next-day release times of an incremental profile."""
+    request = profile["request"]
+    same_day = request.get("incremental_release_time") if request.get("incremental_include_today") else None
+    next_day = request.get("incremental_next_day_release_time")
+    next_release = time_of_day.fromisoformat(next_day) if next_day else None
+    if profile.get("id") in US_DAILY_IDS:
+        next_release = max(next_release or US_DAILY_RELEASE_TIME, US_DAILY_RELEASE_TIME)
+    return (time_of_day.fromisoformat(same_day) if same_day else None), next_release
+
+
 def _range(
     profile: Mapping[str, Any],
     mode: str,
@@ -597,12 +625,19 @@ def _range(
 ) -> tuple[date, date]:
     request = profile["request"]
     if end is None:
-        include_today = (
-            mode == "incremental"
-            and request.get("incremental_include_today")
-            and current_time >= time_of_day.fromisoformat(request.get("incremental_release_time", "21:30"))
-        )
-        end = today if include_today else today - DAY
+        end = today - DAY
+        if mode == "incremental":
+            same_release, next_release = incremental_release_times(profile)
+            if request.get("incremental_include_today") and current_time >= (same_release or time_of_day(21, 30)):
+                end = today
+            if next_release:
+                before_release = current_time < next_release
+                days = 2 if before_release else 1
+                weekday = today.weekday()
+                if profile.get("id") in {"margin", "margin_detail"} and (weekday >= 5 or weekday == 0 and before_release):
+                    # The Friday session can be published on Monday morning.
+                    days = (weekday - 3) % 7
+                end = min(end, today - days * DAY)
     if profile.get("history_end"):
         end = min(end, _date(profile["history_end"]))
     unit = request.get("unit", "day")
@@ -2239,6 +2274,21 @@ def _pull_by_category(targets, profiles, workers, pull, abort):
     return [reports[key] for key in targets]
 
 
+def _completed_incremental_period(request: Mapping[str, Any], today: date, now: time_of_day) -> date | None:
+    cadence = request.get("incremental_cadence")
+    if cadence is None:
+        return None
+    cutoff = time_of_day.fromisoformat(request.get("incremental_release_time", "21:30"))
+    available = today if now >= cutoff else today - DAY
+    if cadence == "week":
+        return available - timedelta(days=(available.weekday() - 4) % 7)
+    if cadence == "month":
+        first = available.replace(day=1)
+        last = _next_period(first, "month") - DAY
+        return last if available >= last else first - DAY
+    raise IngestError(f"未知增量发布周期 {cadence}")
+
+
 def run_ingestion(
     store: Any,
     profiles: Mapping[str, Mapping[str, Any]],
@@ -2301,6 +2351,8 @@ def run_ingestion(
         profiles = {key: profile_for_mode(profile, mode, codes=unique_codes) for key, profile in profiles.items()}
     scope = f"incremental:{today.isoformat()}" if mode == "incremental" else "history"
     snapshot_scope = f"snapshot:{today.isoformat()}"
+    periodic_refresh = (mode == "incremental" and start_date is None and end_date is None and not unique_codes
+                        and max_partitions is None and auditor is None and refresh_dataset is None)
     initialized = (initialized_datasets or {}) if recent_history else {}
     universes: dict[tuple, list[str]] = {}
     universe_failures: dict[tuple, tuple[str, float | None]] = {}
@@ -2460,6 +2512,13 @@ def run_ingestion(
                 meter.message = "该数据集通过文件、实时、派生或账户专用流程处理"
             else:
                 is_snapshot = request["strategy"] in SNAPSHOT_STRATEGIES
+                dataset_scope = snapshot_scope if is_snapshot else scope
+                planning_end = end_date
+                if periodic_refresh and not is_snapshot:
+                    completed_period = _completed_incremental_period(request, today, clock.time())
+                    if completed_period is not None:
+                        planning_end = completed_period
+                        dataset_scope = f"incremental:{request['incremental_cadence']}:{completed_period.isoformat()}"
                 release_time = SNAPSHOT_RELEASE_TIMES.get(dataset_id)
                 snapshot_release = None
                 snapshot_observed_at = None
@@ -2473,7 +2532,7 @@ def run_ingestion(
                         snapshot_release = datetime.combine(today, release_time, SHANGHAI)
                 runner = _DatasetPull(
                     store, client, profile, verified_universe,
-                    snapshot_scope if is_snapshot else scope, meter, limits, should_stop, verified_date_universe, auditor,
+                    dataset_scope, meter, limits, should_stop, verified_date_universe, auditor,
                     force_refresh=dataset_id == refresh_dataset,
                     snapshot_release=snapshot_release,
                     snapshot_observed_at=snapshot_observed_at,
@@ -2485,7 +2544,7 @@ def run_ingestion(
                     store, profile, mode=mode, today=planning_day,
                     start=None if (recent_history and dataset_id in CALENDAR_DATASETS
                                    or refresh_dataset and dataset_id != refresh_dataset) else start_date,
-                    end=end_date, codes=unique_codes, current_time=clock.time(),
+                    end=planning_end, codes=unique_codes, current_time=clock.time(),
                     universe=verified_universe, dated_universe=verified_date_universe, report_size=meter.set_planned,
                     allow_range_probes=max_partitions is None,
                 )

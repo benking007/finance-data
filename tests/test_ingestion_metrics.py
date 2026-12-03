@@ -42,11 +42,13 @@ class IngestionMetricsTest(unittest.TestCase):
         limiter.acquire(self.profiles["anns_d"])
         self.assertEqual(self.clock.now, 60)
 
-        for dataset_id in ("stk_factor_pro", "top10_cb_holders"):
+        limits = {"stk_factor_pro": 500, "fund_factor_pro": 500, "idx_factor_pro": 500,
+                  "ths_member": 200, "stock_basic": 50, "idx_anns": 50, "top10_cb_holders": 30}
+        for dataset_id, limit in limits.items():
             with self.subTest(dataset_id=dataset_id):
                 limiter = RateLimiter(500, endpoint_per_minute=500)
                 before = self.clock.now
-                for _ in range(30):
+                for _ in range(limit):
                     limiter.acquire(self.profiles[dataset_id])
                 self.assertEqual(self.clock.now, before)
                 limiter.acquire(self.profiles[dataset_id])
@@ -108,6 +110,49 @@ class IngestionMetricsTest(unittest.TestCase):
                 self.assertEqual(self.clock.now, 60)
                 self.clock.now = 0
 
+    def test_high_tier_defaults_allocate_half_the_account_budget_to_history(self):
+        with patch.dict(os.environ, {}, clear=True):
+            limiter = RateLimiter.from_environment()
+        self.assertEqual(limiter.account[0], 500)
+        self.assertEqual(limiter.endpoint_per_minute, 500)
+        profile = {"api_name": "monthly"}
+        for _ in range(250):
+            limiter.acquire(profile, lane="history")
+        self.assertEqual(self.clock.now, 0)
+        limiter.acquire(profile, lane="history")
+        self.assertEqual(self.clock.now, 60)
+
+    def test_history_override_allows_four_endpoints_within_shared_account_budget(self):
+        environment = {"FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE": "500",
+                       "FINANCEDB_TUSHARE_HISTORY_REQUESTS_PER_MINUTE": "250",
+                       "FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE": "50"}
+        with patch.dict(os.environ, environment, clear=True):
+            limiter = RateLimiter.from_environment()
+        historical = ("monthly", "etf_sh_cons", "dc_member", "fut_trade_param_gfe")
+        for _ in range(50):
+            for endpoint in historical:
+                limiter.acquire({"api_name": endpoint}, lane="history")
+        self.assertEqual(self.clock.now, 0)
+        with patch("financedb.ingest._wait", side_effect=IngestCancelled("stopped")):
+            with self.assertRaises(IngestCancelled):
+                limiter.acquire({"api_name": "monthly"}, lane="history")
+
+        for _ in range(50):
+            limiter.acquire({"api_name": "other-history"}, lane="history")
+        with patch("financedb.ingest._wait", side_effect=IngestCancelled("stopped")):
+            with self.assertRaises(IngestCancelled):
+                limiter.acquire({"api_name": "extra-history"}, lane="history")
+
+        for lane, limit in (("incremental_slow", 83), ("incremental_fast", 167)):
+            for request in range(limit):
+                limiter.acquire({"api_name": f"{lane}-{request // 50}"}, lane=lane)
+            with patch("financedb.ingest._wait", side_effect=IngestCancelled("stopped")):
+                with self.assertRaises(IngestCancelled):
+                    limiter.acquire({"api_name": f"{lane}-extra"}, lane=lane)
+        self.assertEqual(self.clock.now, 0)
+        limiter.acquire({"api_name": "no-lane"})
+        self.assertEqual(self.clock.now, 60)
+
     def test_lower_configured_endpoint_budget_and_daily_cap_are_preserved(self):
         limiter = RateLimiter(500, per_day=2, endpoint_per_minute=1)
         for api_name in ["one", "two"]:
@@ -121,6 +166,14 @@ class IngestionMetricsTest(unittest.TestCase):
         for value in ["0", "-1", "not-an-integer"]:
             with self.subTest(value=value), patch.dict(os.environ, {"FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE": value}):
                 with self.assertRaisesRegex(ValueError, "FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE"):
+                    RateLimiter.from_environment()
+
+    def test_invalid_history_override_fails_clearly(self):
+        name = "FINANCEDB_TUSHARE_HISTORY_REQUESTS_PER_MINUTE"
+        for value in ["0", "-1", "not-an-integer", "501"]:
+            environment = {"FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE": "500", name: value}
+            with self.subTest(value=value), patch.dict(os.environ, environment, clear=True):
+                with self.assertRaisesRegex(ValueError, name):
                     RateLimiter.from_environment()
 
     def test_cancellation_during_rate_wait_does_not_consume_another_request(self):

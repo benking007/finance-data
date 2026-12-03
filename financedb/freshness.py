@@ -3,7 +3,7 @@
 from datetime import date, datetime, time, timedelta
 
 from .ingest import (
-    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, CollectionRangeError, _partition_id, incremental_date_range,
+    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, CollectionRangeError, _partition_id, incremental_date_range,
     plan_partitions, profile_for_mode,
 )
 from .storage import normalize_date
@@ -20,17 +20,10 @@ MARKET_DAILY_TABLES = {
     "index_daily", "index_dailybasic", "sw_daily", "ci_daily", "idx_factor_pro",
     "daily_info", "sz_daily_info", "fut_daily", "fut_daily_adj", "fut_index_daily",
     "fut_settle", "ft_limit", "opt_daily", "cb_daily", "cb_factor_pro", "repo_daily",
-    "hk_daily", "hk_daily_adj", "hk_adjfactor", "us_daily", "us_daily_adj", "us_adjfactor",
-    "us_etf_daily",
+    "hk_daily", "hk_daily_adj", "hk_adjfactor", *US_DAILY_IDS,
 }
 CALENDAR_OVERRIDES = {
     "fut_daily": ("fut_trade_cal", None),
-}
-# Use the regular morning publication window plus time for batch completion.
-NEXT_MORNING_PUBLICATION = {
-    "etf_share_size": time(9),
-    "margin": time(9, 15),
-    "margin_detail": time(9, 15),
 }
 
 
@@ -115,16 +108,6 @@ def _daily_result(store, profile, dataset_id, latest, now, calendar_cache):
         _, cutoff = incremental_date_range(profile, now)
     except CollectionRangeError:
         return "unknown", None, "当前日期尚未进入表的可采集范围。"
-    morning_release = time(6, 40) if calendar == "us_tradecal" else NEXT_MORNING_PUBLICATION.get(dataset_id)
-    if morning_release:
-        days = 2 if now.time() < morning_release else 1
-        weekday = now.weekday()
-        if dataset_id in {"margin", "margin_detail"} and (
-            weekday >= 5 or (weekday == 0 and now.time() < morning_release)
-        ):
-            # Tushare publishes some Friday margin data on Monday morning.
-            days = (weekday - 3) % 7  # Use Thursday as the latest possible date.
-        cutoff = min(cutoff, now.date() - days * DAY)
     if latest and latest >= cutoff:
         return "fresh", cutoff, ""
 

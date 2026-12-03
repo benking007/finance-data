@@ -92,7 +92,7 @@ class IncrementalLanesTest(unittest.TestCase):
         self.fail(f"Expected job state was not reached: {get_state()}")
 
     def test_scheduled_us_daily_runs_while_slow_hk_is_active_and_stops_are_independent(self):
-        Clock.current = datetime(2026, 12, 2, 6, 30, tzinfo=LOCAL_ZONE)
+        Clock.current = datetime(2026, 12, 2, 9, 20, tzinfo=LOCAL_ZONE)
         slow_entered, factor_entered = Event(), Event()
         release = Event()
 
@@ -114,11 +114,11 @@ class IncrementalLanesTest(unittest.TestCase):
         self.addCleanup(release.set)
         browser = self.browser(manager)
 
-        manager.set_category_schedule(category=US_DAILY, enabled=True, time="06:40")
+        manager.set_category_schedule(category=US_DAILY, enabled=True, time="09:30")
         slow = manager.start_category_job(category=HK)
         self.assertEqual(slow["lane"], SLOW_INCREMENTAL)
         self.assertTrue(slow_entered.wait(2))
-        Clock.current = datetime(2026, 12, 2, 6, 41, tzinfo=LOCAL_ZONE)
+        Clock.current = datetime(2026, 12, 2, 9, 31, tzinfo=LOCAL_ZONE)
         manager._check_schedule()
 
         def state():
@@ -251,6 +251,62 @@ class IncrementalLanesTest(unittest.TestCase):
             self.assertEqual(plan["last_started_at"], job["started_at"])
             self.assertIsNone(plan["last_target"])
 
+    def test_saved_us_daily_schedule_obeys_the_publication_cutoff(self):
+        Clock.current = datetime(2026, 12, 2, 9, 29, tzinfo=LOCAL_ZONE)
+        runner = BlockingIncrementalRunner(("us_daily", False))
+        self.addCleanup(runner.release_all)
+        initial = self.manager(runner, configure_token=False)
+        initial.store.write_operation(CATEGORY_OPERATION, {"plans": {
+            US_DAILY: DEFAULT_SCHEDULE | {"enabled": True, "time": "06:40", "enabled_since": "2026-12-02T05:00:00+08:00"},
+        }, "runs": {}})
+        initial.close()
+
+        restored = self.manager(runner)
+        plan = next(plan for plan in restored.state()["category_schedules"] if plan["category"] == US_DAILY)
+        self.assertEqual((plan["time"], plan["next_run"]), ("09:30", "2026-12-02T09:30:00+08:00"))
+        restored._check_schedule()
+        self.assertFalse(runner.entered[("us_daily", False)].is_set())
+        with self.assertRaisesRegex(ValueError, "09:30"):
+            restored.set_category_schedule(category=US_DAILY, enabled=True, time="09:29")
+
+        Clock.current = datetime(2026, 12, 2, 9, 30, tzinfo=LOCAL_ZONE)
+        restored._check_schedule()
+        self.assertTrue(runner.entered[("us_daily", False)].wait(2))
+        runner.release_all()
+        self.state_when(restored.state, lambda state: not state["active_jobs"])
+        self.assertEqual(restored.store.read_operation(CATEGORY_OPERATION)["plans"][US_DAILY]["time"], "06:40")
+        later = restored.set_category_schedule(category=US_DAILY, enabled=True, time="10:15")
+        self.assertEqual(later["time"], "10:15")
+
+    def test_category_schedule_waits_for_publication_of_selected_datasets(self):
+        Clock.current = datetime(2026, 12, 2, 22, 39, tzinfo=LOCAL_ZONE)
+        profiles = load_profiles()
+        stock = profiles["ths_hot"]["category"]
+        self.profiles["ths_hot"] = profiles["ths_hot"]
+        self.profiles["daily_basic"] = profiles["daily_basic"] | {"request": {
+            "strategy": "date", "incremental_include_today": True, "incremental_release_time": "23:00",
+        }}
+        key = ("ths_hot", False)
+        runner = BlockingIncrementalRunner(key)
+        self.addCleanup(runner.release_all)
+        initial = self.manager(runner, configure_token=False)
+        initial.store.write_operation(CATEGORY_OPERATION, {"plans": {
+            stock: DEFAULT_SCHEDULE | {"enabled": True, "time": "21:30", "datasets": ["ths_hot"],
+                                       "enabled_since": "2026-12-02T21:00:00+08:00"},
+        }, "runs": {}})
+        initial.close()
+
+        restored = self.manager(runner)
+        plan = next(plan for plan in restored.state()["category_schedules"] if plan["category"] == stock)
+        self.assertEqual((plan["time"], plan["next_run"]), ("22:40", "2026-12-02T22:40:00+08:00"))
+        restored._check_schedule()
+        self.assertFalse(runner.entered[key].is_set())
+
+        Clock.current = datetime(2026, 12, 2, 22, 40, tzinfo=LOCAL_ZONE)
+        restored._check_schedule()
+        self.assertTrue(runner.entered[key].wait(2))
+        runner.release_all()
+
     def test_legacy_us_schedule_persists_three_plans_and_weekly_window_runs_once(self):
         Clock.current = datetime(2026, 12, 4, 6, 30, tzinfo=LOCAL_ZONE)
         calls = []
@@ -274,7 +330,7 @@ class IncrementalLanesTest(unittest.TestCase):
 
         plans = schedules(restored)
         self.assertNotIn(US_CATEGORY, plans)
-        for key, time, lane in ((US_DAILY, "06:40", FAST_INCREMENTAL), (US_FINANCIAL, "07:00", SLOW_INCREMENTAL),
+        for key, time, lane in ((US_DAILY, "09:30", FAST_INCREMENTAL), (US_FINANCIAL, "07:00", SLOW_INCREMENTAL),
                                 (US_FINANCIAL_WEEKLY, "07:00", SLOW_INCREMENTAL)):
             self.assertEqual((plans[key]["enabled"], plans[key]["time"], plans[key]["lane"]), (True, time, lane))
         weekly = plans[US_FINANCIAL_WEEKLY]

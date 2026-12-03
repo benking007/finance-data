@@ -726,10 +726,18 @@ class WorkflowTest(unittest.TestCase):
                     pass
 
     def test_due_schedule_waits_for_token_and_runs_once(self):
+        now = datetime(2026, 12, 3, 14, tzinfo=timezone.utc)
+
+        class ScheduleClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        self.enterContext(patch("financedb.ops.datetime", ScheduleClock))
         self.manager.clear_token()
         self.manager.set_schedule(enabled=True, time="00:00", datasets=["daily"])
         with self.manager._lock:
-            self.manager._schedule["enabled_since"] = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+            self.manager._schedule["enabled_since"] = (now - timedelta(days=2)).isoformat()
         self.manager._check_schedule()
         self.assertIsNone(self.manager.state()["job"])
         self.assertEqual(self.manager.state()["schedule"]["last_status"], "waiting_token")
