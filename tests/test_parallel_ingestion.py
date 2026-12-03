@@ -1,3 +1,4 @@
+from concurrent.futures import wait
 import json
 from threading import Barrier, Event, Lock, get_ident
 import unittest
@@ -51,6 +52,75 @@ class ParallelIngestionTest(unittest.TestCase):
         self.assertEqual(len(request_threads), 3)
         self.assertEqual(database_threads, {get_ident()})
         self.assertEqual(self.store.row_count("daily"), 3)
+
+    def test_incremental_batch_shares_worker_slots_and_waits_for_dependencies(self):
+        datasets = ["trade_cal", "stock_basic", "daily", "daily_basic", "adj_factor", "index_daily"]
+        registry = load_profiles()
+        profiles = {key: registry[key] | {"request": {"strategy": "snapshot"}} for key in datasets}
+        profiles["daily_basic"]["request"]["trading_days"] = True
+        profiles["adj_factor"]["request"] = {"strategy": "code_snapshot", "code_source": "stock_basic"}
+        calendar_ready = Event()
+        source_ready = Event()
+        first_wave = Barrier(3, timeout=4)
+        lock = Lock()
+        started = []
+        active = peak = 0
+
+        class Client:
+            def query(self, profile, params, *, cancelled):
+                nonlocal active, peak
+                dataset = profile["id"]
+                with lock:
+                    started.append(dataset)
+                    initial = len(started) <= first_wave.parties
+                    active += 1
+                    peak = max(active, peak)
+                try:
+                    if initial:
+                        first_wave.wait()
+                    if dataset == "adj_factor":
+                        if not source_ready.is_set() or params != {"ts_code": "000001.SZ"}:
+                            raise AssertionError("dependent table started before its source finished")
+                    if dataset == "daily_basic" and not calendar_ready.is_set():
+                        raise AssertionError("daily table started before its trading calendar finished")
+                    return [{"ts_code": "000001.SZ"}] if dataset == "stock_basic" else []
+                finally:
+                    with lock:
+                        active -= 1
+
+        def progress(event):
+            if event["event"] == "dataset_finished":
+                if event["dataset_id"] == "stock_basic":
+                    source_ready.set()
+                if event["dataset_id"] == "trade_cal":
+                    calendar_ready.set()
+
+        report = run_ingestion(self.store, profiles, datasets, client=Client(), mode="incremental",
+                               today="2026-11-26", category_workers=3, progress=progress)
+        self.assertEqual(report["status"], "complete")
+        self.assertCountEqual(started[:3], ["trade_cal", "stock_basic", "index_daily"])
+        self.assertCountEqual(started, datasets)
+        self.assertEqual(peak, 3)
+
+    def test_history_batch_uses_one_worker_per_category(self):
+        datasets = ["daily", "daily_basic", "index_daily"]
+        registry = load_profiles()
+        profiles = {key: registry[key] | {"request": {"strategy": "snapshot"}} for key in datasets}
+        wave_sizes = []
+
+        class Client:
+            def query(self, profile, params, *, cancelled):
+                return []
+
+        def record_wave(active, **options):
+            wave_sizes.append(len(active))
+            return wait(active, **options)
+
+        with patch("financedb.ingest.wait", side_effect=record_wave):
+            report = run_ingestion(self.store, profiles, datasets, client=Client(), mode="history",
+                                   today="2026-11-26", category_workers=3)
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(wave_sizes[0], 2)
 
     def test_cancelled_workers_cannot_commit_and_incomplete_dates_can_resume(self):
         stop = Event()

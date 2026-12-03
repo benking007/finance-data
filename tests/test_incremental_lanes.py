@@ -146,7 +146,7 @@ class IncrementalLanesTest(unittest.TestCase):
         release.set()
         self.state_when(state, lambda value: not value["active_jobs"])
 
-    def test_manual_slow_jobs_run_together_and_share_quota(self):
+    def test_manual_slow_jobs_run_together_and_share_the_api_limiter(self):
         Clock.current = datetime(2026, 12, 2, 6, 30, tzinfo=LOCAL_ZONE)
         hk_key, us_key = ("hk_daily", False), ("us_income", False)
         runner = BlockingIncrementalRunner(hk_key, us_key)
@@ -179,7 +179,6 @@ class IncrementalLanesTest(unittest.TestCase):
 
         first, second = client_factory.call_args_list
         self.assertIs(first.kwargs["limiter"], second.kwargs["limiter"])
-        self.assertEqual([call.kwargs["quota_lane"] for call in (first, second)], ["incremental_slow"] * 2)
 
         stopped = browser.post("/ops/jobs/stop", params={"job_id": jobs[HK]["id"]})
         self.assertEqual(stopped.status_code, 200, stopped.text)

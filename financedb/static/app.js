@@ -78,11 +78,11 @@ function displayDate(value) {
   return /^\d{8}$/.test(text) ? `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6)}` : text;
 }
 
-function displayTime(value) {
+function displayTime(value, timeStyle = "short") {
   if (!value) return "—";
   const time = new Date(value);
   if (Number.isNaN(time.getTime())) return String(value);
-  return new Intl.DateTimeFormat("zh-CN", {dateStyle: "short", timeStyle: "short", timeZone: "Asia/Shanghai"}).format(time);
+  return new Intl.DateTimeFormat("zh-CN", {dateStyle: "short", timeStyle, timeZone: "Asia/Shanghai"}).format(time);
 }
 
 function kv(target, pairs) {
@@ -1332,8 +1332,15 @@ function createTableScheduleRow(schedule) {
   const result = node("div", undefined, "stage-result");
   const summary = badge(null, "未启用");
   const previous = node("span", undefined, "muted fine");
+  const activity = node("div", undefined, "stage-result table-schedule-progress");
+  activity.hidden = true;
+  const progressBar = node("progress");
+  progressBar.setAttribute("aria-label", `${title}分片进度`);
+  const progressSummary = node("span", undefined, "muted fine");
+  const lastProgress = node("span", undefined, "muted fine");
+  activity.append(progressBar, progressSummary, lastProgress);
   const detail = node("span", undefined, "muted fine");
-  result.append(summary, previous, detail);
+  result.append(summary, previous, activity, detail);
   const actions = node("div", undefined, "table-schedule-actions");
   const save = node("button", "保存", "button");
   const restore = node("button", "用默认时间", "button");
@@ -1352,7 +1359,8 @@ function createTableScheduleRow(schedule) {
     line.append(cell);
   }
   const row = {datasetId, line, type, enabled, time, recommendation, next, recheck, summary, previous, detail,
-    save, restore, run, stop, message, schedule, saved: null, draft: null, pending: false, activeJob: null};
+    activity, progressBar, progressSummary, lastProgress, save, restore, run, stop, message,
+    schedule, saved: null, draft: null, pending: false, activeJob: null};
   enabled.addEventListener("change", () => {
     row.draft.enabled = enabled.checked;
     updateTableScheduleControls(row);
@@ -1382,6 +1390,32 @@ function createTableScheduleRow(schedule) {
   return row;
 }
 
+function updateTableScheduleProgress(row, progress, status) {
+  row.activity.hidden = !progress || ["queued", "starting", "unstarted"].includes(progress.status);
+  if (row.activity.hidden) return;
+
+  const done = (progress.completed || 0) + (progress.skipped || 0) + (progress.failed || 0);
+  const total = progress.planned;
+  const measured = Number.isInteger(total) && total > 0;
+  const count = measured ? `${number.format(done)} / ${number.format(total)}` : number.format(done);
+  const planning = !Number.isInteger(total) && !done && jobActive(status);
+  row.progressBar.hidden = !measured && (!jobActive(status) || total === 0);
+  drawProgress(row.progressBar, row.progressSummary, measured ? {done, total, unit: "分片"} : null, status);
+  row.progressSummary.textContent = [
+    planning ? "分片总数统计中" : `已处理 ${count} 个分片`,
+    progress.failed > 0 && `${number.format(progress.failed)} 个失败`,
+    `${number.format(progress.rows || 0)} 行入库`,
+  ].filter(Boolean).join(" · ");
+  row.lastProgress.hidden = !progress.last_progress_at;
+  if (progress.last_progress_at) {
+    const minutes = Math.floor((Date.now() - Date.parse(progress.last_progress_at)) / 60000);
+    row.lastProgress.textContent = [
+      `最近进展 ${displayTime(progress.last_progress_at, "medium")}`,
+      minutes > 0 && jobActive(status) && `${number.format(minutes)} 分钟前`,
+    ].filter(Boolean).join(" · ");
+  }
+}
+
 function updateTableScheduleRow(row, schedule, jobs) {
   const saved = {enabled: Boolean(schedule.enabled), time: schedule.configured_time ?? null};
   const acceptSaved = !row.draft || sameTablePlan(row.draft, row.saved) || sameTablePlan(row.draft, saved);
@@ -1407,7 +1441,9 @@ function updateTableScheduleRow(row, schedule, jobs) {
   const status = row.activeJob?.status === "running" ? progress?.status || "running"
     : row.activeJob?.status || (schedule.queued ? "queued" : schedule.last_status);
   pill(row.summary, status ? jobLabel(status) : schedule.enabled ? "待运行" : "未启用", statusKind(status));
-  row.previous.textContent = schedule.last_started_at ? `上次启动 ${displayTime(schedule.last_started_at)}` : "";
+  row.previous.textContent = progress?.started_at ? `本次启动 ${displayTime(progress.started_at)}`
+    : schedule.last_started_at ? `上次启动 ${displayTime(schedule.last_started_at)}` : "";
+  updateTableScheduleProgress(row, progress, status);
   row.detail.textContent = progress?.message || (!row.activeJob && schedule.last_message) || "";
   const batch = row.activeJob?.datasets_total > 1;
   row.stop.textContent = batch ? "停止本批" : "停止";

@@ -223,37 +223,26 @@ class CategorySchedulerTest(unittest.TestCase):
         self.assertCountEqual(calls, [(source, {}), (independent, {}),
                                     *((dataset, {"ts_code": "000001.SZ"}) for dataset in dependent)])
 
-    def test_simultaneous_categories_share_the_account_budget_and_report_separate_request_counts(self):
+    def test_simultaneous_categories_use_separate_api_limits_and_report_request_counts(self):
         profiles = snapshot_profiles("stock_basic", "etf_basic", "cn_gdp")
-        budget_wait, release = Event(), Event()
         calls = []
 
         def respond(request):
             calls.append(json.loads(request.content)["api_name"])
             return httpx.Response(200, json={"code": 0, "data": {"fields": [], "items": []}})
 
-        def wait_for_budget(seconds, cancelled):
-            budget_wait.set()
-            if not release.wait(5) or not cancelled():
-                raise AssertionError("the category waiting for the account budget was not stopped")
-            raise IngestCancelled("fixture stopped")
-
         def client_factory(token):
             return TushareClient(token, workers=1, limiter=RateLimiter(2), transport=httpx.MockTransport(respond))
 
-        with patch("financedb.ops.load_profiles", return_value=profiles), patch("financedb.ingest._wait", wait_for_budget):
+        with patch("financedb.ops.load_profiles", return_value=profiles), patch(
+            "financedb.ingest._wait", side_effect=AssertionError("independent endpoints should not wait")
+        ):
             manager = self.manager(client_factory=client_factory)
-            self.addCleanup(release.set)
-            manager.set_token("synthetic-shared-budget-token")
+            manager.set_token("synthetic-endpoint-budget-token")
             manager.start_job(mode="history")
-            self.assertTrue(budget_wait.wait(3))
-            self.await_state(manager, lambda state: sum(item["status"] == "complete" for item in
-                                                         state["job"]["datasets"]) == 2)
-            manager.stop_job()
-            release.set()
-            final = self.await_state(manager, lambda state: state["job"]["status"] == "cancelled")["job"]
+            final = self.await_state(manager, lambda state: state["job"]["status"] == "complete")["job"]
 
-        self.assertEqual(len(calls), 2)
+        self.assertCountEqual(calls, [profile["api_name"] for profile in profiles.values()])
         for dataset in final["datasets"]:
             api_name = profiles[dataset["dataset_id"]]["api_name"]
             self.assertEqual(dataset["metrics"]["requests"], calls.count(api_name))

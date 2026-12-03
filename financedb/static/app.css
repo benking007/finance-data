@@ -232,6 +232,8 @@ tr:nth-child(even) td { background: #f9fbff; }
 .table-schedule-table code, .table-schedule-table .muted, .table-schedule-table .stage-issue { overflow-wrap: anywhere; }
 .table-schedule-table button, .table-schedule-table input[type=time] { min-height: 36px; }
 .table-schedule-table td:nth-child(2) .checkbox { justify-content: center; }
+.table-schedule-progress { margin: .2rem 0; }
+#operations-view .table-schedule-progress progress { width: 100%; height: .38rem; }
 .table-schedule-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .48rem; }
 .table-schedule-actions .feedback { flex-basis: 100%; margin: .1rem 0; }
 .category-jobs { margin-top: 1.3rem; }

@@ -120,6 +120,54 @@ class TableSchedulerTest(unittest.TestCase):
         self.assertEqual((restored["enabled"], restored["configured_time"], restored["time"]),
                          (True, "18:45", "18:45"))
 
+    def test_batch_reports_each_tables_actual_start_and_latest_progress(self):
+        planned, release, progress, finish = Event(), Event(), Event(), Event()
+
+        def runner(store, profiles, datasets, **options):
+            emit = options["progress"]
+            emit({"event": "dataset_started", "dataset_id": "daily"})
+            emit({"event": "plan_ready", "dataset_id": "daily", "planned": 12})
+            planned.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release the first partition")
+            emit({"event": "partition_progress", "dataset_id": "daily", "partition_status": "complete",
+                  "planned": 12, "completed": 1, "rows": 5})
+            progress.set()
+            if not finish.wait(5):
+                raise AssertionError("test did not release the second table")
+            emit({"event": "dataset_started", "dataset_id": "ths_hot"})
+            return self.finish(datasets, options)
+
+        manager = self.manager(runner)
+        self.addCleanup(release.set)
+        self.addCleanup(finish.set)
+        manager.set_token(TOKEN)
+        manager.set_table_schedule(dataset_id="daily", enabled=True)
+        manager.set_table_schedule(dataset_id="ths_hot", enabled=True)
+        Clock.current = Clock.current.replace(hour=22, minute=40)
+        manager._check_schedule()
+        self.assertTrue(planned.wait(3))
+        start = Clock.current.isoformat()
+        row = self.row(manager, "daily")
+        queuing = self.row(manager, "ths_hot")
+        self.assertEqual((row["last_started_at"], row["last_progress_at"]), (start, start))
+        self.assertEqual(queuing["last_status"], "queued")
+        self.assertIsNone(queuing["last_started_at"])
+        self.assertIsNone(queuing["last_progress_at"])
+
+        Clock.current = Clock.current.replace(minute=43)
+        release.set()
+        self.assertTrue(progress.wait(3))
+        updated = self.row(manager, "daily")
+        self.assertEqual(updated["last_started_at"], start)
+        self.assertEqual(updated["last_progress_at"], Clock.current.isoformat())
+        data = {item["dataset_id"]: item for item in manager.state()["job"]["datasets"]}
+        self.assertEqual((data["daily"]["planned"], data["daily"]["completed"], data["daily"]["rows"]), (12, 1, 5))
+
+        finish.set()
+        self.assertEqual(self.wait_for_table(manager, "daily", "complete")["last_started_at"], start)
+        self.assertEqual(self.wait_for_table(manager, "ths_hot", "complete")["last_started_at"], Clock.current.isoformat())
+
     def test_failed_table_retries_same_slot_once_after_cooldown(self):
         runs = []
 

@@ -137,8 +137,9 @@ class JobManager:
     def __init__(self, database_url, *, client_factory=None, runner=None):
         self.profiles = load_profiles()
         limiter = RateLimiter.from_environment()
-        self._client_factory = ((lambda token, lane: client_factory(token)) if client_factory is not None else
-                                (lambda token, lane: TushareClient(token, limiter=limiter, quota_lane=lane)))
+        self._client_factory = client_factory if client_factory is not None else (
+            lambda token: TushareClient(token, limiter=limiter)
+        )
         self._runner = runner or run_ingestion
         self._runner_options = {"category_workers": category_worker_count()} if runner is None else {}
         self._lock = RLock()
@@ -545,7 +546,7 @@ class JobManager:
                          "dependency": key not in visible,
                          "status": "initialized" if key in initialized_datasets else "queued",
                          "planned": 0 if key in initialized_datasets else None, "completed": 0,
-                         "skipped": 0, "failed": 0, "rows": 0}
+                         "skipped": 0, "failed": 0, "rows": 0, "started_at": None, "last_progress_at": None}
                    for key in datasets}
         categories = {entries[key]["category"] for key in visible}
         if self._conflicting_run(kind, categories, visible, independent=bool(table_targets)):
@@ -732,7 +733,7 @@ class JobManager:
             if not repairing and not self._audit_stop.is_set():
                 self._data_audit["status"] = "running"
         try:
-            client = self._client_factory(token, "history")
+            client = self._client_factory(token)
             options = {"client": client, "cancelled": self._audit_stop.is_set, "notify": self._audit_progress}
             if repairing:
                 result = repair_category(store, self.profiles, plan, **options)
@@ -783,8 +784,11 @@ class JobManager:
                     value = progress[key]
                     entry[key] = str(value).replace(self._token, "[已隐藏]")[:260] if key == "message" and self._token else value
             kind = progress.get("event")
+            if kind in {"dataset_started", "plan_ready", "partition_progress", "dataset_finished"}:
+                entry["last_progress_at"] = timestamp()
             if kind == "dataset_started":
                 entry["status"] = "running"
+                entry["started_at"] = entry["last_progress_at"]
                 run.job["current_dataset"] = dataset_id
             elif kind == "dataset_finished":
                 entry["status"] = progress.get("status", old_status)
@@ -929,12 +933,9 @@ class JobManager:
             if not datasets:
                 final_status, message = "complete", "所有分类均已初始化，本次跳过全库离线。"
                 return
-            lane = job["lane"]
             options = self._runner_options.copy()
-            if lane == TABLE_REFRESH:
+            if job["lane"] == TABLE_REFRESH:
                 dataset_id = job["dataset_id"]
-                category = self.profiles[dataset_id].get("category")
-                lane = FAST_INCREMENTAL if dataset_id in US_DAILY_IDS else _category_lane(category)
                 options["refresh_dataset"] = dataset_id
                 if "category_workers" in options:
                     options["category_workers"] = 1
@@ -943,8 +944,7 @@ class JobManager:
             if job.get("snapshot_times"):
                 options["scheduled_snapshot_after"] = {key: datetime.fromisoformat(value)
                                                        for key, value in job["snapshot_times"].items()}
-            quota_lane = {FAST_INCREMENTAL: "incremental_fast", SLOW_INCREMENTAL: "incremental_slow"}.get(lane, "history")
-            client = self._client_factory(token, quota_lane)
+            client = self._client_factory(token)
             if initialized_datasets:
                 options["initialized_datasets"] = initialized_datasets
             now = datetime.now(LOCAL_ZONE)
@@ -1132,9 +1132,12 @@ class JobManager:
             if target is not None and status != "interrupted":
                 attempts = attempts + 1 if target == last_target else 1
                 last_target = target
+            started_at = result.get("started_at", job["started_at"] if result else None)
             runs[key] = {"id": job["id"], "last_target": last_target, "attempts": attempts,
                          "last_status": status, "last_message": result.get("message") or job["message"],
-                         "last_started_at": job["started_at"], "last_finished_at": job["finished_at"],
+                         "last_started_at": started_at or previous.get("last_started_at"),
+                         "last_progress_at": result.get("last_progress_at") or previous.get("last_progress_at"),
+                         "last_finished_at": job["finished_at"],
                          "last_trigger": job["trigger"]}
         if runs != state["runs"]:
             self._save_table_schedules(state | {"runs": runs})
@@ -1413,7 +1416,9 @@ class JobManager:
             if key in active:
                 job, item = active[key]
                 status = item["status"] if job["status"] == "running" else job["status"]
-                row.update(active_job_id=job["id"], last_status=status, last_started_at=job["started_at"],
+                row.update(active_job_id=job["id"], last_status=status,
+                           last_started_at=item.get("started_at") or run.get("last_started_at"),
+                           last_progress_at=item.get("last_progress_at") or run.get("last_progress_at"),
                            last_message=item.get("message") or job["message"])
                 if job.get("table_targets", {}).get(key) and plan["enabled"]:
                     upcoming = table_schedule_target(now, plan["time"], plan, next_run=True, session_open=session_open)

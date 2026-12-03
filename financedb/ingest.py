@@ -177,92 +177,61 @@ def category_worker_count():
 
 
 class RateLimiter:
-    """Concurrent callers share rolling request budgets, including retries."""
+    """Enforce each Tushare API's rolling request quota across all callers."""
 
-    def __init__(self, per_minute: int = HIGH_TIER_REQUESTS_PER_MINUTE, per_day: int | None = None, *,
-                 endpoint_per_minute: int = HIGH_TIER_REQUESTS_PER_MINUTE, history_per_minute: int | None = None) -> None:
-        if per_minute < 1 or endpoint_per_minute < 1 or (per_day is not None and per_day < 1):
+    def __init__(self, endpoint_per_minute: int = HIGH_TIER_REQUESTS_PER_MINUTE) -> None:
+        if endpoint_per_minute < 1:
             raise ValueError("request quotas must be positive")
-        if history_per_minute is not None and not 1 <= history_per_minute <= per_minute:
-            raise ValueError("FINANCEDB_TUSHARE_HISTORY_REQUESTS_PER_MINUTE 必须介于 1 和账号总预算之间")
-        self.account = (per_minute, per_day)
         self.endpoint_per_minute = endpoint_per_minute
-        if history_per_minute is None:
-            history_per_minute = (per_minute // 2 if per_minute >= HIGH_TIER_REQUESTS_PER_MINUTE
-                                  else min(50, max(1, per_minute // 4)))
-        history = history_per_minute
-        # Under a very small account limit each lane can still make progress.
-        # The account bucket enforces the shared ceiling in that case.
-        incremental = max(2, per_minute - history)
-        slow = max(1, incremental // 3)
-        self._lane_limits = {"history": history, "incremental_fast": incremental - slow, "incremental_slow": slow}
         self._calls: dict[tuple[str, int], deque[float]] = defaultdict(deque)
         self._reported_limits: dict[str, tuple[int, float]] = {}
         self._lock = Lock()
 
     @classmethod
     def from_environment(cls) -> RateLimiter:
-        def positive(name, default=None):
-            configured = os.environ.get(name)
-            if configured is None:
-                return default
-            try:
-                value = int(configured)
-                if value > 0:
-                    return value
-            except ValueError:
-                pass
-            raise ValueError(f"{name} 必须为正整数")
-
-        return cls(
-            positive("FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE", HIGH_TIER_REQUESTS_PER_MINUTE),
-            endpoint_per_minute=positive("FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE", HIGH_TIER_REQUESTS_PER_MINUTE),
-            history_per_minute=positive("FINANCEDB_TUSHARE_HISTORY_REQUESTS_PER_MINUTE"),
-        )
-
-    @staticmethod
-    def _endpoint(profile: Mapping[str, Any]) -> str:
-        group = profile.get("quota", {}).get("group", profile["api_name"])
-        return f"endpoint:{group}"
+        name = "FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE"
+        if name not in os.environ:
+            name = "FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE"
+        configured = os.environ.get(name)
+        if configured is None:
+            return cls()
+        try:
+            value = int(configured)
+            if value > 0:
+                return cls(value)
+        except ValueError:
+            pass
+        raise ValueError(f"{name} 必须为正整数")
 
     def defer_endpoint(self, profile: Mapping[str, Any], per_minute: int) -> None:
-        endpoint = self._endpoint(profile)
+        endpoint = profile["api_name"]
         with self._lock:
             previous_limit, _ = self._reported_limits.get(endpoint, (per_minute, 0))
             self._reported_limits[endpoint] = (min(previous_limit, per_minute), time.monotonic() + 60)
 
-    def acquire(
-        self, profile: Mapping[str, Any], cancelled: Cancelled | None = None, *, lane: str | None = None,
-    ) -> None:
-        if lane is not None and lane not in self._lane_limits:
-            raise ValueError("未知的 Tushare 请求配额通道")
+    def acquire(self, profile: Mapping[str, Any], cancelled: Cancelled | None = None) -> None:
         quota = profile.get("quota", {})
-        endpoint = self._endpoint(profile)
+        endpoint = profile["api_name"]
         configured_limit = min(quota.get("per_minute", self.endpoint_per_minute), self.endpoint_per_minute)
+        day_limit = quota.get("per_day")
         while True:
             _check_cancelled(cancelled)
             with self._lock:
                 now = time.monotonic()
                 reported_limit, cooldown_until = self._reported_limits.get(endpoint, (configured_limit, now))
-                buckets = [
-                    ("account", 60, self.account[0]),
-                    ("account", 86400, self.account[1]),
-                    (endpoint, 60, min(configured_limit, reported_limit)),
-                    (endpoint, 86400, quota.get("per_day")),
-                ]
-                if lane is not None:
-                    buckets.append((f"lane:{lane}", 60, self._lane_limits[lane]))
-                buckets = [(name, period, int(cap)) for name, period, cap in buckets if cap]
+                buckets = [(60, min(configured_limit, reported_limit))]
+                if day_limit:
+                    buckets.append((86400, day_limit))
                 wait = max(0.0, cooldown_until - now)
-                for name, period, cap in buckets:
-                    calls = self._calls[name, period]
+                for period, cap in buckets:
+                    calls = self._calls[endpoint, period]
                     while calls and calls[0] <= now - period:
                         calls.popleft()
                     if len(calls) >= cap:
                         wait = max(wait, period - (now - calls[len(calls) - cap]))
                 if wait <= 0:
-                    for name, period, _ in buckets:
-                        self._calls[name, period].append(now)
+                    for period, _ in buckets:
+                        self._calls[endpoint, period].append(now)
                     return
             _wait(wait, cancelled)
 
@@ -275,7 +244,6 @@ class TushareClient:
         timeout: float = 25,
         attempts: int = 3,
         limiter: RateLimiter | None = None,
-        quota_lane: str | None = None,
         transport: httpx.BaseTransport | None = None,
         workers: int | None = None,
     ) -> None:
@@ -286,7 +254,6 @@ class TushareClient:
             raise ValueError("attempts must be positive")
         self._attempts = attempts
         self._limiter = limiter or RateLimiter.from_environment()
-        self._quota_lane = quota_lane
         self.workers = _worker_count(os.getenv("FINANCEDB_INGEST_WORKERS", "4") if workers is None else workers)
         self._metrics_lock = Lock()
         self.metrics = {"requests": 0, "response_rows": 0, "retries": 0,
@@ -376,7 +343,7 @@ class TushareClient:
         for attempt in range(self._attempts + bool(gateway_cooldown)):
             started = time.monotonic()
             try:
-                self._limiter.acquire(profile, cancelled, lane=self._quota_lane)
+                self._limiter.acquire(profile, cancelled)
             finally:
                 self._add_metrics(dataset_id, rate_wait_seconds=time.monotonic() - started)
             try:
@@ -2274,25 +2241,33 @@ def _ordered_targets(
     return ordered
 
 
-def _pull_by_category(targets, profiles, workers, pull, abort):
+def _pull_by_category(targets, profiles, workers, pull, abort, *, parallel_in_category=False):
     selected = set(targets)
     categories = {key: profiles.get(key, {}).get("category", "其他") for key in targets}
-    pending = {key: selected.intersection(request_dependencies(profiles.get(key, {}).get("request", {})))
-               for key in targets}
-    busy = set()
+    pending = {}
+    for key in targets:
+        request = profiles.get(key, {}).get("request", {})
+        dependencies = selected.intersection(request_dependencies(request))
+        if parallel_in_category and request.get("trading_days") and not request.get("calendar_dataset"):
+            if "trade_cal" in selected and key != "trade_cal":
+                dependencies.add("trade_cal")
+        pending[key] = dependencies
+    category_load = Counter()
     active = {}
     reports = {}
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tushare-category") as executor:
         try:
             while pending or active:
-                for key in list(pending):
-                    if len(active) >= workers:
+                while len(active) < workers:
+                    ready = (key for key, dependencies in pending.items()
+                             if dependencies <= reports.keys()
+                             and (parallel_in_category or not category_load[categories[key]]))
+                    # Give categories with fewer running tables the next available slot.
+                    key = min(ready, key=lambda item: category_load[categories[item]], default=None)
+                    if key is None:
                         break
-                    category = categories[key]
-                    if category in busy or not pending[key] <= reports.keys():
-                        continue
-                    busy.add(category)
+                    category_load[categories[key]] += 1
                     active[executor.submit(pull, key)] = key
                     del pending[key]
                 if not active:
@@ -2300,7 +2275,7 @@ def _pull_by_category(targets, profiles, workers, pull, abort):
                 completed, _ = wait(active, return_when=FIRST_COMPLETED)
                 for future in completed:
                     key = active.pop(future)
-                    busy.remove(categories[key])
+                    category_load[categories[key]] -= 1
                     reports[key] = future.result()
         except BaseException:
             abort.set()
@@ -2663,7 +2638,8 @@ def run_ingestion(
 
     targets = _ordered_targets(profiles, dataset_ids, initialized)
     if category_workers > 1:
-        reports = _pull_by_category(targets, profiles, category_workers, pull, abort)
+        reports = _pull_by_category(targets, profiles, category_workers, pull, abort,
+                                    parallel_in_category=mode == "incremental" and auditor is None)
     else:
         reports = [pull(dataset_id) for dataset_id in targets]
     statuses = {report["status"] for report in reports}
