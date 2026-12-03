@@ -66,6 +66,7 @@
       "description": "沪、深、北 A 股证券主数据，覆盖各上市状态。公告的 B 股代码另由交易所名录补齐。",
       "api_name": "stock_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -207,6 +208,7 @@
       "description": "中证、沪深交易所和申万指数的基础资料。",
       "api_name": "index_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code",
         "market"
@@ -343,6 +345,7 @@
       "description": "按官方数据字典采集基金列表，保留字段及其原始单位。",
       "api_name": "fund_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code",
         "market"
@@ -535,6 +538,7 @@
       "description": "按官方数据字典采集ETF基本信息，保留字段及其原始单位。",
       "api_name": "etf_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -653,6 +657,7 @@
       "description": "按官方数据字典采集ETF跟踪指数，保留字段及其原始单位。",
       "api_name": "etf_index",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -724,6 +729,7 @@
       "description": "按官方数据字典采集合约信息，保留字段及其原始单位。",
       "api_name": "fut_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -916,6 +922,7 @@
       "description": "按官方数据字典采集期权合约信息，保留字段及其原始单位。",
       "api_name": "opt_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -1070,6 +1077,7 @@
       "description": "按官方数据字典采集可转债基础信息，保留字段及其原始单位。",
       "api_name": "cb_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -1330,6 +1338,7 @@
       "description": "按官方数据字典采集上海黄金基础信息，保留字段及其原始单位。",
       "api_name": "sge_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -1437,6 +1446,7 @@
       "description": "按官方数据字典采集外汇基础信息（海外），保留字段及其原始单位。",
       "api_name": "fx_obasic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code",
         "exchange"
@@ -1531,6 +1541,7 @@
       "description": "按官方数据字典采集港股基础信息，保留字段及其原始单位。",
       "api_name": "hk_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -1676,6 +1687,7 @@
       "description": "按官方分页读取美股证券主数据。按整行内容去重，保留代码复用或重复挂牌的不同记录。",
       "api_name": "us_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [],
       "fields": [
         "ts_code",
@@ -1794,6 +1806,7 @@
       "description": "按官方数据字典采集因子列表，保留字段及其原始单位。",
       "api_name": "factor_list",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "factor_name",
         "asset_type"
@@ -12124,6 +12137,7 @@
       "description": "一次请求获取公开基金管理机构名录。",
       "api_name": "fund_company",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "name"
       ],
@@ -12349,6 +12363,7 @@
       "description": "基金业绩比较基准按一类库和二类库分别采集。",
       "api_name": "mkt_idx_bmk",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code",
         "bmk_level"
@@ -19253,6 +19268,7 @@
       "description": "按官方文档分片同步上市公司基本信息。",
       "api_name": "stock_company",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code"
       ],
@@ -25577,6 +25593,7 @@
       "description": "根据官方单次全量示例读取 A 股、港股和美股的同花顺板块分类。",
       "api_name": "ths_index",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code",
         "exchange",
@@ -25756,6 +25773,7 @@
       "description": "对同花顺板块代码同步最新成分名单；源接口提供最新状态。",
       "api_name": "ths_member",
       "mode": "snapshot",
+      "retention": "current_membership",
       "key": [
         "ts_code",
         "con_code",
@@ -25813,7 +25831,13 @@
       "request": {
         "strategy": "code_snapshot",
         "code_param": "ts_code",
-        "code_source": "ths_index"
+        "code_source": "ths_index",
+        "optional_response_fields": [
+          "weight",
+          "in_date",
+          "out_date",
+          "is_new"
+        ]
       },
       "date_field": "in_date",
       "code_field": "ts_code",
@@ -26211,6 +26235,7 @@
       "description": "按官方文档分片同步市场游资最全名录。",
       "api_name": "hm_list",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "name"
       ],
@@ -28718,6 +28743,7 @@
       "description": "按官方接口采集美股ETF列表。",
       "api_name": "us_etf_basic",
       "mode": "snapshot",
+      "retention": "current_entity",
       "key": [
         "ts_code",
         "exchange",

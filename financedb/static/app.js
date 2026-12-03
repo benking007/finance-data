@@ -36,6 +36,7 @@ const app = {
   freshnessRequest: null,
   tableRefreshPending: new Set(),
   tableRefreshErrors: new Map(),
+  tableScheduleRows: new Map(),
   scheduleCards: new Map(),
 };
 
@@ -839,6 +840,8 @@ function resetForDatabaseTarget(state) {
   feedback("job-initialization-feedback");
   feedback("history-backfill-feedback");
   void loadHistoryTableCoverage(state);
+  element("table-schedule-rows").replaceChildren();
+  app.tableScheduleRows.clear();
   for (const card of app.scheduleCards.values()) card.panel.remove();
   app.scheduleCards.clear();
   app.catalogRequest += 1;
@@ -1158,8 +1161,8 @@ function createScheduleCard(category) {
   const panel = node("article", undefined, "panel schedule-card");
   const header = node("header", undefined, "schedule-card-header");
   const actions = node("div", undefined, "schedule-card-actions");
-  const summary = badge(null, "未启用");
-  const start = node("button", "启动", "primary schedule-start");
+  const summary = badge(null, "待开始");
+  const start = node("button", "启动增量", "button schedule-start");
   start.type = "button";
   start.setAttribute("aria-label", `启动${category}增量采集`);
   const stop = node("button", "停止", "button schedule-stop");
@@ -1176,36 +1179,13 @@ function createScheduleCard(category) {
   progressLine.append(progress, percent);
   const result = node("p", undefined, "muted schedule-result");
 
-  const form = node("form", undefined, "inline-form schedule-controls");
-  const enableLabel = node("label", undefined, "checkbox");
-  const enable = node("input");
-  enable.type = "checkbox";
-  enable.setAttribute("aria-label", `启用${category}定时增量`);
-  enableLabel.append(enable, document.createTextNode("启用定时"));
-  const timeLabel = node("label", "执行时间");
-  const time = node("input");
-  time.type = "time";
-  time.required = true;
-  time.setAttribute("aria-label", `${category}执行时间`);
-  timeLabel.append(time);
-  const save = node("button", "保存计划", "button");
-  save.type = "submit";
-  form.append(enableLabel, timeLabel, save);
   const meta = node("dl", undefined, "ops-kv schedule-meta");
   const status = node("p", undefined, "feedback schedule-card-feedback");
   status.setAttribute("role", "status");
-  body.append(description, progressLine, result, form, meta, status);
+  body.append(description, progressLine, result, meta, status);
   panel.append(header, body);
 
-  const card = {panel, summary, start, stop, description, progress, percent, result, enable, time, save, meta, status,
-    saved: null, dirty: false, activeJob: null};
-  form.addEventListener("input", () => { card.dirty = !card.saved || enable.checked !== card.saved.enabled || time.value !== card.saved.time; });
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const body = {category, enabled: enable.checked, time: time.value};
-    const saved = await performOperation("/ops/category-schedules", "PUT", body, "计划已保存。", status);
-    if (saved && enable.checked === body.enabled && time.value === body.time) card.dirty = false;
-  });
+  const card = {panel, summary, start, stop, description, progress, percent, result, meta, status, activeJob: null};
   start.addEventListener("click", () => performOperation("/ops/category-jobs", "POST", {category}, "增量任务已提交。", status));
   stop.addEventListener("click", () => {
     if (!stop.disabled) stopCollection(card.activeJob, "已请求停止。", status);
@@ -1231,11 +1211,10 @@ function updateScheduleCard(card, schedule, state, viewOnly) {
   const activeHere = jobActive(current?.status);
   card.activeJob = activeHere ? current : null;
   const queued = !activeHere && schedule.queued;
-  const group = (activeHere && current.categories?.find((item) => item.name === schedule.category)) || schedule.progress;
+  const group = current?.categories?.find((item) => item.name === schedule.category) || schedule.progress;
   const status = activeHere ? (current.status === "running" ? group?.status || current.status : current.status)
-    : queued ? "queued" : schedule.last_status;
-  const fallback = schedule.enabled ? "待执行" : "未启用";
-  pill(card.summary, status ? jobLabel(status) : fallback, statusKind(status));
+    : queued ? "queued" : group?.status || schedule.last_status;
+  pill(card.summary, status ? jobLabel(status) : "待开始", statusKind(status));
   const lane = schedule.lane || "incremental";
   const laneLabel = scheduleLaneLabel(lane);
   const blocked = jobBlockedReason(state, lane, schedule.start_blocked);
@@ -1247,8 +1226,7 @@ function updateScheduleCard(card, schedule, state, viewOnly) {
   card.stop.setAttribute("aria-label", batch ? "停止本批分类增量采集" : `停止${schedule.category}增量采集`);
   card.stop.hidden = !activeHere || !jobActive(status);
   card.stop.disabled = viewOnly || !["queued", "starting", "running"].includes(current?.status);
-  const cadence = schedule.cadence === "weekly" ? "每周六" : "每日";
-  card.description.textContent = `${cadence} · ${laneLabel} · 更新 ${number.format(schedule.datasets_total || 0)} 个数据集`;
+  card.description.textContent = `${laneLabel} · ${number.format(schedule.datasets_total || 0)} 张数据表`;
   const progress = group && !queued ? [group] : [];
   const datasetProgress = current?.datasets?.filter((item) => item.category === schedule.category) || [];
   drawProgress(card.progress, card.percent, progressOf(progress, datasetProgress, queued ? null : status), status);
@@ -1262,21 +1240,7 @@ function updateScheduleCard(card, schedule, state, viewOnly) {
   card.result.hidden = !result;
   card.result.classList.toggle("stage-issue", Boolean(issue));
 
-  const latest = {enabled: Boolean(schedule.enabled), time: schedule.time || "21:30"};
-  card.saved = latest;
-  card.dirty = card.dirty && (card.enable.checked !== latest.enabled || card.time.value !== latest.time);
-  if (!card.dirty) {
-    card.enable.checked = latest.enabled;
-    card.time.value = latest.time;
-  }
-  card.enable.disabled = viewOnly || !databaseReady(state);
-  card.time.disabled = viewOnly || !databaseReady(state);
-  card.save.disabled = viewOnly || !databaseReady(state);
-  kv(card.meta, [
-    ["下次运行", displayTime(schedule.next_run)],
-    ["上次启动", displayTime(activeHere ? current.started_at : schedule.last_started_at)],
-    ["上次结果", schedule.last_status ? jobLabel(schedule.last_status) : "—"],
-  ]);
+  kv(card.meta, [["上次启动", displayTime(current?.started_at || schedule.last_started_at)]]);
 }
 
 function schedulesFrom(state) {
@@ -1304,6 +1268,199 @@ function renderScheduleCards(state) {
       target.append(card.panel);
     }
     updateScheduleCard(card, schedule, state, viewOnly);
+  }
+}
+
+const tableScheduleCadence = {
+  daily: "每日", trading_day: "每个交易日", weekly: "每周", monthly: "月末", rolling: "每日滚动检查",
+};
+const tableScheduleKind = {daily: "日频数据", history: "历史数据", current: "当前数据"};
+const tableScheduleRetention = {current_entity: "当前名录", current_membership: "最新名单"};
+
+function sameTablePlan(first, second) {
+  return first?.enabled === second?.enabled && first?.time === second?.time;
+}
+
+function updateTableScheduleControls(row) {
+  const state = app.ops;
+  const editable = !app.config.demo && databaseReady(state) && !app.targetSubmitting && !row.pending;
+  row.enabled.disabled = !editable;
+  row.time.disabled = !editable;
+  row.restore.disabled = !editable || row.draft.time === null;
+  row.save.disabled = !editable || row.draft.time === "" || sameTablePlan(row.draft, row.saved);
+  const blocked = jobBlockedReason(state, row.schedule.lane || "incremental", row.schedule.start_blocked ?? false);
+  row.run.hidden = Boolean(row.activeJob);
+  row.run.disabled = !editable || Boolean(blocked);
+  row.run.title = blocked;
+  row.stop.hidden = !row.activeJob;
+  row.stop.disabled = !editable || !["queued", "starting", "running"].includes(row.activeJob?.status);
+}
+
+async function submitTableSchedule(row, submit) {
+  if (row.pending || app.opsBusy) return;
+  row.pending = true;
+  updateTableScheduleControls(row);
+  try {
+    await submit();
+  } finally {
+    row.pending = false;
+    if (app.tableScheduleRows.get(row.datasetId) === row) updateTableScheduleControls(row);
+  }
+}
+
+function createTableScheduleRow(schedule) {
+  const {dataset_id: datasetId, title = datasetId} = schedule;
+  const line = node("tr");
+  const name = node("div", undefined, "stage-result");
+  const type = node("span", undefined, "muted fine");
+  name.append(node("strong", title), node("code", datasetId), type);
+  const enabled = node("input");
+  enabled.type = "checkbox";
+  enabled.setAttribute("aria-label", `启用${title}定时增量`);
+  const checkbox = node("label", undefined, "checkbox");
+  checkbox.append(enabled);
+  const time = node("input");
+  time.type = "time";
+  time.setAttribute("aria-label", `${title}执行时间`);
+  const timing = node("div", undefined, "stage-result");
+  const recommendation = node("span", undefined, "muted fine");
+  timing.append(time, recommendation);
+  const upcoming = node("div", undefined, "stage-result");
+  const next = node("span");
+  const recheck = node("span", undefined, "muted fine");
+  upcoming.append(next, recheck);
+  const result = node("div", undefined, "stage-result");
+  const summary = badge(null, "未启用");
+  const previous = node("span", undefined, "muted fine");
+  const detail = node("span", undefined, "muted fine");
+  result.append(summary, previous, detail);
+  const actions = node("div", undefined, "table-schedule-actions");
+  const save = node("button", "保存", "button");
+  const restore = node("button", "用默认时间", "button");
+  const run = node("button", "立即更新", "button");
+  const stop = node("button", "停止", "button");
+  for (const [button, label] of [[save, "保存计划"], [restore, "恢复默认时间"], [run, "立即更新"], [stop, "停止更新"]]) {
+    button.type = "button";
+    button.setAttribute("aria-label", `${label} · ${title}`);
+  }
+  const message = node("p", undefined, "feedback fine");
+  message.setAttribute("role", "status");
+  actions.append(save, restore, run, stop, message);
+  for (const content of [name, checkbox, timing, upcoming, result, actions]) {
+    const cell = node("td");
+    cell.append(content);
+    line.append(cell);
+  }
+  const row = {datasetId, line, type, enabled, time, recommendation, next, recheck, summary, previous, detail,
+    save, restore, run, stop, message, schedule, saved: null, draft: null, pending: false, activeJob: null};
+  enabled.addEventListener("change", () => {
+    row.draft.enabled = enabled.checked;
+    updateTableScheduleControls(row);
+  });
+  time.addEventListener("input", () => {
+    row.draft.time = time.value === row.schedule.default_time ? null : time.value;
+    updateTableScheduleControls(row);
+  });
+  restore.addEventListener("click", () => {
+    row.draft.time = null;
+    time.value = row.schedule.default_time;
+    updateTableScheduleControls(row);
+  });
+  save.addEventListener("click", () => {
+    if (!save.disabled) void submitTableSchedule(row, () => performOperation(
+      "/ops/table-schedules", "PUT", {dataset_id: datasetId, ...row.draft}, "计划已保存。", message,
+    ));
+  });
+  run.addEventListener("click", () => {
+    if (!run.disabled) void submitTableSchedule(row, () => performOperation(
+      "/ops/table-jobs", "POST", {dataset_id: datasetId}, "更新任务已提交。", message,
+    ));
+  });
+  stop.addEventListener("click", () => {
+    if (!stop.disabled) void submitTableSchedule(row, () => stopCollection(row.activeJob, "已请求停止。", message));
+  });
+  return row;
+}
+
+function updateTableScheduleRow(row, schedule, jobs) {
+  const saved = {enabled: Boolean(schedule.enabled), time: schedule.configured_time ?? null};
+  const acceptSaved = !row.draft || sameTablePlan(row.draft, row.saved) || sameTablePlan(row.draft, saved);
+  row.schedule = schedule;
+  row.saved = saved;
+  if (acceptSaved) {
+    row.draft = {...saved};
+    row.enabled.checked = saved.enabled;
+    row.time.value = saved.time ?? schedule.default_time;
+  }
+  const weeklyDay = ["一", "二", "三", "四", "五", "六", "日"][schedule.weekday ?? 4];
+  const cadence = schedule.cadence === "weekly" && weeklyDay ? `每周${weeklyDay}` : tableScheduleCadence[schedule.cadence];
+  row.type.textContent = [tableScheduleRetention[schedule.retention] || tableScheduleKind[schedule.kind], cadence]
+    .filter(Boolean).join(" · ");
+  const adjustedTime = saved.time && schedule.time && schedule.time !== saved.time;
+  row.recommendation.textContent = [`默认 ${schedule.default_time}`, adjustedTime && `实际 ${schedule.time}`].filter(Boolean).join(" · ");
+  row.next.textContent = displayTime(schedule.next_run);
+  row.recheck.hidden = !schedule.weekly_recheck;
+  row.recheck.textContent = schedule.weekly_recheck ? `周度回查 ${displayTime(schedule.weekly_recheck)}` : "";
+  row.activeJob = jobs.get(schedule.active_job_id) || (schedule.active_job_id
+    ? {id: schedule.active_job_id, status: "running", datasets_total: 1} : null);
+  const progress = row.activeJob?.datasets?.find((dataset) => dataset.dataset_id === schedule.dataset_id);
+  const status = row.activeJob?.status === "running" ? progress?.status || "running"
+    : row.activeJob?.status || (schedule.queued ? "queued" : schedule.last_status);
+  pill(row.summary, status ? jobLabel(status) : schedule.enabled ? "待运行" : "未启用", statusKind(status));
+  row.previous.textContent = schedule.last_started_at ? `上次启动 ${displayTime(schedule.last_started_at)}` : "";
+  row.detail.textContent = progress?.message || (!row.activeJob && schedule.last_message) || "";
+  const batch = row.activeJob?.datasets_total > 1;
+  row.stop.textContent = batch ? "停止本批" : "停止";
+  row.stop.setAttribute("aria-label", batch ? "停止本批数据更新" : `停止更新 · ${schedule.title || row.datasetId}`);
+  updateTableScheduleControls(row);
+}
+
+function renderTableSchedules(state) {
+  const table = element("table-schedule-panel");
+  const schedules = state?.table_schedules || [];
+  table.hidden = !schedules.length;
+  if (!schedules.length) return;
+
+  const category = element("table-schedule-category");
+  const categories = [...new Set(schedules.map((schedule) => schedule.category))];
+  const categoryValues = Array.from(category.options, (option) => option.value);
+  if (categoryValues.join("\n") !== ["", ...categories].join("\n")) {
+    const previous = category.value;
+    category.replaceChildren(...["", ...categories].map((name) => {
+      const option = node("option", name || "全部分类");
+      option.value = name;
+      return option;
+    }));
+    category.value = categoryValues.length && (!previous || categories.includes(previous)) ? previous : categories[0];
+  }
+  const term = element("table-schedule-search").value.trim().toLowerCase();
+  const kind = element("table-schedule-kind").value;
+  const visible = schedules.filter((schedule) => (!category.value || category.value === schedule.category)
+    && (!kind || kind === schedule.kind)
+    && (!term || `${schedule.title || ""} ${schedule.dataset_id}`.toLowerCase().includes(term)));
+  const enabled = visible.filter((schedule) => schedule.enabled).length;
+  const summary = element("table-schedule-summary");
+  const label = visible.length ? `${number.format(visible.length)} 张表 · ${number.format(enabled)} 张已启用` : "没有匹配的数据表。";
+  if (summary.textContent !== label) summary.textContent = label;
+  element("table-schedule-results").hidden = !visible.length;
+
+  const jobs = new Map([...(state.active_jobs || []), ...incrementalJobs(state)].map((job) => [job.id, job]));
+  const body = element("table-schedule-rows");
+  let next = body.firstChild;
+  for (const schedule of visible) {
+    let row = app.tableScheduleRows.get(schedule.dataset_id);
+    if (!row) {
+      row = createTableScheduleRow(schedule);
+      app.tableScheduleRows.set(schedule.dataset_id, row);
+    }
+    updateTableScheduleRow(row, schedule, jobs);
+    if (row.line !== next) body.insertBefore(row.line, next);
+    next = row.line.nextSibling;
+  }
+  while (next) {
+    const removed = next;
+    next = next.nextSibling;
+    removed.remove();
   }
 }
 
@@ -1354,7 +1511,7 @@ function renderFreshnessSnapshots(report) {
     table.replaceChildren();
     return;
   }
-  element("freshness-snapshots-summary").textContent = `已同步快照 · ${number.format(rows.length)} 张表`;
+  element("freshness-snapshots-summary").textContent = `已同步名录和名单 · ${number.format(rows.length)} 张表`;
   asTable(table, ["数据表", "最新业务日期", "最近完整同步", "预期同步日期"],
     rows.map((row) => [freshnessTableName(row), displayDate(row.max_date), displayDate(row.last_snapshot_date),
       displayDate(row.expected_date)]));
@@ -1379,7 +1536,7 @@ function renderFreshness(state) {
   const jobs = new Map((state?.table_refresh_jobs || []).map((job) => [job.dataset_id, job]));
   const rows = new Map((report?.stale_tables || []).map((row) => [row.dataset_id, row]));
   for (const [id, job] of jobs) {
-    if (jobActive(job.status) && !rows.has(id)) rows.set(id, {dataset_id: id, title: job.title});
+    if (jobActive(job.status) && !rows.has(id)) rows.set(id, {dataset_id: id, title: job.title, retention: job.retention});
   }
   const target = element("freshness-results");
   target.hidden = !report && !rows.size;
@@ -1411,7 +1568,8 @@ function renderFreshness(state) {
     const message = submissionError || issue || job?.message;
     if (message) progress.append(node("span", message, submissionError || issue ? "stage-issue" : "muted fine"));
 
-    const refresh = node("button", "单表刷新", "button");
+    const label = {current_entity: "同步名录", current_membership: "同步最新名单"}[row.retention] || "单表刷新";
+    const refresh = node("button", label, "button");
     refresh.type = "button";
     refresh.dataset.tableRefresh = id;
     refresh.setAttribute("aria-label", `刷新${row.title || id}`);
@@ -1572,6 +1730,12 @@ function renderDataAudit(state) {
 
 function jobHistoryTitle(entry) {
   if (entry.trigger === "table_refresh") return `单表刷新 · ${entry.title || entry.dataset_id}`;
+  if (entry.trigger === "table_schedule" || entry.trigger === "table_manual") {
+    const targets = Object.keys(entry.table_targets || {});
+    const label = entry.trigger === "table_schedule" ? "定时更新" : "立即更新";
+    return targets.length > 1 ? `${label} · ${number.format(targets.length)} 张表`
+      : `${label} · ${entry.title || targets[0] || entry.dataset_id}`;
+  }
   if (entry.trigger === "history_backfill") {
     const label = historyTableLabel(findHistoryTable(app.historyTree, entry.dataset_id)) || entry.dataset_id;
     return `单表回刷 · ${label}`;
@@ -1615,6 +1779,7 @@ function renderOperations(state) {
   }
   renderFullJob(state);
   renderHistoryBackfill(state);
+  renderTableSchedules(state);
   renderScheduleCards(state);
   asTable(element("job-history"), ["任务", "开始时间", "结束时间", "状态", "结果"],
     (state.history || []).map((entry) => [
@@ -1662,6 +1827,9 @@ async function performOperation(path, method, body, success, target = "ops-statu
 
 element("refresh").addEventListener("click", loadCatalog);
 element("ops-refresh").addEventListener("click", pollOperations);
+element("table-schedule-category").addEventListener("change", () => renderTableSchedules(app.ops));
+element("table-schedule-kind").addEventListener("change", () => renderTableSchedules(app.ops));
+element("table-schedule-search").addEventListener("input", () => renderTableSchedules(app.ops));
 element("freshness-scan").addEventListener("click", loadFreshness);
 element("history-backfill-retry").addEventListener("click", loadHistoryDatasets);
 element("search").addEventListener("input", renderList);

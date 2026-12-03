@@ -2,15 +2,15 @@
 
 from datetime import date, datetime, time, timedelta
 
+from .catalog import retention_policy
 from .ingest import (
-    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, CollectionRangeError, _partition_id, incremental_date_range,
-    plan_partitions, profile_for_mode,
+    SHANGHAI, SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, CollectionRangeError, IngestError,
+    _partition_id, incremental_date_range, plan_partitions, profile_for_mode,
 )
 from .storage import normalize_date
 
 
 DAY = timedelta(days=1)
-TRACKED_SNAPSHOTS = {"index_basic", "fund_basic", "opt_basic"}
 DEFAULT_SNAPSHOT_CUTOFF = time(21, 30)
 MARKET_DAILY_TABLES = {
     "stock_basic_history", "daily", "daily_basic", "adj_factor", "stk_premarket", "stk_limit",
@@ -40,8 +40,28 @@ def _calendar_for(dataset_id, request):
     return CALENDAR_OVERRIDES.get(dataset_id, (calendar, exchange))
 
 
+def tracks_snapshot(profile):
+    return retention_policy(profile) in {"current_entity", "current_membership"}
+
+
+def _current_membership_observed(store, profile, day):
+    try:
+        codes = {selector.code for selector in plan_partitions(store, profile, mode="incremental", today=day)}
+    except IngestError:
+        return None
+    if not codes:
+        return None
+    observations = store.current_membership_observations(profile["id"], codes)
+    if observations.keys() != codes:
+        return None
+    return datetime.fromisoformat(min(observations.values())).astimezone(SHANGHAI)
+
+
 def snapshot_observations(store, profile, days):
     """Return the earliest verified selector receipt for each complete snapshot scope."""
+    if retention_policy(profile) == "current_membership":
+        observed = _current_membership_observed(store, profile, days[0])
+        return {observed.date(): observed} if observed and observed.date() in days else {}
     profile = profile_for_mode(profile, "incremental")
     selectors = tuple(plan_partitions(store, profile, mode="incremental", today=days[0]))
     if not selectors:
@@ -57,6 +77,9 @@ def snapshot_observations(store, profile, days):
 
 
 def _latest_snapshot(store, profile, now, initialized_on):
+    if retention_policy(profile) == "current_membership":
+        observed = _current_membership_observed(store, profile, now.date())
+        return (observed.date(), observed) if observed else (None, None)
     first_receipt, last_receipt = store.completed_partition_bounds(profile["id"], row_limit=profile.get("row_limit"))
     if not last_receipt:
         return None, None
@@ -86,7 +109,7 @@ def _snapshot_result(store, profile, now, cutoff, initialized_on):
     elif last < expected:
         status, reason = "stale", "最近完整同步早于应同步日期。"
     elif release_at and synchronized_at < release_at:
-        status, reason = "stale", "指数名录发布后，尚未重新同步全部市场。"
+        status, reason = "stale", "上游发布后，尚未重新同步全部配置分片。"
     else:
         status, reason = "fresh", "已核验全部配置分片。"
     return {"basis": "snapshot", "status": status, "reason": reason, "expected_date": expected.isoformat(),
@@ -135,12 +158,14 @@ def inspect_freshness(store, profiles, now, *, snapshot_plans=None):
     stale_tables, unknown_tables, snapshot_tables = [], [], []
     fresh = 0
     for dataset_id, profile in profiles.items():
+        snapshot = tracks_snapshot(profile)
         latest = _business_date(summaries.get(dataset_id, {}).get("max_date"))
-        if latest is None and (dataset_id in MARKET_DAILY_TABLES or dataset_id in TRACKED_SNAPSHOTS):
+        if latest is None and profile.get("date_field") and (dataset_id in MARKET_DAILY_TABLES or snapshot):
             latest = _business_date(store.dataset_date_coverage(dataset_id)["max_date"])
         row = {"dataset_id": dataset_id, "title": profile.get("title") or dataset_id,
-               "category": profile.get("category") or "其他", "max_date": latest.isoformat() if latest else None}
-        if dataset_id in TRACKED_SNAPSHOTS:
+               "category": profile.get("category") or "其他", "max_date": latest.isoformat() if latest else None,
+               "retention": retention_policy(profile)}
+        if snapshot:
             cutoff, initialized_on = snapshot_plans.get(dataset_id, (DEFAULT_SNAPSHOT_CUTOFF, None))
             row.update(_snapshot_result(store, profile, now, cutoff, initialized_on))
             snapshot_tables.append(row)

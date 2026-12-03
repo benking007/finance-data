@@ -87,9 +87,10 @@ class FreshnessTest(unittest.TestCase):
             for day in days
         ])
 
-    def add_snapshot_profiles(self):
+    def use_snapshot_profiles(self, *names):
         profiles = load_profiles()
-        self.profiles.update({name: profiles[name] for name in SNAPSHOT_DATES})
+        self.profiles.clear()
+        self.profiles.update({name: profiles[name] for name in names or SNAPSHOT_DATES})
 
     @staticmethod
     def snapshot_row(name, params):
@@ -140,18 +141,22 @@ class FreshnessTest(unittest.TestCase):
 
         report = browser.get(FRESHNESS)
         self.assertEqual(report.status_code, 200, report.text)
-        self.assertFalse(report.json()["stale_tables"])
+        self.assertEqual({row["dataset_id"] for row in report.json()["stale_tables"]}, {"stock_basic"})
         manager.mark_initialized_categories(categories=[CATEGORY])
         report = browser.get(FRESHNESS).json()
 
         self.assertGreaterEqual(report["checked"], 2)
-        self.assertGreaterEqual(report["unknown"], 2)
+        self.assertGreaterEqual(report["unknown"], 1)
         stale = {row["dataset_id"]: row for row in report["stale_tables"]}
-        self.assertEqual(set(stale), {"daily", "adj_factor"})
+        self.assertEqual(set(stale), {"daily", "adj_factor", "stock_basic"})
         self.assertEqual(stale["daily"]["max_date"], "2026-12-02")
         self.assertEqual(stale["daily"]["expected_date"], "2026-12-04")
         self.assertIsNone(stale["adj_factor"]["max_date"])
         self.assertTrue(stale["daily"]["reason"])
+        directory = stale["stock_basic"]
+        self.assertEqual((directory["retention"], directory["basis"], directory["max_date"]),
+                         ("current_entity", "snapshot", "1991-04-03"))
+        self.assertIsNone(directory["last_snapshot_date"])
         self.assertFalse(browser.get("/ops/state").json()["has_token"])
 
     def test_incomplete_calendar_does_not_prove_a_newer_session(self):
@@ -203,7 +208,7 @@ class FreshnessTest(unittest.TestCase):
         self.assertEqual(incremental_date_range(profile, before, end=yesterday)[1], yesterday)
 
     def test_snapshot_freshness_uses_the_last_complete_snapshot_for_each_table(self):
-        self.add_snapshot_profiles()
+        self.use_snapshot_profiles()
         manager = self.manager()
         manager.mark_initialized_categories(categories=[self.profiles[name]["category"] for name in SNAPSHOT_DATES])
         previous_complete = date(2026, 12, 2)
@@ -238,10 +243,50 @@ class FreshnessTest(unittest.TestCase):
         for name in SNAPSHOT_DATES:
             self.assertEqual(snapshots[name]["last_snapshot_date"], due_day.isoformat())
 
+    def test_current_membership_refresh_replaces_the_board_and_confirms_current_coverage(self):
+        profiles = load_profiles()
+        name, directory = "ths_member", "ths_index"
+        self.profiles.update({key: profiles[key] for key in (name, directory)})
+        board = "885800.TI"
+        calls = []
+
+        class Client:
+            def query(self, profile, params, *, cancelled):
+                calls.append((profile["id"], params))
+                if profile["id"] == directory:
+                    return [{"ts_code": board, "exchange": "A", "type": "N"}]
+                return [{"ts_code": board, "con_code": "000002.SZ", "con_name": "新成分"}]
+
+        manager = self.manager(client=Client())
+        manager.set_token("fixture-job-token")
+        manager.store.apply_business_rows(profiles[name], [{"ts_code": board, "con_code": "000001.SZ", "in_date": None}])
+        browser = self.browser(manager)
+        self.register(browser)
+        stale = {row["dataset_id"]: row for row in browser.get(FRESHNESS).json()["stale_tables"]}
+        self.assertEqual((stale[name]["retention"], stale[name]["basis"], stale[name]["last_snapshot_date"]),
+                         ("current_membership", "snapshot", None))
+        with self.assertRaisesRegex(ValueError, "同步以下当前名录或名单"):
+            manager.start_job(mode="history", datasets=[name], start="2026-12-01", end="2026-12-04")
+
+        with (patch("financedb.ingest.datetime", BeforeMondayRelease),
+              patch("financedb.storage.timestamp", return_value="2026-12-07T04:00:00Z")):
+            started = browser.post(REFRESH, json={"dataset_id": name})
+            self.assertEqual(started.status_code, 202, started.text)
+            result = self.wait_for_refresh(browser, name, "complete")
+
+        self.assertIsNone(result[name]["start"])
+        self.assertIsNone(result[name]["end"])
+        self.assertEqual(result[name]["retention"], "current_membership")
+        self.assertEqual(calls, [(directory, {}), (name, {"ts_code": board})])
+        rows = manager.store.query_rows(profiles[name], code=board)["rows"]
+        self.assertEqual([row["con_code"] for row in rows], ["000002.SZ"])
+        snapshots = {row["dataset_id"]: row for row in browser.get(FRESHNESS).json()["snapshot_tables"]}
+        self.assertEqual((snapshots[name]["status"], snapshots[name]["last_snapshot_date"]), ("fresh", "2026-12-07"))
+
     def test_snapshot_expected_date_uses_enabled_category_schedule(self):
-        self.add_snapshot_profiles()
-        manager = self.manager()
         name = "fund_basic"
+        self.use_snapshot_profiles(name)
+        manager = self.manager()
         category = self.profiles[name]["category"]
         manager.mark_initialized_categories(categories=[category])
         self.seed_snapshot(manager, name, date(2026, 12, 2))
@@ -266,9 +311,9 @@ class FreshnessTest(unittest.TestCase):
         self.assertEqual(stale["expected_date"], "2026-12-07")
 
     def test_index_snapshot_must_be_synced_after_the_due_days_release(self):
-        self.add_snapshot_profiles()
-        manager = self.manager()
         name = "index_basic"
+        self.use_snapshot_profiles(name)
+        manager = self.manager()
         manager.mark_initialized_categories(categories=[self.profiles[name]["category"]])
         browser = self.browser(manager)
         self.register(browser)
@@ -310,8 +355,8 @@ class FreshnessTest(unittest.TestCase):
             self.assertFalse(report["stale_tables"])
 
     def test_empty_index_refresh_does_not_certify_previous_release(self):
-        self.add_snapshot_profiles()
         name = "index_basic"
+        self.use_snapshot_profiles(name)
 
         class Client:
             def query(self, profile, params, *, cancelled):
@@ -332,8 +377,8 @@ class FreshnessTest(unittest.TestCase):
         self.assertEqual(stale["last_snapshot_at"], "2026-12-07T17:59:00+08:00")
 
     def test_table_refresh_completes_snapshot_when_business_date_does_not_change(self):
-        self.add_snapshot_profiles()
         name = "fund_basic"
+        self.use_snapshot_profiles(name)
         calls = []
 
         class Client:

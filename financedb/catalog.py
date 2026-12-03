@@ -19,6 +19,11 @@ def load_profiles() -> dict[str, dict]:
     return {profile["id"]: profile for profile in payload["profiles"]}
 
 
+def retention_policy(profile: dict) -> str:
+    """Return the storage policy independently of the upstream request strategy."""
+    return profile.get("retention", "history")
+
+
 def catalog_snapshot(profiles: dict[str, dict] | None = None) -> dict:
     """Keep the official hierarchy independent from the registered ingestion profiles."""
     snapshot = json.loads((CATALOG_DIR / "tushare.json").read_text(encoding="utf-8"))

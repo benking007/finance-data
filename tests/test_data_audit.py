@@ -51,6 +51,15 @@ class DataAuditTest(unittest.TestCase):
                                         client=FixtureClient(rows), cancelled=lambda: False, notify=events.append)
         return status, plan, events[-1]
 
+    def test_legacy_membership_repair_plan_requires_a_complete_refresh(self):
+        profile = load_profiles()["ths_member"]
+        plan = [{"dataset_id": "ths_member", "params": {"ts_code": "885800.TI"}}]
+        updates = []
+        result = repair_category(None, {"ths_member": profile}, plan, client=None,
+                                 cancelled=lambda: False, notify=updates.append)
+        self.assertEqual((result["written"], result["skipped"], result["failed"]), (0, 1, 0))
+        self.assertIn("同步完整名单", updates[-1]["message"])
+
     def test_difference_drift_and_cap_leave_existing_rows_untouched(self):
         store = Store("sqlite://")
         self.addCleanup(store.close)

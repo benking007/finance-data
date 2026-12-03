@@ -135,6 +135,11 @@ class TableRefreshInput(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=128)
 
 
+class TableScheduleInput(TableRefreshInput):
+    enabled: bool
+    time: str | None = Field(default=None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
+
 class ScheduleInput(BaseModel):
     enabled: bool
     time: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -825,7 +830,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
                 state = {"has_token": False, "job": None, "active_jobs": [], "offline_job": None,
                          "incremental_job": None, "schedule": {}, "history": [],
                          "database": fixed_store.list_stats(), "target": target, "data_audit": None,
-                         "data_audit_categories": [], "table_refresh_jobs": []}
+                         "data_audit_categories": [], "table_refresh_jobs": [], "table_schedules": []}
             else:
                 state = request.app.state.jobs.state()
             return {**state, "catalog_coverage": coverage}
@@ -901,6 +906,16 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         @app.post("/ops/jobs/table-refresh", status_code=202, include_in_schema=False)
         def ops_start_table_refresh(input_data: TableRefreshInput, request: Request):
             run_operation(editable_operations(request).start_table_refresh, dataset_id=input_data.dataset_id)
+            return ops_state(request)
+
+        @app.put("/ops/table-schedules", include_in_schema=False)
+        def ops_table_schedule(input_data: TableScheduleInput, request: Request):
+            run_operation(editable_operations(request).set_table_schedule, **input_data.model_dump())
+            return ops_state(request)
+
+        @app.post("/ops/table-jobs", status_code=202, include_in_schema=False)
+        def ops_table_job(input_data: TableRefreshInput, request: Request):
+            run_operation(editable_operations(request).start_table_job, dataset_id=input_data.dataset_id)
             return ops_state(request)
 
         @app.post("/ops/jobs/stop", include_in_schema=False)

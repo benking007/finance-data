@@ -16,13 +16,15 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.exc import SQLAlchemyError
 
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
-from .catalog import catalog_snapshot, load_profiles
-from .freshness import DEFAULT_SNAPSHOT_CUTOFF, TRACKED_SNAPSHOTS, inspect_freshness, snapshot_observations
+from .catalog import catalog_snapshot, load_profiles, retention_policy
+from .freshness import DEFAULT_SNAPSHOT_CUTOFF, inspect_freshness, snapshot_observations, tracks_snapshot
 from .ingest import (
     SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, US_DAILY_RELEASE_TIME, CollectionRangeError,
     RateLimiter, TushareClient, category_worker_count, incremental_date_range, incremental_release_times,
     limit_history_days, profile_for_mode, recent_history_range, request_dependencies, run_ingestion,
 )
+from .schedule_policy import table_schedule_policy, table_schedule_target
+from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
 from .storage import timestamp
 from .targets import DatabaseTargets
 
@@ -54,6 +56,8 @@ US_FINANCIAL_IDS = {"us_income", "us_balancesheet", "us_cashflow", "us_fina_indi
 US_PLAN_TIMES = {
     US_DAILY: US_DAILY_RELEASE_TIME.strftime("%H:%M"), US_FINANCIAL: "07:00", US_FINANCIAL_WEEKLY: "07:00",
 }
+TABLE_RETRY_DELAY = timedelta(minutes=30)
+TABLE_RETRY_STATUSES = {"partial", "failed"}
 
 
 def runnable(profile, mode=None):
@@ -66,7 +70,7 @@ def runnable(profile, mode=None):
 
 def historical_table(profile):
     return (
-        runnable(profile, "history") and bool(profile.get("date_field"))
+        retention_policy(profile) == "history" and runnable(profile, "history") and bool(profile.get("date_field"))
         and profile["request"]["strategy"] not in SNAPSHOT_STRATEGIES
     )
 
@@ -179,6 +183,7 @@ class JobManager:
         history = []
         audit = {}
         initialized = None
+        table_schedule = None
         if store is not None:
             schedule = store.read_operation("schedule", schedule)
             category_plans = store.read_operation(CATEGORY_OPERATION, category_plans)
@@ -187,9 +192,11 @@ class JobManager:
             history = store.read_operation("job_history", history)
             audit = store.read_operation(DATA_AUDIT_OPERATION, {}) or {}
             initialized = store.read_operation(INITIALIZED_CATEGORIES_OPERATION)
+            table_schedule = store.read_operation(TABLE_SCHEDULE_OPERATION)
         return {"store": store, "_runs": {}, "_stats": [], "_stats_at": float("-inf"),
                 "_schedule": schedule, "_category_plans": category_plans, "_full_job": full_job, "_backfill_job": backfill_job,
                 "_initialized_categories": initialized,
+                "_table_schedule": table_schedule,
                 "_history": history, "_target_reachable": store is not None,
                 "_data_audit": audit.get("report"), "_audit_plan": audit.get("plan", [])}
 
@@ -213,8 +220,15 @@ class JobManager:
     def _active_runs(self):
         return [run for run in self._runs.values() if run.job["status"] in ACTIVE]
 
-    def _conflicting_run(self, lane, categories, datasets):
+    def _conflicting_run(self, lane, categories, datasets, *, independent=False):
         for run in self._active_runs():
+            separate_tables = independent or bool(run.job.get("table_targets"))
+            if (separate_tables and lane in {FAST_INCREMENTAL, SLOW_INCREMENTAL, TABLE_REFRESH}
+                    and run.job["mode"] == "incremental"):
+                if any(key in datasets and not entry["dependency"] for key, entry in run.datasets.items()):
+                    return run
+                if lane == SLOW_INCREMENTAL and run.job["lane"] == SLOW_INCREMENTAL:
+                    continue
             if run.job["lane"] != lane:
                 continue
             if lane == TABLE_REFRESH:
@@ -365,25 +379,34 @@ class JobManager:
             self._remember_initialized_categories(dict.fromkeys(categories, day))
 
     def _table_refresh_eligible(self, profile):
-        return (profile.get("category", "其他") in (self._initialized_categories or {})
-                and runnable(profile, "history") and runnable(profile, "incremental"))
+        return (runnable(profile, "history") and runnable(profile, "incremental")
+                and (tracks_snapshot(profile) or profile.get("category", "其他") in (self._initialized_categories or {})))
 
     def _snapshot_plans(self, profiles):
-        tracked = TRACKED_SNAPSHOTS & profiles.keys()
+        tracked = {dataset_id for dataset_id, profile in profiles.items() if tracks_snapshot(profile)}
         if not tracked:
             return {}
-        plans = self._plans_for_display()
+        scheduled = {}
+        if self._table_schedule is not None:
+            for dataset_id in tracked:
+                plan = self._table_schedule_config(dataset_id)
+                if plan["enabled"]:
+                    scheduled[dataset_id] = clock_time.fromisoformat(plan["time"])
+        else:
+            for category, plan in self._plans_for_display().items():
+                if not plan["enabled"] or category == US_FINANCIAL_WEEKLY:
+                    continue
+                scope = self._category_scope(category, plan)
+                included = tracked.intersection(self._with_dependencies(scope))
+                if included:
+                    cutoff = clock_time.fromisoformat(self._release_aligned_plan(plan, scope)["time"])
+                    for dataset_id in included:
+                        scheduled[dataset_id] = min(scheduled.get(dataset_id, cutoff), cutoff)
         snapshots = {}
         for dataset_id in tracked:
             category = profiles[dataset_id]["category"]
-            plan = plans.get(category)
-            cutoff = DEFAULT_SNAPSHOT_CUTOFF
-            if plan and plan["enabled"]:
-                scope = self._category_scope(category, plan)
-                if dataset_id in scope:
-                    cutoff = clock_time.fromisoformat(self._release_aligned_plan(plan, scope)["time"])
             initialized_on = _date_input((self._initialized_categories or {}).get(category))
-            snapshots[dataset_id] = cutoff, initialized_on
+            snapshots[dataset_id] = scheduled.get(dataset_id, DEFAULT_SNAPSHOT_CUTOFF), initialized_on
         return snapshots
 
     def freshness_report(self):
@@ -401,7 +424,7 @@ class JobManager:
             store = self.query_store()
             profile = self.profiles.get(dataset_id, {})
             if not self._table_refresh_eligible(profile):
-                raise ValueError("仅支持刷新已初始化且可增量采集的数据表")
+                raise ValueError("仅支持刷新可增量采集的当前名录、名单或已初始化的历史表")
             now = datetime.now(LOCAL_ZONE)
             profiles = {dataset_id: profile}
             report = inspect_freshness(store, profiles, now, snapshot_plans=self._snapshot_plans(profiles))
@@ -426,6 +449,11 @@ class JobManager:
         if first and last and first > last:
             raise ValueError("开始日期必须早于或等于结束日期")
         with self._lock:
+            selected = self._selected(datasets, mode)
+            if mode == "history" and datasets is not None and (first or last):
+                current = [key for key in selected if tracks_snapshot(self.profiles[key])]
+                if current:
+                    raise ValueError(f"请在新鲜度检测中同步以下当前名录或名单：{', '.join(current)}")
             is_full = mode == "history" and datasets is None and first is None and last is None
             initialized = {}
             if is_full:
@@ -439,7 +467,7 @@ class JobManager:
                     first, last = _date_input(previous["start"]), _date_input(previous["end"])
                 else:
                     first, last = recent_history_range(datetime.now(LOCAL_ZONE).date())
-            return self._launch(mode, self._selected(datasets, mode), first, last, "manual", is_full=is_full,
+            return self._launch(mode, selected, first, last, "manual", is_full=is_full,
                                 initialized_datasets=initialized)
 
     def start_history_backfill(self, *, dataset_id, start, end):
@@ -500,7 +528,7 @@ class JobManager:
 
     def _launch(self, mode, datasets, first, last, trigger, *, category=None, scheduled_target=None,
                 scheduled_categories=None, is_full=False, display_scope=None,
-                initialized_datasets=None, display_groups=None, lane=None):
+                initialized_datasets=None, display_groups=None, lane=None, table_targets=None, snapshot_times=None):
         self.query_store()
         initialized_datasets = initialized_datasets or {}
         work = [key for key in datasets if key not in initialized_datasets]
@@ -520,7 +548,9 @@ class JobManager:
                          "skipped": 0, "failed": 0, "rows": 0}
                    for key in datasets}
         categories = {entries[key]["category"] for key in visible}
-        if self._conflicting_run(kind, categories, visible):
+        if self._conflicting_run(kind, categories, visible, independent=bool(table_targets)):
+            if table_targets:
+                raise RuntimeError("已有相同数据表或通道的增量任务正在运行")
             if kind == TABLE_REFRESH:
                 raise RuntimeError("该表已有刷新任务正在运行")
             if kind == SLOW_INCREMENTAL:
@@ -535,10 +565,19 @@ class JobManager:
                "scheduled_target": scheduled_target, "scheduled_categories": scheduled_categories or {}, "is_full": is_full}
         if is_full:
             job["recent_history"] = True
+        if table_targets:
+            job["table_targets"] = table_targets
+            if len(table_targets) == 1:
+                dataset_id = next(iter(table_targets))
+                job.update(dataset_id=dataset_id, title=self.profiles[dataset_id].get("title", dataset_id))
+        if snapshot_times:
+            job["snapshot_times"] = snapshot_times
         if kind in {HISTORY_BACKFILL, TABLE_REFRESH}:
             job["dataset_id"], = visible
         if kind == TABLE_REFRESH:
-            job["title"] = self.profiles[job["dataset_id"]].get("title", job["dataset_id"])
+            profile = self.profiles[job["dataset_id"]]
+            job["title"] = profile.get("title", job["dataset_id"])
+            job["retention"] = retention_policy(profile)
         history = [job.copy(), *self._history]
         # A long offline run may still be active after many incremental runs.
         if len(history) > 60:
@@ -605,7 +644,8 @@ class JobManager:
 
     def start_data_audit(self, *, category):
         with self._lock:
-            visible = self._category_datasets.get(category)
+            visible = [key for key in self._category_datasets.get(category, ())
+                       if retention_policy(self.profiles[key]) != "current_membership"]
             if not visible:
                 raise ValueError("该分类暂无可走查的数据表")
             results = [{"dataset_id": dataset_id, "status": "queued", "start": None, "end": None,
@@ -823,12 +863,27 @@ class JobManager:
             if categories:
                 self._persist_job_views(job, categories=categories)
                 recovered_categories.update(categories)
+        if self._table_schedule is not None:
+            self._table_schedule = normalize_table_schedule(self._incremental_profiles(), self._table_schedule)
+        else:
+            inherited = self._inherited_table_schedules()
+            if any(plan["enabled"] for plan in inherited["plans"].values()):
+                self._save_table_schedules(inherited)
+        if self._table_schedule is not None:
+            recovered_tables = set()
+            for job in self._history:
+                tables = (job.get("table_targets") or {}).keys() - recovered_tables
+                if tables:
+                    self._persist_table_runs(job, tables=tables)
+                    recovered_tables.update(tables)
 
     def _save_category_plans(self, data):
         self.store.write_operation(CATEGORY_OPERATION, data)
         self._category_plans = data
 
     def _persist_job_views(self, job, *, categories=None):
+        if categories is None and job["status"] not in ACTIVE and job.get("table_targets"):
+            self._persist_table_runs(job)
         if job.get("is_full") and (self._full_job or {}).get("id") != job["id"]:
             state = job | {"categories": job.get("categories", []), "datasets": job.get("datasets", [])}
             self.store.write_operation(FULL_JOB_OPERATION, state)
@@ -883,6 +938,11 @@ class JobManager:
                 options["refresh_dataset"] = dataset_id
                 if "category_workers" in options:
                     options["category_workers"] = 1
+            if job["trigger"] == "table_manual" and tracks_snapshot(self.profiles[job["dataset_id"]]):
+                options["refresh_dataset"] = job["dataset_id"]
+            if job.get("snapshot_times"):
+                options["scheduled_snapshot_after"] = {key: datetime.fromisoformat(value)
+                                                       for key, value in job["snapshot_times"].items()}
             quota_lane = {FAST_INCREMENTAL: "incremental_fast", SLOW_INCREMENTAL: "incremental_slow"}.get(lane, "history")
             client = self._client_factory(token, quota_lane)
             if initialized_datasets:
@@ -919,7 +979,7 @@ class JobManager:
                 message = outcomes[final_status]
             if job["lane"] == TABLE_REFRESH and final_status == "complete":
                 profile = self.profiles[job["dataset_id"]]
-                if job["dataset_id"] in TRACKED_SNAPSHOTS:
+                if tracks_snapshot(profile):
                     observed = snapshot_observations(self.store, profile, [today]).get(today)
                     release = SNAPSHOT_RELEASE_TIMES.get(job["dataset_id"])
                     if not observed:
@@ -954,7 +1014,7 @@ class JobManager:
                     record.update(job)
                     if job.get("is_full") or job.get("category") or job.get("scheduled_categories") or job.get("dataset_id"):
                         record["categories"] = job_state["categories"]
-                    if job.get("dataset_id"):
+                    if job.get("dataset_id") or job.get("table_targets"):
                         record["datasets"] = job_state["datasets"]
                     self.store.write_operation("job_history", self._history)
                     self._persist_job_views(job_state)
@@ -971,6 +1031,114 @@ class JobManager:
                         self._runs.pop((TABLE_REFRESH, job["dataset_id"]))
                     self._wake.set()
 
+    def _incremental_profiles(self):
+        return {key: profile for key, profile in self.profiles.items() if runnable(profile, "incremental")}
+
+    def _legacy_table_rows(self, categories=None):
+        for category, plan in self._plans_for_display().items():
+            if category == US_FINANCIAL_WEEKLY or (categories is not None and category not in categories):
+                continue
+            scope = self._category_scope(category, plan)
+            effective = self._effective_category_plan(category, plan, scope)
+            run = self._category_plans["runs"].get(category, {})
+            yield plan | run | {"datasets": scope, "time": plan["time"], "last_target": effective["last_target"],
+                                "default_time": self._default_category_plan(category)["time"]}
+
+    def _inherited_table_schedules(self, categories=None):
+        return inherit_table_plans(self._incremental_profiles(), self._legacy_table_rows(categories))
+
+    def _save_table_schedules(self, state):
+        self.store.write_operation(TABLE_SCHEDULE_OPERATION, state)
+        self._table_schedule = state
+
+    def _sync_legacy_table_settings(self, categories=None):
+        if self._table_schedule is not None:
+            updated = self._inherited_table_schedules(categories)
+            scopes = self._schedule_datasets()
+            affected = {key for category in scopes if category != US_FINANCIAL_WEEKLY
+                        and (categories is None or category in categories) for key in scopes[category]}
+            plans = self._table_schedule["plans"].copy()
+            for key in affected:
+                current = plans.get(key, {})
+                if not current.get("explicit"):
+                    plans[key] = current | updated["plans"].get(key, DEFAULT_TABLE_PLAN)
+            self._save_table_schedules(self._table_schedule | {"plans": plans})
+
+    def _table_schedule_config(self, dataset_id, state=None):
+        state = self._table_schedule if state is None else state
+        plan = (state or {}).get("plans", {}).get(dataset_id, DEFAULT_TABLE_PLAN)
+        profile = self.profiles[dataset_id]
+        policy = table_schedule_policy(profile)
+        effective = max(plan.get("time") or policy["default_time"], policy.get("earliest_time") or "00:00")
+        return policy | plan | {"time": effective, "configured_time": plan.get("time")}
+
+    def set_table_schedule(self, *, dataset_id, enabled, time=None):
+        if not runnable(self.profiles.get(dataset_id, {}), "incremental"):
+            raise ValueError("该表暂无可用的增量采集配置")
+        self._validate_schedule(enabled, time if time is not None else "00:00")
+        with self._lock:
+            self.query_store()
+            state = self._table_schedule if self._table_schedule is not None else self._inherited_table_schedules()
+            previous = state["plans"].get(dataset_id, DEFAULT_TABLE_PLAN)
+            plan = self._configured_plan(previous, enabled, time) | {"explicit": True}
+            self._save_table_schedules(state | {"plans": state["plans"] | {dataset_id: plan}})
+            self._wake.set()
+
+    def _table_job_category(self, dataset_id):
+        if dataset_id in US_DAILY_IDS:
+            return US_DAILY
+        if dataset_id in US_FINANCIAL_IDS:
+            return US_FINANCIAL
+        return self.profiles[dataset_id].get("category", "其他")
+
+    def _launch_table_jobs(self, targets, lane, *, manual=False):
+        groups = {key: self._table_job_category(key) for key in targets}
+        category = next(iter(groups.values())) if len(set(groups.values())) == 1 else None
+        scheduled = {} if manual else {groups[key]: value for key, value in targets.items()}
+        snapshot_times = {key: datetime.combine(_date_input(day), clock_time.fromisoformat(
+            self._table_schedule_config(key)["time"]), LOCAL_ZONE).isoformat()
+            for key, day in targets.items() if day and tracks_snapshot(self.profiles[key])}
+        return self._launch("incremental", self._with_dependencies(targets), None, None,
+                            "table_manual" if manual else "table_schedule", category=category,
+                            scheduled_categories=scheduled, display_scope=targets, display_groups=groups,
+                            lane=lane, table_targets=targets, snapshot_times=snapshot_times)
+
+    def start_table_job(self, *, dataset_id):
+        if not runnable(self.profiles.get(dataset_id, {}), "incremental"):
+            raise ValueError("该表暂无可用的增量采集配置")
+        with self._lock:
+            self.query_store()
+            if self._table_schedule is None:
+                self._save_table_schedules(self._inherited_table_schedules())
+            lane = _category_lane(self._table_job_category(dataset_id))
+            return self._launch_table_jobs({dataset_id: None}, lane, manual=True)
+
+    def _persist_table_runs(self, job, *, tables=None):
+        state = self._table_schedule or self._inherited_table_schedules()
+        runs = state["runs"].copy()
+        results = {row["dataset_id"]: row for row in job.get("datasets", ())}
+        for key, target in job["table_targets"].items():
+            if (tables is not None and key not in tables) or not runnable(self.profiles.get(key, {}), "incremental"):
+                continue
+            previous = runs.get(key, {})
+            if previous.get("id") == job["id"]:
+                continue
+            result = results.get(key, {})
+            status = result.get("status", job["status"])
+            if status in ACTIVE | {"queued", "unstarted"} or job["status"] in {"interrupted", "cancelled"} and status not in COMPLETE_DATASET:
+                status = job["status"]
+            last_target = previous.get("last_target")
+            attempts = previous.get("attempts", 0)
+            if target is not None and status != "interrupted":
+                attempts = attempts + 1 if target == last_target else 1
+                last_target = target
+            runs[key] = {"id": job["id"], "last_target": last_target, "attempts": attempts,
+                         "last_status": status, "last_message": result.get("message") or job["message"],
+                         "last_started_at": job["started_at"], "last_finished_at": job["finished_at"],
+                         "last_trigger": job["trigger"]}
+        if runs != state["runs"]:
+            self._save_table_schedules(state | {"runs": runs})
+
     def set_schedule(self, *, enabled, time, datasets=None):
         self._validate_schedule(enabled, time)
         with self._lock:
@@ -983,6 +1151,7 @@ class JobManager:
             self._schedule = plan
             if self._category_plans["plans"] is not None:
                 self._save_category_plans(self._category_plans | {"plans": self._inherited_category_plans()})
+            self._sync_legacy_table_settings()
             self._wake.set()
             return self._schedule_state(datetime.now(LOCAL_ZONE), self._schedule)
 
@@ -1077,6 +1246,7 @@ class JobManager:
                 plans[category] = plans[category] | {"datasets": None}
             plans[category] = self._configured_plan(plans[category], enabled, time)
             self._save_category_plans(self._category_plans | {"plans": plans})
+            self._sync_legacy_table_settings({category})
             self._wake.set()
             incumbent = self._conflicting_run(_category_lane(category), {category}, set(self._category_scope(category, plans[category])))
             incremental = self._job_state(incumbent)
@@ -1155,7 +1325,7 @@ class JobManager:
             "next_run": self._next_category_target(now, effective).isoformat() if plan["enabled"] else None,
         }
         if run:
-            state.update({field: run[field] for field in ("last_started_at", "last_status", "last_message")})
+            state.update({field: run.get(field, state.get(field)) for field in ("last_started_at", "last_status", "last_message")})
         target = self._due_category_target(now, effective)
         active = job is not None and job["status"] in ACTIVE
         scheduled = job.get("scheduled_categories", {}) if active else {}
@@ -1180,6 +1350,113 @@ class JobManager:
                 state["next_run"] = next_run.isoformat() if plan["enabled"] else None
         return state
 
+    def _table_calendar(self, now):
+        sessions = {}
+
+        def session_open(calendar, exchange, market_date):
+            if self.store is None or not self._target_reachable:
+                return None
+            key = calendar, exchange
+            if key not in sessions:
+                day = now.date()
+                sessions[key] = self.store.calendar_sessions(day - timedelta(days=31), day + timedelta(days=31),
+                                                             exchange=exchange, dataset_id=calendar)
+            return sessions[key].get(market_date)
+
+        return session_open
+
+    def _table_retry_at(self, now, plan, run, target):
+        if (not target or run.get("last_target") != target.date().isoformat()
+                or run.get("last_status") not in TABLE_RETRY_STATUSES
+                or run.get("attempts", 0) != 1 or not run.get("last_finished_at")
+                or not self._due(now, target, plan | {"last_target": None})):
+            return None
+        return datetime.fromisoformat(run["last_finished_at"].replace("Z", "+00:00")) + TABLE_RETRY_DELAY
+
+    def _table_due(self, now, plan, run, session_open):
+        if not plan["enabled"]:
+            return None, None
+        target = table_schedule_target(now, plan["time"], plan, session_open=session_open)
+        if target is None:
+            return None, None
+        last_target = max(plan.get("last_target") or "", run.get("last_target") or "")
+        if self._due(now, target, plan | {"last_target": last_target}):
+            return target, None
+        retry_at = self._table_retry_at(now, plan, run, target)
+        return (target, None) if retry_at and now >= retry_at else (None, retry_at)
+
+    def _table_schedule_rows(self, now, jobs):
+        state = self._table_schedule if self._table_schedule is not None else self._inherited_table_schedules()
+        weekly, weekly_plan = self._weekly_recheck(state)
+        active = {key: (job, item) for job in jobs if job["mode"] == "incremental" and job["status"] in ACTIVE
+                  for item in job["datasets"] if not item["dependency"] for key in (item["dataset_id"],)}
+        session_open = self._table_calendar(now)
+        rows = []
+        for key, profile in self._incremental_profiles().items():
+            plan = self._table_schedule_config(key, state)
+            run = state["runs"].get(key, {})
+            lane = _category_lane(self._table_job_category(key))
+            row = plan | run | {"dataset_id": key, "title": profile.get("title", key), "category": profile["category"],
+                                "lane": lane, "start_blocked": self._conflicting_run(lane, set(), {key}, independent=True)
+                                is not None, "timezone": LOCAL_ZONE.key, "queued": False, "next_run": None}
+            due, retry_at = self._table_due(now, plan, run, session_open)
+            target = due
+            if plan["enabled"]:
+                target = due or table_schedule_target(now, plan["time"], plan, next_run=True, session_open=session_open)
+                if retry_at:
+                    target = min(target, retry_at) if target else retry_at
+            if key in weekly:
+                recheck = self._due_category_target(now, weekly_plan) or self._next_category_target(now, weekly_plan)
+                row["weekly_recheck"] = recheck.isoformat()
+                target = min(target, recheck) if target else recheck
+            row["next_run"] = target.isoformat() if target else None
+            if key in active:
+                job, item = active[key]
+                status = item["status"] if job["status"] == "running" else job["status"]
+                row.update(active_job_id=job["id"], last_status=status, last_started_at=job["started_at"],
+                           last_message=item.get("message") or job["message"])
+                if job.get("table_targets", {}).get(key) and plan["enabled"]:
+                    upcoming = table_schedule_target(now, plan["time"], plan, next_run=True, session_open=session_open)
+                    row["next_run"] = upcoming.isoformat() if upcoming else None
+            elif due:
+                row["queued"] = bool(self._token)
+                if not self._token:
+                    row.update(last_status="waiting_token", last_message="当前到期任务等待设置 Tushare Token。")
+            rows.append(row)
+        return rows
+
+    def _weekly_recheck(self, state):
+        plans = self._plans_for_display()
+        weekly_plan = plans.get(US_FINANCIAL_WEEKLY)
+        if not weekly_plan or not weekly_plan["enabled"]:
+            return (), None
+        weekly = [key for key in self._category_scope(US_FINANCIAL_WEEKLY, weekly_plan)
+                  if not (state["plans"].get(key, {}).get("explicit") and not state["plans"][key]["enabled"])]
+        return weekly, self._effective_category_plan(US_FINANCIAL_WEEKLY, weekly_plan, weekly)
+
+    def _check_table_schedules(self, now):
+        weekly, weekly_plan = self._weekly_recheck(self._table_schedule)
+        weekly_target = self._due_category_target(now, weekly_plan) if weekly else None
+        if weekly_target and not self._conflicting_run(SLOW_INCREMENTAL, {US_FINANCIAL_WEEKLY}, set(weekly)):
+            self._launch_categories({US_FINANCIAL_WEEKLY: weekly}, "category_schedule",
+                                    scheduled_categories={US_FINANCIAL_WEEKLY: weekly_target.date().isoformat()})
+        session_open = self._table_calendar(now)
+        ready = {FAST_INCREMENTAL: {}, SLOW_INCREMENTAL: {}}
+        for key, config in self._table_schedule["plans"].items():
+            if not config["enabled"] or not runnable(self.profiles.get(key, {}), "incremental"):
+                continue
+            plan = self._table_schedule_config(key)
+            run = self._table_schedule["runs"].get(key, {})
+            due, _ = self._table_due(now, plan, run, session_open)
+            if due is None or (key in weekly and due.weekday() == 5):
+                continue
+            lane = _category_lane(self._table_job_category(key))
+            if not self._conflicting_run(lane, set(), {key}, independent=True):
+                ready[lane][key] = due.date().isoformat()
+        for lane, targets in ready.items():
+            if targets:
+                self._launch_table_jobs(targets, lane)
+
     def _watch_schedule(self):
         while not self._shutdown.is_set():
             try:
@@ -1194,6 +1471,9 @@ class JobManager:
             if self._shutdown.is_set() or self.store is None or not self._token or self._repair_active():
                 return
             now = datetime.now(LOCAL_ZONE)
+            if self._table_schedule is not None:
+                self._check_table_schedules(now)
+                return
             plans = self._plans_for_display()
             if self._category_plans["plans"] is None and any(
                 plan["enabled"] and (category in US_PLAN_TIMES or _category_lane(category) == FAST_INCREMENTAL)
@@ -1324,6 +1604,7 @@ class JobManager:
                     "table_refresh_jobs": list(table_refresh_jobs.values()),
                     "offline_job": offline, "incremental_job": incremental, "incremental_jobs": incremental_jobs,
                     "schedule": self._schedule_state(now, self._schedule), "category_schedules": category_schedules,
+                    "table_schedules": self._table_schedule_rows(now, jobs.values()),
                     "history": deepcopy(self._history), "database": deepcopy(self._stats), "target": self.target_state(),
                     "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
                     "full_history_categories": list(categories), "initialized_categories": initialized,

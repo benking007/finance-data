@@ -183,13 +183,13 @@
           </div>
         </div>
         <div class="ops-card-body">
-          <p class="muted fine">检测当前目标库中已初始化的数据表。快照表按完整同步日期检测。发现数据滞后时，可同时刷新多张表。</p>
+          <p class="muted fine">当前名录和名单可直接同步。已初始化的历史日频表按应入库的交易日检测。</p>
           <p id="freshness-feedback" class="feedback" role="status"></p>
           <dl id="freshness-metrics" class="ops-kv" hidden></dl>
           <div id="freshness-results" class="table-scroller freshness-results" tabindex="0" aria-label="数据新鲜度检测结果" hidden></div>
           <details id="freshness-snapshots" class="freshness-details" hidden>
-            <summary id="freshness-snapshots-summary">已同步快照</summary>
-            <div id="freshness-snapshot-results" class="table-scroller freshness-results" tabindex="0" aria-label="已同步快照明细"></div>
+            <summary id="freshness-snapshots-summary">已同步名录和名单</summary>
+            <div id="freshness-snapshot-results" class="table-scroller freshness-results" tabindex="0" aria-label="已同步名录和名单明细"></div>
           </details>
           <details id="freshness-unknown" class="freshness-details" hidden>
             <summary id="freshness-unknown-summary">暂无法判断</summary>
@@ -296,10 +296,34 @@
 
       <section class="schedule-section" aria-labelledby="schedule-heading">
         <header class="section-header">
-          <div><h2 id="schedule-heading">分类定时增量</h2><p class="muted fine">不同分类的慢任务可以并行，计划按北京时间执行。离线和增量使用各自的请求额度。</p></div>
+          <div><h2 id="schedule-heading">数据表定时增量</h2><p class="muted fine">每张表可独立启用定时更新，执行时间使用北京时间。</p></div>
         </header>
-        <p id="category-schedule-feedback" class="feedback" role="status"></p>
-        <div id="category-schedule-grid" class="category-schedule-grid" aria-label="分类增量任务"></div>
+        <div class="panel table-schedule-panel" id="table-schedule-panel" hidden>
+          <div class="table-schedule-filter">
+            <label>数据分类<select id="table-schedule-category"></select></label>
+            <label>更新方式<select id="table-schedule-kind">
+              <option value="">全部方式</option>
+              <option value="daily">日频数据</option>
+              <option value="history">历史数据</option>
+              <option value="current">当前名录与名单</option>
+            </select></label>
+            <label>查找数据表<input id="table-schedule-search" type="search" placeholder="表名或接口代码"></label>
+            <p id="table-schedule-summary" class="muted fine" role="status"></p>
+          </div>
+          <div id="table-schedule-results" class="table-scroller table-schedule-scroller" tabindex="0" aria-label="数据表定时计划">
+            <table class="table-schedule-table">
+              <thead>
+                <tr><th scope="col">数据表</th><th scope="col">定时</th><th scope="col">执行时间</th><th scope="col">下次运行</th><th scope="col">更新状态</th><th scope="col">操作</th></tr>
+              </thead>
+              <tbody id="table-schedule-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <section class="category-jobs" aria-labelledby="category-jobs-heading">
+          <h3 id="category-jobs-heading">分类增量任务</h3>
+          <p id="category-schedule-feedback" class="feedback" role="status"></p>
+          <div id="category-schedule-grid" class="category-schedule-grid" aria-label="分类增量任务"></div>
+        </section>
       </section>
 
       <div class="ops-audit">

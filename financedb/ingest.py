@@ -29,6 +29,7 @@ import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
 from .business_tables import BusinessFieldError, business_tables, project_fields
+from .catalog import retention_policy
 from .announcement_scope import (
     AnnouncementScopeError, SCOPE_OPERATION, SCOPE_RETRY_COOLDOWN, SCOPE_SOURCE, SCOPE_VERSION,
     directory_label, fetch_exchange_codes, valid_codes,
@@ -80,6 +81,12 @@ def profile_for_mode(profile: Mapping[str, Any], mode: str, *, codes: Sequence[s
 
 def roster_filter_key(filters):
     return tuple((name, tuple(values)) for name, values in sorted((filters or {}).items()))
+
+
+def snapshot_scope_for(profile, day):
+    if retention_policy(profile) == "current_membership":
+        return f"snapshot:current_membership:v1:{day.isoformat()}"
+    return f"snapshot:{day.isoformat()}"
 
 
 class IngestError(Exception):
@@ -1789,6 +1796,8 @@ class _DatasetPull:
         force_refresh=False,
         snapshot_release=None,
         snapshot_observed_at=None,
+        current_membership_observed_at=None,
+        current_membership_counts=None,
     ) -> None:
         self.store = store
         self.client = client
@@ -1803,6 +1812,10 @@ class _DatasetPull:
         self.force_refresh = force_refresh
         self.snapshot_release = snapshot_release
         self.snapshot_observed_at = snapshot_observed_at
+        self.current_membership = retention_policy(profile) == "current_membership"
+        self.current_membership_observed_at = current_membership_observed_at
+        self.current_membership_counts = current_membership_counts or {}
+        self.membership_preview = self.current_membership and not current_membership_observed_at and auditor is None
         self._executor = None
         self._workers = 1
         self._network_stopped = Event()
@@ -1900,7 +1913,7 @@ class _DatasetPull:
         partition_id = _partition_id(self.profile, partition, self.scope)
         cap = self.profile.get("row_limit")
         split_scope = split_scope_message(self.profile, partition.params)
-        done = self.auditor is None and not self.force_refresh and self._stored(
+        done = self.auditor is None and not self.force_refresh and not self.membership_preview and self._stored(
             self.store.partition_done, self.meter.dataset_id, partition_id, row_limit=cap,
             expected_keys=partition.expected_keys, expected_rows=partition.expected_rows, split_scope=split_scope,
         )
@@ -1976,11 +1989,19 @@ class _DatasetPull:
             empty = not probe_needs_daily and self._probe_empty_range(partition, self.profile)
             return _FetchedPartition([], [], False, False, probe_needs_daily=not empty)
         try:
-            return fetch_validated_partition(self.client, self.profile, partition, self._network_cancelled)
+            result = fetch_validated_partition(self.client, self.profile, partition, self._network_cancelled)
         except MissingSourceData:
+            if self.current_membership:
+                raise IngestError("来源未提供该板块的完整成分，保留上一批名单") from None
             if not self._verified_empty_code_window(partition):
                 raise
             return _FetchedPartition([], [], False, False)
+        expected_count = self.current_membership_counts.get(partition.code)
+        if expected_count is not None and result.rows and not result.capped:
+            observed_count = len({row["con_code"] for row in result.rows})
+            if observed_count != expected_count:
+                raise IngestError(f"板块名录标注 {expected_count} 只成分，实收 {observed_count} 只，保留上一批名单")
+        return result
 
     def _verified_empty_code_window(self, partition):
         request = self.profile["request"]
@@ -2007,8 +2028,12 @@ class _DatasetPull:
         if self.auditor is not None:
             return self._stored(self.auditor.observe, self.profile, partition_id, partition, rows,
                                 status=status, source_count=source_count)
+        if self.membership_preview:
+            return {"row_count": 0}
         try:
             checkpoint = {"checkpoint_observed_at": self.snapshot_observed_at} if self.snapshot_observed_at else {}
+            if self.current_membership_observed_at:
+                checkpoint["current_membership_observed_at"] = self.current_membership_observed_at
             saved = self._stored(self.store.commit_partition, self.profile, partition_id, partition.params, rows,
                                  status=status, source_count=source_count, message=message, **checkpoint)
         except SQLAlchemyError as exc:
@@ -2074,6 +2099,15 @@ class _DatasetPull:
 
         raw, rows = result.raw, result.rows
         error = result.verification_error
+        if self.current_membership and (result.capped or error or result.incomplete_reason or not rows):
+            failure = error or IngestError(result.incomplete_reason or (
+                f"板块成分达到单次行数上限 {cap}，无法核验名单完整性" if result.capped
+                else "来源返回空的板块成分，保留上一批名单"
+            ))
+            self._failure(partition_id, partition, failure)
+            if self._stop_after_error(failure):
+                raise failure
+            return False
         if error or result.incomplete_reason:
             if error is None:
                 self._gateway_failures = 0
@@ -2186,7 +2220,7 @@ class _DatasetPull:
 
     def _failure(self, partition_id: str, partition: Partition, exc: IngestError) -> None:
         status = exc.status if isinstance(exc, RequestError) else "failed"
-        if self.auditor is None:
+        if self.auditor is None and not self.membership_preview:
             self._stored(self.store.record_failure, self.profile, partition_id, partition.params, str(exc), status=status)
         self._mark_issue(partition_id, partition, status, str(exc), 0)
 
@@ -2216,7 +2250,7 @@ def _ordered_targets(
     for dataset_id in tuple(remaining):
         request = profiles.get(dataset_id, {}).get("request", {})
         fields = ("date_code_source", "date_cap_code_source")
-        if request.get("strategy") == "date":
+        if request.get("strategy") == "date" or retention_policy(profiles.get(dataset_id, {})) == "current_membership":
             fields += ("code_source",)
         for field in fields:
             source_id = request.get(field)
@@ -2310,6 +2344,7 @@ def run_ingestion(
     history_policy_today: date | None = None,
     initialized_datasets: Mapping[str, str | None] | None = None,
     refresh_dataset: str | None = None,
+    scheduled_snapshot_after: Mapping[str, datetime] | None = None,
 ) -> dict[str, Any]:
     """Run ready datasets by category and commit each dataset in plan order."""
     if mode not in ("sample", "history", "incremental"):
@@ -2350,7 +2385,13 @@ def run_ingestion(
     if mode == "incremental":
         profiles = {key: profile_for_mode(profile, mode, codes=unique_codes) for key, profile in profiles.items()}
     scope = f"incremental:{today.isoformat()}" if mode == "incremental" else "history"
-    snapshot_scope = f"snapshot:{today.isoformat()}"
+    current_data_day = history_policy_today or today
+    membership_refresh = (mode != "sample" and not unique_codes and max_partitions is None and auditor is None
+                          and (recent_history or (start_date is None and end_date is None)))
+    refresh_profile = profiles.get(refresh_dataset, {}) if refresh_dataset else {}
+    membership_refresh_source = None
+    if membership_refresh and retention_policy(refresh_profile) == "current_membership":
+        membership_refresh_source = refresh_profile["request"]["code_source"]
     periodic_refresh = (mode == "incremental" and start_date is None and end_date is None and not unique_codes
                         and max_partitions is None and auditor is None and refresh_dataset is None)
     initialized = (initialized_datasets or {}) if recent_history else {}
@@ -2359,6 +2400,9 @@ def run_ingestion(
     universe_lifetimes = {}
     universe_locks = defaultdict(Lock)
     universe_lock = Lock()
+
+    def snapshot_day(profile):
+        return today if retention_policy(profile) == "history" else current_data_day
 
     def emit(details):
         if progress is not None:
@@ -2445,6 +2489,7 @@ def run_ingestion(
             selectors = [params for params in _grid(source_request)
                          if exchange is None or params.get("exchange") == exchange]
             initial_day = initialized.get(source)
+            snapshot_scope = snapshot_scope_for(source_profile, snapshot_day(source_profile))
             scopes = (snapshot_scope,) if initial_day is None else dict.fromkeys((snapshot_scope, f"snapshot:{initial_day}"))
             valid_source = strategy in ("snapshot", "parameter_grid") and bool(selectors)
             verified = valid_source and any(
@@ -2480,6 +2525,24 @@ def run_ingestion(
                 raise IngestError(f"{source} 的 {day.isoformat()} 标的目录尚未完整采集")
         return instrument_values(source, field, event_date=day)
 
+    def membership_counts(source):
+        source_profile = profiles[source]
+        verified_universe(source)
+        counts = defaultdict(set)
+        page_size = source_profile.get("row_limit") or 5000
+        cursor = None
+        while True:
+            board_page = store.query_rows(source_profile, cursor=cursor, limit=page_size,
+                                         fields=("ts_code", "count"))
+            for row in board_page["rows"]:
+                count = row.get("count")
+                if isinstance(count, int) and count >= 0:
+                    counts[row["ts_code"]].add(count)
+            cursor = board_page["next_cursor"]
+            if not cursor:
+                break
+        return {board: next(iter(values)) for board, values in counts.items() if len(values) == 1}
+
     def pull(dataset_id):
         profile = profiles.get(dataset_id)
         if callable(getattr(client, "dataset_metrics", None)):
@@ -2512,7 +2575,7 @@ def run_ingestion(
                 meter.message = "该数据集通过文件、实时、派生或账户专用流程处理"
             else:
                 is_snapshot = request["strategy"] in SNAPSHOT_STRATEGIES
-                dataset_scope = snapshot_scope if is_snapshot else scope
+                dataset_scope = snapshot_scope_for(profile, snapshot_day(profile)) if is_snapshot else scope
                 planning_end = end_date
                 if periodic_refresh and not is_snapshot:
                     completed_period = _completed_incremental_period(request, today, clock.time())
@@ -2520,22 +2583,34 @@ def run_ingestion(
                         planning_end = completed_period
                         dataset_scope = f"incremental:{request['incremental_cadence']}:{completed_period.isoformat()}"
                 release_time = SNAPSHOT_RELEASE_TIMES.get(dataset_id)
+                scheduled_snapshot = (scheduled_snapshot_after or {}).get(dataset_id)
                 snapshot_release = None
                 snapshot_observed_at = None
-                if is_snapshot and release_time:
+                current_membership_observed_at = None
+                current_membership_counts = None
+                if membership_refresh and retention_policy(profile) == "current_membership":
+                    current_membership_counts = membership_counts(request["code_source"])
+                    current_membership_observed_at = datetime.now(timezone.utc).isoformat(
+                        timespec="microseconds",
+                    ).replace("+00:00", "Z")
+                if is_snapshot and (release_time or scheduled_snapshot):
                     now = datetime.now(SHANGHAI)
                     # A snapshot started before release may finish writing after it.
                     snapshot_observed_at = now.astimezone(timezone.utc).isoformat(
                         timespec="microseconds",
                     ).replace("+00:00", "Z")
-                    if mode == "incremental" and today == now.date() and now.time() >= release_time:
+                    if mode == "incremental" and release_time and today == now.date() and now.time() >= release_time:
                         snapshot_release = datetime.combine(today, release_time, SHANGHAI)
+                    if scheduled_snapshot and scheduled_snapshot <= now:
+                        snapshot_release = max(snapshot_release or scheduled_snapshot, scheduled_snapshot)
                 runner = _DatasetPull(
                     store, client, profile, verified_universe,
                     dataset_scope, meter, limits, should_stop, verified_date_universe, auditor,
-                    force_refresh=dataset_id == refresh_dataset,
+                    force_refresh=dataset_id in {refresh_dataset, membership_refresh_source},
                     snapshot_release=snapshot_release,
                     snapshot_observed_at=snapshot_observed_at,
+                    current_membership_observed_at=current_membership_observed_at,
+                    current_membership_counts=current_membership_counts,
                 )
                 planning_day = today
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):

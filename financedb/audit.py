@@ -7,6 +7,7 @@ from hashlib import sha256
 from sqlalchemy.exc import SQLAlchemyError
 
 from .business_tables import BusinessFieldError, business_tables, project_fields
+from .catalog import retention_policy
 from .ingest import (
     IngestCancelled, IngestError, Partition, RequestError, fetch_validated_partition,
     profile_for_mode, roster_filter_key, run_ingestion,
@@ -167,10 +168,12 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
         code_param = effective["request"].get("code_param", "ts_code")
         if code_param == profile["request"].get("code_param", "ts_code") or code_param in item["params"]:
             profile = effective
-        if not profile.get("offline_enabled", True):
+        current_membership = retention_policy(profile) == "current_membership"
+        if not profile.get("offline_enabled", True) or current_membership:
             progress["skipped"] += 1
             progress["processed"] += 1
-            progress["message"] = f"{dataset_id} · 已停止离线采集"
+            reason = "请通过新鲜度检测同步完整名单" if current_membership else "已停止离线采集"
+            progress["message"] = f"{dataset_id} · {reason}"
             notify(progress.copy())
             continue
         partition = Partition(item["params"], datetime.fromisoformat(item["start"]) if item["start"] else None,

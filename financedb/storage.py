@@ -29,6 +29,7 @@ from .business_schema import (
     FactorValueStorageMismatch, check_mysql_business_schema, ensure_factor_value_storage, migrate_business_tables,
 )
 from .business_tables import BusinessFieldError, business_columns, business_metadata, business_row, business_tables, project_fields
+from .catalog import retention_policy
 
 
 DEFAULT_DATABASE_URL = "sqlite:///data/finance-v2.sqlite3"
@@ -271,6 +272,10 @@ def _publication_order(profile, row):
 def _key_fields(profile):
     keys = profile.get("key", ())
     return (keys,) if isinstance(keys, str) else tuple(keys)
+
+
+def _membership_watermark_key(dataset_id, code):
+    return f"membership:{_digest(json_text([dataset_id, code]))}"
 
 
 def _revision_key(profile, row, content_hash):
@@ -699,6 +704,12 @@ class Store:
                 )
             )}
 
+    def current_membership_observations(self, dataset_id, codes):
+        keys = {_membership_watermark_key(dataset_id, code): code for code in codes}
+        with self._read_connection() as conn:
+            rows = _matching_rows(conn, operations, ("name",), ((key,) for key in keys))
+            return {keys[row["name"]]: json.loads(row["payload"]) for row in rows}
+
     def compare_business_rows(self, profile, rows):
         """Return the supplied rows that would insert or update a business record."""
         table = business_tables[_profile_id(profile)]
@@ -718,7 +729,7 @@ class Store:
         return result
 
     def commit_partition(self, profile, partition_id, params, rows, *, status="complete", source_count=None, message="",
-                         checkpoint_observed_at=None):
+                         checkpoint_observed_at=None, current_membership_observed_at=None):
         dataset_id = _profile_id(profile)
         table = business_tables[dataset_id]
         observed_at = timestamp()
@@ -730,12 +741,62 @@ class Store:
             "row_count": len(current), "message": message[:1024], "updated_at": checkpoint_observed_at or observed_at,
         }
         with self._write_transaction() as conn:
-            self._write_business_rows(conn, table, profile, key_fields, current, history)
+            if current_membership_observed_at is not None:
+                latest = self._replace_membership(conn, table, profile, params, current, status,
+                                                  current_membership_observed_at)
+                batch["updated_at"] = latest
+                if latest != current_membership_observed_at:
+                    batch.update(row_count=0, message="已采用较新批次的板块成分")
+            else:
+                self._write_business_rows(conn, table, profile, key_fields, current, history)
             # A timed snapshot can renew its empty check while preserving verified data.
             self._save_partition(conn, batch, keep_complete=status in {"empty", "partial"}, row_limit=profile.get("row_limit"),
                                  split_scope=split_scope_message(profile, params),
                                  keep_empty=status != "empty" or checkpoint_observed_at is None)
         return {**batch, "params": params}
+
+    def _replace_membership(self, conn, table, profile, params, current, status, observed_at):
+        code_field = profile.get("code_field")
+        selector = profile["request"].get("code_param", "ts_code")
+        code = params.get(selector)
+        rows = [values for _, values in current.values()]
+        if (retention_policy(profile) != "current_membership" or status != "complete"
+                or set(params) != {selector} or not isinstance(code, str) or not code.strip()
+                or not rows or any(row.get(code_field) != code for row in rows)):
+            raise BusinessFieldError("板块成分替换需要已核验的单板块完整响应")
+        members = {row.get("con_code") for row in rows}
+        if len(members) != len(rows) or any(not member or not member.strip() for member in members):
+            raise BusinessFieldError("板块成分响应含重复或缺失的成分代码")
+
+        totals = self._lock_totals(conn, table.name)
+        if not totals["row_count"]:
+            # Older imports can have business rows without a count record.
+            totals.update(conn.execute(self.business_summary(table)).mappings().one())
+            if totals["row_count"]:
+                self._upsert(conn, dataset_counts, [totals], ["row_count", "min_date", "max_date"])
+        # History and incremental lanes can query the same board concurrently.
+        # The dataset's write lock protects its per-board observation watermark.
+        name = _membership_watermark_key(table.name, code)
+        previous = conn.scalar(select(operations.c.payload).where(operations.c.name == name).with_for_update())
+        if previous is not None:
+            previous = json.loads(previous)
+            if previous > observed_at:
+                return previous
+
+        column = table.c[code_field]
+        filters = [column == code]
+        if self.backend == "mysql":
+            filters.append(cast(column, mysql.BINARY) == cast(literal(code), mysql.BINARY))
+        old = conn.execute(select(table).where(*filters)).mappings().all()
+        if len(old) != len(rows) or {tuple(row.values()) for row in old} != {tuple(row.values()) for row in rows}:
+            conn.execute(table.delete().where(*filters))
+            self._insert_rows(conn, table, rows)
+            date_field = profile.get("date_field")
+            changes = [(normalize_date(row.get(date_field)), "") for row in old]
+            changes.extend(("", normalize_date(row.get(date_field))) for row in rows)
+            self._update_totals(conn, table, totals, len(rows) - len(old), changes)
+        self._upsert(conn, operations, [{"name": name, "payload": json_text(observed_at)}], ["payload"])
+        return observed_at
 
     def apply_business_rows(self, profile, rows):
         """Apply verified changes in one transaction without advancing ingest checkpoints."""

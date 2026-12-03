@@ -1,0 +1,104 @@
+"""Per-table incremental defaults and calendar-aware Beijing schedule targets."""
+
+from calendar import monthrange
+from datetime import datetime, time, timedelta
+
+from .catalog import retention_policy
+from .ingest import SHANGHAI, SNAPSHOT_RELEASE_TIMES, incremental_release_times, profile_for_mode
+
+
+DEFAULT_POLL_TIME = time(21, 30)
+PERIOD_CADENCES = {"week": "weekly", "month": "monthly"}
+US_FINANCIAL_TABLES = {"us_income", "us_balancesheet", "us_cashflow", "us_fina_indicator"}
+WEEKEND_RELEASE_TABLES = {"margin", "margin_detail"}
+LOW_FREQUENCY_TRADE_DATE_TABLES = {"fut_inv_weekly", "index_weight"}
+DAILY_REFERENCE_RATES = {"shibor", "shibor_quote", "hibor", "libor"}
+DAY = timedelta(days=1)
+
+
+def table_schedule_policy(profile):
+    """Describe the ingestion kind, polling cadence, and reviewed release time."""
+    profile = profile_for_mode(profile, "incremental")
+    dataset_id = profile.get("id")
+    request = profile["request"]
+    retention = retention_policy(profile)
+    same_day, next_day = incremental_release_times(profile)
+    period = request.get("incremental_cadence")
+
+    release = max(
+        (point for point in (same_day, next_day, SNAPSHOT_RELEASE_TIMES.get(dataset_id)) if point is not None),
+        default=None,
+    )
+    if period:
+        # The ingest planner assigns the closed period only after this cutoff.
+        period_cutoff = time.fromisoformat(request.get("incremental_release_time", "21:30"))
+        release = max(release or period_cutoff, period_cutoff)
+    elif request.get("incremental_include_today") and same_day is None:
+        release = max(release or DEFAULT_POLL_TIME, DEFAULT_POLL_TIME)
+
+    calendar_name = None
+    exchange = None
+    offset = 0
+    if request.get("trading_days") and not period and dataset_id not in WEEKEND_RELEASE_TABLES:
+        calendar_name = request.get("calendar_dataset") or "trade_cal"
+        exchange = request.get("exchange") or ("SSE" if calendar_name == "trade_cal" else None)
+        # Compare the calendar to the last date the incremental query can use.
+        offset = int(next_day is not None or not request.get("incremental_include_today"))
+    scheduled = PERIOD_CADENCES.get(period) or ("trading_day" if calendar_name else "daily")
+
+    grouped_periods = set(request.get("dimensions", {}).get("freq", ())) & {"week", "month"}
+    day_data = (
+        not period and not grouped_periods and request.get("unit", "day") == "day"
+        and dataset_id not in LOW_FREQUENCY_TRADE_DATE_TABLES
+        and (request.get("trading_days") or profile.get("date_field") in {"trade_date", "nav_date"}
+             or dataset_id in DAILY_REFERENCE_RATES)
+    )
+    kind = "current" if retention != "history" else "daily" if day_data else "history"
+    default = release or (time(7) if dataset_id in US_FINANCIAL_TABLES else DEFAULT_POLL_TIME)
+    return {
+        "default_time": default.strftime("%H:%M"),
+        "earliest_time": release.strftime("%H:%M") if release else None,
+        "cadence": scheduled,
+        "kind": kind,
+        "retention": retention,
+        "calendar": calendar_name,
+        "exchange": exchange,
+        "calendar_offset": offset,
+    }
+
+
+def table_schedule_target(now, clock, policy, *, next_run=False, session_open=None):
+    """Return the next future schedule target, or the most recent due target.
+
+    session_open(calendar, exchange, day) may report a known opening or closure.
+    Unknown dates keep their normal polling slot.
+    """
+    local_now = now.astimezone(SHANGHAI)
+    target_clock = time.fromisoformat(clock)
+    direction = 1 if next_run else -1
+    target_day = local_now.date()
+    if (next_run and local_now.time() >= target_clock) or (not next_run and local_now.time() < target_clock):
+        target_day += direction * DAY
+    cadence = policy["cadence"]
+
+    if cadence == "weekly":
+        weekday = policy.get("weekday", 4)
+        distance = (weekday - target_day.weekday()) * direction % 7
+        target_day += timedelta(days=direction * distance)
+    elif cadence == "monthly":
+        month_end = target_day.replace(day=monthrange(target_day.year, target_day.month)[1])
+        if not next_run and month_end > target_day:
+            month_end = target_day.replace(day=1) - DAY
+        target_day = month_end
+    elif cadence == "trading_day" and session_open and policy.get("calendar"):
+        market_offset = timedelta(days=policy["calendar_offset"])
+        # A matching local calendar can span weekends or extended holidays.
+        for _ in range(370):
+            market_day = target_day - market_offset
+            if session_open(policy["calendar"], policy["exchange"], market_day) is not False:
+                break
+            target_day += direction * DAY
+        else:
+            return None
+
+    return datetime.combine(target_day, target_clock, SHANGHAI)
