@@ -367,24 +367,30 @@ class RecentYearBackfillTest(unittest.TestCase):
             self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).status_code, 403)
             self.assertEqual(browser.post(BACKFILL_ENDPOINT, headers=HEADERS, json=body).status_code, 403)
 
-    def test_daily_coverage_reads_earliest_committed_date_with_no_upstream_request(self):
+    def test_daily_coverage_reads_committed_date_range_with_no_upstream_request(self):
         manager = self.manager(lambda *_: self.fail("覆盖日期查询不应访问 Tushare"))
         with self.browser(manager) as browser:
             self.register(browser)
             empty = browser.get(DAILY_COVERAGE_ENDPOINT)
             self.assertEqual(empty.status_code, 200, empty.text)
-            self.assertEqual(empty.json(), {"dataset_id": "daily", "min_date": None, "has_rows": False})
+            self.assertEqual(empty.json(), {"dataset_id": "daily", "min_date": None, "max_date": None, "has_rows": False})
 
             manager.store.apply_business_rows(self.daily, [
                 {"ts_code": "000001.SZ", "trade_date": "20260714"},
                 {"ts_code": "000001.SZ", "trade_date": "2025-06-12"},
             ])
-            self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json(), {
-                "dataset_id": "daily", "min_date": "2025-06-12", "has_rows": True,
-            })
+            with patch.object(manager.store, "business_summary", side_effect=AssertionError("expected stored summary")):
+                self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json(), {
+                    "dataset_id": "daily", "min_date": "2025-06-12", "max_date": "2026-07-14", "has_rows": True,
+                })
             browser.get("/ops/state")
-            manager.store.apply_business_rows(self.daily, [{"ts_code": "000001.SZ", "trade_date": "20240110"}])
-            self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json()["min_date"], "2024-01-10")
+            manager.store.apply_business_rows(self.daily, [
+                {"ts_code": "000001.SZ", "trade_date": "20240110"},
+                {"ts_code": "000001.SZ", "trade_date": "20261128"},
+            ])
+            self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json(), {
+                "dataset_id": "daily", "min_date": "2024-01-10", "max_date": "2026-11-28", "has_rows": True,
+            })
 
     def test_daily_coverage_falls_back_to_business_rows_and_tracks_target_switches(self):
         manager = self.manager(lambda *_: self.fail("覆盖日期查询不应访问 Tushare"))
@@ -405,22 +411,25 @@ class RecentYearBackfillTest(unittest.TestCase):
             with self.browser(manager) as browser:
                 self.register(browser)
                 self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json(), {
-                    "dataset_id": "daily", "min_date": None, "has_rows": True,
+                    "dataset_id": "daily", "min_date": None, "max_date": None, "has_rows": True,
                 })
                 with manager.store.engine.begin() as conn:
                     conn.execute(business_tables["daily"].insert(), [
                         {"ts_code": "000001.SZ", "trade_date": "2024-04-08"},
                         {"ts_code": "000001.SZ", "trade_date": "20240102"},
                     ])
-                self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json()["min_date"], "2024-01-02")
+                imported = {"dataset_id": "daily", "min_date": "2024-01-02", "max_date": "2024-04-08", "has_rows": True}
+                self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json(), imported)
 
                 target_endpoint = "/ops/database-target"
                 switched = browser.post(target_endpoint, headers=HEADERS, json={"kind": "mysql", "mysql": mysql_config})
                 self.assertEqual(switched.status_code, 200, switched.text)
-                self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json()["min_date"], "2015-03-16")
+                self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json(), {
+                    "dataset_id": "daily", "min_date": "2015-03-16", "max_date": "2015-03-16", "has_rows": True,
+                })
                 switched = browser.post(target_endpoint, headers=HEADERS, json={"kind": "sqlite"})
                 self.assertEqual(switched.status_code, 200, switched.text)
-                self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json()["min_date"], "2024-01-02")
+                self.assertEqual(browser.get(DAILY_COVERAGE_ENDPOINT).json(), imported)
 
     def test_factor_backfill_rejects_old_dates_and_records_the_clipped_window(self):
         requests = []

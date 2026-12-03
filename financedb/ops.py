@@ -17,9 +17,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles
+from .freshness import inspect_freshness
 from .ingest import (
     SNAPSHOT_STRATEGIES, CollectionRangeError, RateLimiter, TushareClient, category_worker_count,
-    limit_history_days, profile_for_mode, recent_history_range, request_dependencies, run_ingestion,
+    incremental_date_range, limit_history_days, profile_for_mode, recent_history_range, request_dependencies,
+    run_ingestion,
 )
 from .storage import timestamp
 from .targets import DatabaseTargets
@@ -41,6 +43,7 @@ INITIALIZATION_BATCH = ("期权数据", "港股数据", "量化因子库", "债�
 BACKFILL_OPERATION = "latest_history_backfill"
 DATA_AUDIT_OPERATION = "latest_data_audit"
 HISTORY_BACKFILL = "backfill"
+TABLE_REFRESH = "table_refresh"
 FAST_INCREMENTAL = "incremental_fast"
 SLOW_INCREMENTAL = "incremental"
 US_CATEGORY = "美股数据"
@@ -213,6 +216,10 @@ class JobManager:
         for run in self._active_runs():
             if run.job["lane"] != lane:
                 continue
+            if lane == TABLE_REFRESH:
+                if run.job["dataset_id"] in datasets:
+                    return run
+                continue
             if lane != SLOW_INCREMENTAL or any(
                 not entry["dependency"] and (key in datasets or entry["category"] in categories)
                 for key, entry in run.datasets.items()
@@ -356,6 +363,39 @@ class JobManager:
             day = self._initialization_day(previous) if previous else None
             self._remember_initialized_categories(dict.fromkeys(categories, day))
 
+    def _table_refresh_eligible(self, profile):
+        return (profile.get("category", "其他") in (self._initialized_categories or {})
+                and runnable(profile, "history") and runnable(profile, "incremental"))
+
+    def freshness_report(self):
+        with self.borrow_store() as store:
+            with self._lock:
+                if self.store is not store:
+                    raise RuntimeError("目标数据库已切换，请重新检测")
+                profiles = {key: profile for key, profile in self.profiles.items()
+                            if self._table_refresh_eligible(profile)}
+            return inspect_freshness(store, profiles, datetime.now(LOCAL_ZONE))
+
+    def start_table_refresh(self, *, dataset_id):
+        with self._lock:
+            store = self.query_store()
+            profile = self.profiles.get(dataset_id, {})
+            if not self._table_refresh_eligible(profile):
+                raise ValueError("仅支持刷新已初始化且可增量采集的数据表")
+            now = datetime.now(LOCAL_ZONE)
+            report = inspect_freshness(store, {dataset_id: profile}, now)
+            if not report["stale_tables"]:
+                raise RuntimeError("该表暂无已确认的待刷新数据，请重新检测")
+            stale = report["stale_tables"][0]
+            latest, expected = _date_input(stale["max_date"]), _date_input(stale["expected_date"])
+            try:
+                first, last = incremental_date_range(profile, now, start_after=latest, end=expected)
+            except CollectionRangeError as exc:
+                raise ValueError(str(exc)) from None
+            datasets = self._with_dependencies([dataset_id])
+            return self._launch("incremental", datasets, first, last, "table_refresh",
+                                display_scope=[dataset_id], lane=TABLE_REFRESH)
+
     def start_job(self, *, mode, datasets=None, start=None, end=None):
         if mode not in {"sample", "history", "incremental"}:
             raise ValueError("未知采集模式")
@@ -398,7 +438,7 @@ class JobManager:
         with self._lock:
             datasets = self._with_dependencies([dataset_id], "history")
             return self._launch("history", datasets, first, last, "history_backfill",
-                                display_scope=[dataset_id], backfill_dataset=dataset_id, lane=HISTORY_BACKFILL)
+                                display_scope=[dataset_id], lane=HISTORY_BACKFILL)
 
     def start_category_job(self, *, category):
         with self._lock:
@@ -436,7 +476,7 @@ class JobManager:
                             lane=_category_lane(next(iter(scopes))))
 
     def _launch(self, mode, datasets, first, last, trigger, *, category=None, scheduled_target=None,
-                scheduled_categories=None, is_full=False, display_scope=None, backfill_dataset=None,
+                scheduled_categories=None, is_full=False, display_scope=None,
                 initialized_datasets=None, display_groups=None, lane=None):
         self.query_store()
         initialized_datasets = initialized_datasets or {}
@@ -458,6 +498,8 @@ class JobManager:
                    for key in datasets}
         categories = {entries[key]["category"] for key in visible}
         if self._conflicting_run(kind, categories, visible):
+            if kind == TABLE_REFRESH:
+                raise RuntimeError("该表已有刷新任务正在运行")
             if kind == SLOW_INCREMENTAL:
                 raise RuntimeError("已有相同分类或数据集的慢速增量任务正在运行")
             label = {FAST_INCREMENTAL: "快速增量采集", HISTORY_BACKFILL: "单表历史回刷"}.get(kind, "离线采集")
@@ -470,8 +512,10 @@ class JobManager:
                "scheduled_target": scheduled_target, "scheduled_categories": scheduled_categories or {}, "is_full": is_full}
         if is_full:
             job["recent_history"] = True
-        if backfill_dataset is not None:
-            job["dataset_id"] = backfill_dataset
+        if kind in {HISTORY_BACKFILL, TABLE_REFRESH}:
+            job["dataset_id"], = visible
+        if kind == TABLE_REFRESH:
+            job["title"] = self.profiles[job["dataset_id"]].get("title", job["dataset_id"])
         history = [job.copy(), *self._history]
         # A long offline run may still be active after many incremental runs.
         if len(history) > 60:
@@ -485,9 +529,13 @@ class JobManager:
             for key, prior in list(self._runs.items()):
                 if prior.job["lane"] == kind and prior.job["status"] not in ACTIVE:
                     del self._runs[key]
-        else:
-            self._runs.pop(kind, None)
-        self._runs[job["id"] if kind == SLOW_INCREMENTAL else kind] = run
+        key = kind
+        if kind == SLOW_INCREMENTAL:
+            key = job["id"]
+        elif kind == TABLE_REFRESH:
+            key = (kind, job["dataset_id"])
+        self._runs.pop(key, None)
+        self._runs[key] = run
         self._history = history
         run.worker = Thread(target=self._run, args=(run, work, first, last, self._token, initialized_datasets),
                             name=f"finance-ingestion-{kind}", daemon=True)
@@ -497,6 +545,8 @@ class JobManager:
             job.update(status="failed", finished_at=timestamp(), message="无法启动采集进程。")
             self._history[0] = job.copy()
             self.store.write_operation("job_history", self._history)
+            if kind == TABLE_REFRESH:
+                self._runs.pop(key)
             raise
         return deepcopy(job)
 
@@ -801,9 +851,17 @@ class JobManager:
             if not datasets:
                 final_status, message = "complete", "所有分类均已初始化，本次跳过全库离线。"
                 return
-            quota_lane = {FAST_INCREMENTAL: "incremental_fast", SLOW_INCREMENTAL: "incremental_slow"}.get(job["lane"], "history")
-            client = self._client_factory(token, quota_lane)
+            lane = job["lane"]
             options = self._runner_options.copy()
+            if lane == TABLE_REFRESH:
+                dataset_id = job["dataset_id"]
+                category = self.profiles[dataset_id].get("category")
+                lane = FAST_INCREMENTAL if dataset_id in US_DAILY_IDS else _category_lane(category)
+                options["refresh_dataset"] = dataset_id
+                if "category_workers" in options:
+                    options["category_workers"] = 1
+            quota_lane = {FAST_INCREMENTAL: "incremental_fast", SLOW_INCREMENTAL: "incremental_slow"}.get(lane, "history")
+            client = self._client_factory(token, quota_lane)
             if initialized_datasets:
                 options["initialized_datasets"] = initialized_datasets
             today = datetime.now(LOCAL_ZONE).date()
@@ -829,14 +887,19 @@ class JobManager:
             else:
                 final_status, message = "failed", "采集未能完成，请查看数据集进度。"
             if (not job.get("category") and not job.get("scheduled_categories")
-                    and job["trigger"] != "history_backfill"
+                    and job["lane"] not in {HISTORY_BACKFILL, TABLE_REFRESH}
                     and isinstance(result, dict) and result.get("status") in {"complete", "partial", "failed", "cancelled"}):
                 outcomes = {"complete": "任务完成。", "partial": "任务已结束，部分数据集有缺口。",
                             "failed": "采集未能完成，请查看数据集进度。", "cancelled": "任务已暂停，可使用同一范围续跑。"}
                 final_status = result["status"]
                 message = outcomes[final_status]
+            if job["lane"] == TABLE_REFRESH and final_status == "complete" and last:
+                stored = self.store.dataset_count_summaries(job["dataset_id"]).get(job["dataset_id"], {})
+                latest = _date_input(stored.get("max_date"))
+                if latest is None or latest < last:
+                    final_status, message = "partial", "刷新请求已结束，目标日期的数据仍未入库。"
         except Exception as exc:
-            message = f"任务发生错误（{type(exc).__name__}）。"
+            final_status, message = "failed", f"任务发生错误（{type(exc).__name__}）。"
         finally:
             try:
                 if client is not None and hasattr(client, "close"):
@@ -871,6 +934,8 @@ class JobManager:
                         if final_status == "interrupted":
                             self._schedule["last_target"] = None
                         self.store.write_operation("schedule", self._schedule)
+                    if job["lane"] == TABLE_REFRESH:
+                        self._runs.pop((TABLE_REFRESH, job["dataset_id"]))
                     self._wake.set()
 
     def set_schedule(self, *, enabled, time, datasets=None):
@@ -1187,13 +1252,18 @@ class JobManager:
             now = datetime.now(LOCAL_ZONE)
             jobs = {kind: self._job_state(run) for kind, run in reversed(self._runs.items())}
             offline = jobs.get("offline")
-            incremental_jobs = [job for job in jobs.values() if job["mode"] == "incremental"]
+            incremental_jobs = [job for job in jobs.values()
+                                if job["mode"] == "incremental" and job["lane"] != TABLE_REFRESH]
             incremental = next((job for job in incremental_jobs if job["status"] in ACTIVE),
                                incremental_jobs[0] if incremental_jobs else None)
             active_jobs = [job for job in jobs.values() if job["status"] in ACTIVE]
             job = active_jobs[0] if active_jobs else next(iter(jobs.values()), None)
             full_job = offline if offline and offline.get("is_full") else deepcopy(self._full_job)
             backfill_job = jobs.get(HISTORY_BACKFILL) or deepcopy(self._backfill_job)
+            table_refresh_jobs = {job["dataset_id"]: job for job in jobs.values() if job["lane"] == TABLE_REFRESH}
+            for record in self._history:
+                if record.get("lane") == TABLE_REFRESH and record["dataset_id"] not in table_refresh_jobs:
+                    table_refresh_jobs[record["dataset_id"]] = deepcopy(record)
             category_jobs = {(active["lane"], group["name"]): active for active in active_jobs
                              if active["mode"] == "incremental" for group in active["categories"]}
             category_schedules = [self._category_state(category, plan, now, category_jobs.get((_category_lane(category), category)))
@@ -1202,6 +1272,7 @@ class JobManager:
             initialized = [name for name in categories if name in (self._initialized_categories or {})]
             return {"has_token": bool(self._token), "token_saved": self._token_saved, "job": job, "full_job": full_job,
                     "history_backfill": backfill_job, "active_jobs": active_jobs,
+                    "table_refresh_jobs": list(table_refresh_jobs.values()),
                     "offline_job": offline, "incremental_job": incremental, "incremental_jobs": incremental_jobs,
                     "schedule": self._schedule_state(now, self._schedule), "category_schedules": category_schedules,
                     "history": deepcopy(self._history), "database": deepcopy(self._stats), "target": self.target_state(),

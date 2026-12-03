@@ -905,16 +905,17 @@ class Store:
             return {row["dataset_id"]: dict(row) for row in conn.execute(query).mappings()}
 
     def dataset_date_coverage(self, dataset_id):
-        """Read the first stored business date without scanning managed tables."""
-        totals = select(dataset_counts.c.row_count, dataset_counts.c.min_date).where(
+        """Read the stored business date range without scanning managed tables."""
+        totals = select(dataset_counts.c.row_count, dataset_counts.c.min_date, dataset_counts.c.max_date).where(
             dataset_counts.c.dataset_id == dataset_id
         )
         with self._read_connection() as conn:
             coverage = conn.execute(totals).mappings().one_or_none()
-            if not coverage or not coverage["row_count"] or not coverage["min_date"]:
+            if not coverage or not (coverage["row_count"] and coverage["min_date"] and coverage["max_date"]):
                 # An imported table can contain business rows before it has a coverage summary.
                 coverage = conn.execute(self.business_summary(business_tables[dataset_id])).mappings().one()
-        return {"min_date": coverage["min_date"] or None, "has_rows": bool(coverage["row_count"])}
+        return {"min_date": coverage["min_date"] or None, "max_date": coverage["max_date"] or None,
+                "has_rows": bool(coverage["row_count"])}
 
     def list_stats_for(self, dataset_id):
         item = self._empty_stats(dataset_id)

@@ -175,6 +175,25 @@
         </form>
       </section>
 
+      <section class="panel freshness-panel" aria-labelledby="freshness-heading">
+        <div class="ops-card-header">
+          <h2 id="freshness-heading">新鲜度检测</h2>
+          <div class="schedule-card-actions">
+            <button class="primary" id="freshness-scan" type="button" disabled>检测新鲜度</button>
+          </div>
+        </div>
+        <div class="ops-card-body">
+          <p class="muted fine">检测当前目标库中已初始化的数据表。发现数据滞后时，可同时刷新多张不同的数据表。</p>
+          <p id="freshness-feedback" class="feedback" role="status"></p>
+          <dl id="freshness-metrics" class="ops-kv" hidden></dl>
+          <div id="freshness-results" class="table-scroller freshness-results" tabindex="0" aria-label="数据新鲜度检测结果" hidden></div>
+          <details id="freshness-unknown" class="freshness-unknown" hidden>
+            <summary id="freshness-unknown-summary">暂无法判断</summary>
+            <div id="freshness-unknown-results" class="table-scroller freshness-results" tabindex="0" aria-label="暂无法判断新鲜度的数据表"></div>
+          </details>
+        </div>
+      </section>
+
       <section class="panel data-audit-panel" aria-labelledby="data-audit-heading">
         <div class="ops-card-header">
           <h2 id="data-audit-heading">数据走查</h2>

@@ -131,6 +131,10 @@ class HistoryBackfillInput(BaseModel):
     end: str = Field(min_length=1, max_length=10)
 
 
+class TableRefreshInput(BaseModel):
+    dataset_id: str = Field(min_length=1, max_length=128)
+
+
 class ScheduleInput(BaseModel):
     enabled: bool
     time: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -821,7 +825,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
                 state = {"has_token": False, "job": None, "active_jobs": [], "offline_job": None,
                          "incremental_job": None, "schedule": {}, "history": [],
                          "database": fixed_store.list_stats(), "target": target, "data_audit": None,
-                         "data_audit_categories": []}
+                         "data_audit_categories": [], "table_refresh_jobs": []}
             else:
                 state = request.app.state.jobs.state()
             return {**state, "catalog_coverage": coverage}
@@ -883,6 +887,20 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         @app.post("/ops/jobs/history-backfill", status_code=202, include_in_schema=False)
         def ops_history_backfill(input_data: HistoryBackfillInput, request: Request):
             run_operation(editable_operations(request).start_history_backfill, **input_data.model_dump())
+            return ops_state(request)
+
+        @app.get("/ops/freshness", include_in_schema=False)
+        def ops_freshness(request: Request):
+            require_user(request, admin=True)
+            jobs = request.app.state.jobs
+            if jobs is None:
+                return {"checked_at": None, "total": 0, "checked": 0, "fresh": 0, "unknown": 0,
+                        "stale_tables": [], "unknown_tables": []}
+            return run_operation(jobs.freshness_report)
+
+        @app.post("/ops/jobs/table-refresh", status_code=202, include_in_schema=False)
+        def ops_start_table_refresh(input_data: TableRefreshInput, request: Request):
+            run_operation(editable_operations(request).start_table_refresh, dataset_id=input_data.dataset_id)
             return ops_state(request)
 
         @app.post("/ops/jobs/stop", include_in_schema=False)

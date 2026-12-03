@@ -32,6 +32,10 @@ const app = {
   historyTreeLoading: false,
   historyTable: null,
   historyCoverageRequest: null,
+  freshness: null,
+  freshnessRequest: null,
+  tableRefreshPending: new Set(),
+  tableRefreshErrors: new Map(),
   scheduleCards: new Map(),
 };
 
@@ -723,7 +727,8 @@ function incrementalJobs(state) {
 }
 
 function collectionActive(state) {
-  const jobs = state?.active_jobs ?? [collectionJob(state, "offline"), state?.history_backfill, ...incrementalJobs(state)];
+  const jobs = state?.active_jobs ?? [collectionJob(state, "offline"), state?.history_backfill,
+    ...incrementalJobs(state), ...(state?.table_refresh_jobs || [])];
   return jobs.some((job) => jobActive(job?.status));
 }
 
@@ -753,6 +758,7 @@ function jobBlockedReason(state, lane, startBlocked) {
   if (lane === "backfill") {
     return jobActive(state.history_backfill?.status) ? "当前单表回刷结束后可启动。" : collectionUnavailableReason(state);
   }
+  if (lane === "table-refresh") return collectionUnavailableReason(state);
   if (lane === "offline" && jobActive(collectionJob(state, lane)?.status)) return "当前离线任务结束后可启动。";
   if (lane && lane !== "offline") {
     const busy = startBlocked ?? incrementalJobs(state)
@@ -770,7 +776,7 @@ function stopCollection(job, message, target) {
 }
 
 function updateDatabaseTargetControls(state) {
-  const jobRunning = collectionActive(state);
+  const jobRunning = collectionActive(state) || app.tableRefreshPending.size > 0;
   const auditRunning = dataAuditActive(state?.data_audit);
   const choicesDisabled = !state?.target || app.config.demo || app.targetSubmitting || jobRunning || auditRunning;
   const showMySQL = element("database-target-mysql").checked;
@@ -823,6 +829,12 @@ function targetIdentity(target) {
 
 function resetForDatabaseTarget(state) {
   app.fullJob = null;
+  app.freshnessRequest?.abort();
+  app.freshnessRequest = null;
+  app.freshness = null;
+  app.tableRefreshErrors.clear();
+  renderFreshnessUnknown(null);
+  feedback("freshness-feedback");
   feedback("job-initialization-feedback");
   feedback("history-backfill-feedback");
   void loadHistoryTableCoverage(state);
@@ -1025,23 +1037,24 @@ async function loadHistoryTableCoverage(state = app.ops) {
     return;
   }
   if (state && !databaseReady(state)) {
-    feedback(status, "目标数据库连接后可查询最早数据日期。");
+    feedback(status, "目标数据库连接后可查询数据日期范围。");
     return;
   }
 
   const controller = new AbortController();
   app.historyCoverageRequest = controller;
-  feedback(status, "正在查询最早数据日期…");
+  feedback(status, "正在查询数据日期范围…");
   try {
-    const {min_date, has_rows} = await request(
+    const {min_date, max_date, has_rows} = await request(
       `/ops/history-datasets/${encodeURIComponent(datasetId)}/coverage`, {signal: controller.signal},
     );
     if (controller.signal.aborted) return;
-    const message = min_date ? `当前库最早数据日期 ${displayDate(min_date)}`
+    const message = min_date || max_date
+      ? `当前库最早数据日期 ${displayDate(min_date)} · 最新数据日期 ${displayDate(max_date)}`
       : has_rows ? "当前库已有记录，暂无可用日期。" : "当前库中此表尚未入库。";
     feedback(status, message);
   } catch (error) {
-    if (!controller.signal.aborted) feedback(status, `查询最早数据日期失败（${error.message}）`, true);
+    if (!controller.signal.aborted) feedback(status, `查询数据日期范围失败（${error.message}）`, true);
   }
 }
 
@@ -1297,6 +1310,140 @@ function auditCount(value) {
   return Number.isInteger(value) && value >= 0 ? number.format(value) : "—";
 }
 
+function freshnessTableName(row) {
+  const name = node("div", undefined, "stage-result");
+  name.append(node("strong", row.title || row.dataset_id), node("code", row.dataset_id));
+  if (row.category) name.append(node("span", row.category, "muted fine"));
+  return name;
+}
+
+function renderFreshnessUnknown(report) {
+  const rows = report?.unknown_tables || [];
+  const details = element("freshness-unknown");
+  details.hidden = !rows.length;
+  if (!rows.length) {
+    details.open = false;
+    element("freshness-unknown-results").replaceChildren();
+    return;
+  }
+  element("freshness-unknown-summary").textContent = `暂无法判断 · ${number.format(rows.length)} 张表`;
+  asTable(element("freshness-unknown-results"), ["数据表", "当前最新日期", "预期最新日期", "原因"],
+    rows.map((row) => [freshnessTableName(row), displayDate(row.max_date), displayDate(row.expected_date), row.reason]));
+}
+
+function renderFreshness(state) {
+  const report = app.freshness;
+  const scanning = Boolean(app.freshnessRequest);
+  const scan = element("freshness-scan");
+  scan.disabled = !state || !databaseReady(state) || app.targetSubmitting || scanning;
+  scan.textContent = scanning ? "检测中…" : "检测新鲜度";
+  scan.title = state && !databaseReady(state) ? "请先连接目标数据库。" : "";
+
+  const metrics = element("freshness-metrics");
+  metrics.hidden = !report;
+  if (report) kv(metrics, [
+    ["检测时间", displayTime(report.checked_at)],
+    ["已检测", auditCount(report.checked)],
+    ["待刷新", auditCount(report.stale_tables.length)],
+  ]);
+
+  const jobs = new Map((state?.table_refresh_jobs || []).map((job) => [job.dataset_id, job]));
+  const rows = new Map((report?.stale_tables || []).map((row) => [row.dataset_id, row]));
+  for (const [id, job] of jobs) {
+    if (jobActive(job.status) && !rows.has(id)) rows.set(id, {dataset_id: id, title: job.title});
+  }
+  const target = element("freshness-results");
+  target.hidden = !report && !rows.size;
+  if (target.hidden) return;
+
+  const focusedDataset = document.activeElement?.dataset?.tableRefresh;
+  let focusedButton;
+  const blocked = state ? jobBlockedReason(state, "table-refresh") : "正在读取采集状态。";
+  const columns = ["数据表", "当前最新日期", "预期最新日期", "检测说明", "刷新进度", "操作"];
+  asTable(target, columns, [...rows.values()].map((row) => {
+    const id = row.dataset_id;
+    const job = jobs.get(id);
+    const pending = app.tableRefreshPending.has(id);
+    const active = jobActive(job?.status);
+    const status = pending && !active ? "starting" : job?.status;
+    const progress = node("div", undefined, "stage-result");
+    progress.append(badge(status, "待刷新"));
+    if (job && active) {
+      const bar = node("progress");
+      const percent = node("span");
+      bar.setAttribute("aria-label", `${row.title || id}刷新进度`);
+      const line = node("div", undefined, "schedule-progress");
+      line.append(bar, percent);
+      progress.append(line);
+      drawProgress(bar, percent, progressOf(job.categories || [], job.datasets || [], status), status);
+    }
+    const issue = job && datasetIssue(job.datasets || []);
+    const submissionError = !active && app.tableRefreshErrors.get(id);
+    const message = submissionError || issue || job?.message;
+    if (message) progress.append(node("span", message, submissionError || issue ? "stage-issue" : "muted fine"));
+
+    const refresh = node("button", "单表刷新", "button");
+    refresh.type = "button";
+    refresh.dataset.tableRefresh = id;
+    refresh.setAttribute("aria-label", `刷新${row.title || id}`);
+    refresh.title = pending ? "正在提交刷新任务。" : active ? "当前数据表正在刷新。"
+      : blocked || (app.targetSubmitting ? "正在切换目标数据库。" : "");
+    refresh.disabled = Boolean(refresh.title);
+    refresh.addEventListener("click", () => void startTableRefresh(id));
+    if (focusedDataset === id) focusedButton = refresh;
+    return [freshnessTableName(row), displayDate(row.max_date), displayDate(row.expected_date), row.reason || "—", progress, refresh];
+  }), report?.checked ? "本次检测未发现需要刷新的数据表。" : "暂无可判断新鲜度的已初始化数据表。");
+  if (focusedButton && !focusedButton.disabled) focusedButton.focus({preventScroll: true});
+}
+
+async function loadFreshness() {
+  const state = app.ops;
+  if (!state || !databaseReady(state) || app.targetSubmitting) return;
+  app.freshnessRequest?.abort();
+  const controller = new AbortController();
+  app.freshnessRequest = controller;
+  feedback("freshness-feedback");
+  renderFreshness(state);
+  try {
+    const report = await request("/ops/freshness", {signal: controller.signal});
+    if (!controller.signal.aborted) {
+      app.freshness = report;
+      renderFreshnessUnknown(report);
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) feedback("freshness-feedback", error.message, true);
+  } finally {
+    if (app.freshnessRequest === controller) {
+      app.freshnessRequest = null;
+      renderFreshness(app.ops);
+    }
+  }
+}
+
+async function startTableRefresh(id) {
+  const state = app.ops;
+  if (!state || jobBlockedReason(state, "table-refresh") || app.targetSubmitting
+      || app.tableRefreshPending.has(id)
+      || state.table_refresh_jobs?.some((job) => job.dataset_id === id && jobActive(job.status))) return;
+  const target = targetIdentity(state.target);
+  app.tableRefreshPending.add(id);
+  app.tableRefreshErrors.delete(id);
+  renderFreshness(state);
+  updateDatabaseTargetControls(state);
+  try {
+    await request("/ops/jobs/table-refresh", {method: "POST", body: JSON.stringify({dataset_id: id})});
+    await pollOperations();
+  } catch (error) {
+    if (target === targetIdentity(app.ops?.target)) app.tableRefreshErrors.set(id, error.message);
+  } finally {
+    app.tableRefreshPending.delete(id);
+    if (app.ops) {
+      renderFreshness(app.ops);
+      updateDatabaseTargetControls(app.ops);
+    }
+  }
+}
+
 function auditDifferences(result) {
   return (result.missing || 0) + (result.changed || 0);
 }
@@ -1394,6 +1541,7 @@ function renderDataAudit(state) {
 }
 
 function jobHistoryTitle(entry) {
+  if (entry.trigger === "table_refresh") return `单表刷新 · ${entry.title || entry.dataset_id}`;
   if (entry.trigger === "history_backfill") {
     const label = historyTableLabel(findHistoryTable(app.historyTree, entry.dataset_id)) || entry.dataset_id;
     return `单表回刷 · ${label}`;
@@ -1410,6 +1558,7 @@ function jobHistoryTitle(entry) {
 function renderOperations(state) {
   const previousTarget = targetIdentity(app.ops?.target);
   const previousBackfill = app.ops?.history_backfill;
+  const previousRefreshJobs = app.ops?.table_refresh_jobs || [];
   const previouslySavedToken = app.ops?.token_saved;
   const targetChanged = previousTarget && previousTarget !== targetIdentity(state.target);
   if (targetChanged) resetForDatabaseTarget(state);
@@ -1429,6 +1578,11 @@ function renderOperations(state) {
     control.disabled = app.config.demo || jobRunning || auditsRunning;
   }
   renderDataAudit(state);
+  renderFreshness(state);
+  if (!targetChanged && app.freshness && state.table_refresh_jobs?.some((job) => job.finished_at
+    && !previousRefreshJobs.some((prior) => prior.id === job.id && prior.finished_at === job.finished_at))) {
+    void loadFreshness();
+  }
   renderFullJob(state);
   renderHistoryBackfill(state);
   renderScheduleCards(state);
@@ -1478,6 +1632,7 @@ async function performOperation(path, method, body, success, target = "ops-statu
 
 element("refresh").addEventListener("click", loadCatalog);
 element("ops-refresh").addEventListener("click", pollOperations);
+element("freshness-scan").addEventListener("click", loadFreshness);
 element("history-backfill-retry").addEventListener("click", loadHistoryDatasets);
 element("search").addEventListener("input", renderList);
 element("category").addEventListener("change", () => {
@@ -1584,6 +1739,7 @@ element("database-target-form").addEventListener("submit", async (event) => {
   app.targetSubmitting = true;
   void loadHistoryTableCoverage();
   updateDatabaseTargetControls(app.ops);
+  renderFreshness(app.ops);
   try {
     const saved = await performOperation("/ops/database-target", "POST", body,
       `已初始化并使用${mysql ? " MySQL" : "本地 SQLite"}。`, "database-target-feedback");
@@ -1597,6 +1753,7 @@ element("database-target-form").addEventListener("submit", async (event) => {
   } finally {
     app.targetSubmitting = false;
     void loadHistoryTableCoverage();
+    renderFreshness(app.ops);
     if (app.ops) renderDatabaseTarget(app.ops);
   }
 });

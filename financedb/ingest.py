@@ -631,6 +631,16 @@ def _range(
     return start, end
 
 
+def incremental_date_range(profile, now, *, start_after=None, end=None):
+    profile = profile_for_mode(profile, "incremental")
+    first, last = _range(profile, "incremental", now.date(), None, end, now.time())
+    if start_after is not None:
+        first = max(first, start_after + DAY)
+    if first > last:
+        raise CollectionRangeError("当前增量窗口中没有待刷新的日期")
+    return first, last
+
+
 def _grid(request: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
     dimensions = request.get("dimensions", {})
     combinations = itertools.product(*dimensions.values())
@@ -1730,6 +1740,7 @@ class _DatasetPull:
         cancelled: Cancelled | None,
         dated_universe: DatedUniverse | None = None,
         auditor=None,
+        force_refresh=False,
     ) -> None:
         self.store = store
         self.client = client
@@ -1741,6 +1752,7 @@ class _DatasetPull:
         self.cancelled = cancelled
         self.dated_universe = dated_universe
         self.auditor = auditor
+        self.force_refresh = force_refresh
         self._executor = None
         self._workers = 1
         self._network_stopped = Event()
@@ -1838,7 +1850,7 @@ class _DatasetPull:
         partition_id = _partition_id(self.profile, partition, self.scope)
         cap = self.profile.get("row_limit")
         split_scope = split_scope_message(self.profile, partition.params)
-        done = self.auditor is None and self._stored(
+        done = self.auditor is None and not self.force_refresh and self._stored(
             self.store.partition_done, self.meter.dataset_id, partition_id, row_limit=cap,
             expected_keys=partition.expected_keys, expected_rows=partition.expected_rows, split_scope=split_scope,
         )
@@ -1850,7 +1862,7 @@ class _DatasetPull:
                 self._stored(self.store.commit_partition, self.profile, partition_id, partition.params, [],
                              status="failed", message="名录检查点缺少可用标的，需重新同步")
         known_data = False
-        if not done and partition.probe_children:
+        if not done and not self.force_refresh and partition.probe_children:
             child_ids = [_partition_id(self.profile, child, self.scope) for child in partition.probe_children]
             finished, known_data = self._stored(self.store.date_probe_checkpoints, self.meter.dataset_id, child_ids,
                                                row_limit=cap, split_scope=split_scope)
@@ -2185,6 +2197,7 @@ def run_ingestion(
     recent_history: bool = False,
     history_policy_today: date | None = None,
     initialized_datasets: Mapping[str, str | None] | None = None,
+    refresh_dataset: str | None = None,
 ) -> dict[str, Any]:
     """Run ready datasets by category and commit each dataset in plan order."""
     if mode not in ("sample", "history", "incremental"):
@@ -2388,13 +2401,15 @@ def run_ingestion(
                 runner = _DatasetPull(
                     store, client, profile, verified_universe,
                     snapshot_scope if is_snapshot else scope, meter, limits, should_stop, verified_date_universe, auditor,
+                    force_refresh=dataset_id == refresh_dataset,
                 )
                 planning_day = today
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):
                     planning_day = history_policy_today
                 partitions = plan_partitions(
                     store, profile, mode=mode, today=planning_day,
-                    start=None if recent_history and dataset_id in CALENDAR_DATASETS else start_date,
+                    start=None if (recent_history and dataset_id in CALENDAR_DATASETS
+                                   or refresh_dataset and dataset_id != refresh_dataset) else start_date,
                     end=end_date, codes=unique_codes, current_time=clock.time(),
                     universe=verified_universe, dated_universe=verified_date_universe, report_size=meter.set_planned,
                     allow_range_probes=max_partitions is None,
