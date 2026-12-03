@@ -40,6 +40,7 @@ INITIALIZED_CATEGORIES_OPERATION = "full_history_initialized_categories"
 INITIALIZATION_BATCH = ("期权数据", "港股数据", "量化因子库", "债券专题", "宏观经济", "外汇数据", "现货数据")
 BACKFILL_OPERATION = "latest_history_backfill"
 DATA_AUDIT_OPERATION = "latest_data_audit"
+HISTORY_BACKFILL = "backfill"
 FAST_INCREMENTAL = "incremental_fast"
 SLOW_INCREMENTAL = "incremental"
 US_CATEGORY = "美股数据"
@@ -397,7 +398,7 @@ class JobManager:
         with self._lock:
             datasets = self._with_dependencies([dataset_id], "history")
             return self._launch("history", datasets, first, last, "history_backfill",
-                                display_scope=[dataset_id], backfill_dataset=dataset_id)
+                                display_scope=[dataset_id], backfill_dataset=dataset_id, lane=HISTORY_BACKFILL)
 
     def start_category_job(self, *, category):
         with self._lock:
@@ -459,8 +460,8 @@ class JobManager:
         if self._conflicting_run(kind, categories, visible):
             if kind == SLOW_INCREMENTAL:
                 raise RuntimeError("已有相同分类或数据集的慢速增量任务正在运行")
-            label = "快速增量" if kind == FAST_INCREMENTAL else "离线"
-            raise RuntimeError(f"已有{label}采集任务正在运行")
+            label = {FAST_INCREMENTAL: "快速增量采集", HISTORY_BACKFILL: "单表历史回刷"}.get(kind, "离线采集")
+            raise RuntimeError(f"已有{label}任务正在运行")
         job = {"id": uuid4().hex, "mode": mode, "status": "starting", "trigger": trigger,
                "lane": kind,
                "started_at": timestamp(), "finished_at": None, "message": None,
@@ -738,12 +739,13 @@ class JobManager:
             if any(job.get("trigger") == "schedule" for job in interrupted):
                 self._schedule.update(last_status="interrupted", last_message="服务中断，已提交的分片保留。", last_target=None)
                 self.store.write_operation("schedule", self._schedule)
-        offline_recovered = False
+        latest_full = next((job for job in self._history if job.get("is_full")), None)
+        latest_backfill = next((job for job in self._history if job.get("trigger") == "history_backfill"), None)
+        for job in (latest_full, latest_backfill):
+            if job is not None:
+                self._persist_job_views(job)
         recovered_categories = set()
         for job in self._history:
-            if not offline_recovered and _job_kind(job.get("mode")) == "offline":
-                self._persist_job_views(job)
-                offline_recovered = True
             categories = _category_targets(job).keys() - recovered_categories
             if categories:
                 self._persist_job_views(job, categories=categories)
@@ -1191,7 +1193,7 @@ class JobManager:
             active_jobs = [job for job in jobs.values() if job["status"] in ACTIVE]
             job = active_jobs[0] if active_jobs else next(iter(jobs.values()), None)
             full_job = offline if offline and offline.get("is_full") else deepcopy(self._full_job)
-            backfill_job = offline if offline and offline.get("trigger") == "history_backfill" else deepcopy(self._backfill_job)
+            backfill_job = jobs.get(HISTORY_BACKFILL) or deepcopy(self._backfill_job)
             category_jobs = {(active["lane"], group["name"]): active for active in active_jobs
                              if active["mode"] == "incremental" for group in active["categories"]}
             category_schedules = [self._category_state(category, plan, now, category_jobs.get((_category_lane(category), category)))

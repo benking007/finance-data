@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
@@ -21,20 +21,21 @@ CATEGORY = "股票数据"
 
 class ControlledRunner:
     def __init__(self):
-        self.entered = {mode: Event() for mode in ("history", "incremental")}
+        self.entered = {mode: Event() for mode in ("full", "history", "incremental")}
         self.release = {mode: Event() for mode in self.entered}
 
     def __call__(self, store, profiles, datasets, *, mode, progress, cancelled, **kwargs):
         dataset, = datasets
-        rows = 100 if mode == "history" else 2
+        lane = "full" if kwargs.get("recent_history") else mode
+        rows = {"full": 100, "history": 10, "incremental": 2}[lane]
         progress({"event": "dataset_started", "dataset_id": dataset})
         progress({"event": "partition_progress", "dataset_id": dataset, "planned": 2, "completed": 1, "rows": rows})
-        self.entered[mode].set()
+        self.entered[lane].set()
         deadline = monotonic() + 10
         while not cancelled() and monotonic() < deadline:
-            if self.release[mode].wait(0.02):
+            if self.release[lane].wait(0.02):
                 break
-        status = "cancelled" if cancelled() else "complete" if self.release[mode].is_set() else "failed"
+        status = "cancelled" if cancelled() else "complete" if self.release[lane].is_set() else "failed"
         progress({"event": "dataset_finished", "dataset_id": dataset, "status": status})
         return {"status": status}
 
@@ -89,7 +90,7 @@ class ConcurrentJobsTest(unittest.TestCase):
         started = browser.post("/ops/jobs", json={"mode": "history"})
         self.assertEqual(started.status_code, 202, started.text)
         offline_id = started.json()["full_job"]["id"]
-        self.assertTrue(runner.entered["history"].wait(3))
+        self.assertTrue(runner.entered["full"].wait(3))
 
         started = browser.post("/ops/category-jobs", json={"category": CATEGORY})
         self.assertEqual(started.status_code, 202, started.text)
@@ -105,8 +106,7 @@ class ConcurrentJobsTest(unittest.TestCase):
         self.assertEqual(active["incremental_job"]["datasets"][0]["rows"], 2)
         category = next(plan for plan in active["category_schedules"] if plan["category"] == CATEGORY)
         self.assertEqual(category["progress"]["rows"], 2)
-        for path, body in (("/ops/jobs", {"mode": "history"}), ("/ops/category-jobs", {"category": CATEGORY}),
-                           ("/ops/jobs/history-backfill", BACKFILL)):
+        for path, body in (("/ops/jobs", {"mode": "history"}), ("/ops/category-jobs", {"category": CATEGORY})):
             response = browser.post(path, json=body)
             self.assertEqual(response.status_code, 409, response.text)
         ambiguous = browser.post("/ops/jobs/stop")
@@ -125,6 +125,54 @@ class ConcurrentJobsTest(unittest.TestCase):
         self.assertFalse(final["active_jobs"])
         self.assertEqual({entry["id"]: entry["status"] for entry in final["history"]},
                          {offline_id: "cancelled", incremental_id: "complete"})
+
+    def test_table_backfill_can_start_during_full_offline(self):
+        self.check_full_offline_and_backfill("full", "history")
+
+    def test_full_offline_can_start_during_table_backfill(self):
+        self.check_full_offline_and_backfill("history", "full")
+
+    def check_full_offline_and_backfill(self, first, second):
+        runner = ControlledRunner()
+        manager, url = self.manager(runner, "full-and-backfill")
+        browser = self.browser(manager, url)
+        jobs = {
+            "full": ("/ops/jobs", {"mode": "history"}, "full_job", 100),
+            "history": ("/ops/jobs/history-backfill", BACKFILL, "history_backfill", 10),
+        }
+        job_ids = {}
+        for lane in (first, second):
+            path, body, view, _ = jobs[lane]
+            started = browser.post(path, json=body)
+            self.assertEqual(started.status_code, 202, started.text)
+            job_ids[lane] = started.json()[view]["id"]
+            self.assertTrue(runner.entered[lane].wait(3))
+
+        def state():
+            return browser.get("/ops/state").json()
+
+        active = state()
+        self.assertCountEqual([job["id"] for job in active["active_jobs"]], job_ids.values())
+        self.assertEqual(active["offline_job"]["id"], job_ids["full"])
+        for lane, (path, body, view, rows) in jobs.items():
+            with self.subTest(lane=lane):
+                self.assertEqual(active[view]["id"], job_ids[lane])
+                self.assertEqual(active[view]["datasets"][0]["rows"], rows)
+                duplicate = browser.post(path, json=body)
+                self.assertEqual(duplicate.status_code, 409, duplicate.text)
+
+        stopped = browser.post("/ops/jobs/stop", params={"job_id": job_ids[second]})
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        stopped_view = jobs[second][2]
+        continuing_view = jobs[first][2]
+        after = self.state_until(state, lambda value: value[stopped_view]["status"] == "cancelled")
+        self.assertEqual([job["id"] for job in after["active_jobs"]], [job_ids[first]])
+        self.assertEqual(after[continuing_view]["status"], "running")
+        runner.release[first].set()
+        final = self.state_until(state, lambda value: value[continuing_view]["status"] == "complete")
+        self.assertFalse(final["active_jobs"])
+        self.assertEqual({entry["id"]: entry["status"] for entry in final["history"]},
+                         {job_ids[first]: "complete", job_ids[second]: "cancelled"})
 
     def test_scheduled_incremental_and_table_backfill_launch_in_either_order(self):
         class ScheduleClock(datetime):
@@ -191,7 +239,45 @@ class ConcurrentJobsTest(unittest.TestCase):
         self.assertTrue(all(item["status"] == "complete" and item["params"] == {"trade_date": "20261012"}
                             for item in partitions))
 
-    def test_restart_marks_both_saved_jobs_interrupted(self):
+    def test_overlapping_backfill_preserves_the_checkpoint_from_full_history(self):
+        full_requested = Event()
+        backfill_requested = Event()
+        release_backfill = Event()
+        day = date.fromisoformat(BACKFILL["start"])
+
+        class FullClient:
+            def query(self, profile, params, *, cancelled):
+                full_requested.set()
+                if not backfill_requested.wait(5):
+                    raise AssertionError("backfill did not request the overlapping shard")
+                return [{"ts_code": "000001.SZ", "trade_date": params["trade_date"], "close": "8.3"}]
+
+        class BackfillClient:
+            def query(self, profile, params, *, cancelled):
+                backfill_requested.set()
+                if not release_backfill.wait(10):
+                    raise AssertionError("full history did not finish")
+                return []
+
+        clients = iter((FullClient(), BackfillClient()))
+        manager, _ = self.manager(None, "overlapping-history", client_factory=lambda _: next(clients))
+        try:
+            with patch("financedb.ops.recent_history_range", return_value=(day, day)):
+                manager.start_job(mode="history")
+            self.assertTrue(full_requested.wait(5))
+            manager.start_history_backfill(dataset_id="daily", start=day.isoformat(), end=day.isoformat())
+            active = self.state_until(manager.state, lambda state: state["full_job"]["status"] == "complete")
+            self.assertIn(active["history_backfill"]["status"], ACTIVE)
+        finally:
+            release_backfill.set()
+
+        finished = self.state_until(manager.state, lambda state: not state["active_jobs"])
+        self.assertEqual(finished["history_backfill"]["status"], "complete")
+        self.assertEqual(manager.store.row_count("daily"), 1)
+        checkpoint, = manager.store.list_partitions("daily")
+        self.assertEqual((checkpoint["status"], checkpoint["row_count"]), ("complete", 1))
+
+    def test_restart_marks_active_jobs_interrupted_in_both_history_views(self):
         runner = ControlledRunner()
         original, _ = self.manager(runner, "restart", configure_token=False)
         fields = {"status": "running", "started_at": "2026-11-28T10:00:00+08:00", "finished_at": None,
@@ -199,7 +285,9 @@ class ConcurrentJobsTest(unittest.TestCase):
         incremental = fields | {"id": "previous-incremental", "mode": "incremental", "trigger": "schedule", "is_full": False}
         offline = fields | {"id": "previous-full", "mode": "history", "trigger": "manual", "is_full": True,
                             "recent_history": True, "start": "2025-11-28", "end": "2026-11-27"}
-        original.store.write_operation("job_history", [incremental, offline])
+        backfill = fields | {"id": "previous-backfill", "mode": "history", "trigger": "history_backfill",
+                             "is_full": False} | BACKFILL
+        original.store.write_operation("job_history", [backfill, incremental, offline])
         original.store.write_operation("schedule", DEFAULT_SCHEDULE | {"last_status": "running", "last_target": "2026-11-28"})
         original.close()
 
@@ -207,8 +295,10 @@ class ConcurrentJobsTest(unittest.TestCase):
         state = restored.state()
         self.assertFalse(state["active_jobs"])
         self.assertEqual({item["id"]: item["status"] for item in state["history"]},
-                         {incremental["id"]: "interrupted", offline["id"]: "interrupted"})
+                         {job["id"]: "interrupted" for job in (backfill, incremental, offline)})
         self.assertTrue(all(item["finished_at"] for item in state["history"]))
         self.assertEqual((state["full_job"]["id"], state["full_job"]["status"]), (offline["id"], "interrupted"))
+        self.assertEqual((state["history_backfill"]["id"], state["history_backfill"]["status"]),
+                         (backfill["id"], "interrupted"))
         self.assertEqual(state["schedule"]["last_status"], "interrupted")
         self.assertIsNone(state["schedule"]["last_target"])

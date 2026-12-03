@@ -709,9 +709,11 @@ function jobActive(status) {
 }
 
 function collectionJob(state, lane) {
+  const key = `${lane}_job`;
+  if (state && key in state) return state[key];
   const legacy = state?.job;
   const legacyLane = legacy?.mode === "incremental" ? "incremental" : "offline";
-  return state?.[`${lane}_job`] ?? (legacyLane === lane ? legacy : null);
+  return legacyLane === lane ? legacy : null;
 }
 
 function incrementalJobs(state) {
@@ -721,7 +723,7 @@ function incrementalJobs(state) {
 }
 
 function collectionActive(state) {
-  const jobs = state?.active_jobs ?? [collectionJob(state, "offline"), ...incrementalJobs(state)];
+  const jobs = state?.active_jobs ?? [collectionJob(state, "offline"), state?.history_backfill, ...incrementalJobs(state)];
   return jobs.some((job) => jobActive(job?.status));
 }
 
@@ -748,6 +750,9 @@ function collectionUnavailableReason(state) {
 function jobBlockedReason(state, lane, startBlocked) {
   const audit = state.data_audit;
   if (audit?.status === "repairing" || (audit?.status === "stopping" && audit.repair)) return "当前补齐结束后可启动。";
+  if (lane === "backfill") {
+    return jobActive(state.history_backfill?.status) ? "当前单表回刷结束后可启动。" : collectionUnavailableReason(state);
+  }
   if (lane === "offline" && jobActive(collectionJob(state, lane)?.status)) return "当前离线任务结束后可启动。";
   if (lane && lane !== "offline") {
     const busy = startBlocked ?? incrementalJobs(state)
@@ -1100,25 +1105,22 @@ function updateHistoryBackfillControls() {
   end.max = today;
   const dates = start.value && end.value;
   const invalidRange = dates && (start.value > end.value || end.value > today);
-  const blocked = app.ops ? jobBlockedReason(app.ops, "offline") : "";
+  const blocked = app.ops ? jobBlockedReason(app.ops, "backfill") : "";
   const submit = element("history-backfill-submit");
   submit.disabled = !app.ops || Boolean(blocked || invalidRange) || !app.historyTable || !dates;
   submit.title = blocked;
-  const offline = collectionJob(app.ops, "offline");
-  const active = offline?.trigger === "history_backfill" && jobActive(offline.status);
+  const active = jobActive(app.ops?.history_backfill?.status);
   const rangeMessage = start.value > end.value ? "结束日期需晚于或等于开始日期。" : "结束日期不能晚于北京时间今天。";
   element("history-backfill-blocked").textContent = active || !app.historyTree?.length ? ""
     : invalidRange ? rangeMessage : blocked;
 }
 
 function renderHistoryBackfill(state) {
-  const offline = collectionJob(state, "offline");
-  const current = offline?.trigger === "history_backfill" ? offline : null;
-  const job = current || state.history_backfill;
+  const job = state.history_backfill;
   const status = job?.status;
   const stop = element("history-backfill-stop");
-  stop.hidden = !jobActive(current?.status) || app.config.demo;
-  stop.disabled = !["queued", "starting", "running"].includes(current?.status);
+  stop.hidden = !jobActive(status) || app.config.demo;
+  stop.disabled = !["queued", "starting", "running"].includes(status);
   pill("history-backfill-state", status ? jobLabel(status) : "待开始", statusKind(status));
   updateHistoryBackfillControls();
   element("history-backfill-report").hidden = !job;
@@ -1621,8 +1623,8 @@ element("history-backfill-form").addEventListener("submit", async (event) => {
     "单表历史回刷任务已提交。", "history-backfill-feedback");
 });
 element("history-backfill-stop").addEventListener("click", () => {
-  const job = collectionJob(app.ops, "offline");
-  if (element("history-backfill-stop").disabled || job?.trigger !== "history_backfill") return;
+  const job = app.ops?.history_backfill;
+  if (element("history-backfill-stop").disabled) return;
   stopCollection(job, "已请求停止回刷。", "history-backfill-feedback");
 });
 element("data-audit-category").addEventListener("change", () => {

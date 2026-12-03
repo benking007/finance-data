@@ -711,7 +711,8 @@ class Store:
         }
         with self._write_transaction() as conn:
             self._write_business_rows(conn, table, profile, key_fields, current, history)
-            self._save_partition(conn, batch, keep_complete=status == "partial", row_limit=profile.get("row_limit"),
+            # A concurrent empty response must not replace a verified checkpoint.
+            self._save_partition(conn, batch, keep_complete=status in {"empty", "partial"}, row_limit=profile.get("row_limit"),
                                  split_scope=split_scope_message(profile, params))
         return {**batch, "params": params}
 
