@@ -196,7 +196,18 @@ mkdir -p "$HOME/.config/financedb"
 
 生产使用 `FINANCEDB_PUBLIC_WEBSITE_URL`、`FINANCEDB_PUBLIC_DOCS_URL` 和 `FINANCEDB_PUBLIC_API_URL` 指定三套 HTTPS 源地址，启动时省略 `--preview`。服务绑定环回接口，使用同机反向代理对外监听。代理启用 TLS 1.3，关闭 0-RTT 和业务响应缓存，设置请求速率、连接与请求头大小限制。转发时保留原始 `Host` 和请求目标，包括查询串的编码与顺序。代理覆盖 `X-Forwarded-Proto` 为 `https`，并按可信入口设置 `X-Forwarded-For`。保持签名相关头及 URL 查询参数脱离代理日志。 [Nginx TLS 配置](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_protocols) · [Nginx 代理 URI 行为](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)
 
-使用 `api-sign` 也可生成 `Signature-Input` 和 `Signature` 供其他 HTTP 客户端发送。签名绑定最终发送的 URI，每次请求及重试重新生成签名。验签并接纳的请求计入额度，包括缓存命中和后续参数校验失败的请求。凭证状态、已使用的 nonce 和额度保存在独立 SQLite 文件中，首版部署于单台主机。备份鉴权状态库须限制访问。恢复时确认撤销状态和权限完整，若近期已使用签名的记录无法确认，先保持入口关闭直到旧签名全部过期。
+### 在其他机器调用 API
+
+从官网首页或在线说明书的「快速开始」下载独立签名客户端 [financedb_client.py](financedb/financedb_client.py)。调用机器只需 Python 3.11 或更高版本和签名依赖 `cryptography`。通过安全渠道取得内部签发的私钥文件，并存放在 `~/.config/financedb/key.json`。以下命令在 macOS 或 Linux 的脚本下载目录执行。将示例域名替换为实际的 API 地址。
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install "cryptography>=41"
+chmod 600 "$HOME/.config/financedb/key.json"
+.venv/bin/python financedb_client.py --key-file "$HOME/.config/financedb/key.json" 'https://api.example.com/v1/datasets'
+```
+
+使用 `financedb_client.py --sign-only` 可生成 `Signature-Input` 和 `Signature` 供其他 HTTP 客户端发送。签名绑定最终发送的 URI，每次请求及重试重新生成签名。验签并接纳的请求计入额度，包括缓存命中和后续参数校验失败的请求。凭证状态、已使用的 nonce 和额度保存在独立 SQLite 文件中，首版部署于单台主机。备份鉴权状态库须限制访问。恢复时确认撤销状态和权限完整，若近期已使用签名的记录无法确认，先保持入口关闭直到旧签名全部过期。
 
 缓存未命中时，API 读取业务库当前可见的数据。JSON 数据页缓存 30 秒，目录和数据集定义缓存 5 分钟。分页期间采集可继续写入，后续页面可能反映新数据。游标有效期为 30 分钟，过期或服务重启后从第一页重新查询。
 

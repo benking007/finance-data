@@ -17,6 +17,8 @@ from .web import fields_for
 
 
 ASSETS = Path(__file__).with_name("public_static")
+CLIENT_SCRIPT = Path(__file__).with_name("financedb_client.py")
+CLIENT_DOWNLOAD = f"/downloads/{CLIENT_SCRIPT.name}"
 
 
 def _origin(address):
@@ -66,7 +68,9 @@ def _website(entries, docs):
 <section class="hero"><div class="frame hero-inner"><div>
 <h1>金融数据库</h1>
 <p class="hero-description">在自己的程序中读取已入库的金融数据。通过统一 API 查看数据集、按代码和日期筛选记录，并用游标获取后续页面。</p>
-<div class="actions"><a class="button primary" href="{escape(docs)}/">阅读 API 说明书</a><a class="button secondary" href="#scope">查看数据范围</a></div>
+<div class="actions"><a class="button primary" href="{escape(docs)}/">阅读 API 说明书</a>
+<a class="button secondary" href="{CLIENT_DOWNLOAD}" download>下载签名客户端</a>
+<a class="button secondary" href="#scope">查看数据范围</a></div>
 </div><aside class="architecture" aria-label="查询流程">
 <h2>一次查询如何完成</h2>
 <ol><li><strong>自有程序签名</strong><span>使用内部签发的凭证</span></li>
@@ -105,23 +109,17 @@ def _copyable(code, button="复制命令"):
 
 
 def _command(url):
-    return _copyable("python -m financedb api-get --key-file ~/.config/financedb/key.json " + shlex.quote(url))
+    return _copyable(f'.venv/bin/python {CLIENT_SCRIPT.name} --key-file "$HOME/.config/financedb/key.json" {shlex.quote(url)}')
 
 
 def _client_examples(url):
-    python = f'''from pathlib import Path
-import httpx
-from financedb.public_auth import sign_headers
+    python = f'''import json
+from financedb_client import get
 
-key_file = Path("~/.config/financedb/key.json").expanduser()
-with httpx.Client(follow_redirects=False, trust_env=False) as client:
-    request = client.build_request("GET", {url!r})
-    request.headers.update(sign_headers(key_file, str(request.url)))
-    response = client.send(request)
-    response.raise_for_status()
-    print(response.json())'''
+body = get("~/.config/financedb/key.json", {url!r})
+print(json.loads(body))'''
     curl = f'''url={shlex.quote(url)}
-headers="$(python -m financedb api-sign --key-file ~/.config/financedb/key.json "$url")" &&
+headers="$(.venv/bin/python {CLIENT_SCRIPT.name} --sign-only --key-file "$HOME/.config/financedb/key.json" "$url")" &&
 curl --fail-with-body --globoff --path-as-is \\
   -H "Signature-Input: $(jq -r '.\"Signature-Input\"' <<<"$headers")" \\
   -H "Signature: $(jq -r '.Signature' <<<"$headers")" \\
@@ -132,17 +130,18 @@ curl --fail-with-body --globoff --path-as-is \\
 
 
 def _docs_index(entries, api):
+    setup = _copyable('python3 -m venv .venv\n.venv/bin/python -m pip install "cryptography>=41"')
     return f"""<div class="frame docs-layout">{_sidebar(entries)}<article class="documentation">
 <h1>API 说明书</h1><p class="lead">直接查询已入库的金融数据。每个数据集均提供调用方法、字段说明和合成示例。</p>
 <div class="actions"><a class="button secondary" href="/openapi.json" download="financedb-openapi.json">下载 OpenAPI</a></div>
 <dl class="api-origin"><dt>API 地址</dt><dd><code>{escape(api)}</code></dd></dl>
 <section id="quickstart"><h2>快速开始</h2><ol>
-<li>在内部管理环境生成凭证，将私钥文件放在权限受控的位置。</li>
-<li>在本地运行下方命令。工具会对实际发送的 URL 签名，并使用 <code>Signature-Input</code> 和 <code>Signature</code> 请求头。</li>
-<li>从目录挑选数据集，通过记录接口获取数据。把 <code>next_cursor</code> 传给下一次调用，并保持查询条件和字段顺序一致。</li></ol>
-<p>分页期间，后续页面可能反映采集服务新写入的数据。</p>
+<li>在调用机器<a href="{CLIENT_DOWNLOAD}" download>下载签名客户端</a>，进入文件所在目录。以下命令适用于安装了 Python 3.11 或更高版本的 macOS 和 Linux。</li>
+<li>创建虚拟环境并安装签名依赖。{setup}</li>
+<li>将内部签发的私钥放到调用机器的 <code>~/.config/financedb/key.json</code>，执行 <code>chmod 600 "$HOME/.config/financedb/key.json"</code>。也可用 <code>--key-file</code> 指定实际路径。</li></ol>
 {_command(api + '/v1/datasets')}
-<p>使用其他 HTTP 客户端时，可用 <code>api-sign</code> 生成签名头。每次请求或重试需使用新签名。</p>
+<p>从目录选择数据集，通过记录接口获取数据。把 <code>next_cursor</code> 传给下一次调用，并保持查询条件和字段顺序一致。分页期间，后续页面可能反映采集服务新写入的数据。</p>
+<p>使用其他 HTTP 客户端时，可用 <code>--sign-only</code> 生成本次请求的签名头。每次请求或重试需使用新签名。</p>
 {_client_examples(api + '/v1/datasets')}</section>
 <section><h2>接口概览</h2><div class="table-scroll"><table><thead><tr><th scope="col">方法与路径</th><th scope="col">用途</th></tr></thead><tbody>
 <tr><td><code>GET /v1/datasets</code></td><td>查看当前凭证可读取的数据集。</td></tr>
@@ -190,6 +189,7 @@ def _dataset_page(entries, doc, api):
 <p class="breadcrumb"><a href="/">API 说明书</a><span> / {escape(' / '.join(doc['path'][:-1]))}</span></p>
 <h1>{escape(doc['title'])}</h1><p><code class="dataset-id">{escape(doc['id'])}</code></p>
 <p class="lead">{escape(doc['description'])}</p>
+<p><a href="/#quickstart">配置独立签名客户端</a></p>
 <section><h2>字段字典</h2><div class="table-scroll"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th>
 <th scope="col">单位</th><th scope="col">说明</th></tr></thead><tbody>{fields}</tbody></table></div></section>
 {''.join(_operation(api, operation) for operation in doc['operations'])}</article></div>"""
@@ -212,6 +212,10 @@ def create_public_site(role, *, website_url, docs_url, api_url, openapi):
     @app.get("/assets/public.js", include_in_schema=False)
     def script():
         return FileResponse(ASSETS / "public.js", media_type="text/javascript")
+
+    @app.get(CLIENT_DOWNLOAD, include_in_schema=False)
+    def download_client():
+        return FileResponse(CLIENT_SCRIPT, media_type="text/plain", filename=CLIENT_SCRIPT.name)
 
     @app.middleware("http")
     async def public_headers(request, call_next):
