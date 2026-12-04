@@ -26185,7 +26185,7 @@
           "description": "成交量（股）"
         },
         "price": {
-          "type": "int",
+          "type": "float",
           "default": true,
           "description": "成交均价（元）"
         },
@@ -26465,6 +26465,12 @@
         "inject_params": {
           "requested_market": "market"
         },
+        "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "capped_pagination_date_range": false,
+        "confirm_repeated_pagination_rows": true,
+        "cap_observed_dimensions": ["ts_code"],
+        "retain_capped_rows": true,
         "incremental_include_today": true,
         "incremental_release_time": "22:40",
         "date_param": "trade_date",

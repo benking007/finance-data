@@ -1785,6 +1785,25 @@ function jobHistoryTitle(entry) {
   return isFullJob(entry) ? "全库离线" : jobModes[entry.mode] || entry.mode;
 }
 
+function renderRealtime(state) {
+  const realtime = state.realtime || { status: "disabled", datasets: [] };
+  const labels = { waiting: "待配置", disabled: "未启用", running: "更新中", complete: "已更新", partial: "部分完成",
+    failed: "更新失败", empty: "暂无行情", unavailable: "待同步名录", interrupted: "已中断" };
+  const tone = { running: "busy", complete: "ok", partial: "warning", failed: "error" };
+  pill("realtime-state", labels[realtime.status] || "待检查", tone[realtime.status] || "");
+  const summary = ["每 2 分钟更新一次，每个标的只保存最新快照。"];
+  if (realtime.finished_at) summary.push(`上一轮 ${displayTime(realtime.finished_at)}`);
+  if (realtime.message) summary.push(realtime.message);
+  element("realtime-status").textContent = summary.join(" · ");
+  const results = element("realtime-results");
+  results.hidden = !realtime.datasets.length;
+  if (!results.hidden) {
+    asTable(results, ["数据表", "状态", "本轮快照数", "结果"], realtime.datasets.map((item) => [
+      `${item.title} (${item.id})`, labels[item.status] || item.status, number.format(item.rows || 0), item.message || "—",
+    ]));
+  }
+}
+
 function renderOperations(state) {
   const previousTarget = targetIdentity(app.ops?.target);
   const previousBackfill = app.ops?.history_backfill;
@@ -1807,6 +1826,7 @@ function renderOperations(state) {
   for (const control of document.querySelectorAll("#token-form input, #token-form button[type=submit]")) {
     control.disabled = app.config.demo || jobRunning || auditsRunning;
   }
+  renderRealtime(state);
   renderDataAudit(state);
   renderFreshness(state);
   if (!targetChanged && app.freshness && state.table_refresh_jobs?.some((job) => job.finished_at

@@ -1,0 +1,333 @@
+"""Collect and read one latest Tushare snapshot per dataset and instrument."""
+
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
+import logging
+import math
+import re
+
+from sqlalchemy import Column, Double, MetaData, String, Table, inspect, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from .ingest import IngestCancelled, IngestError, MissingSourceData, RequestError, SHANGHAI
+from .storage import mysql_options
+
+
+LOGGER = logging.getLogger(__name__)
+REALTIME_INTERVAL = 120
+CODE = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,31}", re.ASCII)
+QUOTE_FIELDS = ("pre_close", "open", "high", "low", "close", "vol", "amount")
+BAR_FIELDS = ("open", "high", "low", "close", "vol", "amount")
+LEVEL_ONE_FIELDS = ("ask_price1", "ask_volume1", "bid_price1", "bid_volume1")
+
+
+@dataclass(frozen=True)
+class RealtimeDataset:
+    title: str
+    doc_id: int
+    fields: tuple[str, ...]
+    selectors: tuple[str, ...] = ()
+    directories: tuple[str, ...] = ()
+    cap: int | None = None
+    per_minute: int = 50
+    batch: int = 100
+    time_field: str | None = "trade_time"
+    code_field: str = "ts_code"
+    minute: bool = False
+    optional_fields: tuple[str, ...] = ()
+
+
+REALTIME_DATASETS = {
+    "rt_k": RealtimeDataset("A 股实时日线", 372, ("name", *QUOTE_FIELDS, "num", *LEVEL_ONE_FIELDS),
+                            selectors=("6*.SH", "0*.SZ", "3*.SZ", "9*.BJ"), cap=6000,
+                            optional_fields=("name", "trade_time", *LEVEL_ONE_FIELDS)),
+    "rt_etf_k": RealtimeDataset("ETF 实时日线", 400, ("name", *QUOTE_FIELDS, "num", *LEVEL_ONE_FIELDS),
+                                selectors=("5*.SH", "1*.SZ"),
+                                optional_fields=("name", "trade_time", *LEVEL_ONE_FIELDS)),
+    "rt_idx_k": RealtimeDataset("指数实时日线", 403, ("name", *QUOTE_FIELDS),
+                                selectors=("0*.SH", "3*.SZ")),
+    "rt_sw_k": RealtimeDataset("申万实时行情", 417, ("name", *QUOTE_FIELDS), selectors=("",)),
+    "rt_hk_k": RealtimeDataset("港股实时日线", 383, QUOTE_FIELDS, selectors=("*.HK",),
+                               cap=5000, batch=1, time_field=None),
+    "rt_cb_k": RealtimeDataset("可转债实时日线", 538, ("name", *QUOTE_FIELDS, "num", *LEVEL_ONE_FIELDS),
+                               selectors=("11*.SH", "12*.SZ"), directories=("cb_basic",), cap=2000, batch=1,
+                               optional_fields=("trade_time", *LEVEL_ONE_FIELDS)),
+    "rt_etf_sz_iopv": RealtimeDataset("深市 ETF 实时参考", 454,
+                                     ("price", "iopv", "pre_iopv", "vol", "num", "amount",
+                                      "buy_num", "buy_vol", "sell_num", "sell_vol"), selectors=("",), cap=5000),
+    "rt_min": RealtimeDataset("A 股和可转债实时分钟", 374, BAR_FIELDS, directories=("stock_basic", "cb_basic"),
+                              cap=1000, per_minute=500, batch=300, time_field="time", minute=True),
+    "rt_etf_min": RealtimeDataset("ETF 实时分钟", 416, BAR_FIELDS, directories=("etf_basic",),
+                                  cap=1000, time_field="time", minute=True),
+    "rt_idx_min": RealtimeDataset("指数实时分钟", 420, BAR_FIELDS, directories=("index_basic",),
+                                  cap=1000, time_field="time", minute=True),
+    "rt_fut_min": RealtimeDataset("期货实时分钟", 340, (*BAR_FIELDS, "oi"), directories=("fut_basic",),
+                                  per_minute=500, time_field="time", code_field="code", minute=True),
+}
+
+
+realtime_metadata = MetaData()
+realtime_tables = {
+    dataset_id: Table(
+        dataset_id, realtime_metadata,
+        Column("ts_code", String(32), primary_key=True),
+        *(Column(field, String(128) if field == "name" else Double) for field in dataset.fields),
+        *([Column("freq", String(8), nullable=False)] if dataset.minute else []),
+        Column("source_time", String(27)),
+        Column("collected_at", String(27), nullable=False),
+        Column("_snapshot_version", String(54), nullable=False),
+        **mysql_options,
+    ) for dataset_id, dataset in REALTIME_DATASETS.items()
+}
+
+
+def realtime_catalog():
+    return [{"id": key, "title": item.title, "doc_url": f"https://tushare.pro/document/2?doc_id={item.doc_id}",
+             "fields": [column.name for column in realtime_tables[key].c if column.name != "_snapshot_version"],
+             "frequency": "1MIN" if item.minute else None}
+            for key, item in REALTIME_DATASETS.items()]
+
+
+def parse_realtime_codes(value: str) -> tuple[str, ...]:
+    codes = tuple(dict.fromkeys(part.strip().upper() for part in value.split(",")))
+    if not 1 <= len(codes) <= 20 or any(not CODE.fullmatch(code) for code in codes):
+        raise ValueError("请提供 1 至 20 个有效的证券代码，以英文逗号分隔")
+    return codes
+
+
+def initialize_realtime(store):
+    with store._write_transaction() as conn:
+        realtime_metadata.create_all(conn)
+
+
+def read_realtime(store, dataset_id, codes):
+    if not codes:
+        return {}
+    table = realtime_tables[dataset_id]
+    columns = [column for column in table.c if column.name != "_snapshot_version"]
+    with store._read_connection() as conn:
+        if not inspect(conn).has_table(table.name):
+            return {}
+        return {row["ts_code"]: dict(row) for row in
+                conn.execute(select(*columns).where(table.c.ts_code.in_(codes))).mappings()}
+
+
+def _utc_stamp(value):
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _source_stamp(value):
+    if not isinstance(value, str) or len(value.strip()) < 13:
+        return None
+    try:
+        observed = datetime.fromisoformat(value.strip())
+        return _utc_stamp(observed if observed.tzinfo is not None else observed.replace(tzinfo=SHANGHAI))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _version(row):
+    return (row["source_time"] or row["collected_at"]) + row["collected_at"]
+
+
+def _merge_latest(target, rows):
+    for code, row in rows.items():
+        previous = target.get(code)
+        if previous is None or _version(row) >= _version(previous):
+            target[code] = row
+
+
+def write_realtime(store, dataset_id, rows):
+    if not rows:
+        return
+    table = realtime_tables[dataset_id]
+    # MySQL evaluates assignments left to right. Update the comparison value last.
+    fields = [name for name in table.c.keys() if name != "ts_code"]
+    values = [{**row, "_snapshot_version": _version(row)} for row in rows.values()]
+    with store._write_transaction() as conn:
+        store._upsert(conn, table, values, fields,
+                      guard=lambda incoming: incoming._snapshot_version >= table.c._snapshot_version)
+
+
+def _topic(dataset_id, code):
+    if dataset_id == "rt_etf_k" and code.endswith(".SH"):
+        return "HQ_FND_TICK"
+    if dataset_id == "rt_min" and code.startswith("11") and code.endswith(".SH"):
+        return "HQ_BND_MIN"
+    return None
+
+
+def _request_plans(dataset_id, dataset, codes):
+    groups = defaultdict(list)
+    for code in codes:
+        groups[_topic(dataset_id, code)].append(code)
+    for topic, group in groups.items():
+        for offset in range(0, len(group), dataset.batch):
+            batch = group[offset:offset + dataset.batch]
+            params = {"ts_code": ",".join(batch)}
+            if topic:
+                params["topic"] = topic
+            if dataset.minute:
+                params["freq"] = "1MIN"
+            yield params, frozenset(batch).__contains__
+
+
+def _query_rows(client, dataset_id, dataset, params, accepts_code, cancelled):
+    fields = (dataset.code_field, *dataset.fields)
+    if dataset.time_field:
+        fields += (dataset.time_field,)
+    if dataset_id == "rt_fut_min":
+        fields += ("freq",)
+    profile = {"id": dataset_id, "api_name": dataset_id, "fields": fields, "quota": {"per_minute": dataset.per_minute},
+               "request": {"optional_response_fields": dataset.optional_fields}}
+    try:
+        originals = client.query(profile, params, cancelled=cancelled)
+    except MissingSourceData:
+        return {}, []
+    observed_at = datetime.now(timezone.utc)
+    collected_at = _utc_stamp(observed_at)
+    latest_possible = _utc_stamp(observed_at + timedelta(seconds=30))
+    rows = {}
+    rejected = 0
+    for original in originals:
+        raw_code = original.get(dataset.code_field)
+        code = raw_code.strip().upper() if isinstance(raw_code, str) else ""
+        if not CODE.fullmatch(code) or not accepts_code(code):
+            rejected += 1
+            continue
+        source_time = _source_stamp(original.get(dataset.time_field))
+        record = {"ts_code": code, "source_time": source_time, "collected_at": collected_at}
+        for field in dataset.fields:
+            value = original.get(field)
+            record[field] = (value[:128] if isinstance(value, str) else None) if field == "name" else _number(value)
+        if dataset.minute:
+            record["freq"] = "1MIN"
+        if ((source_time and source_time > latest_possible) or (dataset.minute and not source_time) or
+                (dataset_id == "rt_fut_min" and str(original.get("freq")).upper() != "1MIN") or
+                (record.get("close") is None and record.get("price") is None and record.get("iopv") is None)):
+            rejected += 1
+            continue
+        _merge_latest(rows, {code: record})
+    warnings = []
+    if rejected:
+        warnings.append(f"{rejected} 条响应字段或标的范围不符")
+    if dataset.cap and len(originals) >= dataset.cap:
+        warnings.append("达到单次返回上限，覆盖范围待验证")
+    return rows, warnings
+
+
+def fetch_realtime(client, dataset_id, codes, *, cancelled=None):
+    dataset = REALTIME_DATASETS[dataset_id]
+    rows = {}
+    failure = None
+    for params, accepts_code in _request_plans(dataset_id, dataset, codes):
+        if cancelled and cancelled():
+            break
+        try:
+            chunk, _ = _query_rows(client, dataset_id, dataset, params, accepts_code, cancelled)
+            _merge_latest(rows, chunk)
+        except IngestCancelled:
+            break
+        except RequestError as exc:
+            failure = exc
+            if exc.invalid_token or exc.status == "blocked" or exc.network_unavailable:
+                break
+    if failure and not rows:
+        raise failure
+    return rows
+
+
+def _active_codes(store, directories):
+    today = datetime.now(SHANGHAI).date().isoformat()
+    codes = set()
+    missing = []
+    for directory in directories:
+        lifetimes = store.instrument_lifetimes(directory)
+        filters = {"list_status": ("L",)} if directory == "stock_basic" else None
+        active = set()
+        for code in store.instrument_values(directory, filters=filters):
+            listed, delisted = lifetimes.get(code, (None, None))
+            if CODE.fullmatch(code) and (not listed or listed <= today) and (not delisted or delisted >= today):
+                active.add(code)
+        if not active:
+            missing.append(directory)
+        codes.update(active)
+    return codes, missing
+
+
+def _refresh_plans(dataset_id, dataset, codes):
+    if dataset_id == "rt_idx_min":
+        codes = {code for code in codes if fnmatchcase(code, "0*.SH") or fnmatchcase(code, "3*.SZ")}
+    if dataset.directories and not codes:
+        return
+    if not dataset.selectors:
+        yield from _request_plans(dataset_id, dataset, sorted(codes))
+        return
+    for selector in dataset.selectors:
+        params = {"ts_code": selector} if selector else {}
+        topic = _topic(dataset_id, selector)
+        if topic:
+            params["topic"] = topic
+        pattern = selector or ("*.SI" if dataset_id == "rt_sw_k" else "*.SZ")
+        yield params, lambda code, pattern=pattern: fnmatchcase(code, pattern)
+
+
+def _refresh_dataset(store, client, dataset_id, dataset, cancelled):
+    rows = {}
+    warnings = []
+    try:
+        codes, missing = _active_codes(store, dataset.directories)
+        plans = list(_refresh_plans(dataset_id, dataset, codes))
+        if missing:
+            warnings.append(f"缺少已同步的基础名录 {', '.join(missing)}")
+        for params, accepts_code in plans:
+            if cancelled and cancelled():
+                raise IngestCancelled("实时采集已停止")
+            try:
+                chunk, issues = _query_rows(client, dataset_id, dataset, params, accepts_code, cancelled)
+            except RequestError as exc:
+                warnings.append(str(exc))
+                if exc.status == "blocked" or exc.network_unavailable or exc.invalid_token or exc.stop_dataset:
+                    break
+            else:
+                _merge_latest(rows, chunk)
+                warnings.extend(issues)
+        if cancelled and cancelled():
+            raise IngestCancelled("实时采集已停止")
+        if dataset.selectors and dataset.directories:
+            rows = {code: row for code, row in rows.items() if code in codes}
+        write_realtime(store, dataset_id, rows)
+        if not plans:
+            status, detail = "unavailable", "; ".join(warnings) if warnings else "基础名录没有匹配的标的"
+        elif warnings:
+            status, detail = ("partial" if rows else "failed"), "；".join(dict.fromkeys(warnings))[:360]
+        else:
+            status, detail = ("complete", None) if rows else ("empty", "上游暂无行情")
+    except IngestCancelled:
+        status, detail, rows = "interrupted", "实时采集已停止", {}
+    except IngestError as exc:
+        status, detail, rows = "failed", str(exc)[:360], {}
+    except SQLAlchemyError as exc:
+        LOGGER.warning("Realtime database operation failed (%s, %s)", dataset_id, type(exc).__name__)
+        status, detail, rows = "failed", "实时快照数据库操作失败", {}
+    return {"id": dataset_id, "title": dataset.title, "status": status, "rows": len(rows), "message": detail}
+
+
+def update_realtime(store, client, *, cancelled=None):
+    with ThreadPoolExecutor(max_workers=len(REALTIME_DATASETS), thread_name_prefix="realtime") as pool:
+        futures = [pool.submit(_refresh_dataset, store, client, key, dataset, cancelled)
+                   for key, dataset in REALTIME_DATASETS.items()]
+        return [future.result() for future in futures]

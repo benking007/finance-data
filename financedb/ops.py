@@ -23,6 +23,7 @@ from .ingest import (
     RateLimiter, TushareClient, category_worker_count, incremental_date_range, incremental_release_times,
     limit_history_days, profile_for_mode, recent_history_range, request_dependencies, run_ingestion,
 )
+from .realtime import REALTIME_INTERVAL, initialize_realtime, update_realtime
 from .schedule_policy import table_schedule_policy, table_schedule_target
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
 from .storage import timestamp
@@ -134,17 +135,28 @@ class _CollectionRun:
 
 
 class JobManager:
-    def __init__(self, database_url, *, client_factory=None, runner=None):
+    def __init__(self, database_url, *, client_factory=None, runner=None, realtime_enabled=None):
         self.profiles = load_profiles()
         limiter = RateLimiter.from_environment()
         self._client_factory = client_factory if client_factory is not None else (
             lambda token: TushareClient(token, limiter=limiter)
         )
+        self._realtime_client_factory = client_factory or (
+            lambda token: TushareClient(token, limiter=limiter, timeout=5, attempts=1)
+        )
+        if realtime_enabled is None:
+            realtime_enabled = (client_factory is None and runner is None
+                                and os.getenv("FINANCEDB_REALTIME_SYNC", "1").strip() != "0")
+        self._realtime_enabled = realtime_enabled
         self._runner = runner or run_ingestion
         self._runner_options = {"category_workers": category_worker_count()} if runner is None else {}
         self._lock = RLock()
         self._wake = Event()
         self._shutdown = Event()
+        self._realtime_wake = Event()
+        self._realtime_generation = 0
+        self._realtime_state = {"status": "waiting" if realtime_enabled else "disabled", "datasets": []}
+        self._realtime_worker = None
         self._audit_stop = Event()
         self._audit_worker = None
         self._category_datasets = {category: [] for category in catalog_snapshot(self.profiles)["categories"]}
@@ -174,6 +186,9 @@ class JobManager:
             self.__dict__.update(self._read_workspace(None))
         self._scheduler = Thread(target=self._watch_schedule, name="finance-incremental-scheduler", daemon=True)
         self._scheduler.start()
+        if self._realtime_enabled:
+            self._realtime_worker = Thread(target=self._watch_realtime, name="finance-realtime-scheduler", daemon=True)
+            self._realtime_worker.start()
 
     @staticmethod
     def _read_workspace(store):
@@ -279,6 +294,8 @@ class JobManager:
             self._target_reachable = True
             self._stats_at = float("-inf")
             self._wake.set()
+            if previous is not None:
+                self._reset_realtime()
             if retired is not None and retired is not store and retired is not self._targets.local:
                 retired_to_close = retired
             state = self.target_state()
@@ -296,9 +313,12 @@ class JobManager:
                 run.stop.set()
             self._audit_stop.set()
             self._wake.set()
+            self._realtime_wake.set()
             workers = [run.worker for run in self._runs.values() if run.worker is not None]
             if self._audit_worker is not None:
                 workers.append(self._audit_worker)
+            if self._realtime_worker is not None:
+                workers.append(self._realtime_worker)
         self._scheduler.join(timeout=2)
         for worker in workers:
             if worker.is_alive():
@@ -316,8 +336,11 @@ class JobManager:
             if self._active_runs():
                 raise RuntimeError("请先停止当前采集任务")
             self._remember_token(token if remember else None)
+            token_changed = token != self._token
             self._token = token
             self._wake.set()
+            if token_changed:
+                self._reset_realtime()
         return {"has_token": True}
 
     def clear_token(self):
@@ -328,6 +351,7 @@ class JobManager:
                 raise RuntimeError("请先停止当前采集任务")
             self._remember_token(None)
             self._token = ""
+            self._reset_realtime()
         return {"has_token": False}
 
     def _remember_token(self, token):
@@ -1471,6 +1495,64 @@ class JobManager:
             self._wake.wait(10)
             self._wake.clear()
 
+    def _reset_realtime(self):
+        if self._realtime_enabled:
+            self._realtime_generation += 1
+            self._realtime_state = {"status": "waiting", "datasets": []}
+            self._realtime_wake.set()
+
+    def _watch_realtime(self):
+        initialized_store = None
+        while not self._shutdown.is_set():
+            with self._lock:
+                self._realtime_wake.clear()
+                store = self.store._acquire_borrow() if self.store is not None and self._token else None
+                token, generation = self._token, self._realtime_generation
+                observed_at = timestamp()
+                start = monotonic()
+                if store is not None:
+                    self._realtime_state.update(status="running", started_at=observed_at, message=None)
+            if store is None:
+                self._realtime_wake.wait(REALTIME_INTERVAL)
+                continue
+
+            def cancelled():
+                return self._shutdown.is_set() or self._realtime_generation != generation
+
+            client = None
+            try:
+                if initialized_store is not store:
+                    initialize_realtime(store)
+                    initialized_store = store
+                client = self._realtime_client_factory(token)
+                reports = update_realtime(store, client, cancelled=cancelled)
+                committed = any(item.get("rows", 0) for item in reports)
+                healthy = bool(reports) and all(item["status"] in {"complete", "empty"} for item in reports)
+                if healthy:
+                    status = "complete" if committed else "empty"
+                else:
+                    status = "partial" if committed else "failed"
+                message = None
+            except Exception as exc:
+                if not cancelled():
+                    LOGGER.warning("Realtime snapshot cycle failed (%s)", type(exc).__name__)
+                initialized_store = None
+                reports, status, message = [], "failed", "实时快照更新失败，请检查目标库连接和上游权限。"
+            finally:
+                try:
+                    close = getattr(client, "close", None)
+                    if close is not None:
+                        close()
+                except Exception as exc:
+                    LOGGER.warning("Realtime client close failed (%s)", type(exc).__name__)
+                finally:
+                    store._release_ref(suppress_errors=True)
+
+            with self._lock:
+                if not cancelled():
+                    self._realtime_state.update(status=status, datasets=reports, message=message, finished_at=timestamp())
+            self._realtime_wake.wait(max(0, start + REALTIME_INTERVAL - monotonic()))
+
     def _check_schedule(self):
         with self._lock:
             if self._shutdown.is_set() or self.store is None or not self._token or self._repair_active():
@@ -1611,6 +1693,7 @@ class JobManager:
                     "schedule": self._schedule_state(now, self._schedule), "category_schedules": category_schedules,
                     "table_schedules": self._table_schedule_rows(now, jobs.values()),
                     "history": deepcopy(self._history), "database": deepcopy(self._stats), "target": self.target_state(),
+                    "realtime": deepcopy(self._realtime_state) | {"interval_seconds": REALTIME_INTERVAL},
                     "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
                     "full_history_categories": list(categories), "initialized_categories": initialized,
                     "all_categories_initialized": bool(categories) and len(initialized) == len(categories),

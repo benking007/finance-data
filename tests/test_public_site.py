@@ -54,6 +54,7 @@ class PublicSiteTest(unittest.TestCase):
             self.assertFalse(self.accounts_path.exists())
             self.assertIn("/datasets/daily", index.text)
             self.assertIn("/datasets/fund_nav", index.text)
+            self.assertIn("/v1/realtime/rt_k?codes=600000.SH,000001.SZ", index.text)
             daily = browser.get("/datasets/daily")
             self.assertEqual(daily.status_code, 200)
             self.assertIn("/v1/datasets/daily/rows", daily.text)
@@ -66,6 +67,9 @@ class PublicSiteTest(unittest.TestCase):
             self.assertEqual(browser.get("/v1/datasets/daily/rows").status_code, 404)
             schema = browser.get("/openapi.json").json()
             self.assertEqual(schema["servers"], [{"url": API}])
-            self.assertEqual(set(schema["paths"]), {"/v1/datasets", "/v1/datasets/{dataset_id}", "/v1/datasets/{dataset_id}/rows"})
+            self.assertEqual(set(schema["paths"]), {
+                "/v1/datasets", "/v1/datasets/{dataset_id}", "/v1/datasets/{dataset_id}/rows",
+                "/v1/realtime", "/v1/realtime/{dataset_id}",
+            })
             self.assertTrue(any(scheme.get("name") == "X-API-Key" and scheme.get("in") == "header"
                                 for scheme in schema["components"]["securitySchemes"].values()))

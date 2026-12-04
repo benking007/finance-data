@@ -26,7 +26,8 @@ from sqlalchemy.pool import StaticPool
 
 from .business_query import business_row_order, event_date_column, indexed_date_filter
 from .business_schema import (
-    FactorValueStorageMismatch, check_mysql_business_schema, ensure_factor_value_storage, migrate_business_tables,
+    AuctionPriceStorageMismatch, FactorValueStorageMismatch, check_mysql_business_schema, ensure_auction_price_storage,
+    ensure_factor_value_storage, migrate_business_tables,
 )
 from .business_tables import BusinessFieldError, business_columns, business_metadata, business_row, business_tables, project_fields
 from .catalog import retention_policy
@@ -175,8 +176,10 @@ def reject_legacy_schema(conn, *, allow_upgrade=False):
 
 
 def create_schema(conn, *, upgrade=False):
+    from .realtime import realtime_metadata
+
     existing = reject_legacy_schema(conn, allow_upgrade=upgrade)
-    expected = {**metadata.tables, **business_tables}
+    expected = {**metadata.tables, **business_tables, **realtime_metadata.tables}
     if existing - expected.keys() - {"alembic_version"}:
         raise SchemaMismatch("数据库含有其他应用的表，请使用独立的业务数据库")
     version = conn.scalar(select(func.max(schema_versions.c.version))) if schema_versions.name in existing else None
@@ -193,7 +196,8 @@ def create_schema(conn, *, upgrade=False):
                 raise SchemaMismatch(f"数据库中的表 {name} 与业务结构不一致，请使用新的空数据库")
     try:
         ensure_factor_value_storage(conn, existing, upgrade=upgrade)
-    except FactorValueStorageMismatch as exc:
+        ensure_auction_price_storage(conn, existing, upgrade=upgrade)
+    except (FactorValueStorageMismatch, AuctionPriceStorageMismatch) as exc:
         raise SchemaMismatch(str(exc)) from None
     metadata.create_all(conn, tables=[table for table in metadata.sorted_tables if table.name not in existing])
     business_metadata.create_all(conn, tables=missing)

@@ -1,0 +1,97 @@
+"""Read through two upstream providers and the latest local snapshots."""
+
+from datetime import datetime, timezone
+from threading import BoundedSemaphore
+from time import monotonic
+
+import httpx
+from sqlalchemy.exc import SQLAlchemyError
+
+from .ingest import IngestError
+from .realtime import REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime
+
+
+STALE_SECONDS = 2 * PLATFORM_REFRESH_SECONDS
+TUSHARE_QUERY_SECONDS = 3
+
+
+class RealtimeUnavailable(RuntimeError):
+    """No requested instrument had an available quote."""
+
+
+def _instant(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is not None else None
+
+
+def _quote(row, code, layer, *, now):
+    if not row or row.get("ts_code") != code:
+        return None
+    source_time = _instant(row.get("source_time"))
+    collected_at = _instant(row.get("collected_at"))
+    if collected_at is None:
+        return None
+    age = (now - (source_time or collected_at)).total_seconds()
+    return {
+        **row,
+        "source": (row.get("source") or "internet") if layer == "internet" else layer,
+        "source_layer": layer,
+        "source_time": row.get("source_time") if source_time is not None else None,
+        "age_seconds": max(0, int(age)),
+        "stale": age > STALE_SECONDS or age < -30,
+    }
+
+
+class RealtimeQuery:
+    def __init__(self, store, internet, tushare):
+        self.store = store
+        self.internet = internet
+        self.tushare = tushare
+        self._live_slots = BoundedSemaphore(8)
+
+    def quotes(self, dataset_id, codes):
+        found = {}
+
+        def pending():
+            return tuple(code for code in codes if code not in found)
+
+        def add(rows, layer):
+            now = datetime.now(timezone.utc)
+            for code in pending():
+                quote = _quote(rows.get(code), code, layer, now=now)
+                if quote is not None and (layer == "platform" or not quote["stale"]):
+                    found[code] = quote
+
+        if self._live_slots.acquire(blocking=False):
+            try:
+                if self.internet is not None:
+                    try:
+                        add(self.internet.fetch(dataset_id, pending()), "internet")
+                    except (httpx.HTTPError, OSError, ValueError):
+                        pass
+                if self.tushare is not None and (codes_needed := pending()):
+                    try:
+                        deadline = monotonic() + TUSHARE_QUERY_SECONDS
+                        rows = fetch_realtime(self.tushare, dataset_id, codes_needed,
+                                              cancelled=lambda: monotonic() >= deadline)
+                        add(rows, "tushare")
+                    except (IngestError, httpx.HTTPError, OSError, ValueError):
+                        pass
+            finally:
+                self._live_slots.release()
+        if self.store is not None and (codes_needed := pending()):
+            try:
+                add(read_realtime(self.store, dataset_id, codes_needed), "platform")
+            except (SQLAlchemyError, OSError):
+                pass
+        if not found:
+            raise RealtimeUnavailable("指定标的暂无可用实时行情")
+        missing = list(pending())
+        return {"dataset_id": dataset_id, "status": "partial" if missing else "complete",
+                "rows": [found[code] for code in codes if code in found], "missing_codes": missing,
+                "platform_refresh_seconds": PLATFORM_REFRESH_SECONDS}

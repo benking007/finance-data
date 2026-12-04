@@ -1,6 +1,6 @@
-"""Remove ingestion metadata from existing physical business tables."""
+"""Check and upgrade existing physical business tables."""
 
-from sqlalchemy import MetaData, inspect
+from sqlalchemy import Integer, MetaData, Text, inspect
 from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import CreateIndex, CreateTable
@@ -13,6 +13,32 @@ LEGACY_DATASET_FIELDS = {"fut_tick": ("source_sha256", "source_row")}
 
 class FactorValueStorageMismatch(RuntimeError):
     """The existing MySQL factor value cannot store the current representation."""
+
+
+class AuctionPriceStorageMismatch(RuntimeError):
+    """The existing auction price column cannot preserve fractional prices."""
+
+
+def ensure_auction_price_storage(conn, existing, *, upgrade):
+    if "stk_auction" not in existing:
+        return
+    table = business_tables["stk_auction"]
+    actual = next((column["type"] for column in inspect(conn).get_columns(table.name)
+                   if column["name"].lower() == "price"), None)
+    sqlite = conn.dialect.name == "sqlite"
+    expected = table.c.price.type.dialect_impl(conn.dialect).impl
+    if (sqlite and isinstance(actual, Text) or
+            not sqlite and isinstance(actual, mysql.DECIMAL)
+            and (actual.precision, actual.scale) == (expected.precision, expected.scale)):
+        return
+    if not isinstance(actual, Integer):
+        raise AuctionPriceStorageMismatch("业务表 stk_auction 的成交均价列类型不符合业务结构")
+    if not upgrade:
+        raise AuctionPriceStorageMismatch("stk_auction 成交均价列需要升级。请停止采集并使用同一目标库连接运行 financedb init")
+    if sqlite:
+        _sqlite_migrate(conn, {table.name: set()})
+    else:
+        conn.exec_driver_sql(f"ALTER TABLE `stk_auction` MODIFY COLUMN `price` {expected.compile(dialect=conn.dialect)} NULL")
 
 
 def ensure_factor_value_storage(conn, existing, *, upgrade):

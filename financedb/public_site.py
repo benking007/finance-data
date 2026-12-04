@@ -141,7 +141,14 @@ def _docs_index(entries, website, api):
 <tr><td><code>GET /v1/datasets</code></td><td>查看当前凭证可读取的数据集。</td></tr>
 <tr><td><code>GET /v1/datasets/{{dataset_id}}</code></td><td>查看该数据集的字段及数据覆盖。</td></tr>
 <tr><td><code>GET /v1/datasets/{{dataset_id}}/rows</code></td><td>筛选、分页读取记录，默认返回 JSON。</td></tr>
+<tr><td><code>GET /v1/realtime</code></td><td>查看已开放的实时行情表和字段。</td></tr>
+<tr><td><code>GET /v1/realtime/{{dataset_id}}?codes=...</code></td><td>按代码批量查询最新行情及数据来源。</td></tr>
 </tbody></table></div></section>
+<section id="realtime"><h2>实时行情</h2>
+<p>从实时目录选择数据集。<code>codes</code> 以英文逗号分隔，最多 20 个。每个代码依次尝试互联网行情、Tushare 实时接口和平台每两分钟更新的快照。</p>
+{_command(api + '/v1/realtime')}
+{_command(api + '/v1/realtime/rt_k?codes=600000.SH,000001.SZ')}
+<p><code>source</code> 为实际来源。<code>source_time</code> 是可取得的上游行情时间，<code>collected_at</code> 是采集时间，两者使用 UTC。<code>stale</code> 表示行情陈旧，<code>missing_codes</code> 列出本次缺失的标的。</p></section>
 <section><h2>响应状态</h2><div class="table-scroll"><table><thead><tr><th scope="col">状态</th><th scope="col">处理方式</th></tr></thead><tbody>
 <tr><td>401</td><td>检查 X-API-Key 请求头，在账户中确认密钥仍有效。</td></tr>
 <tr><td>403 / 404</td><td>检查操作权限或数据集 ID。</td></tr>

@@ -175,6 +175,17 @@
         </form>
       </section>
 
+      <section class="panel freshness-panel" aria-labelledby="realtime-heading">
+        <div class="ops-card-header">
+          <h2 id="realtime-heading">实时数据同步</h2>
+          <span id="realtime-state" class="state-pill">待检查</span>
+        </div>
+        <div class="ops-card-body">
+          <p id="realtime-status" class="muted fine">每 2 分钟更新一次，每个标的只保存最新快照。</p>
+          <div id="realtime-results" class="table-scroller freshness-results" tabindex="0" aria-label="实时快照更新状态" hidden></div>
+        </div>
+      </section>
+
       <section class="panel freshness-panel" aria-labelledby="freshness-heading">
         <div class="ops-card-header">
           <h2 id="freshness-heading">新鲜度检测</h2>

@@ -180,6 +180,8 @@ LIMIT 20;
 
 已有 MySQL 的 `factor_value.factor_value` 为 `DECIMAL` 时，停止采集和服务后，用正在使用的 MySQL 连接执行一次 `financedb init`。此操作将该列改为 `LONGTEXT`，保留业务行和采集检查点。启动新版服务后，在原库上继续采集。SQLite 已使用文本列，可直接续跑。
 
+已有库升级后处理当日集合竞价前，使用正在使用的目标库连接运行 `financedb init`。该命令将 `stk_auction.price` 从整数扩展为精确小数，保留已有数据和检查点。服务重启后，按原日期范围续跑可补齐失败分片。[Tushare 集合竞价样例](https://tushare.pro/document/2?doc_id=369)
+
 在支持分表的同版本数据库之间复制时，将 `FINANCEDB_TARGET_DATABASE_URL` 指向空库，保持 `FINANCEDB_DATABASE_URL` 指向源库，运行 `.venv/bin/python -m financedb migrate`。复制读取一致性快照，核对行数和表摘要。切换时暂停采集并执行最后一次复制，核对后修改查询和采集的连接配置。复制失败可指向新的空库重跑。
 
 ## 对外 API、官网与在线说明书
@@ -222,6 +224,21 @@ printf 'X-API-Key: %s\n' "$FINANCEDB_API_KEY" | curl --fail-with-body -H @- 'htt
 每个账号最多有一枚有效密钥。重置或撤销会立即停用旧密钥，每日已用额度继续累积。登录 Cookie 只用于官网账户操作。每个接纳的查询计入调用额度，包括缓存命中。此前使用逐请求签名的程序应在官网创建 API Key，并改用 `X-API-Key` 请求头。
 
 缓存未命中时，API 读取业务库当前可见的数据。JSON 数据页缓存 30 秒，目录和数据集定义缓存 5 分钟。分页期间采集可继续写入，后续页面可能反映新数据。游标有效期为 30 分钟，过期或服务重启后从第一页重新查询。
+
+### 实时行情
+
+采集服务配置 Tushare Token 和目标库后，每 120 秒更新一次实时快照。数据运营页显示每张表的状态和本轮快照数。SQLite 和 MySQL 按表建库，每张表以 `ts_code` 为唯一键，只保留最新行。分钟表使用 `1MIN` 最新闭合 K 线，按已同步的基础名录批量请求。服务器可用 `FINANCEDB_REALTIME_SYNC=0` 暂停自动更新。
+
+公开 API 的 `GET /v1/realtime` 返回已授权的表，`GET /v1/realtime/{dataset_id}?codes=600000.SH,000001.SZ` 一次最多查询 20 个代码。每个代码依次尝试已启用的互联网行情、Tushare 官网实时 API 和平台快照。响应包含 `source`、`source_layer`、`source_time`、`collected_at`、`age_seconds`、`stale` 和 `missing_codes`。平台兜底仍可能返回陈旧值，调用端可用 `stale` 判断。实时查询使用相同的 API Key 和账号额度。
+
+| 公开 API 服务配置 | 用途 |
+| --- | --- |
+| `FINANCEDB_REALTIME_PUBLISHED_DATASETS` | 获准发布的实时表 ID，逗号分隔，例如 `rt_k,rt_etf_k`。 |
+| `FINANCEDB_REALTIME_INTERNET_SOURCES` | 按许可启用 `tencent`。适配器提供可映射的 A 股、ETF、交易所指数、港股及可转债价格字段。 |
+| `TUSHARE_TOKEN` | 服务端直取实时行情的 Tushare Token，由生产环境注入。 |
+| `FINANCEDB_REALTIME_DATABASE_URL` | 可选的只读快照库连接，默认使用公开服务的业务库连接。账号需有已授权实时表的 `SELECT` 权限。 |
+
+腾讯报价适配器按代码批量请求并校验行情时间。AKShare 提供的腾讯适配器以市场榜单为输入，未纳入按代码查询。Yahoo Finance 的数据说明限制再分发。公开服务按各来源的分发许可启用适配器及数据集。[AKShare 腾讯行情实现](https://raw.githubusercontent.com/akfamily/akshare/main/akshare/stock/quote/stock_zh_a_tx.py) · [Yahoo Finance 数据说明](https://help.yahoo.com/kb/finance/article-exchanges-data-delays-sln2310.html) · [Tushare 数据服务协议](https://tushare.pro/document/1?doc_id=405)
 
 ## 旧版发布模式
 

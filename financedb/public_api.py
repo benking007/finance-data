@@ -1,7 +1,7 @@
 """Separate read-only HTTPS data service authenticated by API keys."""
 
 from collections import Counter, deque
-from contextlib import asynccontextmanager, closing
+from contextlib import ExitStack, asynccontextmanager, closing
 import os
 from pathlib import Path
 from secrets import token_bytes
@@ -9,25 +9,52 @@ import sqlite3
 from threading import Lock
 from time import monotonic
 from types import SimpleNamespace
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Query, Request, Security
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException
 
 from .accounts import Accounts, QuotaExceeded
 from .api_reference import API_KEY_HEADER
 from .catalog import load_profiles
+from .ingest import RateLimiter, TushareClient
 from .public_query import PublicQuery, PublicQueryError
 from .public_transport import matches_public_origin, public_authority
+from .realtime import REALTIME_DATASETS, parse_realtime_codes, realtime_catalog
+from .realtime_internet import InternetQuotes
+from .realtime_query import PLATFORM_REFRESH_SECONDS, RealtimeQuery, RealtimeUnavailable
 from .storage import Store
 from .web import parse_account_rate_limit
 
 
 API_KEY = APIKeyHeader(name=API_KEY_HEADER, scheme_name="ApiKey", auto_error=False)
 QUERY_POLICY = SimpleNamespace(scopes=None, csv=True)
+DIRECT_REALTIME_REQUESTS_PER_MINUTE = 20
+
+
+class RealtimeQuoteResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ts_code: str
+    source: str = Field(description="实际行情来源，例如 tencent、tushare 或 platform")
+    source_layer: Literal["internet", "tushare", "platform"]
+    source_time: str | None = Field(description="上游行情时间，未提供时为 null")
+    collected_at: str = Field(description="采集时间，UTC")
+    age_seconds: int = Field(description="按行情时间计算的秒数，无行情时间时使用采集时间")
+    stale: bool = Field(description="行情已超过两个平台采集周期，或上游时间异常")
+
+
+class RealtimeResponse(BaseModel):
+    dataset_id: str
+    status: Literal["complete", "partial"]
+    rows: list[RealtimeQuoteResponse]
+    missing_codes: list[str]
+    platform_refresh_seconds: int
 
 
 def _problem(request, status, code, message, retry_after=None):
@@ -116,6 +143,33 @@ def _routes(app):
         return request.app.state.query.rows(dataset_id, policy, code=code, start=start, end=end,
                                            fields=fields, cursor=cursor, limit=limit, file_format=file_format)
 
+    @app.get("/v1/realtime", summary="已开放的实时行情目录", tags=["实时行情"])
+    def realtime_datasets(request: Request, policy=Depends(authenticated)):
+        _query_params(request, set())
+        allowed = request.app.state.realtime_datasets
+        return {"datasets": [item for item in realtime_catalog() if item["id"] in allowed],
+                "platform_refresh_seconds": PLATFORM_REFRESH_SECONDS}
+
+    @app.get("/v1/realtime/{dataset_id}", summary="按代码批量获取最新行情", tags=["实时行情"],
+             response_model=RealtimeResponse,
+             description="逐代码优先使用互联网行情，再尝试 Tushare 实时接口，最后读取平台最新快照。"
+                         "只返回最新值和实际来源，部分缺失时列出相应代码。")
+    def realtime_rows(dataset_id: str, request: Request,
+                      codes: str = Query(..., min_length=1, max_length=720,
+                                         description="逗号分隔的证券代码，最多 20 个，例如 600000.SH,000001.SZ"),
+                      policy=Depends(authenticated)):
+        _query_params(request, {"codes"})
+        if dataset_id not in request.app.state.realtime_datasets:
+            raise HTTPException(404, "实时数据集不存在或未开放")
+        try:
+            parsed = parse_realtime_codes(codes)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        try:
+            return request.app.state.realtime_query.quotes(dataset_id, parsed)
+        except RealtimeUnavailable as exc:
+            raise PublicQueryError("realtime_unavailable", str(exc), 503) from None
+
 
 def _new_app(origin, lifespan=None):
     app = FastAPI(title="金融数据库 API", version="1.0", docs_url=None, redoc_url=None, openapi_url=None,
@@ -151,22 +205,43 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
         for item in os.getenv("FINANCEDB_UNLIMITED_MINUTE_USERS", "").split(",")
         if (username := item.strip().lower())
     }
+    realtime_datasets = frozenset(value.strip() for value in
+                                  os.getenv("FINANCEDB_REALTIME_PUBLISHED_DATASETS", "").split(",") if value.strip())
+    if not realtime_datasets <= REALTIME_DATASETS.keys():
+        raise ValueError("FINANCEDB_REALTIME_PUBLISHED_DATASETS 包含未登记的实时数据集")
+    realtime_database_url = os.getenv("FINANCEDB_REALTIME_DATABASE_URL", "").strip()
+    tushare_token = os.getenv("TUSHARE_TOKEN", "").strip()
 
     @asynccontextmanager
     async def lifespan(app):
-        with closing(Store(database_url, read_only=True)) as store:
+        with ExitStack() as resources:
+            store = resources.enter_context(closing(Store(database_url, read_only=True)))
             store.validate_schema()
-            if store.backend == "sqlite":
-                state_path = Path(accounts_path).expanduser().resolve()
-                data_path = store.identity[1]
-                if state_path == data_path or state_path.exists() and state_path.samefile(data_path):
-                    raise ValueError("账号库必须与业务库分开")
+            cache_store = store
+            if realtime_datasets and realtime_database_url and realtime_database_url != database_url:
+                cache_store = resources.enter_context(closing(Store(realtime_database_url, read_only=True)))
+            state_path = Path(accounts_path).expanduser().resolve()
+            for data_store in (store, cache_store):
+                if data_store.backend == "sqlite":
+                    data_path = data_store.identity[1]
+                    if state_path == data_path or (isinstance(data_path, Path) and state_path.exists() and data_path.exists()
+                                                   and state_path.samefile(data_path)):
+                        raise ValueError("账号库必须与业务库分开")
             app.state.accounts = Accounts(accounts_path)
             app.state.requests_per_minute = requests_per_minute
             app.state.unlimited_minute_users = unlimited_minute_users
-            with closing(PublicQuery(store, load_profiles(), token_bytes(32))) as query:
-                app.state.query = query
-                yield
+            app.state.query = resources.enter_context(closing(PublicQuery(store, load_profiles(), token_bytes(32))))
+            app.state.realtime_datasets = realtime_datasets
+            if realtime_datasets:
+                internet = resources.enter_context(closing(InternetQuotes()))
+                tushare = None
+                if tushare_token:
+                    limiter = RateLimiter.from_environment()
+                    limiter.endpoint_per_minute = min(limiter.endpoint_per_minute, DIRECT_REALTIME_REQUESTS_PER_MINUTE)
+                    tushare = resources.enter_context(closing(TushareClient(tushare_token, attempts=1,
+                                                                            timeout=2, workers=1, limiter=limiter)))
+                app.state.realtime_query = RealtimeQuery(cache_store, internet, tushare)
+            yield
 
     app = _new_app(origin, lifespan)
 
