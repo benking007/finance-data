@@ -24,6 +24,7 @@ from .ingest import (
     limit_history_days, profile_for_mode, recent_history_range, request_dependencies, run_ingestion,
 )
 from .realtime import REALTIME_INTERVAL, initialize_realtime, update_realtime
+from .realtime_sessions import realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
 from .storage import timestamp
@@ -59,6 +60,7 @@ US_PLAN_TIMES = {
 }
 TABLE_RETRY_DELAY = timedelta(minutes=30)
 TABLE_RETRY_STATUSES = {"partial", "failed"}
+REALTIME_CALENDAR_RETRY = 1800
 
 
 def runnable(profile, mode=None):
@@ -1501,43 +1503,99 @@ class JobManager:
             self._realtime_state = {"status": "waiting", "datasets": []}
             self._realtime_wake.set()
 
+    def refresh_realtime(self):
+        with self._lock:
+            if self._shutdown.is_set() or not self._realtime_enabled:
+                raise RuntimeError("实时同步未启用")
+            if self.store is None or not self._token:
+                raise RuntimeError("请先连接目标数据库并设置 Tushare Token")
+            if self._realtime_state["status"] in {"queued", "running"}:
+                raise RuntimeError("已有实时刷新任务在运行或排队")
+            self._realtime_state.update(status="queued", trigger="manual", message=None)
+            self._realtime_wake.set()
+
     def _watch_realtime(self):
         initialized_store = None
+        calendar_window = None
+        calendar_attempts = {}
         while not self._shutdown.is_set():
             with self._lock:
+                if self._shutdown.is_set():
+                    return
                 self._realtime_wake.clear()
                 store = self.store._acquire_borrow() if self.store is not None and self._token else None
                 token, generation = self._token, self._realtime_generation
-                observed_at = timestamp()
-                start = monotonic()
-                if store is not None:
-                    self._realtime_state.update(status="running", started_at=observed_at, message=None)
+                manual = self._realtime_state["status"] == "queued"
             if store is None:
                 self._realtime_wake.wait(REALTIME_INTERVAL)
                 continue
+
+            start = monotonic()
 
             def cancelled():
                 return self._shutdown.is_set() or self._realtime_generation != generation
 
             client = None
             try:
+                now = datetime.now(LOCAL_ZONE)
+                scopes, missing_calendars = (None, ()) if manual else realtime_schedule(store, now)
+                window = (generation, now.date())
+                if calendar_window != window:
+                    calendar_window = window
+                    calendar_attempts.clear()
+                calendars = [key for key in missing_calendars
+                             if start - calendar_attempts.get(key, float("-inf")) >= REALTIME_CALENDAR_RETRY]
+                if calendars and not cancelled():
+                    calendar_attempts.update(dict.fromkeys(calendars, start))
+                    client = self._realtime_client_factory(token)
+                    try:
+                        run_ingestion(store, self.profiles, calendars, client=client, mode="history",
+                                      start=now.date() - timedelta(days=1), end=now.date() + timedelta(days=4),
+                                      today=now.date(), cancelled=cancelled, category_workers=3)
+                    except (SQLAlchemyError, OSError, RuntimeError) as exc:
+                        LOGGER.warning("Realtime calendar refresh failed (%s)", type(exc).__name__)
+                    now = datetime.now(LOCAL_ZONE)
+                    scopes, missing_calendars = realtime_schedule(store, now)
+                with self._lock:
+                    if cancelled():
+                        continue
+                    manual = self._realtime_state["status"] == "queued"
+                    if manual or scopes:
+                        self._realtime_state.update(status="running", started_at=timestamp(),
+                                                    trigger="manual" if manual else "automatic", message=None)
+                    elif missing_calendars:
+                        self._realtime_state.update(status="calendar_unavailable", message="交易日历待同步，可手动刷新。")
+                    else:
+                        self._realtime_state.update(status="closed", message="当前为休市时段，可手动刷新。")
+                if not manual and not scopes:
+                    continue
                 if initialized_store is not store:
                     initialize_realtime(store)
                     initialized_store = store
-                client = self._realtime_client_factory(token)
-                reports = update_realtime(store, client, cancelled=cancelled)
+                if client is None:
+                    client = self._realtime_client_factory(token)
+                reports = update_realtime(store, client, cancelled=cancelled,
+                                          scopes=None if manual else scopes, market_time=None if manual else now)
                 committed = any(item.get("rows", 0) for item in reports)
-                healthy = bool(reports) and all(item["status"] in {"complete", "empty"} for item in reports)
-                if healthy:
+                outcomes = {item["status"] for item in reports}
+                if outcomes == {"closed"}:
+                    status = "closed"
+                elif outcomes == {"quota_wait"}:
+                    status = "quota_wait"
+                elif outcomes and outcomes <= {"complete", "empty", "closed", "quota_wait"}:
                     status = "complete" if committed else "empty"
                 else:
                     status = "partial" if committed else "failed"
-                message = None
+                with self._lock:
+                    if not cancelled():
+                        self._realtime_state.update(status=status, datasets=reports, finished_at=timestamp())
             except Exception as exc:
-                if not cancelled():
-                    LOGGER.warning("Realtime snapshot cycle failed (%s)", type(exc).__name__)
                 initialized_store = None
-                reports, status, message = [], "failed", "实时快照更新失败，请检查目标库连接和上游权限。"
+                with self._lock:
+                    if not cancelled() and self._realtime_state["status"] != "queued":
+                        LOGGER.warning("Realtime snapshot cycle failed (%s)", type(exc).__name__)
+                        self._realtime_state.update(status="failed", finished_at=timestamp(),
+                                                    message="实时快照更新失败，请检查目标库连接和上游权限。")
             finally:
                 try:
                     close = getattr(client, "close", None)
@@ -1547,11 +1605,8 @@ class JobManager:
                     LOGGER.warning("Realtime client close failed (%s)", type(exc).__name__)
                 finally:
                     store._release_ref(suppress_errors=True)
-
-            with self._lock:
-                if not cancelled():
-                    self._realtime_state.update(status=status, datasets=reports, message=message, finished_at=timestamp())
-            self._realtime_wake.wait(max(0, start + REALTIME_INTERVAL - monotonic()))
+                if not self._shutdown.is_set():
+                    self._realtime_wake.wait(max(0, start + REALTIME_INTERVAL - monotonic()))
 
     def _check_schedule(self):
         with self._lock:

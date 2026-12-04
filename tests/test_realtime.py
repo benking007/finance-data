@@ -1,11 +1,13 @@
 import json
 import unittest
+from datetime import datetime
+from unittest.mock import patch
 
 import httpx
 from sqlalchemy import inspect, select
 
 from financedb.catalog import load_profiles
-from financedb.ingest import RequestError, TushareClient
+from financedb.ingest import SHANGHAI, RequestError, TushareClient
 from financedb.realtime import (
     REALTIME_DATASETS, fetch_realtime, initialize_realtime, parse_realtime_codes, read_realtime,
     realtime_tables, update_realtime, write_realtime,
@@ -49,8 +51,8 @@ class RealtimeTest(unittest.TestCase):
             wire = json.loads(request.content)
             self.assertEqual(wire["params"], {"ts_code": "CU2601.SHF", "freq": "1MIN"})
             self.assertEqual(wire["api_name"], "rt_fut_min")
-            fields = wire["fields"].split(",")
-            self.assertIn("code", fields)
+            self.assertEqual(wire["fields"], "")
+            fields = ("code", "freq", "time", "open", "close", "high", "low", "vol", "amount", "oi")
             item = dict.fromkeys(fields, 7)
             item.update(code="CU2601.SHF", freq="1MIN", time="2026-12-03 21:01:00")
             extra = item | {"code": "CU2602.SHF"}
@@ -65,6 +67,40 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual(rows["CU2601.SHF"]["source_time"], "2026-12-03T13:01:00.000000Z")
         self.assertEqual(rows["CU2601.SHF"]["oi"], 7)
 
+    def test_futures_accepts_ts_code_only_for_valid_requested_contracts(self):
+        def response(request):
+            self.assertEqual(json.loads(request.content)["fields"], "")
+            fields = ("ts_code", "freq", "time", "open", "close", "high", "low", "vol", "amount", "oi")
+            row = ["cu2601.shf", "1min", "2026-12-03 21:01:00", 8, 9, 9, 8, 2, 17, 12]
+            unrequested = ["CU2602.SHF", *row[1:]]
+            wrong_frequency = [row[0], "5min", *row[2:4], 99, *row[5:]]
+            return httpx.Response(200, json={"code": 0, "data": {"fields": fields, "items": [
+                row, unrequested, wrong_frequency,
+            ]}})
+
+        with TushareClient("fixture", transport=httpx.MockTransport(response)) as client:
+            rows = fetch_realtime(client, "rt_fut_min", ["CU2601.SHF"])
+        self.assertEqual(tuple(rows), ("CU2601.SHF",))
+        self.assertEqual(rows["CU2601.SHF"]["close"], 9)
+        self.assertEqual(rows["CU2601.SHF"]["oi"], 12)
+
+    def test_futures_validates_default_response_columns_and_code_agreement(self):
+        fields = ("freq", "time", "open", "close", "high", "low", "vol", "amount", "oi")
+        row = ["1MIN", "2026-12-03 21:01:00", 8, 9, 9, 8, 2, 17, 12]
+
+        def fetch(names, values):
+            def response(request):
+                return httpx.Response(200, json={"code": 0, "data": {"fields": names, "items": [values]}})
+
+            with TushareClient("fixture", transport=httpx.MockTransport(response)) as client:
+                return fetch_realtime(client, "rt_fut_min", ["CU2601.SHF"])
+
+        with self.assertRaisesRegex(RequestError, "缺少期货合约代码字段"):
+            fetch(fields, row)
+        with self.assertRaisesRegex(RequestError, "缺少已请求字段 oi"):
+            fetch(("ts_code", *fields[:-1]), ["CU2601.SHF", *row[:-1]])
+        self.assertEqual(fetch(("code", "ts_code", *fields), ["CU2601.SHF", "CU2602.SHF", *row]), {})
+
     def test_cycle_keeps_working_when_another_dataset_lacks_permission(self):
         initialize_realtime(self.store)
         stock_basic = load_profiles()["stock_basic"]
@@ -77,7 +113,7 @@ class RealtimeTest(unittest.TestCase):
                 dataset_id = profile["api_name"]
                 if dataset_id == "rt_k":
                     raise RequestError("无权获取 A 股日线 RT", status="blocked")
-                if dataset_id == "rt_hk_k":
+                if dataset_id == "rt_hk_k" and params.get("ts_code") == "0*.HK":
                     return [{"ts_code": "00001.HK", "close": 40.5}]
                 if dataset_id == "rt_min" and params.get("ts_code") == "600000.SH":
                     return [{"ts_code": "600000.SH", "time": "2026-12-04 10:09:00", "close": 24.8}]
@@ -91,6 +127,42 @@ class RealtimeTest(unittest.TestCase):
         self.assertEqual(result["rt_etf_min"]["status"], "unavailable")
         self.assertIsNone(read_realtime(self.store, "rt_hk_k", ["00001.HK"])["00001.HK"]["source_time"])
         self.assertEqual(read_realtime(self.store, "rt_min", ["600000.SH"])["600000.SH"]["close"], 24.8)
+
+    def test_automatic_futures_scope_queries_only_selected_exchanges(self):
+        initialize_realtime(self.store)
+        fut_basic = load_profiles()["fut_basic"]
+        self.store.commit_partition(fut_basic, "contracts", {}, [
+            {"ts_code": "CU2701.SHF", "list_date": "20260101", "delist_date": "20990101"},
+            {"ts_code": "IF2701.CFX", "list_date": "20260101", "delist_date": "20990101"},
+        ])
+        calls = []
+
+        class Client:
+            def query(self, profile, params, *, cancelled):
+                calls.append((profile["api_name"], params))
+                return [{"code": "CU2701.SHF", "freq": "1MIN", "time": "2026-12-03 21:01:00", "close": 80.5}]
+
+        results = update_realtime(self.store, Client(), scopes={"rt_fut_min": frozenset({"SHF"})})
+        self.assertEqual(calls, [("rt_fut_min", {"ts_code": "CU2701.SHF", "freq": "1MIN"})])
+        self.assertEqual([(item["id"], item["rows"]) for item in results], [("rt_fut_min", 1)])
+
+    def test_automatic_requests_waiting_for_quota_stop_at_close(self):
+        initialize_realtime(self.store)
+        upstream = []
+
+        def response(request):
+            upstream.append(json.loads(request.content)["params"]["ts_code"])
+            return httpx.Response(200, json={"code": 0, "data": {"fields": [], "items": []}})
+
+        market_time = datetime.now(SHANGHAI)
+        scopes = {"rt_k": None}
+        with TushareClient("fixture", transport=httpx.MockTransport(response)) as client:
+            with patch("financedb.realtime.active_cash_dataset", side_effect=[True, False]):
+                result = update_realtime(self.store, client, scopes=scopes, market_time=market_time)
+            self.assertEqual(result[0]["status"], "closed")
+            self.assertEqual(upstream, [])
+            update_realtime(self.store, client, scopes=scopes)
+        self.assertEqual(tuple(upstream), REALTIME_DATASETS["rt_k"].selectors)
 
     def test_code_parsing_is_bounded_and_disallows_patterns(self):
         self.assertEqual(parse_realtime_codes(" cu2601.shf,600000.sh,600000.SH "),

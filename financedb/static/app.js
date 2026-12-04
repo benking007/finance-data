@@ -24,6 +24,7 @@ const app = {
   rows: [],
   ops: null,
   opsRequest: 0,
+  opsPolling: false,
   opsBusy: false,
   targetDirty: false,
   targetSubmitting: false,
@@ -1787,18 +1788,26 @@ function jobHistoryTitle(entry) {
 
 function renderRealtime(state) {
   const realtime = state.realtime || { status: "disabled", datasets: [] };
-  const labels = { waiting: "待配置", disabled: "未启用", running: "更新中", complete: "已更新", partial: "部分完成",
-    failed: "更新失败", empty: "暂无行情", unavailable: "待同步名录", interrupted: "已中断" };
-  const tone = { running: "busy", complete: "ok", partial: "warning", failed: "error" };
+  const labels = { waiting: "待配置", disabled: "未启用", closed: "休市", queued: "待刷新", running: "更新中",
+    complete: "已更新", partial: "部分完成", failed: "更新失败", empty: "暂无行情", unavailable: "待同步名录",
+    calendar_unavailable: "待同步交易日历", quota_wait: "等待额度", interrupted: "已中断" };
+  const tone = { queued: "busy", running: "busy", complete: "ok", partial: "warning", failed: "error",
+    calendar_unavailable: "warning" };
   pill("realtime-state", labels[realtime.status] || "待检查", tone[realtime.status] || "");
-  const summary = ["每 2 分钟更新一次，每个标的只保存最新快照。"];
+  const button = element("realtime-refresh");
+  const unavailable = collectionUnavailableReason(state) || (realtime.status === "disabled" ? "实时同步未启用。" : "");
+  button.disabled = Boolean(unavailable) || app.targetSubmitting || ["queued", "running"].includes(realtime.status);
+  button.title = unavailable;
+  const summary = [];
   if (realtime.finished_at) summary.push(`上一轮 ${displayTime(realtime.finished_at)}`);
   if (realtime.message) summary.push(realtime.message);
-  element("realtime-status").textContent = summary.join(" · ");
+  const status = element("realtime-status");
+  status.textContent = summary.join(" · ");
+  status.hidden = !summary.length;
   const results = element("realtime-results");
   results.hidden = !realtime.datasets.length;
   if (!results.hidden) {
-    asTable(results, ["数据表", "状态", "本轮快照数", "结果"], realtime.datasets.map((item) => [
+    asTable(results, ["数据表", "状态", "快照数", "结果"], realtime.datasets.map((item) => [
       `${item.title} (${item.id})`, labels[item.status] || item.status, number.format(item.rows || 0), item.message || "—",
     ]));
   }
@@ -1850,13 +1859,23 @@ function renderOperations(state) {
 }
 
 async function pollOperations() {
-  if (!app.config?.operations || app.opsBusy || element("operations-view").hidden) return;
+  if (!app.config?.operations || app.opsPolling || app.opsBusy || element("operations-view").hidden) return;
+  app.opsPolling = true;
   const revision = ++app.opsRequest;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 15000);
   try {
-    const state = await request("/ops/state");
+    const state = await request("/ops/state", {signal: controller.signal});
     if (revision === app.opsRequest) renderOperations(state);
   } catch (error) {
-    if (revision === app.opsRequest) feedback("ops-status", error.message, true);
+    if (revision === app.opsRequest) {
+      const message = controller.signal.aborted ? "读取运营状态超时，正在等待重试。" : error.message;
+      feedback("ops-status", message, true);
+      if (!app.ops) pill("realtime-state", "读取失败", "error");
+    }
+  } finally {
+    window.clearTimeout(timeout);
+    app.opsPolling = false;
   }
 }
 
@@ -1883,6 +1902,12 @@ async function performOperation(path, method, body, success, target = "ops-statu
 
 element("refresh").addEventListener("click", loadCatalog);
 element("ops-refresh").addEventListener("click", pollOperations);
+element("realtime-refresh").addEventListener("click", async (event) => {
+  if (event.currentTarget.disabled || app.opsBusy) return;
+  event.currentTarget.disabled = true;
+  await performOperation("/ops/realtime/refresh", "POST", undefined, "已提交实时数据刷新。", "realtime-feedback");
+  if (app.ops) renderRealtime(app.ops);
+});
 element("table-schedule-category").addEventListener("change", () => renderTableSchedules(app.ops));
 element("table-schedule-kind").addEventListener("change", () => renderTableSchedules(app.ops));
 element("table-schedule-search").addEventListener("input", () => renderTableSchedules(app.ops));

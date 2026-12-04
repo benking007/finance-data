@@ -178,10 +178,15 @@
       <section class="panel freshness-panel" aria-labelledby="realtime-heading">
         <div class="ops-card-header">
           <h2 id="realtime-heading">实时数据同步</h2>
-          <span id="realtime-state" class="state-pill">待检查</span>
+          <div class="schedule-card-actions">
+            <span id="realtime-state" class="state-pill">待检查</span>
+            <button class="primary" id="realtime-refresh" type="button" disabled>刷新数据</button>
+          </div>
         </div>
         <div class="ops-card-body">
-          <p id="realtime-status" class="muted fine">每 2 分钟更新一次，每个标的只保存最新快照。</p>
+          <p class="muted fine">交易时段每 2 分钟自动更新，休市可手动刷新。与历史采集共用目标数据库和 Tushare Token，每个标的只保存最新快照。</p>
+          <p id="realtime-status" class="muted fine" hidden></p>
+          <p id="realtime-feedback" class="feedback" role="status"></p>
           <div id="realtime-results" class="table-scroller freshness-results" tabindex="0" aria-label="实时快照更新状态" hidden></div>
         </div>
       </section>

@@ -1,5 +1,6 @@
 import os
 from threading import Event
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -12,15 +13,16 @@ class RealtimeScheduleTest(unittest.TestCase):
         refreshed = Event()
         calls = []
 
-        def update(store, client, *, cancelled):
+        def update(store, client, *, cancelled, scopes, market_time):
             self.assertFalse(cancelled())
-            calls.append((store, client))
+            calls.append((store, client, scopes, market_time))
             if len(calls) == 2:
                 refreshed.set()
             return [{"id": "rt_k", "title": "A股实时日线", "status": "complete", "rows": 1}]
 
         with (patch.dict(os.environ, {"TUSHARE_TOKEN": ""}),
               patch("financedb.ops.REALTIME_INTERVAL", 0.1),
+              patch("financedb.ops.realtime_schedule", return_value=({"rt_k": None}, ())),
               patch("financedb.ops.initialize_realtime") as initialize,
               patch("financedb.ops.update_realtime", side_effect=update)):
             manager = JobManager("sqlite://", client_factory=lambda token: token, realtime_enabled=True)
@@ -28,9 +30,93 @@ class RealtimeScheduleTest(unittest.TestCase):
                 self.assertEqual(manager.state()["realtime"]["status"], "waiting")
                 manager.set_token("test-token")
                 self.assertTrue(refreshed.wait(3))
-                self.assertEqual([client for _, client in calls[:2]], ["test-token", "test-token"])
+                self.assertEqual([client for _, client, _, _ in calls[:2]], ["test-token", "test-token"])
+                self.assertTrue(all(store is manager.store and scopes == {"rt_k": None} and market_time is not None
+                                    for store, _, scopes, market_time in calls[:2]))
                 initialize.assert_called_once_with(manager.store)
                 manager.clear_token()
                 self.assertEqual(manager.state()["realtime"]["status"], "waiting")
+            finally:
+                manager.close()
+
+    def test_closed_market_skips_upstream_and_allows_one_manual_cycle(self):
+        started, finish = Event(), Event()
+        checks = []
+        calls = []
+
+        def calendar(store, now):
+            checks.append(now)
+            return {}, ()
+
+        def refresh(store, client, *, cancelled, scopes, market_time):
+            calls.append((store, client, scopes, market_time))
+            started.set()
+            finish.wait(2)
+            return [{"id": "rt_k", "title": "实时日线", "status": "complete", "rows": 1}]
+
+        with (patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token"}),
+              patch("financedb.ops.REALTIME_INTERVAL", 0.05),
+              patch("financedb.ops.realtime_schedule", side_effect=calendar),
+              patch("financedb.ops.initialize_realtime") as initialize,
+              patch("financedb.ops.update_realtime", side_effect=refresh)):
+            manager = JobManager("sqlite://", client_factory=lambda token: token, realtime_enabled=True)
+            try:
+                self.wait_for_closed(manager, checks, 2)
+                self.assertEqual(calls, [])
+                initialize.assert_not_called()
+                manager.refresh_realtime()
+                self.assertTrue(started.wait(2))
+                self.assertEqual(calls, [(manager.store, "test-token", None, None)])
+                with self.assertRaisesRegex(RuntimeError, "已有实时刷新任务"):
+                    manager.refresh_realtime()
+                previous_checks = len(checks)
+                finish.set()
+                state = self.wait_for_closed(manager, checks, previous_checks + 2)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(state["trigger"], "manual")
+                self.assertEqual(state["datasets"][0]["rows"], 1)
+            finally:
+                finish.set()
+                manager.close()
+
+    def wait_for_closed(self, manager, checks, count):
+        deadline = monotonic() + 2
+        while monotonic() < deadline:
+            state = manager.state()["realtime"]
+            if state["status"] == "closed" and len(checks) >= count:
+                return state
+            Event().wait(0.01)
+        self.fail("实时任务未进入休市状态")
+
+    def test_missing_calendar_is_synced_to_existing_store_before_auto_quotes(self):
+        updated = Event()
+        calls = []
+
+        def calendar(store, now):
+            return ({"rt_hk_k": None}, ()) if calls else ({}, ("hk_tradecal",))
+
+        def load_calendar(store, profiles, dataset_ids, **options):
+            calls.append((store, dataset_ids, options))
+
+        def refresh(store, client, *, cancelled, scopes, market_time):
+            self.assertEqual(scopes, {"rt_hk_k": None})
+            self.assertEqual(client, "test-token")
+            updated.set()
+            return [{"id": "rt_hk_k", "title": "港股实时日线", "status": "complete", "rows": 1}]
+
+        with (patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token"}),
+              patch("financedb.ops.realtime_schedule", side_effect=calendar),
+              patch("financedb.ops.run_ingestion", side_effect=load_calendar),
+              patch("financedb.ops.initialize_realtime"),
+              patch("financedb.ops.update_realtime", side_effect=refresh)):
+            manager = JobManager("sqlite://", client_factory=lambda token: token, realtime_enabled=True)
+            try:
+                self.assertTrue(updated.wait(2))
+                self.assertEqual(len(calls), 1)
+                store, datasets, options = calls[0]
+                self.assertIs(store, manager.store)
+                self.assertEqual(datasets, ["hk_tradecal"])
+                self.assertEqual(options["client"], "test-token")
+                self.assertGreater(options["end"], options["today"])
             finally:
                 manager.close()

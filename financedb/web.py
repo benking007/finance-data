@@ -842,6 +842,11 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
                 raise HTTPException(403, "模拟数据演示库仅支持查看运营页面")
             return request.app.state.jobs
 
+        @app.post("/ops/realtime/refresh", status_code=202, include_in_schema=False)
+        def ops_refresh_realtime(request: Request):
+            run_operation(editable_operations(request).refresh_realtime)
+            return ops_state(request)
+
         @app.post("/ops/database-target", include_in_schema=False)
         def ops_database_target(input_data: DatabaseTargetInput, request: Request):
             jobs = editable_operations(request)

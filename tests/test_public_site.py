@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from financedb.public_api import personal_openapi
 from financedb.public_site import create_public_site
+from financedb.realtime import realtime_catalog
 
 
 WEBSITE = "https://www.example.test"
@@ -37,7 +38,7 @@ class PublicSiteTest(unittest.TestCase):
             for asset in ("public.css", "public.js", "account.css", "account.js", "app.css"):
                 self.assertEqual(browser.get(f"/assets/{asset}").status_code, 200, asset)
             for path in ("/assets/key.json", "/downloads/financedb_client.py", "/openapi.json", "/v1/datasets",
-                         "/operations", "/app-config"):
+                         "/operations", "/app-config", "/realtime", "/realtime/rt_k"):
                 self.assertEqual(browser.get(path).status_code, 404, path)
 
     def test_docs_only_describe_schema_and_synthetic_examples(self):
@@ -73,3 +74,32 @@ class PublicSiteTest(unittest.TestCase):
             })
             self.assertTrue(any(scheme.get("name") == "X-API-Key" and scheme.get("in") == "header"
                                 for scheme in schema["components"]["securitySchemes"].values()))
+
+    def test_realtime_guide_lists_every_dataset_and_explains_the_query(self):
+        with TestClient(self.app("docs"), base_url=DOCS) as browser:
+            self.assertIn('href="/realtime"', browser.get("/").text)
+            guide = browser.get("/realtime")
+            self.assertEqual(guide.status_code, 200)
+            for dataset in realtime_catalog():
+                with self.subTest(dataset=dataset["id"]):
+                    self.assertIn(f'href="/realtime/{dataset["id"]}"', guide.text)
+                    self.assertIn(dataset["title"], guide.text)
+            for phrase in (f"{API}/v1/realtime", "X-API-Key", "codes=", "合成响应示例",
+                           "source_time", "stale", "missing_codes"):
+                self.assertIn(phrase, guide.text)
+            self.assertFalse(self.accounts_path.exists())
+
+    def test_realtime_dataset_pages_show_code_examples_and_their_own_fields(self):
+        with TestClient(self.app("docs"), base_url=DOCS) as browser:
+            for dataset in realtime_catalog():
+                dataset_id = dataset["id"]
+                with self.subTest(dataset=dataset_id):
+                    detail = browser.get(f"/realtime/{dataset_id}")
+                    self.assertEqual(detail.status_code, 200)
+                    self.assertIn(dataset["title"], detail.text)
+                    self.assertIn("字段字典", detail.text)
+                    self.assertIn("curl --fail-with-body", detail.text)
+                    self.assertIn(f"{API}/v1/realtime/{dataset_id}?codes=", detail.text)
+                    for field in dataset["fields"]:
+                        self.assertIn(f"<code>{field}</code>", detail.text)
+            self.assertEqual(browser.get("/realtime/daily").status_code, 404)

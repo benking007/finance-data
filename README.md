@@ -227,16 +227,18 @@ printf 'X-API-Key: %s\n' "$FINANCEDB_API_KEY" | curl --fail-with-body -H @- 'htt
 
 ### 实时行情
 
-采集服务配置 Tushare Token 和目标库后，每 120 秒更新一次实时快照。数据运营页显示每张表的状态和本轮快照数。SQLite 和 MySQL 按表建库，每张表以 `ts_code` 为唯一键，只保留最新行。分钟表使用 `1MIN` 最新闭合 K 线，按已同步的基础名录批量请求。服务器可用 `FINANCEDB_REALTIME_SYNC=0` 暂停自动更新。
+实时采集沿用历史采集的目标数据库和 Tushare Token，在同一个 SQLite 或 MySQL 目标库内创建实时表。开市的数据集每 120 秒尝试更新，休市时暂停自动行情请求。数据运营页的「刷新数据」可随时手动执行一轮，并显示各表状态和快照数。每张实时表以 `ts_code` 为唯一键，只保留最新行。分钟表使用 `1MIN` 最新闭合 K 线，按已同步的基础名录批量请求。交易日历缺失时，采集器在可能的交易时段先尝试补齐日历。服务器可用 `FINANCEDB_REALTIME_SYNC=0` 关闭实时同步。
 
 公开 API 的 `GET /v1/realtime` 返回已授权的表，`GET /v1/realtime/{dataset_id}?codes=600000.SH,000001.SZ` 一次最多查询 20 个代码。每个代码依次尝试已启用的互联网行情、Tushare 官网实时 API 和平台快照。响应包含 `source`、`source_layer`、`source_time`、`collected_at`、`age_seconds`、`stale` 和 `missing_codes`。平台兜底仍可能返回陈旧值，调用端可用 `stale` 判断。实时查询使用相同的 API Key 和账号额度。
+
+可转债实时日线 `rt_cb_k` 按每小时 1 次上游额度在沪、深交易所之间轮换。运营页会显示等待额度的状态，手动刷新也共用该额度。公开 API 查询该表时依次使用已启用的互联网行情和平台快照。 [Tushare 可转债实时日线](https://tushare.pro/document/2?doc_id=538)
 
 | 公开 API 服务配置 | 用途 |
 | --- | --- |
 | `FINANCEDB_REALTIME_PUBLISHED_DATASETS` | 获准发布的实时表 ID，逗号分隔，例如 `rt_k,rt_etf_k`。 |
 | `FINANCEDB_REALTIME_INTERNET_SOURCES` | 按许可启用 `tencent`。适配器提供可映射的 A 股、ETF、交易所指数、港股及可转债价格字段。 |
 | `TUSHARE_TOKEN` | 服务端直取实时行情的 Tushare Token，由生产环境注入。 |
-| `FINANCEDB_REALTIME_DATABASE_URL` | 可选的只读快照库连接，默认使用公开服务的业务库连接。账号需有已授权实时表的 `SELECT` 权限。 |
+| `FINANCEDB_REALTIME_DATABASE_URL` | 可选的快照只读连接，留空时沿用公开 API 的业务库连接。账号需有已授权实时表的 `SELECT` 权限。 |
 
 腾讯报价适配器按代码批量请求并校验行情时间。AKShare 提供的腾讯适配器以市场榜单为输入，未纳入按代码查询。Yahoo Finance 的数据说明限制再分发。公开服务按各来源的分发许可启用适配器及数据集。[AKShare 腾讯行情实现](https://raw.githubusercontent.com/akfamily/akshare/main/akshare/stock/quote/stock_zh_a_tx.py) · [Yahoo Finance 数据说明](https://help.yahoo.com/kb/finance/article-exchanges-data-delays-sln2310.html) · [Tushare 数据服务协议](https://tushare.pro/document/1?doc_id=405)
 

@@ -1,10 +1,11 @@
 """Collect and read one latest Tushare snapshot per dataset and instrument."""
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
+import json
 import logging
 import math
 import re
@@ -12,16 +13,20 @@ import re
 from sqlalchemy import Column, Double, MetaData, String, Table, inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from .ingest import IngestCancelled, IngestError, MissingSourceData, RequestError, SHANGHAI
-from .storage import mysql_options
+from .ingest import HourlyQuotaError, IngestCancelled, IngestError, MissingSourceData, RequestError, SHANGHAI
+from .realtime_sessions import active_cash_dataset, active_futures_code
+from .storage import json_text, mysql_options, operations
 
 
 LOGGER = logging.getLogger(__name__)
 REALTIME_INTERVAL = 120
+CB_REALTIME_INTERVAL = 3600
+CB_REALTIME_QUOTA_STATE = "realtime.rt_cb_k.quota"
 CODE = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,31}", re.ASCII)
 QUOTE_FIELDS = ("pre_close", "open", "high", "low", "close", "vol", "amount")
 BAR_FIELDS = ("open", "high", "low", "close", "vol", "amount")
 LEVEL_ONE_FIELDS = ("ask_price1", "ask_volume1", "bid_price1", "bid_volume1")
+RESPONSE_CAP_WARNING = "达到单次返回上限，覆盖范围待验证"
 
 
 @dataclass(frozen=True)
@@ -50,7 +55,7 @@ REALTIME_DATASETS = {
     "rt_idx_k": RealtimeDataset("指数实时日线", 403, ("name", *QUOTE_FIELDS),
                                 selectors=("0*.SH", "3*.SZ")),
     "rt_sw_k": RealtimeDataset("申万实时行情", 417, ("name", *QUOTE_FIELDS), selectors=("",)),
-    "rt_hk_k": RealtimeDataset("港股实时日线", 383, QUOTE_FIELDS, selectors=("*.HK",),
+    "rt_hk_k": RealtimeDataset("港股实时日线", 383, QUOTE_FIELDS, selectors=tuple(f"{digit}*.HK" for digit in range(10)),
                                cap=5000, batch=1, time_field=None),
     "rt_cb_k": RealtimeDataset("可转债实时日线", 538, ("name", *QUOTE_FIELDS, "num", *LEVEL_ONE_FIELDS),
                                selectors=("11*.SH", "12*.SZ"), directories=("cb_basic",), cap=2000, batch=1,
@@ -185,26 +190,42 @@ def _request_plans(dataset_id, dataset, codes):
             yield params, frozenset(batch).__contains__
 
 
+def _row_code(row, field):
+    value = row.get(field)
+    code = value.strip().upper() if isinstance(value, str) else ""
+    if field == "code":
+        value = row.get("ts_code")
+        alternate = value.strip().upper() if isinstance(value, str) else ""
+        if code and alternate and code != alternate:
+            return ""
+        return code or alternate
+    return code
+
+
 def _query_rows(client, dataset_id, dataset, params, accepts_code, cancelled):
     fields = (dataset.code_field, *dataset.fields)
     if dataset.time_field:
         fields += (dataset.time_field,)
+    request = {"optional_response_fields": dataset.optional_fields}
     if dataset_id == "rt_fut_min":
         fields += ("freq",)
+        # The default projection lets Tushare return either contract-code column.
+        request.update(wire_fields=(), required_response_fields=fields[1:])
     profile = {"id": dataset_id, "api_name": dataset_id, "fields": fields, "quota": {"per_minute": dataset.per_minute},
-               "request": {"optional_response_fields": dataset.optional_fields}}
+               "request": request}
     try:
         originals = client.query(profile, params, cancelled=cancelled)
     except MissingSourceData:
         return {}, []
+    if dataset_id == "rt_fut_min" and originals and not {"code", "ts_code"}.intersection(originals[0]):
+        raise RequestError("Tushare 响应缺少期货合约代码字段 code 或 ts_code", stop_dataset=True)
     observed_at = datetime.now(timezone.utc)
     collected_at = _utc_stamp(observed_at)
     latest_possible = _utc_stamp(observed_at + timedelta(seconds=30))
     rows = {}
     rejected = 0
     for original in originals:
-        raw_code = original.get(dataset.code_field)
-        code = raw_code.strip().upper() if isinstance(raw_code, str) else ""
+        code = _row_code(original, dataset.code_field)
         if not CODE.fullmatch(code) or not accepts_code(code):
             rejected += 1
             continue
@@ -225,7 +246,7 @@ def _query_rows(client, dataset_id, dataset, params, accepts_code, cancelled):
     if rejected:
         warnings.append(f"{rejected} 条响应字段或标的范围不符")
     if dataset.cap and len(originals) >= dataset.cap:
-        warnings.append("达到单次返回上限，覆盖范围待验证")
+        warnings.append(RESPONSE_CAP_WARNING)
     return rows, warnings
 
 
@@ -285,25 +306,119 @@ def _refresh_plans(dataset_id, dataset, codes):
         yield params, lambda code, pattern=pattern: fnmatchcase(code, pattern)
 
 
-def _refresh_dataset(store, client, dataset_id, dataset, cancelled):
+def _narrow_hk_plan(queue, selector):
+    if not re.fullmatch(r"[0-9]\*\.HK", selector):
+        return False
+    # Two digits identify at most 1,000 distinct five-digit exchange codes.
+    for digit in reversed(range(10)):
+        pattern = f"{selector[0]}{digit}*.HK"
+        queue.appendleft(({"ts_code": pattern}, lambda code, pattern=pattern: fnmatchcase(code, pattern)))
+    return True
+
+
+def _hk_code_limit(error):
+    message = str(error)
+    return message.startswith("Tushare 业务状态 50101，") and "单次获取数量过多" in message
+
+
+def _reserve_bond_market(store, market_count):
+    with store._write_transaction() as conn:
+        key = operations.c.name == CB_REALTIME_QUOTA_STATE
+        store._upsert(conn, operations, [{"name": CB_REALTIME_QUOTA_STATE,
+                                         "payload": json_text({"ready_at": 0, "market": 0})}], [])
+        state = json.loads(conn.scalar(select(operations.c.payload).where(key).with_for_update()))
+        now = datetime.now(timezone.utc).timestamp()
+        if now < state["ready_at"]:
+            return None, state["ready_at"]
+        market = state["market"] % market_count
+        ready_at = now + CB_REALTIME_INTERVAL
+        conn.execute(operations.update().where(key).values(
+            payload=json_text({"ready_at": ready_at, "market": (market + 1) % market_count})))
+        return market, ready_at
+
+
+def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=None, market_time=None):
+    result = {"id": dataset_id, "title": dataset.title}
     rows = {}
     warnings = []
+    session_ended = False
+    bond_market = None
     try:
         codes, missing = _active_codes(store, dataset.directories)
+        if exchanges is not None:
+            codes = {code for code in codes if code.rpartition(".")[2] in exchanges
+                     and (market_time is None or active_futures_code(code, market_time))}
         plans = list(_refresh_plans(dataset_id, dataset, codes))
         if missing:
             warnings.append(f"缺少已同步的基础名录 {', '.join(missing)}")
-        for params, accepts_code in plans:
+        if dataset_id == "rt_cb_k" and plans:
             if cancelled and cancelled():
                 raise IngestCancelled("实时采集已停止")
+            now = datetime.now(SHANGHAI)
+            if market_time is not None and (now.date() != market_time.date() or not active_cash_dataset(dataset_id, now)):
+                return result | {"status": "closed", "rows": 0, "message": "交易时段已结束"}
+            market, ready_at = _reserve_bond_market(store, len(plans))
+            next_time = datetime.fromtimestamp(ready_at, SHANGHAI).strftime("%m-%d %H:%M")
+            if market is None:
+                return result | {"status": "quota_wait", "rows": 0,
+                                 "message": f"上游每小时 1 次，最早 {next_time} 可刷新"}
+            plans = [plans[market]]
+            bond_market = "沪市" if plans[0][0]["ts_code"].endswith(".SH") else "深市"
+        queue = deque(plans)
+        while queue:
+            params, accepts_code = queue.popleft()
+            if cancelled and cancelled():
+                raise IngestCancelled("实时采集已停止")
+            batch_codes = ()
+            if market_time is not None and exchanges is not None:
+                now = datetime.now(SHANGHAI)
+                planned_codes = params["ts_code"].split(",")
+                batch_codes = tuple(code for code in planned_codes if active_futures_code(code, now))
+                session_ended |= len(batch_codes) != len(planned_codes)
+                if not batch_codes:
+                    continue
+                params = {**params, "ts_code": ",".join(batch_codes)}
+                accepts_code = frozenset(batch_codes).__contains__
+
+            def market_closed():
+                now = datetime.now(SHANGHAI)
+                if exchanges is not None:
+                    return not all(active_futures_code(code, now) for code in batch_codes)
+                return now.date() != market_time.date() or not active_cash_dataset(dataset_id, now)
+
+            def request_cancelled():
+                return (cancelled and cancelled()) or market_closed()
+
+            if market_time is not None and market_closed():
+                session_ended = True
+                break
             try:
-                chunk, issues = _query_rows(client, dataset_id, dataset, params, accepts_code, cancelled)
+                chunk, issues = _query_rows(client, dataset_id, dataset, params, accepts_code,
+                                            request_cancelled if market_time is not None else cancelled)
+            except IngestCancelled:
+                if market_time is None or (cancelled and cancelled()):
+                    raise
+                session_ended = True
+                if exchanges is None:
+                    break
+            except HourlyQuotaError:
+                if bond_market is None:
+                    raise
+                return result | {"status": "quota_wait", "rows": 0,
+                                 "message": f"Tushare 小时额度已用完，最早 {next_time} 可刷新"}
             except RequestError as exc:
+                if dataset_id == "rt_hk_k" and _hk_code_limit(exc):
+                    if not _narrow_hk_plan(queue, params["ts_code"]):
+                        warnings.append(f"{params['ts_code']} · {exc}")
+                    continue
                 warnings.append(str(exc))
                 if exc.status == "blocked" or exc.network_unavailable or exc.invalid_token or exc.stop_dataset:
                     break
             else:
                 _merge_latest(rows, chunk)
+                if (dataset_id == "rt_hk_k" and RESPONSE_CAP_WARNING in issues
+                        and _narrow_hk_plan(queue, params["ts_code"])):
+                    issues.remove(RESPONSE_CAP_WARNING)
                 warnings.extend(issues)
         if cancelled and cancelled():
             raise IngestCancelled("实时采集已停止")
@@ -313,9 +428,15 @@ def _refresh_dataset(store, client, dataset_id, dataset, cancelled):
         if not plans:
             status, detail = "unavailable", "; ".join(warnings) if warnings else "基础名录没有匹配的标的"
         elif warnings:
+            if session_ended:
+                warnings.append("交易时段已结束，剩余分片暂停")
             status, detail = ("partial" if rows else "failed"), "；".join(dict.fromkeys(warnings))[:360]
+        elif session_ended:
+            status, detail = ("partial" if rows else "closed"), "交易时段已结束，剩余分片暂停"
         else:
             status, detail = ("complete", None) if rows else ("empty", "上游暂无行情")
+            if bond_market is not None:
+                detail = f"{bond_market}已更新，沪深按每小时 1 次轮换" if rows else f"{bond_market}暂无行情"
     except IngestCancelled:
         status, detail, rows = "interrupted", "实时采集已停止", {}
     except IngestError as exc:
@@ -323,11 +444,15 @@ def _refresh_dataset(store, client, dataset_id, dataset, cancelled):
     except SQLAlchemyError as exc:
         LOGGER.warning("Realtime database operation failed (%s, %s)", dataset_id, type(exc).__name__)
         status, detail, rows = "failed", "实时快照数据库操作失败", {}
-    return {"id": dataset_id, "title": dataset.title, "status": status, "rows": len(rows), "message": detail}
+    return result | {"status": status, "rows": len(rows), "message": detail}
 
 
-def update_realtime(store, client, *, cancelled=None):
-    with ThreadPoolExecutor(max_workers=len(REALTIME_DATASETS), thread_name_prefix="realtime") as pool:
-        futures = [pool.submit(_refresh_dataset, store, client, key, dataset, cancelled)
-                   for key, dataset in REALTIME_DATASETS.items()]
+def update_realtime(store, client, *, cancelled=None, scopes=None, market_time=None):
+    if scopes is None:
+        scopes = dict.fromkeys(REALTIME_DATASETS)
+    if not scopes:
+        return []
+    with ThreadPoolExecutor(max_workers=len(scopes), thread_name_prefix="realtime") as pool:
+        futures = [pool.submit(_refresh_dataset, store, client, key, REALTIME_DATASETS[key], cancelled, exchanges, market_time)
+                   for key, exchanges in scopes.items()]
         return [future.result() for future in futures]

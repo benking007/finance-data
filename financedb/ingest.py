@@ -142,6 +142,13 @@ class EndpointQuotaError(RequestError):
         self.per_minute = per_minute
 
 
+class HourlyQuotaError(RequestError):
+    """A per-hour quota has been exhausted and cannot be retried in this run."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status="blocked", stop_dataset=True, retry_after=3600)
+
+
 class MissingSourceData(RequestError):
     """Tushare reported no data for a request that still needs scope validation."""
 
@@ -433,7 +440,8 @@ class TushareClient:
         ):
             raise RequestError("Tushare 响应字段或行结构不符合预期")
         if items:
-            missing = set(fields).difference(names, request.get("optional_response_fields", ()))
+            required = request.get("required_response_fields", fields)
+            missing = set(required).difference(names, request.get("optional_response_fields", ()))
             if missing:
                 labels = ", ".join(sorted(missing))
                 raise RequestError(f"Tushare 响应缺少已请求字段 {labels}", stop_dataset=True)
@@ -457,6 +465,8 @@ class TushareClient:
             minute_limit = re.search(r"([1-9][0-9]*)\s*次\s*[/／]\s*分钟", message[:350])
             if code_text == "40203" and minute_limit:
                 return EndpointQuotaError(detail, int(minute_limit.group(1)))
+            if code_text == "40203" and re.search(r"[1-9][0-9]*\s*次\s*[/／]\s*小时", message[:350]):
+                return HourlyQuotaError(detail)
             return RequestError(detail, status="blocked", retryable=True, stop_dataset=True)
         if invalid_token or str(code) == "2002" or any(
             word in lowered for word in ("无权", "权限", "permission")

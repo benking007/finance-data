@@ -14,10 +14,63 @@ from .api_reference import dataset_entry, dataset_paths, reference_dataset
 from .business_tables import business_tables
 from .catalog import catalog_snapshot, load_profiles
 from .public_accounts import mount_public_accounts
+from .realtime import realtime_catalog
+from .realtime_query import PLATFORM_REFRESH_SECONDS, STALE_SECONDS
 from .web import fields_for
 
 
 ASSETS = Path(__file__).with_name("public_static")
+REALTIME_EXAMPLES = {
+    "rt_k": ("600000.SH", "A 股盘中日 K，包含昨收、开盘、最高、最低和最新价。"),
+    "rt_etf_k": ("510300.SH", "ETF 盘中日 K，包含最新价、日内价格区间和成交数据。"),
+    "rt_idx_k": ("000001.SH", "沪深交易所指数盘中日 K，价格字段表示指数点位。"),
+    "rt_sw_k": ("801053.SI", "申万行业指数的最新行情截面。"),
+    "rt_hk_k": ("00700.HK", "港股盘中日 K，包含最新价、昨收和日内区间。"),
+    "rt_cb_k": ("110101.SH", "可转债盘中日 K，含最新价和成交数据。公开查询使用已启用的互联网行情和平台快照，平台按每小时 1 次上游额度轮换沪市和深市。"),
+    "rt_etf_sz_iopv": ("159103.SZ", "深市 ETF 的参考净值 IOPV、申赎笔数和份额。"),
+    "rt_min": ("600000.SH", "A 股和可转债最近一根已闭合的 1 分钟 K 线。"),
+    "rt_etf_min": ("510300.SH", "ETF 最近一根已闭合的 1 分钟 K 线。"),
+    "rt_idx_min": ("000001.SH", "交易所指数最近一根已闭合的 1 分钟 K 线。"),
+    "rt_fut_min": ("CU2701.SHF", "期货合约最近一根已闭合的 1 分钟 K 线，包含持仓量。"),
+}
+REALTIME_BUSINESS_FIELDS = {
+    "ts_code": ("string", "带市场后缀的标的代码。"),
+    "name": ("string", "标的名称。"),
+    "freq": ("string", "分钟快照频率，当前为 1MIN。"),
+    "pre_close": ("number", "上一交易日收盘值。"),
+    "open": ("number", "周期开盘值。"),
+    "high": ("number", "周期最高值。"),
+    "low": ("number", "周期最低值。"),
+    "close": ("number", "盘中日 K 的最新值，或已闭合分钟 K 的收盘值。"),
+    "vol": ("number", "周期成交量，单位见该数据集的上游接口文档。"),
+    "amount": ("number", "周期成交额，单位见该数据集的上游接口文档。"),
+    "num": ("number", "开盘以来的成交笔数。"),
+    "ask_price1": ("number", "卖一价。"),
+    "ask_volume1": ("number", "卖一量。"),
+    "bid_price1": ("number", "买一价。"),
+    "bid_volume1": ("number", "买一量。"),
+    "price": ("number", "最新成交价。"),
+    "iopv": ("number", "最新基金份额参考净值。"),
+    "pre_iopv": ("number", "上一交易日基金份额参考净值。"),
+    "buy_num": ("number", "申购笔数。"),
+    "buy_vol": ("number", "申购份额。"),
+    "sell_num": ("number", "赎回笔数。"),
+    "sell_vol": ("number", "赎回份额。"),
+    "oi": ("number", "期货合约持仓量。"),
+}
+REALTIME_RESPONSE_FIELDS = {
+    "dataset_id": ("string", "本次查询的数据集 ID。"),
+    "status": ("string", "complete 表示所有请求代码均有返回，partial 表示部分缺失。"),
+    "rows": ("array", "各代码的最新行情，沿用请求中去重后的代码顺序。"),
+    "missing_codes": ("array", "本次未取得行情的代码列表。"),
+    "platform_refresh_seconds": ("integer", f"平台快照轮询间隔，当前为 {PLATFORM_REFRESH_SECONDS} 秒。"),
+    "source": ("string", "本行的来源，例如 tencent、tushare 或 platform。"),
+    "source_layer": ("string", "取数层级，取值为 internet、tushare 或 platform。"),
+    "source_time": ("string / null", "上游行情时间，使用 UTC。上游未提供时为 null。"),
+    "collected_at": ("string", "服务实际取得快照的时间，使用 UTC。"),
+    "age_seconds": ("integer", "行情时间距响应的秒数。上游未提供行情时间时，按采集时间计算。"),
+    "stale": ("boolean", f"行情超过 {STALE_SECONDS} 秒或时间异常时为 true。每行独立判断。"),
+}
 
 
 def _origin(address):
@@ -85,7 +138,16 @@ def _website(entries, docs):
 
 
 def _sidebar(entries, current=None):
-    sections = []
+    live_current = ' aria-current="page"' if current == "realtime" else ""
+    live_links = [f'<li data-dataset data-search="实时行情 实时数据集 使用说明 realtime">'
+                  f'<a href="/realtime"{live_current}><span>实时行情使用说明</span></a></li>']
+    for dataset in realtime_catalog():
+        key, title = dataset["id"], dataset["title"]
+        active = ' aria-current="page"' if key == current else ""
+        live_links.append(f'<li data-dataset data-search="实时 {escape(key)} {escape(title)}">'
+                          f'<a href="/realtime/{quote(key)}"{active}><span>{escape(title)}</span>'
+                          f'<code>{escape(key)}</code></a></li>')
+    sections = [f'<section data-category><h3>实时数据</h3><ul>{"".join(live_links)}</ul></section>']
     for category, group in _groups(entries).items():
         links = []
         for entry in group:
@@ -141,14 +203,15 @@ def _docs_index(entries, website, api):
 <tr><td><code>GET /v1/datasets</code></td><td>查看当前凭证可读取的数据集。</td></tr>
 <tr><td><code>GET /v1/datasets/{{dataset_id}}</code></td><td>查看该数据集的字段及数据覆盖。</td></tr>
 <tr><td><code>GET /v1/datasets/{{dataset_id}}/rows</code></td><td>筛选、分页读取记录，默认返回 JSON。</td></tr>
-<tr><td><code>GET /v1/realtime</code></td><td>查看已开放的实时行情表和字段。</td></tr>
-<tr><td><code>GET /v1/realtime/{{dataset_id}}?codes=...</code></td><td>按代码批量查询最新行情及数据来源。</td></tr>
+<tr><td><a href="/realtime#directory"><code>GET /v1/realtime</code></a></td><td>查看已开放的实时行情表和字段。</td></tr>
+<tr><td><a href="/realtime#query"><code>GET /v1/realtime/{{dataset_id}}?codes=...</code></a></td><td>按代码批量查询最新行情及数据来源。</td></tr>
 </tbody></table></div></section>
 <section id="realtime"><h2>实时行情</h2>
-<p>从实时目录选择数据集。<code>codes</code> 以英文逗号分隔，最多 20 个。每个代码依次尝试互联网行情、Tushare 实时接口和平台每两分钟更新的快照。</p>
+<p>查看各实时数据集的市场、支持的字段和代码示例，再选择要查询的数据集。</p>
+<p><a class="button secondary" href="/realtime">查看实时行情使用说明</a></p>
 {_command(api + '/v1/realtime')}
 {_command(api + '/v1/realtime/rt_k?codes=600000.SH,000001.SZ')}
-<p><code>source</code> 为实际来源。<code>source_time</code> 是可取得的上游行情时间，<code>collected_at</code> 是采集时间，两者使用 UTC。<code>stale</code> 表示行情陈旧，<code>missing_codes</code> 列出本次缺失的标的。</p></section>
+</section>
 <section><h2>响应状态</h2><div class="table-scroll"><table><thead><tr><th scope="col">状态</th><th scope="col">处理方式</th></tr></thead><tbody>
 <tr><td>401</td><td>检查 X-API-Key 请求头，在账户中确认密钥仍有效。</td></tr>
 <tr><td>403 / 404</td><td>检查操作权限或数据集 ID。</td></tr>
@@ -158,6 +221,93 @@ def _docs_index(entries, website, api):
 <tr><td>503</td><td>服务暂不可用，稍后重试。</td></tr>
 </tbody></table></div><p>错误返回包含 <code>error_code</code>、<code>message</code> 和 <code>request_id</code>。</p></section>
 </article></div>"""
+
+
+def _realtime_fields(fields, details):
+    rows = []
+    for name in fields:
+        kind, description = details[name]
+        rows.append(f'<tr><th scope="row"><code>{escape(name)}</code></th><td>{escape(kind)}</td>'
+                    f'<td>{escape(description)}</td></tr>')
+    return ('<div class="table-scroll"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th>'
+            f'<th scope="col">说明</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def _realtime_guide(entries, realtime, website, api):
+    rows = []
+    for key, entry in realtime.items():
+        code, summary = REALTIME_EXAMPLES[key]
+        rows.append(f'<tr><th scope="row"><a href="/realtime/{quote(key)}">{escape(entry["title"])}</a>'
+                    f'<br><code>{escape(key)}</code></th><td>{escape(summary)}</td><td><code>{escape(code)}</code></td></tr>')
+    directory_example = {"datasets": [realtime["rt_k"]], "platform_refresh_seconds": PLATFORM_REFRESH_SECONDS}
+    quote_example = {
+        "dataset_id": "rt_k", "status": "partial", "rows": [{
+            "ts_code": "600000.SH", "close": 10.62, "source": "platform", "source_layer": "platform",
+            "source_time": "2026-11-25T02:00:00Z", "collected_at": "2026-11-25T02:04:00Z",
+            "age_seconds": 260, "stale": True,
+        }], "missing_codes": ["000001.SZ"], "platform_refresh_seconds": PLATFORM_REFRESH_SECONDS,
+    }
+    sample_query = api + "/v1/realtime/rt_k?codes=600000.SH,000001.SZ"
+    return f"""<div class="frame docs-layout">{_sidebar(entries, 'realtime')}<article class="documentation">
+<p class="breadcrumb"><a href="/">API 说明书</a> / 实时行情</p>
+<h1>实时行情使用说明</h1>
+<p class="lead">先选择标的所属的数据集，再按代码读取最新行情。每条结果会标明取数来源和行情时间。</p>
+<dl class="api-origin"><dt>API 地址</dt><dd><code>{escape(api)}</code></dd></dl>
+<section id="realtime-datasets"><h2>实时数据集</h2>
+<p>点击数据集查看其字段和调用示例。实际开放范围以 <a href="#directory"><code>GET /v1/realtime</code></a> 返回为准。</p>
+<div class="table-scroll"><table><thead><tr><th scope="col">数据集</th><th scope="col">数据范围</th>
+<th scope="col">代码示例</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div></section>
+<section id="directory"><h2>获取已开放的实时数据集</h2>
+<div class="endpoint"><span class="method">GET</span><code>/v1/realtime</code></div>
+<p>在<a href="{escape(website)}/account">我的账户</a>生成 API Key，将其放入 <code>FINANCEDB_API_KEY</code> 环境变量。两个接口均通过 <code>X-API-Key</code> 请求头鉴权。目录使用无参数请求。</p>
+{_command(api + '/v1/realtime')}
+<p>每个数据集包含 <code>id</code>、<code>title</code>、<code>doc_url</code>、<code>fields</code> 和 <code>frequency</code>。分钟行情的频率为 <code>1MIN</code>，快照数据集的频率为 <code>null</code>。<code>datasets</code> 为空表示该服务当前没有开放的实时数据集。</p>
+<details><summary>目录合成响应示例</summary><pre><code>{_pack(directory_example)}</code></pre></details></section>
+<section id="query"><h2>按代码查询最新行情</h2>
+<div class="endpoint"><span class="method">GET</span><code>/v1/realtime/{{dataset_id}}</code></div>
+<div class="table-scroll"><table><thead><tr><th scope="col">参数</th><th scope="col">位置</th><th scope="col">说明</th></tr></thead><tbody>
+<tr><th scope="row"><code>dataset_id</code></th><td>路径 · 必填</td><td>使用实时目录返回的 ID，例如 <code>rt_k</code>。</td></tr>
+<tr><th scope="row"><code>codes</code></th><td>查询 · 必填</td><td>传一次，使用英文逗号分隔，最多 20 个不同代码。代码须为具体标的，按数据集示例填写交易所后缀。服务会去掉首尾空格、转为大写并去重。</td></tr>
+</tbody></table></div>
+<p>接口只接受 <code>codes</code> 查询参数。按市场和频率选择数据集即可读取最新快照。</p>
+{_command(sample_query)}
+{_python_example(sample_query)}
+<h3>合成响应示例</h3><pre><code>{_pack(quote_example)}</code></pre>
+<p>示例中，<code>600000.SH</code> 命中了平台保存的旧快照，<code>000001.SZ</code> 未能取得行情。返回状态为 HTTP 200，<code>status</code> 为 <code>partial</code>。</p></section>
+<section id="response"><h2>返回字段与行情来源</h2>
+<p>服务逐代码依次尝试已启用的互联网行情、Tushare 直取和平台快照。同一次查询可能使用多个来源。市场字段的实际返回范围由数据集和来源共同决定。</p>
+<p><code>rt_cb_k</code> 查询使用已启用的互联网行情和平台快照。该表的上游额度由后台统一使用，按每小时 1 次轮换更新沪市和深市。</p>
+{_realtime_fields(REALTIME_RESPONSE_FIELDS, REALTIME_RESPONSE_FIELDS)}
+<p>平台在各市场交易时段每 {PLATFORM_REFRESH_SECONDS} 秒尝试更新。休市时可在数据运营手动刷新，调用方仍可读取最后一条平台快照，并按 <code>stale</code> 判断新鲜度。</p></section>
+<section id="errors"><h2>常见响应</h2><div class="table-scroll"><table><thead><tr><th scope="col">状态</th>
+<th scope="col">含义</th></tr></thead><tbody>
+<tr><th scope="row">401</th><td>检查 <code>X-API-Key</code> 是否有效。</td></tr>
+<tr><th scope="row">404</th><td>数据集不存在或未开放，先查询实时目录。</td></tr>
+<tr><th scope="row">422</th><td>检查代码格式、数量及是否重复传了 <code>codes</code> 参数。</td></tr>
+<tr><th scope="row">429</th><td>触及调用额度，按 <code>Retry-After</code> 等待后重试。</td></tr>
+<tr><th scope="row">503</th><td><code>realtime_unavailable</code> 表示本次请求的代码均无可用行情。</td></tr>
+</tbody></table></div></section></article></div>"""
+
+
+def _realtime_dataset_page(entries, dataset, api):
+    key, title = dataset["id"], dataset["title"]
+    code, description = REALTIME_EXAMPLES[key]
+    query = urlencode({"codes": code})
+    fields = (*dataset["fields"], "source", "source_layer", "age_seconds", "stale")
+    frequency = dataset["frequency"]
+    frequency_note = f'此数据集的 <code>freq</code> 固定为 {escape(frequency)}。' if frequency else ""
+    return f"""<div class="frame docs-layout">{_sidebar(entries, key)}<article class="documentation">
+<p class="breadcrumb"><a href="/">API 说明书</a> / <a href="/realtime">实时行情</a></p>
+<h1>{escape(title)}</h1><p><code class="dataset-id">{escape(key)}</code></p>
+<p class="lead">{escape(description)}</p>
+<section id="request"><h2>调用方式</h2>
+<div class="endpoint"><span class="method">GET</span><code>/v1/realtime/{quote(key)}</code></div>
+<p>通过 <code>X-API-Key</code> 请求头鉴权。<code>codes</code> 为必填查询参数，可用英文逗号分隔最多 20 个不同代码。{frequency_note}</p>
+{_command(f'{api}/v1/realtime/{quote(key)}?{query}')}
+<p>确认该服务已开放此数据集，并查看批量返回的合成响应示例。<a href="/realtime#directory">开放目录</a> · <a href="/realtime#query">响应示例</a></p></section>
+<section id="fields"><h2>字段字典</h2>
+<p>行情字段随实际来源而变化，未提供的值可能为空或省略。成交字段的量纲见该市场的上游文档。<a href="{escape(dataset['doc_url'])}">Tushare 接口说明</a></p>
+{_realtime_fields(fields, REALTIME_BUSINESS_FIELDS | REALTIME_RESPONSE_FIELDS)}</section></article></div>"""
 
 
 def _operation(api, operation):
@@ -238,6 +388,22 @@ def create_public_site(role, *, website_url, docs_url, api_url, openapi, account
                               preview=preview)
 
     if role == "docs":
+        realtime = {item["id"]: item for item in realtime_catalog()}
+
+        @app.get("/realtime", response_class=HTMLResponse)
+        def realtime_guide():
+            return _page("实时行情使用说明 · 金融数据库", role,
+                         _realtime_guide(entries, realtime, website, api), website, docs)
+
+        @app.get("/realtime/{dataset_id}", response_class=HTMLResponse)
+        def realtime_dataset(dataset_id):
+            item = realtime.get(dataset_id)
+            if item is None:
+                return HTMLResponse(_page("实时数据集不存在 · 金融数据库", role,
+                    '<section class="frame section"><h1>找不到该实时数据集</h1><p><a href="/realtime">查看实时数据集</a></p></section>',
+                    website, docs), status_code=404)
+            return _page(f"{item['title']} · 实时行情", role, _realtime_dataset_page(entries, item, api), website, docs)
+
         @app.get("/datasets/{dataset_id}", response_class=HTMLResponse)
         def dataset(dataset_id):
             if dataset_id not in entries:

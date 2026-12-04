@@ -74,7 +74,8 @@ class RealtimeQuery:
                         add(self.internet.fetch(dataset_id, pending()), "internet")
                     except (httpx.HTTPError, OSError, ValueError):
                         pass
-                if self.tushare is not None and (codes_needed := pending()):
+                # Reserve the shared token's hourly convertible-bond quota for market snapshots.
+                if dataset_id != "rt_cb_k" and self.tushare is not None and (codes_needed := pending()):
                     try:
                         deadline = monotonic() + TUSHARE_QUERY_SECONDS
                         rows = fetch_realtime(self.tushare, dataset_id, codes_needed,
