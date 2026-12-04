@@ -60,7 +60,8 @@ class _Audit:
         self._values = defaultdict(set)
         for key in targets:
             request = profile_for_mode(profiles[key], "incremental")["request"]
-            for selector in ("code_source", "cap_code_source", "date_code_source", "date_cap_code_source"):
+            for selector in ("code_source", "cap_code_source", "cap_code_supplement",
+                             "date_code_source", "date_cap_code_source"):
                 source = request.get(selector)
                 if source in self._codes:
                     field = request.get(f"{selector}_field") or self._codes[source]

@@ -64,6 +64,9 @@ def request_dependencies(request: Mapping[str, Any]) -> Iterator[str]:
             yield source
     yield from request.get("cap_code_sources", ())
     yield from request.get("cap_candidate_code_sources", ())
+    supplement = request.get("cap_code_supplement")
+    if supplement and supplement != SCOPE_SOURCE:
+        yield supplement
 
 
 def profile_for_mode(profile: Mapping[str, Any], mode: str, *, codes: Sequence[str] = ()) -> Mapping[str, Any]:
@@ -326,7 +329,7 @@ class TushareClient:
                 _check_cancelled(cancelled)
                 if not retryable or attempt + 1 == self._attempts or retry_after > 120:
                     raise AnnouncementScopeError(
-                        f"交易所公告补充名录 · {label} · {detail}",
+                        f"交易所证券补充名录 · {label} · {detail}",
                         retryable=retryable, retry_after=retry_after,
                     ) from None
                 started = time.monotonic()
@@ -1066,7 +1069,9 @@ def _split(
                 values = []
             supplement = request.get("cap_code_supplement")
             if supplement:
-                values = list(dict.fromkeys([*values, *universe(supplement)]))
+                supplement_field = request.get("cap_code_supplement_field")
+                extra_codes = universe(supplement, supplement_field) if supplement_field else universe(supplement)
+                values = list(dict.fromkeys([*values, *extra_codes]))
             observed = {}
             verify_rows = request.get("cap_verify_observed_rows", False)
             response_field = request.get("partition_code_field", profile.get("code_field"))
@@ -1415,7 +1420,12 @@ def _verified_capped_pages(client, profile, partition, first_page, cancelled):
         return None
     explicit = request.get("verify_explicit_capped_pagination")
     if explicit and not request.get("capped_pagination_prefer_implicit"):
-        return _verified_explicit_date_pages(client, profile, partition, first_page, cancelled)
+        try:
+            return _verified_explicit_date_pages(client, profile, partition, first_page, cancelled)
+        except PaginationError:
+            if not request.get("capped_pagination_fallback_to_split"):
+                raise
+            return None
     for initial_offset in request.get("capped_pagination_offsets", (0,)):
         options = {"page_size": profile["row_limit"], "max_pages": 101, "initial_offset": initial_offset}
         if request.get("capped_pagination_observed_size"):
@@ -1808,6 +1818,7 @@ class _DatasetPull:
         snapshot_observed_at=None,
         current_membership_observed_at=None,
         current_membership_counts=None,
+        membership_count_source=None,
     ) -> None:
         self.store = store
         self.client = client
@@ -1825,6 +1836,7 @@ class _DatasetPull:
         self.current_membership = retention_policy(profile) == "current_membership"
         self.current_membership_observed_at = current_membership_observed_at
         self.current_membership_counts = current_membership_counts or {}
+        self.membership_count_source = membership_count_source
         self.membership_preview = self.current_membership and not current_membership_observed_at and auditor is None
         self._executor = None
         self._workers = 1
@@ -2008,10 +2020,27 @@ class _DatasetPull:
             return _FetchedPartition([], [], False, False)
         expected_count = self.current_membership_counts.get(partition.code)
         if expected_count is not None and result.rows and not result.capped:
-            observed_count = len({row["con_code"] for row in result.rows})
-            if observed_count != expected_count:
-                raise IngestError(f"板块名录标注 {expected_count} 只成分，实收 {observed_count} 只，保留上一批名单")
+            codes = {row["con_code"] for row in result.rows}
+            if len(codes) != expected_count:
+                confirmed = self._confirm_membership_change(partition, codes, len(result.rows))
+                if confirmed is not None:
+                    return confirmed
+                raise IngestError(f"板块名录标注 {expected_count} 只成分，实收 {len(codes)} 只，复核未通过，保留上一批名单")
         return result
+
+    def _confirm_membership_change(self, partition, codes, row_count):
+        if self.membership_count_source is None or len(codes) != row_count:
+            return None
+        # The board directory and component list can publish at different times.
+        board = Partition({"ts_code": partition.code}, code=partition.code)
+        directory = fetch_validated_partition(self.client, self.membership_count_source, board, self._network_cancelled)
+        if not directory.rows or any(type(row.get("count")) is not int or row["count"] != row_count
+                                     for row in directory.rows):
+            return None
+        confirmed = fetch_validated_partition(self.client, self.profile, partition, self._network_cancelled)
+        if len(confirmed.rows) == row_count and {row["con_code"] for row in confirmed.rows} == codes:
+            return confirmed
+        return None
 
     def _verified_empty_code_window(self, partition):
         request = self.profile["request"]
@@ -2132,6 +2161,7 @@ class _DatasetPull:
 
         if result.capped or result.probe_needs_daily:
             coverage_gaps = []
+            coverage_scope = "报告期" if request.get("date_param") == "period" else "整日"
             code_batch_size = request.get("cap_code_batch_size") if result.capped else None
             if result.pagination_error:
                 stamp = partition.params.get(request.get("date_param", "trade_date"))
@@ -2156,7 +2186,7 @@ class _DatasetPull:
                 scope = f"（{selectors}）" if selectors else ""
                 if coverage_gaps:
                     self._save_partial(partition_id, partition, raw,
-                                       f"{'。'.join(coverage_gaps)}。已保留触顶样本，整日覆盖仍待核验")
+                                       f"{'。'.join(coverage_gaps)}。已保留触顶样本，{coverage_scope}覆盖仍待核验")
                 elif request.get("retain_capped_rows"):
                     self._save_partial(partition_id, partition, raw, f"达到单次行数上限 {cap}{scope}，已保存可验证记录，剩余数据待补齐")
                 else:
@@ -2170,7 +2200,7 @@ class _DatasetPull:
                 recovery = ("补采未出现在样本中的候选代码" if request.get("cap_candidate_code_sources")
                             else "按已知范围补采")
                 self._save_partial(partition_id, partition, raw,
-                                   f"{'。'.join(coverage_gaps)}。已保留触顶样本，{recovery}，整日覆盖仍待核验")
+                                   f"{'。'.join(coverage_gaps)}。已保留触顶样本，{recovery}，{coverage_scope}覆盖仍待核验")
             if code_batch_size:
                 # Prove that the provider honors a real batch before scheduling the rest.
                 _, children_complete = self._consume(children[:1])
@@ -2261,7 +2291,7 @@ def _ordered_targets(
     remaining = dict.fromkeys(dataset_id for dataset_id in dataset_ids if dataset_id not in excluded)
     for dataset_id in tuple(remaining):
         request = profiles.get(dataset_id, {}).get("request", {})
-        fields = ("date_code_source", "date_cap_code_source")
+        fields = ("date_code_source", "date_cap_code_source", "cap_code_supplement")
         if request.get("strategy") == "date" or retention_policy(profiles.get(dataset_id, {})) == "current_membership":
             fields += ("code_source",)
         for field in fields:
@@ -2485,7 +2515,7 @@ def run_ingestion(
                 else:
                     provider = getattr(client, "announcement_codes", None)
                     if not callable(provider):
-                        message = "公告拆分需要沪深交易所完整补充名录，当前采集客户端不支持"
+                        message = "拆分需要沪深交易所完整补充名录，当前采集客户端不支持"
                         universe_failures[key] = message, None
                         raise IngestError(message)
                     try:
@@ -2495,7 +2525,7 @@ def run_ingestion(
                         universe_failures[key] = str(exc), retry_at
                         raise IngestError(str(exc)) from None
                     if not valid_codes(values):
-                        message = "交易所公告补充名录代码范围无效"
+                        message = "交易所证券补充名录代码范围无效"
                         universe_failures[key] = message, None
                         raise IngestError(message)
                     if auditor is None:
@@ -2608,8 +2638,11 @@ def run_ingestion(
                 snapshot_observed_at = None
                 current_membership_observed_at = None
                 current_membership_counts = None
+                membership_count_source = None
                 if membership_refresh and retention_policy(profile) == "current_membership":
                     current_membership_counts = membership_counts(request["code_source"])
+                    if request.get("recheck_membership_count"):
+                        membership_count_source = profiles[request["code_source"]]
                     current_membership_observed_at = datetime.now(timezone.utc).isoformat(
                         timespec="microseconds",
                     ).replace("+00:00", "Z")
@@ -2631,6 +2664,7 @@ def run_ingestion(
                     snapshot_observed_at=snapshot_observed_at,
                     current_membership_observed_at=current_membership_observed_at,
                     current_membership_counts=current_membership_counts,
+                    membership_count_source=membership_count_source,
                 )
                 planning_day = today
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):

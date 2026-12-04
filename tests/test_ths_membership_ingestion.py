@@ -2,7 +2,7 @@ import unittest
 from datetime import date
 
 from financedb.catalog import load_profiles
-from financedb.ingest import MissingSourceData, Partition, _partition_id, run_ingestion, snapshot_scope_for
+from financedb.ingest import MissingSourceData, Partition, RequestError, _partition_id, run_ingestion, snapshot_scope_for
 from financedb.storage import Store
 
 
@@ -15,6 +15,10 @@ def member(board, code):
     return {"ts_code": board, "con_code": code}
 
 
+def board_entry(board, count):
+    return {"ts_code": board, "exchange": "A", "type": "N", "count": count}
+
+
 class MembershipClient:
     def __init__(self):
         self.results = {FIRST_BOARD: [member(FIRST_BOARD, "600002.SH")],
@@ -22,15 +26,23 @@ class MembershipClient:
         self.counts = {FIRST_BOARD: 1, SECOND_BOARD: 1}
         self.directory_requests = 0
         self.membership_requests = []
+        self.directory_rechecks = {}
+        self.member_responses = {}
 
     def query(self, profile, params, *, cancelled=None):
         if profile["id"] == "ths_index":
             self.directory_requests += 1
-            return [{"ts_code": board, "exchange": "A", "type": "N", "count": self.counts.get(board)}
-                    for board in self.results]
+            if not params:
+                return [board_entry(board, self.counts.get(board)) for board in self.results]
+            board = params["ts_code"]
+            result = self.directory_rechecks.get(board, [board_entry(board, self.counts.get(board))])
+            if isinstance(result, Exception):
+                raise result
+            return result
         board = params["ts_code"]
         self.membership_requests.append(board)
-        result = self.results[board]
+        responses = self.member_responses.get(board)
+        result = responses.pop(0) if responses else self.results[board]
         if isinstance(result, Exception):
             raise result
         return result
@@ -105,6 +117,58 @@ class THSMembershipIngestionTest(unittest.TestCase):
         self.assertEqual(result["status"], "complete", result)
         self.assertEqual(self.client.directory_requests, 2)
         self.assertEqual(self.stored_codes(FIRST_BOARD), ["600005.SH", "600006.SH"])
+
+    def test_stale_count_is_corrected_only_if_fresh_directory_and_both_lists_agree(self):
+        codes = ["600002.SH", "600004.SH", "600006.SH"]
+        rows = [member(FIRST_BOARD, code) for code in codes]
+        self.client.directory_rechecks[FIRST_BOARD] = [board_entry(FIRST_BOARD, len(codes))]
+        self.client.member_responses[FIRST_BOARD] = [rows, list(reversed(rows))]
+
+        report = self.run_membership()
+
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(self.client.directory_requests, 2)
+        self.assertEqual(self.client.membership_requests, [FIRST_BOARD, FIRST_BOARD, SECOND_BOARD])
+        self.assertEqual(self.stored_codes(FIRST_BOARD), codes)
+
+    def test_mismatch_with_missing_wrong_board_or_conflicting_directory_retains_prior_list(self):
+        self.client.results[FIRST_BOARD] = [member(FIRST_BOARD, "600002.SH"), member(FIRST_BOARD, "600004.SH")]
+        cases = (
+            [],
+            [board_entry(FIRST_BOARD, None)],
+            [board_entry(FIRST_BOARD, 1)],
+            [board_entry(SECOND_BOARD, 2)],
+            [board_entry(FIRST_BOARD, 2), board_entry(FIRST_BOARD, 1) | {"exchange": "HK"}],
+            RequestError("复核名录失败"),
+        )
+        for directory in cases:
+            with self.subTest(directory=directory):
+                self.client.directory_rechecks[FIRST_BOARD] = directory
+                self.client.membership_requests.clear()
+                report = self.run_membership()
+                self.assertEqual(report["status"], "partial", report)
+                self.assertEqual(self.client.membership_requests.count(FIRST_BOARD), 1)
+                self.assertEqual(self.stored_codes(FIRST_BOARD), ["600001.SH"])
+
+    def test_mismatch_with_nonrepeatable_duplicate_or_capped_list_retains_prior_list(self):
+        first, second = member(FIRST_BOARD, "600002.SH"), member(FIRST_BOARD, "600004.SH")
+        other = member(FIRST_BOARD, "600006.SH")
+        self.profiles["ths_member"] = self.profile | {"row_limit": 4}
+        self.client.directory_rechecks[FIRST_BOARD] = [board_entry(FIRST_BOARD, 2)]
+        cases = (
+            ([first, first, second], [first, second]),
+            ([first, second], [first, other]),
+            ([first, second], [first, first]),
+            ([first, second], [first, second, other, member(FIRST_BOARD, "600008.SH")]),
+            ([first, second], [first, member(SECOND_BOARD, second["con_code"])]),
+            ([first, second], RequestError("复核成分失败")),
+        )
+        for rows, confirmation in cases:
+            with self.subTest(rows=rows, confirmation=confirmation):
+                self.client.member_responses[FIRST_BOARD] = [rows, confirmation]
+                report = self.run_membership()
+                self.assertEqual(report["status"], "partial", report)
+                self.assertEqual(self.stored_codes(FIRST_BOARD), ["600001.SH"])
 
     def test_resumed_initialization_uses_current_directory_and_observation_day(self):
         original_day = date(2026, 11, 26)

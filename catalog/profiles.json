@@ -9834,15 +9834,10 @@
       "category": "股票数据",
       "doc_id": 61,
       "doc_url": "https://tushare.pro/document/2?doc_id=61",
-      "description": "按官方数据字典采集前十大股东，保留字段及其原始单位。",
+      "description": "采集前十大股东，保留同名股东的不同持股记录，按完整业务字段去重。",
       "api_name": "top10_holders",
       "mode": "history",
-      "key": [
-        "ts_code",
-        "end_date",
-        "ann_date",
-        "holder_name"
-      ],
+      "key": [],
       "fields": [
         "ts_code",
         "ann_date",
@@ -9897,7 +9892,8 @@
         "code_source": "stock_basic",
         "window_days": 365,
         "sample_days": 365,
-        "incremental_days": 370
+        "incremental_days": 370,
+        "required_row_fields": ["ts_code", "end_date", "ann_date", "holder_name"]
       },
       "date_field": "end_date",
       "code_field": "ts_code",
@@ -9910,15 +9906,10 @@
       "category": "股票数据",
       "doc_id": 62,
       "doc_url": "https://tushare.pro/document/2?doc_id=62",
-      "description": "按官方数据字典采集前十大流通股东，保留字段及其原始单位。",
+      "description": "采集前十大流通股东，保留同名股东的不同持股记录，按完整业务字段去重。",
       "api_name": "top10_floatholders",
       "mode": "history",
-      "key": [
-        "ts_code",
-        "end_date",
-        "ann_date",
-        "holder_name"
-      ],
+      "key": [],
       "fields": [
         "ts_code",
         "ann_date",
@@ -9973,7 +9964,8 @@
         "code_source": "stock_basic",
         "window_days": 365,
         "sample_days": 365,
-        "incremental_days": 370
+        "incremental_days": 370,
+        "required_row_fields": ["ts_code", "end_date", "ann_date", "holder_name"]
       },
       "date_field": "end_date",
       "code_field": "ts_code",
@@ -10188,7 +10180,7 @@
       "category": "股票数据",
       "doc_id": 160,
       "doc_url": "https://tushare.pro/document/2?doc_id=160",
-      "description": "按官方数据字典采集限售股解禁，保留字段及其原始单位。",
+      "description": "按公告日采集限售股解禁。触顶时核验分页或按原证券代码补采，覆盖存在缺口时保留已验证的数据。",
       "api_name": "share_float",
       "mode": "history",
       "key": [],
@@ -10245,7 +10237,16 @@
         "cap_split": [
           "ts_code"
         ],
-        "cap_code_source": "stock_basic"
+        "cap_code_source": "stock_basic",
+        "cap_code_supplement": "bse_mapping",
+        "cap_code_supplement_field": "o_code",
+        "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "capped_pagination_date_range": false,
+        "capped_pagination_fallback_to_split": true,
+        "cap_include_observed": true,
+        "cap_verify_observed_rows": true,
+        "retain_capped_rows": true
       },
       "date_field": "ann_date",
       "code_field": "ts_code",
@@ -19601,7 +19602,8 @@
         }
       },
       "request": {
-        "strategy": "snapshot"
+        "strategy": "snapshot",
+        "require_nonempty": true
       },
       "date_field": "list_date",
       "code_field": "n_code",
@@ -20817,7 +20819,7 @@
       "category": "股票数据",
       "doc_id": 81,
       "doc_url": "https://tushare.pro/document/2?doc_id=81",
-      "description": "按报告期及产品、地区、行业、销售模式采集；遇上限拆成单证券请求，仍达上限时保留未完成状态。",
+      "description": "按报告期及产品、地区、行业、销售模式采集。触顶后核验分页或按股票及北交所旧代码补采，保留名录之外的样本和未核验范围。",
       "api_name": "fina_mainbz_vip",
       "mode": "history",
       "key": [
@@ -20896,10 +20898,18 @@
         "inject_params": {
           "scope_type": "type"
         },
+        "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "capped_pagination_date_range": false,
+        "capped_pagination_fallback_to_split": true,
         "cap_split": [
           "ts_code"
         ],
         "cap_code_source": "stock_basic",
+        "cap_code_supplement": "bse_mapping",
+        "cap_code_supplement_field": "o_code",
+        "cap_include_observed": true,
+        "retain_capped_rows": true,
         "split_api_name": "fina_mainbz",
         "code_param": "ts_code"
       },
@@ -21199,9 +21209,10 @@
       "category": "股票数据",
       "doc_id": 165,
       "doc_url": "https://tushare.pro/document/2?doc_id=165",
-      "description": "回补旧版开户注册历史，官方止于 2015-05-29。",
+      "description": "旧版开户注册数据止于 2015-05-29。已停用采集，已入库历史可查询。",
       "api_name": "stk_account_old",
       "mode": "history",
+      "offline_enabled": false,
       "key": [
         "date"
       ],
@@ -24525,7 +24536,7 @@
       "category": "股票数据",
       "doc_id": 349,
       "doc_url": "https://tushare.pro/document/2?doc_id=349",
-      "description": "按官方文档分片同步个股资金流向（DC）。",
+      "description": "按交易日采集个股资金流向。触顶时核验分页，必要时使用 A 股和交易所 B 股等名录按证券补采。",
       "api_name": "moneyflow_dc",
       "mode": "history",
       "key": [
@@ -24635,7 +24646,15 @@
         "trading_days": true,
         "exchange": "SSE",
         "date_param": "trade_date",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "cap_code_supplement": "exchange_announcements",
+        "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "capped_pagination_date_range": false,
+        "capped_pagination_fallback_to_split": true,
+        "cap_include_observed": true,
+        "cap_verify_observed_rows": true,
+        "retain_capped_rows": true
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -25837,6 +25856,7 @@
         "strategy": "code_snapshot",
         "code_param": "ts_code",
         "code_source": "ths_index",
+        "recheck_membership_count": true,
         "optional_response_fields": [
           "weight",
           "in_date",
@@ -26694,7 +26714,7 @@
       "category": "股票数据",
       "doc_id": 377,
       "doc_url": "https://tushare.pro/document/2?doc_id=377",
-      "description": "以当日通达信历史板块名录为准，逐板块读取成分股。",
+      "description": "以当日通达信历史板块名录为准，逐板块读取成分股。达到单次上限后核验续页，无法确认完整性时保留已核验数据。",
       "api_name": "tdx_member",
       "mode": "history",
       "key": [
@@ -26733,6 +26753,9 @@
       "request": {
         "strategy": "date",
         "date_code_source": "tdx_index",
+        "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "retain_capped_rows": true,
         "trading_days": true,
         "exchange": "SSE",
         "date_param": "trade_date",

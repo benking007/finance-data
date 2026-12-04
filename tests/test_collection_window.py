@@ -79,6 +79,7 @@ class CollectionWindowTest(unittest.TestCase):
             dataset_id: self.profiles[dataset_id] | {"history_start": "2023-01-01"}
             for dataset_id in calendars
         }
+        profiles["stk_account_old"] = self.profiles["stk_account_old"] | {"offline_enabled": True}
         calls = {}
 
         class Client:

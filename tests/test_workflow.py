@@ -66,8 +66,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(snapshot["entries"]), 274)
         self.assertEqual(len({entry["doc_id"] for entry in snapshot["entries"]}), 274)
         self.assertEqual(len(snapshot["categories"]), 15)
-        self.assertEqual(snapshot["configured_count"], 238)
-        self.assertEqual(snapshot["offline_excluded_count"], 17)
+        self.assertEqual(snapshot["configured_count"], 237)
+        self.assertEqual(snapshot["offline_excluded_count"], 18)
+        old_accounts = next(entry for entry in snapshot["entries"] if "stk_account_old" in entry["profile_ids"])
+        self.assertEqual(old_accounts["collection_status"], "offline_excluded")
         self.assertTrue(all(item["pending_review"] == 0 for item in snapshot["coverage"].values()))
 
         def ordered_leaves(nodes):

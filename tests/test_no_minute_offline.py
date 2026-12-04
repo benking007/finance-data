@@ -35,9 +35,9 @@ class NoMinuteOfflineTest(unittest.TestCase):
 
         snapshot = catalog_snapshot()
         excluded = {dataset_id for entry in snapshot["entries"]
-                    if entry["collection_status"] == "offline_excluded" and entry["category"] != "大模型语料"
+                    if entry["collection_status"] == "offline_excluded"
                     for dataset_id in entry["profile_ids"]}
-        self.assertEqual(excluded, MINUTE_DATASETS)
+        self.assertLessEqual(MINUTE_DATASETS, excluded)
 
     def test_direct_ingestion_and_stale_repair_issue_no_upstream_requests(self):
         store = Store("sqlite://")
