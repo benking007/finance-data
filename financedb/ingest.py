@@ -532,6 +532,25 @@ def _source_datetime(value: Any) -> datetime:
     return stamp.astimezone(SHANGHAI).replace(tzinfo=None) if stamp.tzinfo else stamp
 
 
+def _rows_with_valid_source_day(rows: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
+    """Recover full dates without deriving missing days from the request."""
+    valid = []
+    for row in rows:
+        value = row.get(field)
+        day = str(value).strip()
+        integral = re.fullmatch(r"([0-9]{8})\.0+", day)
+        if integral:
+            day = integral[1]
+        if not re.fullmatch(r"[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+            continue
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            continue
+        valid.append(row if day == value else {**row, field: day})
+    return valid
+
+
 def _period_floor(value: date, unit: str) -> date:
     if unit == "day":
         return value
@@ -1486,6 +1505,7 @@ class _FetchedPartition:
     probe_needs_daily: bool = False
     incomplete_reason: str | None = None
     pagination_error: str | None = None
+    partial_rows: list[dict[str, Any]] | None = None
 
 
 def _verified_fund_history(client, profile, selectors, cancelled):
@@ -1735,6 +1755,19 @@ def fetch_validated_partition(client, profile, partition, cancelled):
             verified, pagination_error = None, str(exc)
         if verified is not None:
             raw, capped, paginated = verified, False, True
+    if request.get("retain_rows_with_valid_source_date"):
+        field = profile["date_field"]
+        cleaned = _rows_with_valid_source_day(raw, field)
+        invalid = len(raw) - len(cleaned)
+        if invalid:
+            # Check the usable records' actual scope without demanding a complete set.
+            scope = replace(partition, expected_keys=frozenset(), expected_rows=frozenset())
+            partial_rows = _validated_rows(profile, scope, cleaned)
+            selectors = ", ".join(f"{name}={value}" for name, value in partition.params.items())
+            cap_note = f"，原始响应达到单次行数上限 {cap}" if capped else ""
+            reason = f"{field} 缺失或无法解析（{selectors}，{invalid} 条）{cap_note}，分片待补采"
+            return _FetchedPartition(raw, [], capped, paginated, incomplete_reason=reason, partial_rows=partial_rows)
+        raw = cleaned
     try:
         rows = [] if capped else _validated_rows(profile, partition, raw)
     except PartitionDateMismatch:
@@ -2081,7 +2114,7 @@ class _DatasetPull:
             message = result.incomplete_reason or "核验续页时发生错误，已保留触顶样本"
             if error:
                 message = f"{message} · {error}"
-            self._save_partial(partition_id, partition, raw, message)
+            self._save_partial(partition_id, partition, raw, message, validated_rows=result.partial_rows)
             if error and self._stop_after_error(error):
                 raise error
             return False
@@ -2171,13 +2204,15 @@ class _DatasetPull:
         self.meter.emit("partition_progress", partition_status=state, row_count=count, **details)
         return True
 
-    def _save_partial(self, partition_id, partition, raw, message):
+    def _save_partial(self, partition_id, partition, raw, message, *, validated_rows=None):
         if self.auditor is not None:
             self._mark_issue(partition_id, partition, "partial", message, 0)
             return
         try:
-            rows = _validated_rows(self.profile, partition, raw,
-                                   check_expected_rows=not self.profile["request"].get("cap_observed_dimensions"))
+            rows = validated_rows
+            if rows is None:
+                rows = _validated_rows(self.profile, partition, raw,
+                                       check_expected_rows=not self.profile["request"].get("cap_observed_dimensions"))
             saved = self._record(partition_id, partition, rows, status="partial", source_count=len(raw), message=message)
         except (IngestError, BusinessFieldError) as exc:
             self._failure(partition_id, partition, IngestError(str(exc)))

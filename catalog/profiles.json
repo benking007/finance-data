@@ -5858,15 +5858,10 @@
       "category": "股票数据",
       "doc_id": 103,
       "doc_url": "https://tushare.pro/document/2?doc_id=103",
-      "description": "按官方数据字典采集分红送股数据，保留字段及其原始单位。",
+      "description": "保留金额、日期或其他字段不同的分红送股记录，按完整业务行去重。",
       "api_name": "dividend",
       "mode": "history",
-      "key": [
-        "ts_code",
-        "end_date",
-        "ann_date",
-        "div_proc"
-      ],
+      "key": [],
       "fields": [
         "ts_code",
         "end_date",
@@ -5975,6 +5970,8 @@
           "ts_code"
         ],
         "cap_code_source": "stock_basic",
+        "required_row_fields": ["ts_code", "end_date", "ann_date", "div_proc"],
+        "cap_verify_observed_rows": true,
         "incremental_include_today": true,
         "incremental_release_time": "21:15"
       },
@@ -10387,6 +10384,7 @@
         "strategy": "date",
         "date_param": "ann_date",
         "code_param": "ts_code",
+        "retain_rows_with_valid_source_date": true,
         "cap_split": [
           "ts_code"
         ],
@@ -24196,7 +24194,14 @@
           "ts_code"
         ],
         "cap_code_source": "stock_basic",
-        "code_param": "ts_code"
+        "code_param": "ts_code",
+        "required_row_fields": ["ts_code"],
+        "verify_capped_pagination": true,
+        "verify_explicit_capped_pagination": true,
+        "confirm_repeated_pagination_rows": true,
+        "cap_include_observed": true,
+        "cap_verify_observed_rows": true,
+        "retain_capped_rows": true
       },
       "date_field": "surv_date",
       "code_field": "ts_code",
