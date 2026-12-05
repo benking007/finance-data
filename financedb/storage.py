@@ -61,6 +61,7 @@ def mysql_timeouts():
         "write_timeout": _positive_timeout("FINANCEDB_MYSQL_WRITE_TIMEOUT", DEFAULT_MYSQL_WRITE_TIMEOUT, maximum=86400),
     }
 PAGINATION_VERIFIED_MESSAGE = "分页完整性已核验"
+CODE_SCOPE_VERIFIED_PREFIX = "已按 ts_code 复核样本代码及名录。"
 metadata = MetaData()
 long_text = Text().with_variant(mysql.LONGTEXT(), "mysql")
 mysql_options = {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4", "mysql_collate": "utf8mb4_bin"}
@@ -618,8 +619,11 @@ class Store:
     def _completed_partition(row_limit, split_scope=None):
         completed = partitions.c.status.in_(("complete", "empty"))
         if row_limit:
+            reviewed_scope = (partitions.c.dataset_id == "fina_mainbz") & (
+                partitions.c.message.startswith(CODE_SCOPE_VERIFIED_PREFIX, autoescape=True)
+            )
             completed = completed & or_(partitions.c.status == "empty", partitions.c.source_count < row_limit,
-                                         partitions.c.message == PAGINATION_VERIFIED_MESSAGE)
+                                         partitions.c.message == PAGINATION_VERIFIED_MESSAGE, reviewed_scope)
         if split_scope:
             completed = completed & or_(partitions.c.status != "complete", partitions.c.source_count != 0,
                                          partitions.c.message == split_scope)
@@ -758,6 +762,25 @@ class Store:
                                  split_scope=split_scope_message(profile, params),
                                  keep_empty=status != "empty" or checkpoint_observed_at is None)
         return {**batch, "params": params}
+
+    def complete_verified_code_scope(self, profile, checkpoint, detail):
+        """Advance a saved sample after its code shards have been verified."""
+        dataset_id = _profile_id(profile)
+        same_partition = (partitions.c.dataset_id == dataset_id) & (
+            partitions.c.partition_id == checkpoint["partition_id"])
+        with self._write_transaction() as conn:
+            updated = conn.execute(partitions.update().where(
+                same_partition, partitions.c.status == "partial",
+                partitions.c.updated_at == checkpoint["updated_at"],
+                partitions.c.source_count == checkpoint["source_count"],
+            ).values(status="complete", message=(CODE_SCOPE_VERIFIED_PREFIX + detail)[:1024], updated_at=timestamp()))
+            if updated.rowcount:
+                return True
+            # Another run may already have verified the same partition.
+            return conn.scalar(select(partitions.c.partition_id).where(
+                same_partition, partitions.c.status == "complete",
+                self._completed_partition(profile.get("row_limit"), split_scope_message(profile, checkpoint["params"])),
+            )) is not None
 
     def _replace_membership(self, conn, table, profile, params, current, status, observed_at):
         code_field = profile.get("code_field")

@@ -55,6 +55,7 @@ US_DAILY_RELEASE_TIME = time_of_day(9, 30)
 CALENDAR_DATASETS = {"trade_cal", "fut_trade_cal", "hk_tradecal", "us_tradecal"}
 DEPENDENCY_FIELDS = ("code_source", "cap_code_source", "date_code_source", "date_cap_code_source", "calendar_dataset")
 HIGH_TIER_REQUESTS_PER_MINUTE = 500
+NO_ROWS_BEYOND_PAGINATION_SAMPLE = "分页未返回触顶样本以外的记录，无法验证覆盖范围"
 
 
 def request_dependencies(request: Mapping[str, Any]) -> Iterator[str]:
@@ -1094,7 +1095,8 @@ def _split(
                         values = list(dict.fromkeys(code for codes in dated_sources.values() for code in codes))
                         outside = set(observed) - set(values)
                 if outside:
-                    example = ", ".join(str(code)[:128] for code in sorted(outside, key=str)[:5])
+                    display_limit = 50 if profile.get("id") == "fina_mainbz" else 5
+                    example = ", ".join(str(code)[:128] for code in sorted(outside, key=str)[:display_limit])
                     detail = f"名录外 {code_param} 共 {len(outside)} 个（{example}）"
                     if not (candidate_sources or request.get("cap_include_observed")) or coverage_gaps is None:
                         raise IngestError(f"触顶样本含{detail}，无法验证拆分覆盖范围")
@@ -1381,7 +1383,7 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         if Counter(_page_fingerprints(first_page)) - counts:
             raise PaginationError("分页缺少触顶样本中的已知记录")
         if len(rows) <= len(first_page):
-            raise PaginationError("分页未返回触顶样本以外的记录，无法验证覆盖范围")
+            raise PaginationError(NO_ROWS_BEYOND_PAGINATION_SAMPLE)
         if len(counts) != len(rows):
             size = min(len(initial), cap)
             if size < 3 or not confirm_repeats:
@@ -2214,13 +2216,22 @@ class _DatasetPull:
                 self.meter.planned += len(children) - 1
             self.meter.split_partitions += 1
             self.meter.emit("partition_progress", partition_status="split", row_count=0, **details)
+            can_verify_code_scope = (
+                self.meter.dataset_id == "fina_mainbz"
+                and result.pagination_error == NO_ROWS_BEYOND_PAGINATION_SAMPLE
+                and request.get("cap_include_observed")
+                and len(coverage_gaps) == 1 and coverage_gaps[0].startswith("名录外 ts_code 共 ")
+            )
+            saved_sample = None
             if coverage_gaps:
                 recovery = ("补采未出现在样本中的候选代码" if request.get("cap_candidate_code_sources")
                             else "按已知范围补采")
-                if pagination_detail and pagination_detail not in coverage_gaps:
-                    coverage_gaps.insert(0, pagination_detail)
-                self._save_partial(partition_id, partition, raw,
-                                   f"{'。'.join(coverage_gaps)}。已保留触顶样本，{recovery}，{coverage_scope}覆盖仍待核验")
+                notes = list(dict.fromkeys(([pagination_detail] if pagination_detail else []) + coverage_gaps))
+                partial_message = f"{'。'.join(notes)}。已保留触顶样本，{recovery}，{coverage_scope}覆盖仍待核验"
+                saved_sample = self._save_partial(partition_id, partition, raw, partial_message,
+                                                  report=not can_verify_code_scope)
+                if can_verify_code_scope and saved_sample is None and self.auditor is None:
+                    return False
             if code_batch_size:
                 # Prove that the provider honors a real batch before scheduling the rest.
                 _, children_complete = self._consume(children[:1])
@@ -2228,6 +2239,20 @@ class _DatasetPull:
                     _, children_complete = self._consume(children[1:])
             else:
                 _, children_complete = self._consume(children)
+            if can_verify_code_scope:
+                if not children_complete:
+                    self._mark_issue(partition_id, partition, "partial", partial_message,
+                                     saved_sample["row_count"] if saved_sample is not None else 0)
+                    return False
+                if self.auditor is not None:
+                    return self._record(partition_id, partition, [], status="complete", source_count=0) is not None
+                _check_cancelled(self.cancelled)
+                completion = f"复核范围内无其余待补记录。{coverage_gaps[0]}。"
+                if self._stored(self.store.complete_verified_code_scope, self.profile, saved_sample, completion):
+                    self.meter.emit("partition_progress", partition_status="complete", row_count=0, **details)
+                    return True
+                self._mark_issue(partition_id, partition, "partial", "分片检查点已更新，报告期覆盖待复核", 0)
+                return False
             if result.probe_needs_daily or coverage_gaps:
                 return children_complete and not coverage_gaps
             if result.capped and request.get("cap_category_values") and "category" not in partition.params:
@@ -2265,9 +2290,10 @@ class _DatasetPull:
         self.meter.emit("partition_progress", partition_status=state, row_count=count, **details)
         return True
 
-    def _save_partial(self, partition_id, partition, raw, message, *, validated_rows=None):
+    def _save_partial(self, partition_id, partition, raw, message, *, validated_rows=None, report=True):
         if self.auditor is not None:
-            self._mark_issue(partition_id, partition, "partial", message, 0)
+            if report:
+                self._mark_issue(partition_id, partition, "partial", message, 0)
             return
         try:
             rows = validated_rows
@@ -2278,8 +2304,9 @@ class _DatasetPull:
         except (IngestError, BusinessFieldError) as exc:
             self._failure(partition_id, partition, IngestError(str(exc)))
             return
-        if saved is not None:
+        if report and saved is not None:
             self._mark_issue(partition_id, partition, "partial", message, saved["row_count"])
+        return saved
 
     def _failure(self, partition_id: str, partition: Partition, exc: IngestError) -> None:
         status = exc.status if isinstance(exc, RequestError) else "failed"

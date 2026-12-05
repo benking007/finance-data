@@ -16,10 +16,12 @@ def business_row(code, item):
 
 
 class MainBusinessClient:
-    def __init__(self, rows, *, accepts_offset=False, range_offset_only=False):
+    def __init__(self, rows, *, accepts_offset=False, range_offset_only=False, sample_size=None, individual_rows=None):
         self.rows = rows
+        self.individual_rows = rows if individual_rows is None else individual_rows
         self.accepts_offset = accepts_offset
         self.range_offset_only = range_offset_only
+        self.sample_size = sample_size
         self.calls = []
 
     def query(self, profile, params, *, cancelled=None):
@@ -32,7 +34,7 @@ class MainBusinessClient:
         if params["type"] != "P":
             return []
         if api_name == "fina_mainbz":
-            return [row for row in self.rows if row["ts_code"] == params["ts_code"]]
+            return [row for row in self.individual_rows if row["ts_code"] == params["ts_code"]]
         if self.accepts_offset and "offset" in params:
             if self.range_offset_only:
                 if "period" in params:
@@ -41,7 +43,7 @@ class MainBusinessClient:
                     raise AssertionError(f"日期范围必须对应原报告期，收到 {params}")
             offset = params["offset"]
             return self.rows[offset:offset + params["limit"]]
-        return self.rows[:profile["row_limit"]]
+        return self.rows[:self.sample_size or profile["row_limit"]]
 
     def calls_for_business(self):
         return [(api, params) for api, params in self.calls if api.startswith("fina_mainbz")]
@@ -68,15 +70,15 @@ class MainBusinessIngestionTest(unittest.TestCase):
             business_row("837291.BJ", "仅续页可见"),
         ]
 
-    def collect(self, client, *, profile=None):
+    def collect(self, client, *, profile=None, day=DAY):
         profiles = self.profiles | {"fina_mainbz": profile or self.profile}
         result = run_ingestion(self.store, profiles, ["stock_basic", "fina_mainbz"], client=client,
-                               mode="history", start=DAY, end=DAY, today=TODAY)
+                               mode="history", start=day, end=day, today=TODAY)
         return next(report for report in result["datasets"] if report["dataset_id"] == "fina_mainbz")
 
-    def parent(self):
+    def parent(self, period=PERIOD):
         return next(item for item in self.store.list_partitions("fina_mainbz")
-                    if item["params"] == {"period": PERIOD, "type": "P"})
+                    if item["params"] == {"period": period, "type": "P"})
 
     def assert_stored(self, expected):
         rows = self.store.query_rows(
@@ -85,6 +87,14 @@ class MainBusinessIngestionTest(unittest.TestCase):
         self.assertCountEqual(rows, [
             {"ts_code": row["ts_code"], "bz_item": row["bz_item"], "scope_type": "P"} for row in expected
         ])
+
+    @staticmethod
+    def oversized_sample(row_count=170, period=PERIOD):
+        codes = ["831474.BJ", "832010.BJ", "834044.BJ", "837291.BJ", "872709.BJ"]
+        codes.extend(f"873{index:03}.BJ" for index in range(28))
+        rows = [business_row(codes[index % len(codes)], f"主营业务 {index}") | {"end_date": period}
+                for index in range(row_count)]
+        return codes, rows
 
     def test_verified_pagination_repairs_failed_period_with_unseen_neeq_codes(self):
         legacy_options = {"verify_capped_pagination", "verify_explicit_capped_pagination",
@@ -179,6 +189,74 @@ class MainBusinessIngestionTest(unittest.TestCase):
         calls = client.calls_for_business()
         self.assertTrue(any(params.get("offset", 0) > 200 for _, params in calls))
         self.assertFalse(any(api == "fina_mainbz" for api, _ in calls))
+
+    def test_verified_oversized_sample_and_single_code_queries_complete_the_report_period(self):
+        codes, rows = self.oversized_sample()
+        profile = self.profile | {"row_limit": 100}
+        client = MainBusinessClient(rows, accepts_offset=True, sample_size=len(rows))
+        report = self.collect(client, profile=profile)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(report["failed"], 0)
+        parent = self.parent()
+        self.assertEqual(parent["status"], "complete")
+        self.assertEqual(parent["source_count"], 170)
+        self.assertEqual(parent["row_count"], 170)
+        self.assertIn("已按 ts_code 复核样本代码及名录", parent["message"])
+        self.assertIn("33", parent["message"])
+        for code in codes:
+            self.assertIn(code, parent["message"])
+        self.assert_stored(rows)
+
+        calls = client.calls_for_business()
+        self.assertTrue(any(params.get("offset") == len(rows) for _, params in calls))
+        individual_codes = [params["ts_code"] for api, params in calls if api == "fina_mainbz"]
+        self.assertCountEqual(individual_codes, [*codes, "000001.SZ", "600000.SH", "920163.BJ", "838163.BJ"])
+
+        client.calls.clear()
+        self.assertEqual(self.collect(client, profile=profile)["status"], "complete")
+        self.assertEqual(client.calls_for_business(), [])
+        self.assertEqual(self.parent()["partition_id"], parent["partition_id"])
+
+    def test_ignored_offsets_remain_partial_until_same_range_pagination_is_verified(self):
+        _, rows = self.oversized_sample()
+        profile = self.profile | {"row_limit": 100}
+        client = MainBusinessClient(rows, sample_size=len(rows))
+        report = self.collect(client, profile=profile)
+        self.assertEqual(report["status"], "partial", report)
+        partial = self.parent()
+        self.assertEqual(partial["status"], "partial")
+        self.assertEqual(partial["source_count"], 170)
+        self.assert_stored(rows)
+
+        client.calls.clear()
+        client.accepts_offset = True
+        report = self.collect(client, profile=profile)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(report["failed"], 0)
+        self.assertEqual(self.parent()["partition_id"], partial["partition_id"])
+        self.assertEqual(self.parent()["source_count"], 170)
+        self.assertFalse(any(api == "fina_mainbz" for api, _ in client.calls_for_business()))
+        self.assert_stored(rows)
+
+    def test_verified_oversized_sample_stays_partial_if_a_code_loses_sampled_data(self):
+        _, rows = self.oversized_sample()
+        profile = self.profile | {"row_limit": 100}
+        client = MainBusinessClient(rows, accepts_offset=True, sample_size=len(rows), individual_rows=rows[1:])
+        report = self.collect(client, profile=profile)
+        self.assertEqual(report["status"], "partial", report)
+        self.assertEqual(self.parent()["status"], "partial")
+        self.assertEqual(self.parent()["source_count"], 170)
+        self.assert_stored(rows)
+
+    def test_same_completion_rule_applies_to_another_report_period(self):
+        _, rows = self.oversized_sample(row_count=524, period="20260331")
+        client = MainBusinessClient(rows, accepts_offset=True, sample_size=len(rows))
+        report = self.collect(client, profile=self.profile | {"row_limit": 100}, day="2026-03-31")
+        self.assertEqual(report["status"], "complete", report)
+        parent = self.parent("20260331")
+        self.assertEqual(parent["status"], "complete")
+        self.assertEqual(parent["source_count"], 524)
+        self.assert_stored(rows)
 
     def test_ignored_offset_can_complete_when_supplemented_roster_covers_sample(self):
         rows = [row for row in self.rows if row["ts_code"] not in {"831474.BJ", "837291.BJ"}]
