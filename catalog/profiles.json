@@ -20900,7 +20900,8 @@
         },
         "verify_capped_pagination": true,
         "verify_explicit_capped_pagination": true,
-        "capped_pagination_date_range": false,
+        "capped_pagination_max_pages": 512,
+        "confirm_repeated_pagination_rows": true,
         "capped_pagination_fallback_to_split": true,
         "cap_split": [
           "ts_code"

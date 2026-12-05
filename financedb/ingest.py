@@ -1318,13 +1318,28 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         _check_cancelled(cancelled)
         return rows
 
+    request = profile["request"]
     cap = profile["row_limit"]
-    confirm_repeats = profile["request"].get("confirm_repeated_pagination_rows", False)
+    confirm_repeats = request.get("confirm_repeated_pagination_rows", False)
+
+    def request_must_stop(error):
+        if error.retryable or error.status == "blocked" or error.network_unavailable or error.invalid_token:
+            return True
+        if not error.stop_dataset:
+            return False
+        if not request.get("capped_pagination_fallback_to_split"):
+            return True
+        message = str(error).casefold()
+        pagination_rejected = re.search(r"\b(?:offset|limit)\b|分页", message) and any(
+            term in message for term in ("参数", "不支持", "unsupported", "unknown", "invalid")
+        )
+        return not pagination_rejected
+
     head_size = min(2, cap)
     try:
         zero = _page_fingerprints(fetch(0, head_size))
     except RequestError as exc:
-        if exc.retryable or exc.status == "blocked" or exc.network_unavailable or exc.stop_dataset:
+        if request_must_stop(exc):
             raise
         zero = []
     try:
@@ -1355,7 +1370,8 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         # The endpoint may honor offsets while returning more than the
         # requested limit. Bound subsequent batches by the first explicit page.
         options = {
-            "page_size": len(initial), "observed_page_size": len(initial), "max_pages": 101,
+            "page_size": len(initial), "observed_page_size": len(initial),
+            "max_pages": request.get("capped_pagination_max_pages", 101),
             "initial_offset": offset, "verify_end": True,
         }
         rows = _collect_pages(client, profile, partition.params, options, cancelled, capped_first=initial)
@@ -1381,7 +1397,7 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
             if _page_fingerprints(repeated) != markers:
                 raise PaginationError("重复记录的两轮分页结果不一致")
     except RequestError as exc:
-        if exc.retryable or exc.status == "blocked" or exc.network_unavailable or exc.stop_dataset:
+        if request_must_stop(exc):
             raise
         raise PaginationError(f"接口拒绝分页请求（{exc}）") from exc
     except IngestError as exc:
@@ -1420,12 +1436,7 @@ def _verified_capped_pages(client, profile, partition, first_page, cancelled):
         return None
     explicit = request.get("verify_explicit_capped_pagination")
     if explicit and not request.get("capped_pagination_prefer_implicit"):
-        try:
-            return _verified_explicit_date_pages(client, profile, partition, first_page, cancelled)
-        except PaginationError:
-            if not request.get("capped_pagination_fallback_to_split"):
-                raise
-            return None
+        return _verified_explicit_date_pages(client, profile, partition, first_page, cancelled)
     for initial_offset in request.get("capped_pagination_offsets", (0,)):
         options = {"page_size": profile["row_limit"], "max_pages": 101, "initial_offset": initial_offset}
         if request.get("capped_pagination_observed_size"):
@@ -2163,10 +2174,15 @@ class _DatasetPull:
             coverage_gaps = []
             coverage_scope = "报告期" if request.get("date_param") == "period" else "整日"
             code_batch_size = request.get("cap_code_batch_size") if result.capped else None
+            pagination_detail = None
             if result.pagination_error:
                 stamp = partition.params.get(request.get("date_param", "trade_date"))
                 day = f" · {stamp}" if stamp else ""
-                coverage_gaps.append(f"续页未通过验证{day}（首批 {len(raw)} 行，{result.pagination_error}）")
+                if coverage_scope == "报告期" and partition.params.get("type"):
+                    day = f" · 报告期 {stamp}，type={partition.params['type']}"
+                pagination_detail = f"续页未通过验证{day}（首批 {len(raw)} 行，{result.pagination_error}）"
+                if not request.get("capped_pagination_fallback_to_split"):
+                    coverage_gaps.append(pagination_detail)
             try:
                 children = partition.probe_children if result.probe_needs_daily else list(
                     _split(self.profile, partition, self.universe, self.dated_universe, raw, coverage_gaps=coverage_gaps)
@@ -2177,7 +2193,8 @@ class _DatasetPull:
                 raise
             except IngestError as exc:
                 if request.get("retain_capped_rows"):
-                    self._save_partial(partition_id, partition, raw, "。".join([*coverage_gaps, str(exc)]))
+                    warnings = list(dict.fromkeys([*coverage_gaps, pagination_detail, str(exc)]))
+                    self._save_partial(partition_id, partition, raw, "。".join(value for value in warnings if value))
                 else:
                     self._failure(partition_id, partition, exc)
                 return False
@@ -2188,7 +2205,8 @@ class _DatasetPull:
                     self._save_partial(partition_id, partition, raw,
                                        f"{'。'.join(coverage_gaps)}。已保留触顶样本，{coverage_scope}覆盖仍待核验")
                 elif request.get("retain_capped_rows"):
-                    self._save_partial(partition_id, partition, raw, f"达到单次行数上限 {cap}{scope}，已保存可验证记录，剩余数据待补齐")
+                    note = pagination_detail or f"达到单次行数上限 {cap}{scope}"
+                    self._save_partial(partition_id, partition, raw, f"{note}，已保存可验证记录，剩余数据待补齐")
                 else:
                     self._failure(partition_id, partition, IngestError(f"达到单次行数上限 {cap}{scope}，缺少可验证的续页或更细分片"))
                 return False
@@ -2199,6 +2217,8 @@ class _DatasetPull:
             if coverage_gaps:
                 recovery = ("补采未出现在样本中的候选代码" if request.get("cap_candidate_code_sources")
                             else "按已知范围补采")
+                if pagination_detail and pagination_detail not in coverage_gaps:
+                    coverage_gaps.insert(0, pagination_detail)
                 self._save_partial(partition_id, partition, raw,
                                    f"{'。'.join(coverage_gaps)}。已保留触顶样本，{recovery}，{coverage_scope}覆盖仍待核验")
             if code_batch_size:
@@ -2221,7 +2241,8 @@ class _DatasetPull:
                 return self._record(partition_id, partition, [], status="complete", source_count=0,
                                     message=split_scope or "") is not None
             elif request.get("retain_capped_rows"):
-                self._save_partial(partition_id, partition, raw, "已保留触顶样本，拆分后仍有未完成的子分片")
+                note = f"{pagination_detail}。" if pagination_detail else ""
+                self._save_partial(partition_id, partition, raw, f"{note}已保留触顶样本，拆分后仍有未完成的子分片")
             elif self.auditor is None:
                 self._stored(self.store.record_failure,
                     self.profile, partition_id, partition.params, "拆分后仍有未完成的子分片"

@@ -1,7 +1,7 @@
 import unittest
 
 from financedb.catalog import load_profiles
-from financedb.ingest import run_ingestion
+from financedb.ingest import RequestError, run_ingestion
 from financedb.storage import PAGINATION_VERIFIED_MESSAGE, Store, split_scope_message
 
 
@@ -16,9 +16,10 @@ def business_row(code, item):
 
 
 class MainBusinessClient:
-    def __init__(self, rows, *, accepts_offset=False):
+    def __init__(self, rows, *, accepts_offset=False, range_offset_only=False):
         self.rows = rows
         self.accepts_offset = accepts_offset
+        self.range_offset_only = range_offset_only
         self.calls = []
 
     def query(self, profile, params, *, cancelled=None):
@@ -33,6 +34,11 @@ class MainBusinessClient:
         if api_name == "fina_mainbz":
             return [row for row in self.rows if row["ts_code"] == params["ts_code"]]
         if self.accepts_offset and "offset" in params:
+            if self.range_offset_only:
+                if "period" in params:
+                    raise RequestError("报告期参数不支持分页", status="failed", stop_dataset=True)
+                if params.get("start_date") != PERIOD or params.get("end_date") != PERIOD:
+                    raise AssertionError(f"日期范围必须对应原报告期，收到 {params}")
             offset = params["offset"]
             return self.rows[offset:offset + params["limit"]]
         return self.rows[:profile["row_limit"]]
@@ -73,7 +79,9 @@ class MainBusinessIngestionTest(unittest.TestCase):
                     if item["params"] == {"period": PERIOD, "type": "P"})
 
     def assert_stored(self, expected):
-        rows = self.store.query_rows(self.profile, fields=["ts_code", "bz_item", "scope_type"])["rows"]
+        rows = self.store.query_rows(
+            self.profile, limit=len(expected) + 1, fields=["ts_code", "bz_item", "scope_type"],
+        )["rows"]
         self.assertCountEqual(rows, [
             {"ts_code": row["ts_code"], "bz_item": row["bz_item"], "scope_type": "P"} for row in expected
         ])
@@ -108,7 +116,11 @@ class MainBusinessIngestionTest(unittest.TestCase):
         self.assertEqual(report["status"], "partial", report)
         self.assertEqual(self.parent()["status"], "partial")
         self.assertEqual(self.parent()["source_count"], 4)
-        self.assertIn("831474.BJ", self.parent()["message"])
+        message = self.parent()["message"]
+        self.assertIn("831474.BJ", message)
+        self.assertRegex(message, rf"{PERIOD}[^。（]*P")
+        self.assertIn("分页", message)
+        self.assertIn("未接上前页边界", message)
         self.assert_stored(self.rows[:-1])
         code_calls = [params["ts_code"] for api, params in client.calls_for_business() if api == "fina_mainbz"]
         self.assertCountEqual(code_calls, ["000001.SZ", "600000.SH", "920163.BJ", "838163.BJ", "831474.BJ"])
@@ -117,6 +129,56 @@ class MainBusinessIngestionTest(unittest.TestCase):
         self.assertEqual(self.collect(client)["status"], "partial")
         self.assertFalse(any(api == "fina_mainbz" for api, _ in client.calls_for_business()))
         self.assert_stored(self.rows[:-1])
+
+    def test_explicit_range_recovers_unseen_codes_when_period_rejects_offsets(self):
+        client = MainBusinessClient(self.rows, accepts_offset=True, range_offset_only=True)
+        report = self.collect(client)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(self.parent()["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assert_stored(self.rows)
+        calls = client.calls_for_business()
+        self.assertTrue(any(params.get("period") == PERIOD and "offset" in params for _, params in calls))
+        self.assertTrue(any(params.get("start_date") == params.get("end_date") == PERIOD
+                            and "offset" in params for _, params in calls))
+        self.assertFalse(any(api == "fina_mainbz" for api, _ in calls))
+
+    def test_missing_source_fields_stop_pagination_without_scanning_every_symbol(self):
+        class MissingFieldsClient(MainBusinessClient):
+            def query(self, profile, params, *, cancelled=None):
+                if "offset" in params:
+                    self.calls.append((profile["api_name"], params.copy()))
+                    raise RequestError("Tushare 响应缺少已请求字段 bz_profit", stop_dataset=True)
+                return super().query(profile, params, cancelled=cancelled)
+
+        client = MissingFieldsClient(self.rows)
+        report = self.collect(client)
+        self.assertEqual(report["status"], "partial", report)
+        self.assertIn("缺少已请求字段", self.parent()["message"])
+        self.assert_stored(self.rows[:self.profile["row_limit"]])
+        calls = client.calls_for_business()
+        self.assertEqual(sum("offset" in params for _, params in calls), 1)
+        self.assertFalse(any(api == "fina_mainbz" or "start_date" in params for api, params in calls))
+
+    def test_verified_offsets_allow_stable_identical_source_rows(self):
+        rows = [*self.rows[:4], dict(self.rows[0]), *self.rows[4:]]
+        client = MainBusinessClient(rows, accepts_offset=True)
+        report = self.collect(client)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(self.parent()["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assertEqual(self.parent()["source_count"], len(rows))
+        self.assert_stored(self.rows)
+        self.assertFalse(any(api == "fina_mainbz" for api, _ in client.calls_for_business()))
+
+    def test_verified_offsets_continue_past_the_generic_page_budget(self):
+        rows = self.rows + [business_row("837291.BJ", f"主营业务 {index}") for index in range(220)]
+        client = MainBusinessClient(rows, accepts_offset=True)
+        report = self.collect(client)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(self.parent()["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assert_stored(rows)
+        calls = client.calls_for_business()
+        self.assertTrue(any(params.get("offset", 0) > 200 for _, params in calls))
+        self.assertFalse(any(api == "fina_mainbz" for api, _ in calls))
 
     def test_ignored_offset_can_complete_when_supplemented_roster_covers_sample(self):
         rows = [row for row in self.rows if row["ts_code"] not in {"831474.BJ", "837291.BJ"}]
