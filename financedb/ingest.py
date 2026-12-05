@@ -43,7 +43,7 @@ SECOND = timedelta(seconds=1)
 Cancelled = Callable[[], bool]
 Progress = Callable[[dict[str, Any]], None]
 Universe = Callable[..., list[str]]
-DatedUniverse = Callable[[str, date, str | None], list[str]]
+DatedUniverse = Callable[..., list[str]]
 SNAPSHOT_STRATEGIES = {"snapshot", "parameter_grid", "code_snapshot"}
 SNAPSHOT_RELEASE_TIMES = {
     "index_basic": time_of_day(18),
@@ -1061,7 +1061,13 @@ def _split(
                     code for codes in dated_sources.values() for code in codes
                 ))
             elif date_source and dated_universe and partition.start:
-                values = dated_universe(date_source, partition.start.date(), field)
+                day = partition.start.date()
+                if request.get("date_cap_include_historical_codes"):
+                    values = dated_universe(date_source, day, field, include_history=True)
+                    if source:
+                        values = list(dict.fromkeys([*values, *universe(source)]))
+                else:
+                    values = dated_universe(date_source, day, field)
             elif sources:
                 values = list(dict.fromkeys(code for source_id in sources for code in universe(source_id)))
             elif source:
@@ -1948,9 +1954,14 @@ class _DatasetPull:
         partition_id = _partition_id(self.profile, partition, self.scope)
         cap = self.profile.get("row_limit")
         split_scope = split_scope_message(self.profile, partition.params)
+        expected_code_day = None
+        if (self.profile["request"].get("save_capped_sample_before_split") and partition.code and partition.start
+                and (partition.expected_keys or partition.expected_rows)):
+            expected_code_day = partition.code, partition.start.date()
         done = self.auditor is None and not self.force_refresh and not self.membership_preview and self._stored(
             self.store.partition_done, self.meter.dataset_id, partition_id, row_limit=cap,
             expected_keys=partition.expected_keys, expected_rows=partition.expected_rows, split_scope=split_scope,
+            expected_code_day=expected_code_day,
         )
         if done and self.snapshot_release:
             receipt = self._stored(self.store.completed_partition_receipts, self.meter.dataset_id, [partition_id],
@@ -2232,6 +2243,12 @@ class _DatasetPull:
                                                   report=not can_verify_code_scope)
                 if can_verify_code_scope and saved_sample is None and self.auditor is None:
                     return False
+            elif request.get("save_capped_sample_before_split") and self.auditor is None:
+                partial_message = f"已保留触顶样本，{coverage_scope}覆盖仍待核验"
+                saved_sample = self._save_partial(partition_id, partition, raw, partial_message, report=False)
+                if saved_sample is None:
+                    return False
+                self.meter.rows += saved_sample["row_count"]
             if code_batch_size:
                 # Prove that the provider honors a real batch before scheduling the rest.
                 _, children_complete = self._consume(children[:1])
@@ -2265,6 +2282,8 @@ class _DatasetPull:
             if children_complete:
                 return self._record(partition_id, partition, [], status="complete", source_count=0,
                                     message=split_scope or "") is not None
+            elif saved_sample is not None:
+                self._mark_issue(partition_id, partition, "partial", partial_message, 0)
             elif request.get("retain_capped_rows"):
                 note = f"{pagination_detail}。" if pagination_detail else ""
                 self._save_partial(partition_id, partition, raw, f"{note}已保留触顶样本，拆分后仍有未完成的子分片")
@@ -2340,6 +2359,8 @@ def _ordered_targets(
     for dataset_id in tuple(remaining):
         request = profiles.get(dataset_id, {}).get("request", {})
         fields = ("date_code_source", "date_cap_code_source", "cap_code_supplement")
+        if request.get("date_cap_include_historical_codes"):
+            fields += ("cap_code_source",)
         if request.get("strategy") == "date" or retention_policy(profiles.get(dataset_id, {})) == "current_membership":
             fields += ("code_source",)
         for field in fields:
@@ -2494,6 +2515,7 @@ def run_ingestion(
                         and max_partitions is None and auditor is None and refresh_dataset is None)
     initialized = (initialized_datasets or {}) if recent_history else {}
     universes: dict[tuple, list[str]] = {}
+    historical_codes: dict[tuple[str, str | None], list[str]] = {}
     universe_failures: dict[tuple, tuple[str, float | None]] = {}
     universe_lifetimes = {}
     universe_locks = defaultdict(Lock)
@@ -2608,7 +2630,7 @@ def run_ingestion(
             universes[key] = values
         return universes[key]
 
-    def verified_date_universe(source: str, day: date, field: str | None = None) -> list[str]:
+    def verified_date_universe(source: str, day: date, field: str | None = None, *, include_history=False) -> list[str]:
         source_profile = profiles.get(source, {})
         source_request = source_profile.get("request", {})
         if source_request.get("strategy") != "date" or source_request.get("unit", "day") != "day":
@@ -2621,7 +2643,17 @@ def run_ingestion(
                                           row_limit=source_profile.get("row_limit"))
                        for candidate in {scope, "history"}):
                 raise IngestError(f"{source} 的 {day.isoformat()} 标的目录尚未完整采集")
-        return instrument_values(source, field, event_date=day)
+        values = instrument_values(source, field, event_date=day)
+        if not include_history:
+            return values
+        if not values:
+            raise IngestError(f"{source} 的 {day.isoformat()} 标的目录为空，无法核验拆分覆盖范围")
+        key = source, field
+        if key not in historical_codes:
+            # Include codes previously stored under their original names, including
+            # delisted companies that no longer appear in the current master.
+            historical_codes[key] = store.instrument_values(source, field)
+        return list(dict.fromkeys([*values, *historical_codes[key]]))
 
     def membership_counts(source):
         source_profile = profiles[source]

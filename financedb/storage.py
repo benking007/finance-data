@@ -650,18 +650,31 @@ class Store:
         self._upsert(conn, partitions, [values], update_columns, guard=guard)
 
     def partition_done(self, dataset_id, partition_id, *, row_limit=None, expected_keys=(), expected_rows=(),
-                       split_scope=None):
+                       split_scope=None, expected_code_day=None):
         with self._read_connection() as conn:
-            result = conn.scalar(select(partitions.c.partition_id).where(
+            row_count = conn.scalar(select(partitions.c.row_count).where(
                 partitions.c.dataset_id == dataset_id, partitions.c.partition_id == partition_id,
                 self._completed_partition(row_limit, split_scope),
             ))
-            if result is None:
+            if row_count is None:
                 return False
             if not expected_keys and not expected_rows:
                 return True
             table = business_tables[dataset_id]
             profile = table.info["profile"]
+            if expected_code_day is not None:
+                # A saved parent sample can add keys that this code's receipt never covered.
+                code, day = expected_code_day
+                stamp = normalize_date(day)
+                date_column = event_date_column(table, profile, self.backend)
+                query = select(func.count()).select_from(table).where(
+                    table.c[profile["code_field"]] == code, date_column == stamp,
+                )
+                candidates = indexed_date_filter(table, profile, stamp, stamp)
+                if candidates is not None:
+                    query = query.where(candidates)
+                if not row_count or conn.scalar(query) != row_count:
+                    return False
             if expected_rows:
                 fields = [column.name for column in business_columns(table)]
                 if any(len(row) != len(fields) for row in expected_rows):
