@@ -210,6 +210,99 @@ _OFFICIAL_SAMPLES = {
             "transform": "yoy", "source": "fredgraph.csv",
         },
     },
+    "eia_weekly_petroleum": {
+        "query": {"code": "WCESTUS1", "start": "2024-01-05", "end": "2024-01-05"},
+        "row": {
+            "series_id": "WCESTUS1", "series_title": "美国商业原油库存（不含战略储备）", "obs_date": "2024-01-05",
+            "value": "420000", "unit": "千桶", "source": "EIA",
+        },
+    },
+    "eia_monthly_supply": {
+        "query": {"code": "permian", "start": "2024-01-31", "end": "2024-01-31"},
+        "row": {
+            "series_id": "permian", "series_title": "Permian", "obs_date": "2024-01-31",
+            "value": "5.8", "unit": "百万桶/日", "vintage": "March 2024", "source": "EIA STEO",
+        },
+    },
+    "fred_us_series": {
+        "query": {"code": "BAMLC0A0CM", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "series_id": "BAMLC0A0CM", "series_title": "美国投资级期权调整利差（ICE BofA）",
+            "obs_date": "2024-01-02", "value": "1.05", "raw_value": "1.05", "source_obs_date": "2024-01-02",
+            "unit": "百分点", "transform": "raw", "source": "fredgraph.csv",
+        },
+    },
+    "cn_retail": {
+        "query": {"code": "110232455", "start": "2024-02-29", "end": "2024-02-29"},
+        "row": {
+            "indicator_code": "110232455", "indicator_name": "城镇", "period_end": "2024-02-29",
+            "value": "100.1", "unit": "见指标说明", "pub_date": "2024-03-18", "source": "国家统计局",
+        },
+    },
+    "cn_fai": {
+        "query": {"code": "110115280", "start": "2024-02-29", "end": "2024-02-29"},
+        "row": {
+            "indicator_code": "110115280", "indicator_name": "其中：国有控股", "period_end": "2024-02-29",
+            "value": "4.2", "unit": "%", "pub_date": "2024-03-18", "source": "国家统计局",
+        },
+    },
+    "cn_goods_trade": {
+        "query": {"code": "210032348", "start": "2024-02-29", "end": "2024-02-29"},
+        "row": {
+            "indicator_code": "210032348", "indicator_name": "当月出口减进口", "period_end": "2024-02-29",
+            "value": "10", "unit": "亿元", "pub_date": "2024-03-18", "source": "国家统计局（海关总署）",
+        },
+    },
+    "cn_dev_inv": {
+        "query": {"code": "110116170", "start": "2024-02-29", "end": "2024-02-29"},
+        "row": {
+            "indicator_code": "110116170", "indicator_name": "房地产开发投资（亿元）累计额", "period_end": "2024-02-29",
+            "value": "100", "unit": "亿元", "pub_date": "2024-03-18", "source": "国家统计局",
+        },
+    },
+    "cn_budget_exp": {
+        "query": {"code": "110002480", "start": "2024-02-29", "end": "2024-02-29"},
+        "row": {
+            "indicator_code": "110002480", "indicator_name": "全国一般公共预算累计支出", "period_end": "2024-02-29",
+            "value": "1234.5", "unit": "亿元", "pub_date": "2024-03-18", "source": "财政部",
+        },
+    },
+    "cn_rmb_credit": {
+        "query": {"code": "各项存款", "start": "2024-01-31", "end": "2024-01-31"},
+        "row": {
+            "item_code": "各项存款", "item_name": "各项存款", "period_end": "2024-01-31",
+            "value": "100.5", "unit": "亿元", "source": "中国人民银行",
+        },
+    },
+    "cn_bop_bpm6": {
+        "query": {"code": "110349001", "start": "2024-03-31", "end": "2024-03-31"},
+        "row": {
+            "indicator_code": "110349001", "indicator_name": "金融账户差额（BPM6单季）", "period_end": "2024-03-31",
+            "value": "12.5", "unit": "亿美元", "pub_date": "2024-06-28", "source": "国家外汇管理局",
+        },
+    },
+    "us_tic_ltn": {
+        "query": {"code": "TIC_LT_NOTES", "start": "2024-01-31", "end": "2024-01-31"},
+        "row": {
+            "series_id": "TIC_LT_NOTES", "series_title": "外国及国际组织净买入美国长期国债（不含 Bills）",
+            "obs_date": "2024-01-31", "value": "5000", "unit": "百万美元", "source": "美国财政部 TIC",
+        },
+    },
+    "cn_cfets_valuation": {
+        "query": {"code": "230001.IB", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "bond_code": "230001.IB", "bond_name": "示例国债", "value_date": "2024-01-02",
+            "clean_price": "100.1", "dirty_price": "101.2", "yield_pct": "2.35",
+            "duration": "8.1", "convexity": "80", "bpv": "0.08", "source": "中国货币网",
+        },
+    },
+    "cftc_comex_gold": {
+        "query": {"start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "report_date": "2024-01-02", "noncomm_long": "200", "noncomm_short": "80",
+            "noncomm_net": "120", "open_interest": "500", "source": "CFTC",
+        },
+    },
 }
 
 
