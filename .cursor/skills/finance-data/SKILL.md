@@ -1,0 +1,62 @@
+---
+name: finance-data
+description: 改 finance-data 的采集、表、运营页、公开 API 或做 fin-data 迁移时必须先读。触发词包括 Tushare 离线库、官方数据集、fin-data。
+---
+
+# finance-data
+
+改采集、表、运营页、公开 API，或把 fin-data 的数据迁进来时，先读本文件。表清单在 [datasets.md](datasets.md)。历史导入和还不能下线的上游在 [migration.md](migration.md)。
+
+## 仓库
+
+Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite `data/finance-v2.sqlite3`，生产用 MySQL（`FINANCEDB_DATABASE_URL`，驱动 `mysql+pymysql`）。
+
+运营站：
+
+```bash
+.venv/bin/python -m financedb serve
+```
+
+监听 `127.0.0.1:8765`。运营页在 `/operations`。
+
+公开站点是三个进程，本地预览加 `--preview`，端口依次是 8770、8771、8772：
+
+```bash
+.venv/bin/python -m financedb serve-public website --preview
+.venv/bin/python -m financedb serve-public docs --preview
+.venv/bin/python -m financedb serve-public api --preview
+```
+
+账号库和业务库分开。运营账号默认 `data/accounts.sqlite3`。公开网站账号默认 `data/public-accounts.sqlite3`（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）。
+
+## 接入
+
+新的官方数据只加进现有链路，不另起框架：
+
+- 数据集写在 `catalog/official_profiles.json`，`provider` 为 `official`，`category` 为「官方公开数据」。`load_profiles()` 会把它和 Tushare 的 `catalog/profiles.json` 合在一起。业务表名等于数据集 `id`。
+- HTTP 读取走 `OfficialClient`。历史和增量走 `plan_partitions` 和已有检查点。命令是 `python -m financedb ingest history --dataset <id>` 和 `python -m financedb ingest incremental --dataset <id>`。
+- 公开 API 是 `GET /v1/datasets/{id}` 和 `GET /v1/datasets/{id}/rows`。在线说明书是 `/datasets/{id}`，示例放在 `financedb/api_reference.py` 的合成行里，不拿真实上游响应当示例。
+- 不改已经入库的 Tushare 表，也不改已经入库的官方表的列和业务键。
+- 测试用夹具，不请求真实上游。
+- SEC 必须设置 `FINANCEDB_SEC_CONTACT`（或 `SEC_CONTACT`），内容是真实姓名和邮箱。
+- `FRED_API_KEY` 可以空着。空着时读 `fredgraph.csv`；设了之后先试 FRED API，失败再改读 CSV。
+
+## 已在 main 的官方表
+
+第一批随 PR #1 进入 main，合并提交 `9f533d7`，12 张。第二批随 PR #2 进入 main，合并提交 `06628736`，13 张。名称和范围见 [datasets.md](datasets.md)。
+
+`fred_us_macro` 只有五条：`CPIAUCSL`、`CPILFESL`、`A191RL1Q225SBEA`、`A191RO1Q156NBEA`、`WALCL`。不要往这张表加序列。第二批的财政、活动和 ICE 利差在 `fred_us_series`。
+
+`cn_cfets_valuation` 和 `fred_us_series` 里的 ICE BofA 利差已经进公开 API 和在线说明书。描述写来源机构，不写已获单独授权。
+
+## 历史导入
+
+从本机 SQLite 导出一次性灌入，不连接 fin-data 进程，也不写采集检查点。目标表必须是空的。导入后的增量仍从官方源抓。源表、跳过项和命令见 [migration.md](migration.md)。
+
+## 还不能下线 fin-data
+
+下面这些独立上游还没有采集器，fin-data 不能关。迁完或明确停用后再关。清单见 [migration.md](migration.md)。
+
+## 习惯
+
+每完成一批接入，更新 [datasets.md](datasets.md) 的表清单和 [migration.md](migration.md) 的未迁范围，再合并进 main。

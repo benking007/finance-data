@@ -1,0 +1,52 @@
+# 从 fin-data 导入历史，以及还不能下线的上游
+
+fin-data 在 ai-agent-platform。本库不在运行时依赖它。
+
+## 一次性导入
+
+先把 fin-data 的四张表导出成一个本机 SQLite 文件，表名保持：
+
+- `us_macro_monthly`
+- `gold_cot_weekly`
+- `open_supplementary_batch`
+- `open_supplementary_fact`
+
+目标业务表必须是空的。命令：
+
+```bash
+python -m financedb import-fin-data-history --source fin-data-export.sqlite
+```
+
+导入只写业务行，不写采集检查点。之后的增量仍是 `python -m financedb ingest incremental --dataset <id>`，从官方源抓。
+
+不要传入 fin-data 的数据库地址。带 `://` 的参数会被拒绝。
+
+会变换后导入的范围：`cftc_comex_gold`；`eia_weekly_petroleum`（产品 218、219）；`eia_monthly_supply` 里的 `MCRFPUS2`（产品 215）；`cn_retail`、`cn_fai`、`cn_goods_trade`、`cn_dev_inv`、`cn_budget_exp`、`cn_rmb_credit`、`cn_bop_bpm6`、`us_tic_ltn`（产品 192、194、195、198、197、199、201、211）；`cn_cfets_valuation`（产品 298）；`fred_us_series` 里除 `MORTGAGE30US` 以外的序列。同一事实取更新的、窗口盖住该日的那一批。
+
+不导入：
+
+- `MORTGAGE30US`。`us_macro_monthly` 里的 `mortgage_30y` 已被收成月末，本库要周观察日。
+- 致密油八个产区。产品 216 只存加总 `150011054`，拆不回八个产区。
+- 产品 220 的库欣现货 `RWTC`。
+- `cn_macro_monthly` 的问财口径。导出文件里可以有这张表，导入程序不读它。
+
+`fred_us_series` 的同比序列（`AHETPI`、`INDPRO`）只能带上已经算好的同比，源表没有原始水平，`raw_value` 留空。`us_macro_monthly` 的采集起点是 2015-01-01，更早的不在这张源表里。
+
+## 还不能下线 fin-data
+
+本库还没有这些独立上游的采集器。迁完，或明确停用之后，再关 fin-data。
+
+- LME 公开库存
+- 华证 ESG
+- 金银 ETF 发行商持仓
+- BIS 有效汇率
+- SIA 半导体销售额
+- 德国联邦银行 10 年期实际利率
+- 库欣 WTI 现货（`RWTC`）
+- 问财宏观
+- 每年 2 月的年度财政 JSON
+- 就业与社保（fin-data 产品 205）
+- OECD CLI
+- 中国货币网汇率中间价原文（本库只有债券估值 `cn_cfets_valuation`）
+
+盘点稿在仓库根目录的 `fin-data 非 Tushare 数据盘点.md`，对照的是 ai-agent-platform `10300a2`。
