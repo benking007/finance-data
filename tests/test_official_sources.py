@@ -1,0 +1,362 @@
+"""Official incremental datasets: profiles, fixtures, ops and the public catalog."""
+
+import argparse
+from datetime import date
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from zipfile import ZipFile
+import json
+import os
+import time
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from financedb.__main__ import database_command
+from financedb.catalog import catalog_snapshot, load_profiles
+from financedb.ingest import plan_partitions, run_ingestion
+from financedb.official_sources import (
+    BLS_NOTICE, CHINABOND_NOTICE, DOL_NOTICE, FRED_NOTICE, NYFED_NOTICE, OFFICIAL_DATASET_IDS,
+    SEC_NOTICE, TREASURY_NOTICE, OfficialClient, apply_fred_transform, credit_curve_rows,
+    normalize_13f_value, parse_13f_submission, parse_bls_schedule, parse_bls_series,
+    parse_claims_csv, parse_company_facts, parse_form4_submission, parse_master_index,
+)
+from financedb.ops import JobManager, history_backfill_tree, runnable
+from financedb.public_query import PublicQuery
+from financedb.storage import Store
+
+
+INDEX = """Description: Daily Index
+CIK|Company Name|Form Type|Date Filed|File Name
+--------------------------------------------------------------------------------
+320193|Apple Inc|10-K|20240102|edgar/data/320193/000032019324000001/0000320193-24-000001.txt
+320193|Apple Inc|4|20240102|edgar/data/320193/000032019324000002/0000320193-24-000002.txt
+100|Not A Row|4|20240102|missing
+"""
+FORM4 = """ACCESSION NUMBER: 0000320193-24-000002
+<XML>
+<ownershipDocument>
+  <issuer><issuerCik>0000320193</issuerCik><issuerName>Apple Inc</issuerName><issuerTradingSymbol>AAPL</issuerTradingSymbol></issuer>
+  <reportingOwner>
+    <reportingOwnerId><rptOwnerCik>0001214156</rptOwnerCik><rptOwnerName>COOK TIMOTHY D</rptOwnerName></reportingOwnerId>
+    <reportingOwnerRelationship><isDirector>1</isDirector><isOfficer>1</isOfficer><isTenPercentOwner>0</isTenPercentOwner><officerTitle>CEO</officerTitle></reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <securityTitle><value>Common Stock</value></securityTitle>
+      <transactionDate><value>2024-01-02</value></transactionDate>
+      <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>1000</value></transactionShares>
+        <transactionPricePerShare><value>180.5</value></transactionPricePerShare>
+        <transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+      <postTransactionAmounts><sharesOwnedFollowingTransaction><value>5000</value></sharesOwnedFollowingTransaction></postTransactionAmounts>
+      <aff10b5One>1</aff10b5One>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+</ownershipDocument>
+</XML>
+"""
+FORM13 = """COMPANY CONFORMED NAME: BERKSHIRE HATHAWAY
+CONFORMED PERIOD OF REPORT: 20220930
+FILED AS OF DATE: 20221114
+<XML>
+<informationTable>
+  <infoTable>
+    <nameOfIssuer>APPLE INC</nameOfIssuer><titleOfClass>COM</titleOfClass><cusip>037833100</cusip><value>1000</value>
+    <shrsOrPrnAmt><sshPrnamt>10</sshPrnamt><sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt>
+    <investmentDiscretion>SOLE</investmentDiscretion>
+    <votingAuthority><Sole>10</Sole><Shared>0</Shared><None>0</None></votingAuthority>
+  </infoTable>
+</informationTable>
+</XML>
+"""
+FACTS = {
+    "entityName": "Apple Inc.",
+    "facts": {"us-gaap": {"Assets": {"units": {"USD": [
+        {"end": "2023-09-30", "val": 123, "accn": "0000320193-24-000001", "fy": 2023, "fp": "FY",
+         "form": "10-K", "filed": "2024-01-02"},
+        {"end": "2022-09-24", "val": 100, "accn": "0000320193-23-000001", "fy": 2022, "fp": "FY",
+         "form": "10-K", "filed": "2023-11-03"},
+    ]}}}},
+}
+CLAIMS = "Week Ending,Initial Claims,Continued Claims\n1967-01-07,208000,1200000\n2024-01-06,200000,1800000\n"
+BLS = {"status": "REQUEST_SUCCEEDED", "Results": {"series": [{"seriesID": "LNS13327709", "data": [
+    {"year": "2024", "period": "M01", "value": "7.2"},
+    {"year": "2024", "period": "M13", "value": "7.0"},
+]}]}}
+SCHEDULE = """<table><tr><td>January 10, 2024</td><td>08:30 AM</td><td>Employment Situation</td></tr>
+<tr><td>Header</td><td>Time</td><td>Name</td></tr></table>"""
+
+
+def workbook(rows):
+    sheet = ["<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+             "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"]
+    for row_number, row in enumerate(rows, 1):
+        sheet.append(f"<row r=\"{row_number}\">")
+        for column, value in enumerate(row):
+            ref = f"{chr(ord('A') + column)}{row_number}"
+            if isinstance(value, str):
+                sheet.append(f"<c r=\"{ref}\" t=\"inlineStr\"><is><t>{value}</t></is></c>")
+            else:
+                sheet.append(f"<c r=\"{ref}\"><v>{value}</v></c>")
+        sheet.append("</row>")
+    sheet.append("</sheetData></worksheet>")
+    payload = BytesIO()
+    with ZipFile(payload, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"></Types>")
+        archive.writestr("xl/workbook.xml", "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheets/></workbook>")
+        archive.writestr("xl/worksheets/sheet1.xml", "".join(sheet))
+    return payload.getvalue()
+
+
+def fred_csv():
+    lines = ["DATE,CPIAUCSL"]
+    for index in range(13):
+        month = index % 12 + 1
+        year = 2022 + index // 12
+        value = "110" if index == 12 else "100"
+        lines.append(f"{year}-{month:02d}-01,{value}")
+    return "\n".join(lines)
+
+
+class OfficialSourceTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.url = f"sqlite:///{Path(temp.name, 'finance.sqlite3')}"
+        self.profiles = load_profiles()
+
+    def test_profiles_register_without_changing_the_tushare_inventory(self):
+        snapshot = catalog_snapshot(self.profiles)
+        self.assertEqual(len(snapshot["entries"]), 274)
+        self.assertEqual(snapshot["configured_count"], 237)
+        self.assertEqual(snapshot["offline_excluded_count"], 18)
+        self.assertEqual(len(snapshot["categories"]), 15)
+        official = [self.profiles[name] for name in OFFICIAL_DATASET_IDS]
+        self.assertEqual(len(official), 12)
+        for profile in official:
+            self.assertEqual(profile["provider"], "official")
+            self.assertEqual(profile["category"], "官方公开数据")
+            self.assertTrue(runnable(profile, "history"))
+            self.assertTrue(runnable(profile, "incremental"))
+            self.assertIn(profile["id"], self.profiles)
+            first = next(plan_partitions(Store(self.url), profile, mode="history", today=date(2026, 11, 25),
+                                         start=date(2024, 1, 2), end=date(2024, 1, 3)))
+            self.assertIsNotNone(first.params)
+        notices = {
+            "nyfed_reference_rate": NYFED_NOTICE,
+            "treasury_auction": TREASURY_NOTICE,
+            "treasury_avg_rate": TREASURY_NOTICE,
+            "dol_ui_claims": DOL_NOTICE,
+            "bls_u6": BLS_NOTICE,
+            "bls_release_calendar": BLS_NOTICE,
+            "cn_credit_curve": CHINABOND_NOTICE,
+            "fred_us_macro": FRED_NOTICE,
+            "sec_filing_index": SEC_NOTICE,
+        }
+        for dataset_id, notice in notices.items():
+            self.assertIn(notice, self.profiles[dataset_id]["description"])
+        self.assertNotIn("chinabond_yield_curve", json.dumps(self.profiles["cn_credit_curve"]))
+        self.assertEqual(self.profiles["yc_cb"]["title"], "国债收益率曲线")
+
+    def test_parsers_cover_units_spread_and_attribution_fields(self):
+        filings = parse_master_index(INDEX)
+        self.assertEqual([row["form_type"] for row in filings], ["10-K", "4"])
+        trade = parse_form4_submission(FORM4, filings[1])[0]
+        self.assertEqual((trade["transaction_code"], trade["acquired_disposed"], trade["is_10b5_1"], trade["shares"]),
+                         ("S", "D", "1", "1000"))
+        old = normalize_13f_value("1000", date(2022, 11, 14))
+        new = normalize_13f_value("1000", date(2023, 1, 3))
+        self.assertEqual(old, ("1000000", "1000", "USD_THOUSANDS"))
+        self.assertEqual(new, ("1000", "1000", "USD"))
+        holding = parse_13f_submission(FORM13, {
+            "accession": "0001067983-22-000001", "filing_date": "2022-11-14", "cik": "0001067983",
+            "company_name": "BERKSHIRE HATHAWAY",
+        })[0]
+        self.assertEqual(holding["value_usd"], "1000000")
+        self.assertEqual(holding["value_unit"], "USD_THOUSANDS")
+        facts = parse_company_facts(FACTS, cik="0000320193", entity_name="Apple Inc", filed_on="2024-01-02")
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0]["tag"], "Assets")
+        points = [(date(2022, 1, 1), __import__("decimal").Decimal("100")),
+                  *[(date(2022, month, 1), __import__("decimal").Decimal("100")) for month in range(2, 13)],
+                  (date(2023, 1, 1), __import__("decimal").Decimal("110"))]
+        published = apply_fred_transform(points, "m", "yoy")
+        self.assertEqual(published[-1][0].isoformat(), "2023-01-01")
+        self.assertEqual(published[-1][1], __import__("decimal").Decimal("10"))
+        rows = credit_curve_rows("2024-01-02", {"mtn_aaplus": {"10": "3.2"}, "cdb": {"10": "2.7", "1": "2.1"}})
+        spread = next(row for row in rows if row["curve_id"] == "mtn_aaplus_minus_cdb")
+        self.assertEqual(spread["spread_bp"], "50")
+        self.assertEqual(spread["spread_basis"], "mtn_aaplus - cdb, same term, basis points")
+        self.assertEqual(parse_claims_csv(CLAIMS, retrieved_on="2024-01-08")[0]["series_id"], "INITIAL_CLAIMS")
+        u6 = parse_bls_series(BLS, retrieved_on="2024-01-08")
+        self.assertEqual([(row["obs_date"], row["value"]) for row in u6], [("2024-01-01", "7.2")])
+        calendar = parse_bls_schedule(SCHEDULE, retrieved_on="2024-01-08")
+        self.assertEqual(calendar[0]["release_time_et"], "08:30")
+        self.assertEqual(calendar[0]["timezone"], "America/New_York")
+
+    def test_history_can_resume_and_incremental_can_start_from_fixtures(self):
+        calls = []
+
+        def respond(request):
+            calls.append(request.url.path)
+            if request.url.path.endswith("master.20240102.idx"):
+                return httpx.Response(200, text=INDEX)
+            if "sofrai" in request.url.path or request.url.path.endswith("/search.json"):
+                return httpx.Response(200, json={"refRates": [{
+                    "effectiveDate": "2024-01-08", "type": "SOFR", "percentRate": "5.31",
+                    "percentPercentile1": "5.25", "percentPercentile25": "5.30",
+                    "percentPercentile75": "5.32", "percentPercentile99": "5.40",
+                    "volumeInBillions": "1200",
+                }]})
+            if "fredgraph.csv" in str(request.url):
+                return httpx.Response(200, text=fred_csv())
+            if "downBzqxDetail" in str(request.url):
+                term = "3.2" if "2c90818811d3f4ae0111e8b341f560e0" in str(request.url) else "2.7"
+                return httpx.Response(200, content=workbook([("date", "term", "yield"), ("2024-01-02", 10, term)]))
+            raise AssertionError(request.url)
+
+        store = Store(self.url)
+        self.addCleanup(store.close)
+        store.initialize()
+        with patch.dict(os.environ, {"FINANCEDB_SEC_CONTACT": "Test Contact tester@example.com"}, clear=False):
+            client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+            result = run_ingestion(
+                store, self.profiles, ["sec_filing_index"], client=client, mode="history",
+                start="2024-01-02", end="2024-01-02", today="2024-01-03",
+            )
+            client.close()
+        self.assertEqual(result["datasets"][0]["status"], "complete", result)
+        self.assertEqual(store.row_count("sec_filing_index"), 2)
+        self.assertTrue(store.partition_done("sec_filing_index", store.list_partitions("sec_filing_index", 1)[0]["partition_id"])
+                        or store.row_count("sec_filing_index") == 2)
+
+        def fail(request):
+            raise AssertionError(f"completed partition was requested again: {request.url}")
+
+        with patch.dict(os.environ, {"FINANCEDB_SEC_CONTACT": "Test Contact tester@example.com"}, clear=False):
+            again = OfficialClient(transport=httpx.MockTransport(fail), min_interval=0)
+            resumed = run_ingestion(
+                store, self.profiles, ["sec_filing_index"], client=again, mode="history",
+                start="2024-01-02", end="2024-01-02", today="2024-01-03",
+            )
+            again.close()
+        self.assertEqual(resumed["datasets"][0]["status"], "complete", resumed)
+        self.assertEqual(resumed["attempted_partitions"], 0)
+
+        rates = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        incremental = run_ingestion(
+            store, self.profiles, ["nyfed_reference_rate"], client=rates, mode="incremental", today="2024-01-10",
+        )
+        rates.close()
+        self.assertEqual(incremental["datasets"][0]["status"], "complete", incremental)
+        stored = store.query_rows(self.profiles["nyfed_reference_rate"], code="SOFR")
+        self.assertEqual(stored["rows"][0]["percent_rate"], "5.31")
+        self.assertEqual(stored["rows"][0]["volume_billions"], "1200")
+
+        fred = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        macro = run_ingestion(
+            store, self.profiles, ["fred_us_macro"], client=fred, mode="history",
+            start="2023-01-01", end="2023-01-31", today="2024-01-03",
+        )
+        fred.close()
+        self.assertEqual(macro["datasets"][0]["status"], "complete", macro)
+        cpi = store.query_rows(self.profiles["fred_us_macro"], code="CPIAUCSL")["rows"]
+        self.assertEqual(cpi[0]["value"], "10")
+        self.assertEqual(cpi[0]["transform"], "yoy")
+
+        curve = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        credit = run_ingestion(
+            store, self.profiles, ["cn_credit_curve"], client=curve, mode="history",
+            start="2024-01-02", end="2024-01-02", today="2024-01-03",
+        )
+        curve.close()
+        self.assertEqual(credit["datasets"][0]["status"], "complete", credit)
+        spread = store.query_rows(self.profiles["cn_credit_curve"], code="mtn_aaplus_minus_cdb")["rows"]
+        self.assertEqual(spread[0]["spread_bp"], "50")
+        self.assertNotIn("yc_cb", {row["curve_id"] for row in store.query_rows(self.profiles["cn_credit_curve"])["rows"]})
+
+    def test_sec_contact_is_required_before_any_request(self):
+        def fail(request):
+            raise AssertionError(request.url)
+
+        store = Store(self.url)
+        self.addCleanup(store.close)
+        store.initialize()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FINANCEDB_SEC_CONTACT", None)
+            os.environ.pop("SEC_CONTACT", None)
+            client = OfficialClient(transport=httpx.MockTransport(fail), min_interval=0)
+            result = run_ingestion(
+                store, self.profiles, ["sec_form4_trade"], client=client, mode="history",
+                start="2024-01-02", end="2024-01-02", today="2024-01-03",
+            )
+            client.close()
+        self.assertEqual(result["datasets"][0]["status"], "failed")
+        self.assertIn("FINANCEDB_SEC_CONTACT", result["datasets"][0]["message"])
+
+    def test_operations_and_public_api_list_the_new_datasets(self):
+        snapshot = catalog_snapshot(self.profiles)
+        listed = set()
+
+        def walk(nodes):
+            for node in nodes:
+                if node.get("dataset_id"):
+                    listed.add(node["dataset_id"])
+                walk(node.get("children") or [])
+
+        walk(history_backfill_tree(self.profiles, snapshot))
+        self.assertTrue(set(OFFICIAL_DATASET_IDS) <= listed)
+
+        manager = JobManager(self.url, client_factory=lambda token: (_ for _ in ()).throw(AssertionError("tushare")),
+                             runner=lambda *args, **kwargs: {"status": "complete", "datasets": []})
+        self.addCleanup(manager.close)
+        with self.assertRaises(ValueError):
+            manager.start_job(mode="history", datasets=["daily"], start="2024-01-02", end="2024-01-02")
+        job = manager.start_job(mode="incremental", datasets=["fred_us_macro"])
+        for _ in range(50):
+            state = manager.state()
+            if state["job"] and state["job"]["id"] == job["id"] and state["job"]["status"] == "complete":
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(state["job"])
+        categories = {plan["category"] for plan in state["category_schedules"]}
+        self.assertIn("官方公开数据", categories)
+
+        store = Store(self.url)
+        self.addCleanup(store.close)
+        store.initialize()
+        query = PublicQuery(store, self.profiles, b"x" * 32)
+        self.addCleanup(query.close)
+        catalog = query.datasets(SimpleNamespace(scopes=None, csv=False))
+        ids = {item["id"] for item in catalog["datasets"]}
+        self.assertTrue(set(OFFICIAL_DATASET_IDS) <= ids)
+        nyfed = next(item for item in catalog["datasets"] if item["id"] == "nyfed_reference_rate")
+        self.assertIn(NYFED_NOTICE, nyfed["description"])
+        definition = query.dataset("cn_credit_curve", SimpleNamespace(scopes=None, csv=False))
+        self.assertIn("spread_bp", {field["name"] for field in definition["fields"]})
+
+    def test_cli_starts_an_official_incremental_job_without_a_tushare_token(self):
+        args = SimpleNamespace(
+            database_url=self.url, command="ingest", mode="incremental", datasets=["bls_u6"],
+            start=None, end=None, codes=None, max_partitions=1,
+        )
+        env = os.environ.copy()
+        env.pop("TUSHARE_TOKEN", None)
+        with patch.dict(os.environ, env, clear=True), \
+             patch("financedb.ingest.TushareClient", side_effect=AssertionError("tushare token was required")), \
+             patch("financedb.ingest.run_ingestion", return_value={"status": "complete", "datasets": {"bls_u6": {"status": "complete"}}}) as run:
+            result = database_command(args, argparse.ArgumentParser())
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(run.call_args.kwargs["mode"], "incremental")
+        self.assertEqual(list(run.call_args.args[2]), ["bls_u6"])
+
+
+if __name__ == "__main__":
+    unittest.main()

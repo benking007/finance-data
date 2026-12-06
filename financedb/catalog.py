@@ -16,7 +16,16 @@ CATALOG_DIR = Path(__file__).resolve().parents[1] / "catalog"
 def load_profiles() -> dict[str, dict]:
     """Return collection profiles. Public documentation hints are not runnable plans."""
     payload = json.loads((CATALOG_DIR / "profiles.json").read_text(encoding="utf-8"))
-    return {profile["id"]: profile for profile in payload["profiles"]}
+    official = CATALOG_DIR / "official_profiles.json"
+    if official.exists():
+        extra = json.loads(official.read_text(encoding="utf-8"))
+        payload["profiles"].extend(extra.get("profiles", ()))
+    profiles = {}
+    for profile in payload["profiles"]:
+        if profile["id"] in profiles:
+            raise ValueError(f"数据集 ID 重复：{profile['id']}")
+        profiles[profile["id"]] = profile
+    return profiles
 
 
 def retention_policy(profile: dict) -> str:
