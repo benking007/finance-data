@@ -1,0 +1,1201 @@
+"""Official-source fetchers for datasets that are not on Tushare.
+
+History and incremental jobs still use the catalog profiles, date windows,
+checkpoints and business tables. This module only replaces the upstream read.
+
+SEC requires FINANCEDB_SEC_CONTACT or SEC_CONTACT (real name and email).
+Chinabond curve ids and the FRED CSV/API fallback follow fin-data at
+ai-agent-platform commit 10300a2. Eastmoney and a-stock chinabond pages are
+not used. Treasury yield curves are not collected here.
+"""
+
+from __future__ import annotations
+
+from calendar import monthrange
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from io import BytesIO
+import json
+import os
+import re
+import time
+from threading import Lock
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+import httpx
+
+from .ingest import SHANGHAI, HourlyQuotaError, IngestError, RequestError, _check_cancelled, _wait
+
+
+NYFED_NOTICE = (
+    "The Federal Reserve Bank of New York makes no warranty, express or implied, "
+    "as to the accuracy or completeness of the reference rates, and expressly disclaims "
+    "any warranty of merchantability or fitness for a particular purpose. The New York Fed "
+    "does not sanction or endorse any particular use of these rates and is not responsible "
+    "for this reproduction."
+)
+BLS_NOTICE = (
+    "BLS does not endorse any derived product or this redistribution. "
+    "retrieved_on is the retrieval date. Unregistered access is limited to 25 requests a day, "
+    "25 series a request and 10 years a request; an identical request is reused for one hour."
+)
+DOL_NOTICE = (
+    "Weekly initial and continued claims are the U.S. Department of Labor ETA series, "
+    "not the BLS unemployment rate. The Department of Labor does not endorse derived results. "
+    "retrieved_on is the retrieval date."
+)
+TREASURY_NOTICE = (
+    "Source: U.S. Department of the Treasury Fiscal Data API, no registration. "
+    "Auction results and average interest rates on outstanding debt only. "
+    "This dataset does not add another Treasury yield curve."
+)
+CHINABOND_NOTICE = (
+    "来源与 fin-data（ai-agent-platform 10300a2）中债官网任务相同："
+    "yield.chinabond.com.cn 到期收益率明细。曲线为 AA+ 中短期票据与国开债。"
+    "利差为同一交易日、同一期限的 AA+ 中票减国开，单位基点。"
+    "不含国债到期收益率，不写入 yc_cb。"
+    "对外再分发前须另行核对中债条款；本库未获得中债单独授权。"
+)
+FRED_NOTICE = (
+    "与 fin-data macro_store 相同的 FRED 入口：未设置 FRED_API_KEY 时读取 fredgraph.csv，"
+    "设置后先试 FRED API 并在失败时改读 CSV。仅 CPIAUCSL、CPILFESL、A191RL1Q225SBEA、"
+    "A191RO1Q156NBEA、WALCL。CPI 与核心 CPI 为同比，两条 GDP 为原值，"
+    "WALCL 取当月最后一次观测并记在月末，单位百万美元。请署名 FRED 及原发布机构。"
+    "不接需要密钥的 BEA，不重抓核心 PCE、失业率、零售、新屋、建筑许可和 PPI。"
+)
+SEC_NOTICE = (
+    "来源为 SEC EDGAR，不保存申报全文。必须设置 FINANCEDB_SEC_CONTACT 或 SEC_CONTACT"
+    "（真实姓名和邮箱），User-Agent 会带上该联系人。采集按每秒不超过 8 次。"
+    "请注明数据来自 SEC EDGAR。"
+)
+
+OFFICIAL_DATASET_IDS = (
+    "sec_filing_index",
+    "sec_company_facts",
+    "sec_form4_trade",
+    "sec_13f_holding",
+    "nyfed_reference_rate",
+    "treasury_auction",
+    "treasury_avg_rate",
+    "dol_ui_claims",
+    "bls_u6",
+    "bls_release_calendar",
+    "cn_credit_curve",
+    "fred_us_macro",
+)
+SEC_DATASETS = {
+    "sec_filing_index", "sec_company_facts", "sec_form4_trade", "sec_13f_holding",
+}
+FINANCIAL_FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A", "40-F", "40-F/A"}
+FORM4_FORMS = {"4", "4/A"}
+FORM13F_FORMS = {"13F-HR", "13F-HR/A"}
+# Filings made on or after this date report 13F market value in dollars.
+# Earlier filings report thousands of dollars and are scaled on the way in.
+THIRTEEN_F_DOLLAR_START = date(2023, 1, 3)
+NYFED_RATES = ("SOFR", "EFFR", "OBFR", "TGCR", "BGCR")
+CHINABOND_BASE = "https://yield.chinabond.com.cn/cbweb-mn/yc/downBzqxDetail"
+CHINABOND_CURVES = (
+    ("cdb", "8a8b2ca037a7ca910137bfaa94fa5057", "中债国开债到期收益率"),
+    ("mtn_aaplus", "2c90818811d3f4ae0111e8b341f560e0", "中债中短期票据到期收益率（AA+）"),
+)
+SPREAD_ID = "mtn_aaplus_minus_cdb"
+SPREAD_NAME = "AA+中票减国开（同期限，基点）"
+SPREAD_BASIS = "mtn_aaplus - cdb, same term, basis points"
+FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+FRED_API = "https://api.stlouisfed.org/fred/series/observations"
+FRED_SERIES = {
+    "CPIAUCSL": {"freq": "m", "transform": "yoy", "unit": "%", "series_title": "美国 CPI 同比"},
+    "CPILFESL": {"freq": "m", "transform": "yoy", "unit": "%", "series_title": "美国核心 CPI 同比"},
+    "A191RL1Q225SBEA": {"freq": "q", "transform": "raw", "unit": "%", "series_title": "实际 GDP 季调折年率"},
+    "A191RO1Q156NBEA": {"freq": "q", "transform": "raw", "unit": "%", "series_title": "实际 GDP 同比"},
+    "WALCL": {"freq": "w", "transform": "month_end", "unit": "百万美元", "series_title": "美联储资产负债表"},
+}
+BLS_SERIES_URL = "https://api.bls.gov/publicAPI/v2/timeseries/data/"
+BLS_SCHEDULE_URL = "https://www.bls.gov/schedule/news_release/schedule.htm"
+CLAIMS_URL = "https://oui.doleta.gov/unemploy/csv/ar539.csv"
+NYFED_URL = "https://markets.newyorkfed.org/api/rates/all/search.json"
+AUCTION_URL = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/auctions_query"
+AVG_RATE_URL = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates"
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_MONTHS = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "sept": 9,
+    "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def is_official(profile) -> bool:
+    return profile.get("provider") == "official"
+
+
+def sec_user_agent() -> str:
+    """Build the SEC User-Agent from a real contact. Never invent a name."""
+    raw = os.environ.get("FINANCEDB_SEC_CONTACT") or os.environ.get("SEC_CONTACT") or ""
+    contact = " ".join(raw.split())
+    name, _, email = contact.rpartition(" ")
+    if not name or not _EMAIL.fullmatch(email):
+        raise RequestError(
+            "SEC 请求需要环境变量 FINANCEDB_SEC_CONTACT 或 SEC_CONTACT，内容为真实姓名和邮箱",
+            stop_dataset=True,
+        )
+    return f"finance-data/1.0 ({contact})"
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _child(node, name):
+    for item in list(node):
+        if _local(item.tag) == name:
+            return item
+    return None
+
+
+def _text_at(node, path: tuple[str, ...]) -> str:
+    current = node
+    for name in path:
+        current = _child(current, name) if current is not None else None
+        if current is None:
+            return ""
+    valued = _child(current, "value")
+    if valued is not None and (valued.text or "").strip():
+        return valued.text.strip()
+    return (current.text or "").strip()
+
+
+def _decimal(value) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip().replace(",", "")
+    if not text or text in {".", "null", "NA", "N/A"}:
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def _num(value: Decimal) -> str:
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _iso(value: str) -> str:
+    text = value.strip()
+    if re.fullmatch(r"\d{8}", text):
+        return f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text[:10]):
+        return text[:10]
+    return ""
+
+
+def _today() -> date:
+    return datetime.now(SHANGHAI).date()
+
+
+def _parse_day(value: str) -> date:
+    text = value.strip()
+    if re.fullmatch(r"\d{8}", text):
+        text = f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    return date.fromisoformat(text[:10])
+
+
+def _window(profile, params) -> tuple[date, date]:
+    request = profile["request"]
+    if request.get("strategy") == "date":
+        day = _parse_day(str(params[request.get("date_param", "trade_date")]))
+        return day, day
+    return _parse_day(str(params["start_date"])), _parse_day(str(params["end_date"]))
+
+
+def _unique(rows: list[dict], key_fields: tuple[str, ...]) -> list[dict]:
+    found = {}
+    for row in rows:
+        identity = tuple(row.get(name) for name in key_fields)
+        previous = found.get(identity)
+        if previous is None:
+            found[identity] = row
+        elif previous != row:
+            raise IngestError("同一业务键出现不同的值")
+    return list(found.values())
+
+
+def _header_value(text: str, label: str) -> str:
+    match = re.search(rf"(?m)^{re.escape(label)}:\s*(.+?)\s*$", text)
+    return match.group(1).strip() if match else ""
+
+
+def _xml_roots(text: str):
+    roots = []
+    for block in re.findall(r"<XML>(.*?)</XML>", text, flags=re.IGNORECASE | re.DOTALL):
+        payload = block.strip()
+        if not payload:
+            continue
+        try:
+            roots.append(ElementTree.fromstring(payload))
+        except ElementTree.ParseError:
+            continue
+    if not roots and "<" in text:
+        try:
+            roots.append(ElementTree.fromstring(text))
+        except ElementTree.ParseError:
+            return []
+    return roots
+
+
+def parse_master_index(text: str) -> list[dict]:
+    """Parse an EDGAR master.idx file. Full documents are not retained."""
+    rows = []
+    for line in text.splitlines():
+        if line.count("|") < 4:
+            continue
+        cik, name, form, filed, filename = [part.strip() for part in line.split("|", 4)]
+        filed_on = _iso(filed)
+        match = re.search(r"(\d{10}-\d{2}-\d{6})", filename)
+        if not cik.isdigit() or not filed_on or not match:
+            continue
+        rows.append({
+            "cik": cik.zfill(10),
+            "company_name": " ".join(name.split()),
+            "form_type": form,
+            "filing_date": filed_on,
+            "accession": match.group(1),
+            "filename": filename.replace("\\", "/"),
+        })
+    return _unique(rows, ("accession",))
+
+
+def normalize_13f_value(reported, filed_on: date) -> tuple[str, str, str]:
+    """Return value_usd, value_reported and value_unit.
+
+    Filings before 2023-01-03 use thousands of dollars. Later filings use dollars.
+    """
+    amount = _decimal(reported)
+    if amount is None:
+        raise IngestError("13F 持仓缺少可解析的市值")
+    reported_text = _num(amount)
+    if filed_on < THIRTEEN_F_DOLLAR_START:
+        return _num(amount * 1000), reported_text, "USD_THOUSANDS"
+    return reported_text, reported_text, "USD"
+
+
+def parse_form4_submission(text: str, filing: dict) -> list[dict]:
+    rows = []
+    sequence = 0
+    for root in _xml_roots(text):
+        owners = [node for node in root.iter() if _local(node.tag) == "reportingOwner"]
+        if not owners:
+            owners = [root]
+        transactions = [
+            node for node in root.iter()
+            if _local(node.tag) in {"nonDerivativeTransaction", "derivativeTransaction"}
+        ]
+        for owner in owners:
+            owner_cik = _text_at(owner, ("reportingOwnerId", "rptOwnerCik")) or filing["cik"]
+            owner_name = _text_at(owner, ("reportingOwnerId", "rptOwnerName"))
+            relationship = _child(owner, "reportingOwnerRelationship")
+            if relationship is None:
+                relationship = owner
+            for node in transactions:
+                shares = _text_at(node, ("transactionAmounts", "transactionShares"))
+                if _decimal(shares) is None:
+                    continue
+                sequence += 1
+                kind = "derivative" if _local(node.tag) == "derivativeTransaction" else "non_derivative"
+                title = _text_at(node, ("securityTitle",)) or _text_at(node, ("underlyingSecurity", "underlyingSecurityTitle"))
+                flag = ""
+                for item in node.iter():
+                    if _local(item.tag) == "aff10b5One":
+                        flag = "1" if (item.text or "").strip() in {"1", "true", "Y", "y"} else "0"
+                        break
+                rows.append({
+                    "accession": filing["accession"],
+                    "row_seq": str(sequence),
+                    "filed_date": filing["filing_date"],
+                    "issuer_cik": filing["cik"],
+                    "issuer_name": _text_at(root, ("issuer", "issuerName")) or filing["company_name"],
+                    "issuer_ticker": _text_at(root, ("issuer", "issuerTradingSymbol")),
+                    "owner_cik": owner_cik.zfill(10) if owner_cik.isdigit() else owner_cik,
+                    "owner_name": owner_name,
+                    "is_director": _text_at(relationship, ("isDirector",)),
+                    "is_officer": _text_at(relationship, ("isOfficer",)),
+                    "is_ten_percent": _text_at(relationship, ("isTenPercentOwner",)),
+                    "officer_title": _text_at(relationship, ("officerTitle",)),
+                    "transaction_kind": kind,
+                    "transaction_date": _iso(_text_at(node, ("transactionDate",))),
+                    "transaction_code": _text_at(node, ("transactionCoding", "transactionCode")),
+                    "acquired_disposed": _text_at(node, ("transactionAmounts", "transactionAcquiredDisposedCode")),
+                    "shares": _num(_decimal(shares)),
+                    "price": _num(price) if (price := _decimal(_text_at(node, ("transactionAmounts", "transactionPricePerShare")))) is not None else None,
+                    "shares_owned_following": _num(following) if (following := _decimal(_text_at(node, ("postTransactionAmounts", "sharesOwnedFollowingTransaction")))) is not None else None,
+                    "is_10b5_1": flag,
+                    "security_title": title,
+                })
+    return _unique(rows, ("accession", "row_seq"))
+
+
+def parse_13f_submission(text: str, filing: dict) -> list[dict]:
+    filed_on = _parse_day(filing["filing_date"])
+    period = _iso(_header_value(text, "CONFORMED PERIOD OF REPORT"))
+    filer_name = _header_value(text, "COMPANY CONFORMED NAME") or filing["company_name"]
+    rows = []
+    sequence = 0
+    for root in _xml_roots(text):
+        tables = [node for node in root.iter() if _local(node.tag) == "infoTable"]
+        for node in tables:
+            reported = _text_at(node, ("value",))
+            if _decimal(reported) is None:
+                continue
+            sequence += 1
+            value_usd, value_reported, value_unit = normalize_13f_value(reported, filed_on)
+            shares = _decimal(_text_at(node, ("shrsOrPrnAmt", "sshPrnamt")))
+            rows.append({
+                "accession": filing["accession"],
+                "row_seq": str(sequence),
+                "filed_date": filing["filing_date"],
+                "period_of_report": period,
+                "filer_cik": filing["cik"],
+                "filer_name": filer_name,
+                "cusip": _text_at(node, ("cusip",)),
+                "issuer_name": _text_at(node, ("nameOfIssuer",)),
+                "class_title": _text_at(node, ("titleOfClass",)),
+                "value_usd": value_usd,
+                "value_reported": value_reported,
+                "value_unit": value_unit,
+                "shares": _num(shares) if shares is not None else None,
+                "share_type": _text_at(node, ("shrsOrPrnAmt", "sshPrnamtType")),
+                "put_call": _text_at(node, ("putCall",)),
+                "investment_discretion": _text_at(node, ("investmentDiscretion",)),
+                "voting_sole": _num(vote) if (vote := _decimal(_text_at(node, ("votingAuthority", "Sole")))) is not None else None,
+                "voting_shared": _num(vote) if (vote := _decimal(_text_at(node, ("votingAuthority", "Shared")))) is not None else None,
+                "voting_none": _num(vote) if (vote := _decimal(_text_at(node, ("votingAuthority", "None")))) is not None else None,
+            })
+    return _unique(rows, ("accession", "row_seq"))
+
+
+def parse_company_facts(payload: dict, *, cik: str, entity_name: str, filed_on: str) -> list[dict]:
+    facts = ((payload or {}).get("facts") or {}).get("us-gaap") or {}
+    name = (payload or {}).get("entityName") or entity_name
+    rows = []
+    if not isinstance(facts, dict):
+        return rows
+    for tag, spec in facts.items():
+        if not isinstance(spec, dict):
+            continue
+        units = spec.get("units") or {}
+        if not isinstance(units, dict):
+            continue
+        for unit, items in units.items():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict) or str(item.get("filed") or "")[:10] != filed_on:
+                    continue
+                end = _iso(str(item.get("end") or ""))
+                accession = str(item.get("accn") or "").strip()
+                value = _decimal(item.get("val"))
+                if not end or not accession or value is None:
+                    continue
+                rows.append({
+                    "cik": cik,
+                    "entity_name": name,
+                    "taxonomy": "us-gaap",
+                    "tag": str(tag),
+                    "unit": str(unit),
+                    "start_date": _iso(str(item.get("start") or "")) or "point",
+                    "end_date": end,
+                    "filed_date": filed_on,
+                    "accession": accession,
+                    "frame": str(item.get("frame") or "").strip() or "-",
+                    "form": str(item.get("form") or ""),
+                    "fy": str(item.get("fy") or ""),
+                    "fp": str(item.get("fp") or ""),
+                    "value": _num(value),
+                })
+    return _unique(rows, ("cik", "taxonomy", "tag", "unit", "start_date", "end_date", "accession", "frame", "filed_date"))
+
+
+def apply_fred_transform(points: list[tuple[date, Decimal]], freq: str, transform: str):
+    """Match fin-data macro_store: CPI year-over-year, GDP raw, WALCL month-end.
+
+    Each result is (published_date, published_value, source_observation_date, raw_level).
+    Year-over-year uses the 12th previous observation, the same lag as fin-data.
+    """
+    ordered = sorted(points, key=lambda item: item[0])
+    if transform == "month_end":
+        buckets: dict[tuple[int, int], tuple[date, Decimal]] = {}
+        for observed, value in ordered:
+            buckets[(observed.year, observed.month)] = (observed, value)
+        published = []
+        for (year, month), (observed, value) in sorted(buckets.items()):
+            published.append((date(year, month, monthrange(year, month)[1]), value, observed, value))
+        return published
+    if transform == "raw":
+        return [(observed, value, observed, value) for observed, value in ordered]
+    if transform == "yoy":
+        lag = 4 if freq == "q" else 12
+        published = []
+        for index in range(lag, len(ordered)):
+            previous = ordered[index - lag][1]
+            if previous == 0:
+                continue
+            observed, value = ordered[index]
+            published.append((observed, (value / previous - 1) * 100, observed, value))
+        return published
+    raise IngestError(f"未知 FRED 加工方式 {transform}")
+
+
+def parse_fred_csv(text: str, series_id: str) -> list[tuple[date, Decimal]]:
+    if "DATE" not in text[:120] and "observation_date" not in text[:120]:
+        raise IngestError(f"FRED CSV 格式异常（{series_id}）")
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise IngestError(f"FRED CSV 为空（{series_id}）")
+    header = [item.strip() for item in lines[0].split(",")]
+    try:
+        value_index = header.index(series_id)
+    except ValueError:
+        value_index = 1 if len(header) > 1 else 0
+    points = []
+    for line in lines[1:]:
+        cells = [item.strip() for item in line.split(",")]
+        if len(cells) <= value_index:
+            continue
+        try:
+            observed = date.fromisoformat(cells[0][:10])
+        except ValueError:
+            continue
+        value = _decimal(cells[value_index])
+        if value is not None:
+            points.append((observed, value))
+    return points
+
+
+def parse_fred_api(payload: dict, series_id: str) -> list[tuple[date, Decimal]]:
+    observations = payload.get("observations") if isinstance(payload, dict) else None
+    if not isinstance(observations, list):
+        raise IngestError(f"FRED API 响应异常（{series_id}）")
+    points = []
+    for row in observations:
+        if not isinstance(row, dict):
+            continue
+        try:
+            observed = date.fromisoformat(str(row.get("date") or "")[:10])
+        except ValueError:
+            continue
+        value = _decimal(row.get("value"))
+        if value is not None:
+            points.append((observed, value))
+    return points
+
+
+def _xlsx_sheet_rows(payload: bytes) -> list[list[str]]:
+    try:
+        archive = ZipFile(BytesIO(payload))
+    except Exception as exc:
+        raise IngestError("中债曲线文件不是有效的工作簿") from exc
+    with archive:
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in archive.namelist():
+            root = ElementTree.fromstring(archive.read("xl/sharedStrings.xml"))
+            for item in root.iter():
+                if _local(item.tag) == "si":
+                    shared.append("".join(node.text or "" for node in item.iter() if _local(node.tag) == "t"))
+        sheet_name = next((name for name in archive.namelist() if name.startswith("xl/worksheets/sheet")), "")
+        if not sheet_name:
+            raise IngestError("中债曲线文件缺少工作表")
+        root = ElementTree.fromstring(archive.read(sheet_name))
+    rows = []
+    for row in root.iter():
+        if _local(row.tag) != "row":
+            continue
+        cells = {}
+        for cell in list(row):
+            if _local(cell.tag) != "c":
+                continue
+            ref = cell.attrib.get("r") or ""
+            column = 0
+            for char in ref:
+                if char.isalpha():
+                    column = column * 26 + ord(char.upper()) - 64
+            if column:
+                column -= 1
+            kind = cell.attrib.get("t")
+            value_node = _child(cell, "v")
+            inline = _child(cell, "is")
+            if kind == "s" and value_node is not None and value_node.text and value_node.text.isdigit():
+                index = int(value_node.text)
+                text = shared[index] if index < len(shared) else ""
+            elif kind == "inlineStr" and inline is not None:
+                text = "".join(node.text or "" for node in inline.iter() if _local(node.tag) == "t")
+            else:
+                text = (value_node.text or "") if value_node is not None else ""
+            cells[column] = text.strip()
+        if cells:
+            width = max(cells) + 1
+            rows.append([cells.get(index, "") for index in range(width)])
+    return rows
+
+
+def parse_curve_sheet(payload: bytes) -> dict[str, str]:
+    """Read chinabond downBzqxDetail: column 2 is the term, column 3 is the yield."""
+    points = {}
+    for row in _xlsx_sheet_rows(payload):
+        if len(row) < 3:
+            continue
+        term = _decimal(row[1])
+        value = _decimal(row[2])
+        if term is None or value is None or term < 0:
+            continue
+        points[_num(term)] = _num(value)
+    return points
+
+
+def credit_curve_rows(trade_date: str, curves: dict[str, dict[str, str]]) -> list[dict]:
+    rows = []
+    for curve_id, points in curves.items():
+        title = next(name for key, _, name in CHINABOND_CURVES if key == curve_id)
+        for term, value in sorted(points.items(), key=lambda item: Decimal(item[0])):
+            rows.append({
+                "curve_id": curve_id,
+                "curve_name": title,
+                "trade_date": trade_date,
+                "term": term,
+                "yield_pct": value,
+                "spread_bp": None,
+                "spread_basis": "",
+                "source": "中债官网-到期",
+            })
+    left = curves.get("mtn_aaplus") or {}
+    right = curves.get("cdb") or {}
+    for term in sorted(set(left) & set(right), key=Decimal):
+        spread = (_decimal(left[term]) - _decimal(right[term])) * 100
+        rows.append({
+            "curve_id": SPREAD_ID,
+            "curve_name": SPREAD_NAME,
+            "trade_date": trade_date,
+            "term": term,
+            "yield_pct": None,
+            "spread_bp": _num(spread),
+            "spread_basis": SPREAD_BASIS,
+            "source": "中债官网-到期",
+        })
+    return _unique(rows, ("curve_id", "trade_date", "term"))
+
+
+def parse_nyfed_rates(payload: dict) -> list[dict]:
+    rates = payload.get("refRates") if isinstance(payload, dict) else None
+    if not isinstance(rates, list):
+        raise IngestError("纽约联储响应缺少 refRates")
+    rows = []
+    for item in rates:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("type") or "").upper()
+        effective = _iso(str(item.get("effectiveDate") or ""))
+        rate = _decimal(item.get("percentRate"))
+        if code not in NYFED_RATES or not effective or rate is None:
+            continue
+        def cell(name):
+            number = _decimal(item.get(name))
+            return _num(number) if number is not None else None
+        rows.append({
+            "rate_code": code,
+            "effective_date": effective,
+            "percent_rate": _num(rate),
+            "percentile_1": cell("percentPercentile1"),
+            "percentile_25": cell("percentPercentile25"),
+            "percentile_75": cell("percentPercentile75"),
+            "percentile_99": cell("percentPercentile99"),
+            "volume_billions": cell("volumeInBillions"),
+            "target_rate_from": cell("targetRateFrom"),
+            "target_rate_to": cell("targetRateTo"),
+            "revision_indicator": str(item.get("revisionIndicator") or ""),
+        })
+    return _unique(rows, ("rate_code", "effective_date"))
+
+
+def parse_fiscal_page(payload: dict) -> tuple[list[dict], str | None]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise IngestError("财政部响应缺少 data")
+    link = payload.get("links") or {}
+    nxt = link.get("next") if isinstance(link, dict) else None
+    return payload["data"], nxt or None
+
+
+def auction_row(item: dict) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    auction_date = _iso(str(item.get("auction_date") or ""))
+    cusip = str(item.get("cusip") or "").strip()
+    if not auction_date or not cusip:
+        return None
+    def cell(name):
+        number = _decimal(item.get(name))
+        return _num(number) if number is not None else None
+    return {
+        "cusip": cusip,
+        "auction_date": auction_date,
+        "security_type": str(item.get("security_type") or ""),
+        "security_term": str(item.get("security_term") or ""),
+        "issue_date": _iso(str(item.get("issue_date") or "")),
+        "maturity_date": _iso(str(item.get("maturity_date") or "")),
+        "high_yield": cell("high_yield"),
+        "high_discount_rate": cell("high_discount_rate"),
+        "interest_rate": cell("int_rate") or cell("interest_rate"),
+        "bid_to_cover_ratio": cell("bid_to_cover_ratio"),
+        "offering_amt": cell("offering_amt"),
+        "total_accepted": cell("total_accepted"),
+    }
+
+
+def average_rate_row(item: dict) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    record_date = _iso(str(item.get("record_date") or ""))
+    security_desc = " ".join(str(item.get("security_desc") or "").split())
+    security_type = " ".join(str(item.get("security_type_desc") or "").split())
+    rate = _decimal(item.get("avg_interest_rate_amt"))
+    if not record_date or not security_desc or not security_type or rate is None:
+        return None
+    return {
+        "record_date": record_date,
+        "security_type_desc": security_type,
+        "security_desc": security_desc,
+        "avg_interest_rate_amt": _num(rate),
+    }
+
+
+def parse_claims_csv(text: str, *, retrieved_on: str) -> list[dict]:
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return []
+    sample = lines[0]
+    delimiter = "," if sample.count(",") >= sample.count("\t") else "\t"
+    header = [item.strip() for item in sample.split(delimiter)]
+    lowered = [item.lower() for item in header]
+
+    def find(*needles, reject=()):
+        for index, name in enumerate(lowered):
+            if any(word in name for word in reject):
+                continue
+            if all(word in name for word in needles):
+                return index
+        return None
+
+    week = find("week", "end")
+    if week is None:
+        week = find("week")
+    initial = find("initial")
+    continued = find("continued")
+    if continued is None:
+        continued = find("insured", "unemployment")
+    state = find("state")
+    if week is None or initial is None or continued is None:
+        raise IngestError("失业金周报缺少周、初请或续请列")
+    rows = []
+    for line in lines[1:]:
+        cells = [item.strip() for item in line.split(delimiter)]
+        if state is not None and state < len(cells):
+            label = cells[state].upper()
+            if label not in {"", "US", "USA", "UNITED STATES", "U.S.", "TOTAL"}:
+                continue
+        if max(week, initial, continued) >= len(cells):
+            continue
+        observed = _iso(cells[week])
+        if not observed:
+            try:
+                observed = datetime.strptime(cells[week], "%m/%d/%Y").date().isoformat()
+            except ValueError:
+                continue
+        initial_value = _decimal(cells[initial])
+        continued_value = _decimal(cells[continued])
+        if initial_value is not None:
+            rows.append({
+                "series_id": "INITIAL_CLAIMS", "week_ending": observed, "value": _num(initial_value),
+                "unit": "人", "source": "DOL ETA", "retrieved_on": retrieved_on,
+            })
+        if continued_value is not None:
+            rows.append({
+                "series_id": "CONTINUED_CLAIMS", "week_ending": observed, "value": _num(continued_value),
+                "unit": "人", "source": "DOL ETA", "retrieved_on": retrieved_on,
+            })
+    return _unique(rows, ("series_id", "week_ending"))
+
+
+def parse_bls_series(payload: dict, *, retrieved_on: str) -> list[dict]:
+    if not isinstance(payload, dict) or payload.get("status") not in {"REQUEST_SUCCEEDED", "REQUEST_NOT_PROCESSED"}:
+        message = " ".join(payload.get("message", [])) if isinstance(payload, dict) else ""
+        raise IngestError(f"BLS 响应异常 {message[:180]}".strip())
+    series = ((payload.get("Results") or {}).get("series") or [])
+    rows = []
+    for item in series:
+        if not isinstance(item, dict):
+            continue
+        series_id = str(item.get("seriesID") or "")
+        for point in item.get("data") or []:
+            if not isinstance(point, dict):
+                continue
+            period = str(point.get("period") or "")
+            if not re.fullmatch(r"M(0[1-9]|1[0-2])", period):
+                continue
+            value = _decimal(point.get("value"))
+            year = str(point.get("year") or "")
+            if value is None or not re.fullmatch(r"\d{4}", year):
+                continue
+            rows.append({
+                "series_id": series_id,
+                "obs_date": f"{year}-{period[1:]}-01",
+                "value": _num(value),
+                "unit": "%",
+                "seasonal": "S",
+                "source": "BLS",
+                "retrieved_on": retrieved_on,
+            })
+    return _unique(rows, ("series_id", "obs_date"))
+
+
+def parse_bls_schedule(html: str, *, retrieved_on: str) -> list[dict]:
+    rows = []
+    for match in re.finditer(r"<tr\b[^>]*>(.*?)</tr>", html, flags=re.IGNORECASE | re.DOTALL):
+        cells = [
+            re.sub(r"<[^>]+>", " ", body)
+            for body in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", match.group(1), flags=re.IGNORECASE | re.DOTALL)
+        ]
+        cells = [" ".join(cell.split()) for cell in cells]
+        if len(cells) < 3:
+            continue
+        date_match = re.search(
+            r"([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})", cells[0],
+        )
+        time_match = re.search(r"(\d{1,2}):(\d{2})\s*([AP]M)", cells[1], flags=re.IGNORECASE)
+        if not date_match or not time_match:
+            continue
+        month = _MONTHS.get(date_match.group(1).lower().rstrip("."))
+        if not month:
+            continue
+        try:
+            release_date = date(int(date_match.group(3)), month, int(date_match.group(2))).isoformat()
+        except ValueError:
+            continue
+        hour = int(time_match.group(1)) % 12
+        if time_match.group(3).upper() == "PM":
+            hour += 12
+        release_name = cells[2]
+        if not release_name:
+            continue
+        rows.append({
+            "release_date": release_date,
+            "release_time_et": f"{hour:02d}:{time_match.group(2)}",
+            "release_name": release_name,
+            "timezone": "America/New_York",
+            "source": "BLS",
+            "retrieved_on": retrieved_on,
+        })
+    return _unique(rows, ("release_date", "release_time_et", "release_name"))
+
+
+def _clip(rows: list[dict], field: str, start: date, end: date) -> list[dict]:
+    kept = []
+    for row in rows:
+        try:
+            observed = date.fromisoformat(str(row.get(field) or "")[:10])
+        except ValueError:
+            continue
+        if start <= observed <= end:
+            kept.append(row)
+    return kept
+
+
+class OfficialClient:
+    """Read official HTTP sources with the same query() shape as the Tushare client."""
+
+    def __init__(self, *, transport: httpx.BaseTransport | None = None, min_interval: float = 0.125,
+                 timeout: float = 60) -> None:
+        if min_interval < 0:
+            raise ValueError("min_interval must be non-negative")
+        self.workers = 1
+        self._min_interval = min_interval
+        self._next_request = 0.0
+        self._lock = Lock()
+        self._metrics_lock = Lock()
+        self._metrics = {}
+        self._index_cache: dict[str, list[dict]] = {}
+        self._bls_cache: dict[str, tuple[float, dict]] = {}
+        self._bls_day = date.min
+        self._bls_count = 0
+        self._http = httpx.Client(timeout=timeout, follow_redirects=True, transport=transport)
+
+    def __enter__(self) -> OfficialClient:
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _bucket(self, dataset_id):
+        return self._metrics.setdefault(dataset_id, {
+            "requests": 0, "response_rows": 0, "retries": 0, "http_seconds": 0.0,
+            "rate_wait_seconds": 0.0, "retry_wait_seconds": 0.0, "scope_requests": 0,
+        })
+
+    def dataset_metrics(self, dataset_id):
+        with self._metrics_lock:
+            return self._bucket(dataset_id)
+
+    def _add(self, dataset_id, **changes):
+        with self._metrics_lock:
+            bucket = self._bucket(dataset_id)
+            for name, value in changes.items():
+                bucket[name] += value
+
+    def _pace(self, cancelled):
+        if self._min_interval <= 0:
+            _check_cancelled(cancelled)
+            return
+        with self._lock:
+            now = time.monotonic()
+            delay = max(0.0, self._next_request - now)
+            self._next_request = max(now, self._next_request) + self._min_interval
+        if delay:
+            started = time.monotonic()
+            _wait(delay, cancelled)
+            return time.monotonic() - started
+        return 0.0
+
+    def _send(self, dataset_id, method: str, url: str, *, cancelled=None, headers=None, **kwargs):
+        headers = {"User-Agent": "finance-data/1.0", "Accept": "application/json,text/plain,*/*", **(headers or {})}
+        error = None
+        for attempt in range(3):
+            _check_cancelled(cancelled)
+            waited = self._pace(cancelled) or 0.0
+            self._add(dataset_id, rate_wait_seconds=waited, requests=1)
+            started = time.monotonic()
+            try:
+                response = self._http.request(method, url, headers=headers, **kwargs)
+            except httpx.RequestError as exc:
+                self._add(dataset_id, http_seconds=time.monotonic() - started)
+                error = RequestError(
+                    "官方数据源连接失败",
+                    retryable=True,
+                    stop_dataset=True,
+                    network_unavailable=isinstance(exc, httpx.ConnectError),
+                )
+            else:
+                self._add(dataset_id, http_seconds=time.monotonic() - started)
+                status = response.status_code
+                if status in {408, 429, 500, 502, 503, 504} and attempt < 2:
+                    error = RequestError(f"上游 HTTP {status}", retryable=True, stop_dataset=True)
+                elif status == 403:
+                    raise RequestError("上游拒绝访问（HTTP 403）。SEC 与 BLS 需要真实联系人 User-Agent", stop_dataset=True)
+                else:
+                    return response
+            self._add(dataset_id, retries=1)
+            _wait(min(2 ** attempt, 4), cancelled)
+        raise error or RequestError("上游请求失败", retryable=True, stop_dataset=True)
+
+    def _sec_headers(self):
+        return {"User-Agent": sec_user_agent(), "Accept-Encoding": "gzip, deflate", "Accept": "*/*"}
+
+    def _master_index(self, dataset_id, day: date, cancelled) -> list[dict]:
+        key = day.isoformat()
+        if key in self._index_cache:
+            return self._index_cache[key]
+        if day.weekday() >= 5:
+            self._index_cache[key] = []
+            return []
+        quarter = (day.month - 1) // 3 + 1
+        url = (
+            "https://www.sec.gov/Archives/edgar/daily-index/"
+            f"{day.year}/QTR{quarter}/master.{day.strftime('%Y%m%d')}.idx"
+        )
+        response = self._send(dataset_id, "GET", url, cancelled=cancelled, headers=self._sec_headers())
+        if response.status_code == 404:
+            self._index_cache[key] = []
+            return []
+        if response.status_code != 200:
+            raise RequestError(f"SEC 每日索引 HTTP {response.status_code}", retryable=response.status_code >= 500, stop_dataset=True)
+        text = response.content.decode("utf-8", "replace")
+        if "\ufffd" in text[:200]:
+            text = response.content.decode("latin-1")
+        rows = [row for row in parse_master_index(text) if row["filing_date"] == key]
+        self._index_cache[key] = rows
+        return rows
+
+    def _submission(self, dataset_id, filing: dict, cancelled) -> str:
+        filename = filing["filename"].lstrip("/")
+        response = self._send(
+            dataset_id, "GET", f"https://www.sec.gov/Archives/{filename}",
+            cancelled=cancelled, headers=self._sec_headers(),
+        )
+        if response.status_code != 200:
+            raise RequestError(
+                f"SEC 申报文件 HTTP {response.status_code}（{filing['accession']}）",
+                retryable=response.status_code >= 500 or response.status_code == 429,
+                stop_dataset=True,
+            )
+        return response.content.decode("utf-8", "replace")
+
+    def _company_facts(self, dataset_id, cik: str, cancelled) -> dict | None:
+        response = self._send(
+            dataset_id, "GET", f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json",
+            cancelled=cancelled, headers=self._sec_headers(),
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise RequestError(f"SEC companyfacts HTTP {response.status_code}", retryable=True, stop_dataset=True)
+        try:
+            payload = response.json(parse_float=Decimal)
+        except ValueError as exc:
+            raise RequestError("SEC companyfacts 不是有效 JSON", retryable=True, stop_dataset=True) from exc
+        return payload if isinstance(payload, dict) else None
+
+    def _fred_points(self, dataset_id, series_id: str, start: str, cancelled):
+        key = (os.environ.get("FRED_API_KEY") or "").strip()
+        if key:
+            response = self._send(dataset_id, "GET", FRED_API, cancelled=cancelled, params={
+                "series_id": series_id, "api_key": key, "file_type": "json",
+                "observation_start": start, "sort_order": "asc",
+            })
+            if response.status_code == 200:
+                try:
+                    return parse_fred_api(response.json(parse_float=Decimal), series_id), "FRED"
+                except (ValueError, IngestError):
+                    pass
+        response = self._send(
+            dataset_id, "GET", FRED_CSV, cancelled=cancelled,
+            params={"id": series_id, "cosd": start},
+            headers={"User-Agent": "finance-data/1.0 (fredgraph.csv)"},
+        )
+        if response.status_code != 200:
+            raise RequestError(f"FRED CSV HTTP {response.status_code}（{series_id}）", retryable=True, stop_dataset=True)
+        return parse_fred_csv(response.text, series_id), "fredgraph.csv"
+
+    def _fiscal_rows(self, dataset_id, url: str, params: dict, cancelled):
+        rows = []
+        page = 1
+        while page <= 20:
+            response = self._send(dataset_id, "GET", url, cancelled=cancelled, params={**params, "page[number]": page, "page[size]": 1000})
+            if response.status_code != 200:
+                raise RequestError(f"财政部 HTTP {response.status_code}", retryable=True, stop_dataset=True)
+            try:
+                data, nxt = parse_fiscal_page(response.json(parse_float=Decimal))
+            except ValueError as exc:
+                raise RequestError("财政部响应不是有效 JSON", retryable=True, stop_dataset=True) from exc
+            rows.extend(data)
+            if not nxt:
+                break
+            page += 1
+        return rows
+
+    def _bls_series(self, dataset_id, series_id: str, start: date, end: date, cancelled) -> dict:
+        body = {
+            "seriesid": [series_id],
+            "startyear": str(start.year),
+            "endyear": str(end.year),
+        }
+        cache_key = json.dumps(body, sort_keys=True)
+        cached = self._bls_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < 3600:
+            return cached[1]
+        today = _today()
+        if self._bls_day != today:
+            self._bls_day = today
+            self._bls_count = 0
+        if self._bls_count >= 25:
+            raise HourlyQuotaError("BLS 免注册接口今日 25 次额度已用完")
+        self._bls_count += 1
+        response = self._send(
+            dataset_id, "POST", BLS_SERIES_URL, cancelled=cancelled,
+            json=body, headers={"User-Agent": "finance-data/1.0 (BLS public API)"},
+        )
+        if response.status_code != 200:
+            raise RequestError(f"BLS HTTP {response.status_code}", retryable=True, stop_dataset=True)
+        try:
+            payload = response.json(parse_float=Decimal)
+        except ValueError as exc:
+            raise RequestError("BLS 响应不是有效 JSON", retryable=True, stop_dataset=True) from exc
+        self._bls_cache[cache_key] = (time.monotonic(), payload)
+        return payload
+
+    def query(self, profile, params, *, cancelled=None):
+        dataset_id = profile.get("id") or profile["api_name"]
+        api_name = profile["api_name"]
+        try:
+            rows = self._query(dataset_id, api_name, profile, params, cancelled)
+        except IngestError:
+            raise
+        except RequestError:
+            raise
+        self._add(dataset_id, response_rows=len(rows))
+        return rows
+
+    def _query(self, dataset_id, api_name, profile, params, cancelled):
+        start, end = _window(profile, params)
+        if api_name == "sec_filing_index":
+            return self._master_index(dataset_id, start, cancelled)
+        if api_name == "sec_company_facts":
+            rows = []
+            seen = set()
+            for filing in self._master_index(dataset_id, start, cancelled):
+                if filing["form_type"] not in FINANCIAL_FORMS or filing["cik"] in seen:
+                    continue
+                seen.add(filing["cik"])
+                payload = self._company_facts(dataset_id, filing["cik"], cancelled)
+                if payload:
+                    rows.extend(parse_company_facts(
+                        payload, cik=filing["cik"], entity_name=filing["company_name"], filed_on=start.isoformat(),
+                    ))
+            return rows
+        if api_name == "sec_form4_trade":
+            rows = []
+            for filing in self._master_index(dataset_id, start, cancelled):
+                if filing["form_type"] not in FORM4_FORMS:
+                    continue
+                rows.extend(parse_form4_submission(self._submission(dataset_id, filing, cancelled), filing))
+            return rows
+        if api_name == "sec_13f_holding":
+            rows = []
+            for filing in self._master_index(dataset_id, start, cancelled):
+                if filing["form_type"] not in FORM13F_FORMS:
+                    continue
+                rows.extend(parse_13f_submission(self._submission(dataset_id, filing, cancelled), filing))
+            return rows
+        if api_name == "nyfed_reference_rate":
+            response = self._send(dataset_id, "GET", NYFED_URL, cancelled=cancelled, params={
+                "startDate": start.isoformat(), "endDate": end.isoformat(),
+            })
+            if response.status_code != 200:
+                raise RequestError(f"纽约联储 HTTP {response.status_code}", retryable=True, stop_dataset=True)
+            try:
+                rows = parse_nyfed_rates(response.json(parse_float=Decimal))
+            except ValueError as exc:
+                raise RequestError("纽约联储响应不是有效 JSON", retryable=True, stop_dataset=True) from exc
+            return _clip(rows, "effective_date", start, end)
+        if api_name == "treasury_auction":
+            raw = self._fiscal_rows(dataset_id, AUCTION_URL, {
+                "filter": f"auction_date:gte:{start.isoformat()},auction_date:lte:{end.isoformat()}",
+                "sort": "auction_date",
+            }, cancelled)
+            rows = [row for item in raw if (row := auction_row(item))]
+            return _unique(_clip(rows, "auction_date", start, end), ("cusip", "auction_date"))
+        if api_name == "treasury_avg_rate":
+            raw = self._fiscal_rows(dataset_id, AVG_RATE_URL, {
+                "filter": f"record_date:gte:{start.isoformat()},record_date:lte:{end.isoformat()}",
+                "sort": "record_date",
+            }, cancelled)
+            rows = [row for item in raw if (row := average_rate_row(item))]
+            return _unique(_clip(rows, "record_date", start, end), ("record_date", "security_type_desc", "security_desc"))
+        if api_name == "dol_ui_claims":
+            response = self._send(dataset_id, "GET", CLAIMS_URL, cancelled=cancelled, headers={"User-Agent": "finance-data/1.0 (DOL ETA)"})
+            if response.status_code != 200:
+                raise RequestError(f"劳工部失业金 HTTP {response.status_code}", retryable=True, stop_dataset=True)
+            rows = parse_claims_csv(response.text, retrieved_on=_today().isoformat())
+            return _clip(rows, "week_ending", start, end)
+        if api_name == "bls_u6":
+            payload = self._bls_series(dataset_id, "LNS13327709", start, end, cancelled)
+            rows = parse_bls_series(payload, retrieved_on=_today().isoformat())
+            return _clip(rows, "obs_date", start, end)
+        if api_name == "bls_release_calendar":
+            response = self._send(dataset_id, "GET", BLS_SCHEDULE_URL, cancelled=cancelled, headers={"User-Agent": "finance-data/1.0 (BLS schedule)"})
+            if response.status_code != 200:
+                raise RequestError(f"BLS 发布日程 HTTP {response.status_code}", retryable=True, stop_dataset=True)
+            rows = parse_bls_schedule(response.text, retrieved_on=_today().isoformat())
+            return _clip(rows, "release_date", start, end)
+        if api_name == "cn_credit_curve":
+            if start.weekday() >= 5:
+                return []
+            curves = {}
+            for curve_id, yc_def_id, _title in CHINABOND_CURVES:
+                url = (
+                    f"{CHINABOND_BASE}?ycDefIds={yc_def_id}&zblx=txy&workTime={start.isoformat()}"
+                    "&dxbj=&qxlx=&yqqxN=&yqqxK=&wrjxCBFlag=0&locale=zh_CN"
+                )
+                response = self._send(dataset_id, "POST", url, cancelled=cancelled, content=b"", headers={
+                    "User-Agent": "finance-data/1.0 (chinabond yield curve)",
+                    "Referer": "https://yield.chinabond.com.cn/",
+                })
+                if response.status_code != 200:
+                    raise RequestError(f"中债曲线 HTTP {response.status_code}", retryable=True, stop_dataset=True)
+                body = response.content
+                if body.startswith(b"PK"):
+                    curves[curve_id] = parse_curve_sheet(body)
+                elif b"<html" in body[:800].lower() or len(body) < 80:
+                    curves[curve_id] = {}
+                else:
+                    raise RequestError("中债曲线没有返回工作簿", retryable=True, stop_dataset=True)
+            if not any(curves.values()):
+                return []
+            return credit_curve_rows(start.isoformat(), curves)
+        if api_name == "fred_us_macro":
+            series_id = str(params.get("series_id") or "")
+            spec = FRED_SERIES.get(series_id)
+            if spec is None:
+                raise IngestError(f"未配置的 FRED 序列 {series_id}")
+            history_start = profile.get("history_start") or "1947-01-01"
+            points, source = self._fred_points(dataset_id, series_id, history_start, cancelled)
+            rows = []
+            for observed, value, source_date, raw in apply_fred_transform(points, spec["freq"], spec["transform"]):
+                if not start <= observed <= end:
+                    continue
+                rows.append({
+                    "series_id": series_id,
+                    "series_title": spec["series_title"],
+                    "obs_date": observed.isoformat(),
+                    "value": _num(value),
+                    "raw_value": _num(raw),
+                    "source_obs_date": source_date.isoformat(),
+                    "unit": spec["unit"],
+                    "transform": spec["transform"],
+                    "source": source,
+                })
+            return _unique(rows, ("series_id", "obs_date"))
+        raise IngestError(f"未注册的官方数据集 {api_name}")
+
+
+class RoutingClient:
+    """Send official profiles to OfficialClient and everything else to Tushare."""
+
+    def __init__(self, tushare=None, *, official: OfficialClient | None = None) -> None:
+        self.tushare = tushare
+        self.official = official or OfficialClient()
+        self.workers = getattr(tushare, "workers", 1)
+
+    def __enter__(self) -> RoutingClient:
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.close()
+
+    def close(self) -> None:
+        closer = getattr(self.tushare, "close", None)
+        if callable(closer):
+            closer()
+        self.official.close()
+
+    def dataset_metrics(self, dataset_id):
+        if dataset_id in OFFICIAL_DATASET_IDS:
+            return self.official.dataset_metrics(dataset_id)
+        inner = getattr(self.tushare, "dataset_metrics", None)
+        if callable(inner):
+            return inner(dataset_id)
+        return self.official.dataset_metrics(dataset_id)
+
+    def query(self, profile, params, *, cancelled=None):
+        if is_official(profile) or profile.get("api_name") in OFFICIAL_DATASET_IDS:
+            return self.official.query(profile, params, cancelled=cancelled)
+        return self.tushare.query(profile, params, cancelled=cancelled)
+
+    def __getattr__(self, name):
+        if self.tushare is None:
+            raise AttributeError(name)
+        return getattr(self.tushare, name)

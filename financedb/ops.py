@@ -96,7 +96,15 @@ def history_backfill_tree(profiles, inventory):
                 if children:
                     yield {"title": node["title"], "children": children}
 
-    return list(available(inventory["tree"]))
+    tree = list(available(inventory["tree"]))
+    official = [
+        {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
+        for dataset_id in dataset_order(profiles)
+        if profiles[dataset_id].get("provider") == "official" and historical_table(profiles[dataset_id])
+    ]
+    if official:
+        tree.append({"title": profiles[official[0]["dataset_id"]]["category"], "children": official})
+    return tree
 
 
 def dataset_order(dataset_ids):
@@ -561,7 +569,8 @@ class JobManager:
         work = [key for key in datasets if key not in initialized_datasets]
         if self._shutdown.is_set():
             raise RuntimeError("采集服务正在关闭")
-        if work and not self._token:
+        needs_tushare = any(self.profiles[key].get("provider") != "official" for key in work)
+        if work and needs_tushare and not self._token:
             raise ValueError("请先设置 Tushare Token")
         if self._repair_active():
             raise RuntimeError("当前数据补齐结束后可启动采集")
@@ -699,7 +708,11 @@ class JobManager:
 
     def _launch_data_audit(self, report, plan, targets=(), visible=()):
         store = self.query_store()
-        if not self._token:
+        audited = list(targets) or [item.get("dataset_id") for item in plan if isinstance(item, dict)]
+        needs_tushare = not audited or any(
+            self.profiles.get(key, {}).get("provider") != "official" for key in audited
+        )
+        if needs_tushare and not self._token:
             raise ValueError("请先设置 Tushare Token")
         if self._shutdown.is_set():
             raise RuntimeError("采集服务正在关闭")
@@ -759,7 +772,14 @@ class JobManager:
             if not repairing and not self._audit_stop.is_set():
                 self._data_audit["status"] = "running"
         try:
-            client = self._client_factory(token)
+            from .official_sources import RoutingClient
+
+            audited = list(targets) or [item.get("dataset_id") for item in plan if isinstance(item, dict)]
+            official_only = bool(audited) and all(
+                self.profiles.get(key, {}).get("provider") == "official" for key in audited
+            )
+            inner = None if official_only else self._client_factory(token)
+            client = RoutingClient(inner)
             options = {"client": client, "cancelled": self._audit_stop.is_set, "notify": self._audit_progress}
             if repairing:
                 result = repair_category(store, self.profiles, plan, **options)
@@ -970,7 +990,11 @@ class JobManager:
             if job.get("snapshot_times"):
                 options["scheduled_snapshot_after"] = {key: datetime.fromisoformat(value)
                                                        for key, value in job["snapshot_times"].items()}
-            client = self._client_factory(token)
+            from .official_sources import RoutingClient
+
+            official_only = all(self.profiles[key].get("provider") == "official" for key in datasets)
+            inner = None if official_only else self._client_factory(token)
+            client = RoutingClient(inner)
             if initialized_datasets:
                 options["initialized_datasets"] = initialized_datasets
             now = datetime.now(LOCAL_ZONE)

@@ -1,0 +1,1133 @@
+{
+  "profiles": [
+    {
+      "id": "sec_filing_index",
+      "title": "SEC 每日申报索引",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.sec.gov/Archives/edgar/daily-index/",
+      "doc_url": "https://www.sec.gov/Archives/edgar/daily-index/",
+      "description": "美股申报流索引，含 8-K、10-K/10-Q、Form 4、13F 等表格类型和 accession。不保存正文。来源为 SEC EDGAR，不保存申报全文。必须设置 FINANCEDB_SEC_CONTACT 或 SEC_CONTACT（真实姓名和邮箱），User-Agent 会带上该联系人。采集按每秒不超过 8 次。请注明数据来自 SEC EDGAR。",
+      "api_name": "sec_filing_index",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "accession"
+      ],
+      "fields": [
+        "cik",
+        "company_name",
+        "form_type",
+        "filing_date",
+        "accession",
+        "filename"
+      ],
+      "field_info": {
+        "cik": {
+          "type": "str",
+          "default": true,
+          "description": "申报人 CIK，10 位"
+        },
+        "company_name": {
+          "type": "str",
+          "default": true,
+          "description": "申报人名称"
+        },
+        "form_type": {
+          "type": "str",
+          "default": true,
+          "description": "表格类型，如 8-K、10-K、4、13F-HR"
+        },
+        "filing_date": {
+          "type": "str",
+          "default": true,
+          "description": "申报日期"
+        },
+        "accession": {
+          "type": "str",
+          "default": true,
+          "description": "SEC accession number"
+        },
+        "filename": {
+          "type": "str",
+          "default": true,
+          "description": "档案相对路径，不含正文"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "date_param": "filing_date",
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 5,
+        "sample_days": 2
+      },
+      "date_field": "filing_date",
+      "history_start": "1994-01-01",
+      "code_field": "cik"
+    },
+    {
+      "id": "sec_company_facts",
+      "title": "SEC XBRL Company Facts",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://data.sec.gov/api/xbrl/companyfacts/",
+      "doc_url": "https://data.sec.gov/api/xbrl/companyfacts/",
+      "description": "按公司累积的 US-GAAP 事实，只保留当日有 10-K/10-Q/20-F/40-F 及其修订申报的公司，且只写入该申报日的事实。不保存 JSON 全文。来源为 SEC EDGAR，不保存申报全文。必须设置 FINANCEDB_SEC_CONTACT 或 SEC_CONTACT（真实姓名和邮箱），User-Agent 会带上该联系人。采集按每秒不超过 8 次。请注明数据来自 SEC EDGAR。",
+      "api_name": "sec_company_facts",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "cik",
+        "taxonomy",
+        "tag",
+        "unit",
+        "start_date",
+        "end_date",
+        "accession",
+        "frame",
+        "filed_date"
+      ],
+      "fields": [
+        "cik",
+        "entity_name",
+        "taxonomy",
+        "tag",
+        "unit",
+        "start_date",
+        "end_date",
+        "filed_date",
+        "accession",
+        "frame",
+        "form",
+        "fy",
+        "fp",
+        "value"
+      ],
+      "field_info": {
+        "cik": {
+          "type": "str",
+          "default": true,
+          "description": "申报人 CIK"
+        },
+        "entity_name": {
+          "type": "str",
+          "default": true,
+          "description": "公司名称"
+        },
+        "taxonomy": {
+          "type": "str",
+          "default": true,
+          "description": "分类标准，固定为 us-gaap"
+        },
+        "tag": {
+          "type": "str",
+          "default": true,
+          "description": "US-GAAP 标签"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "计量单位"
+        },
+        "start_date": {
+          "type": "str",
+          "default": true,
+          "description": "期间起点；时点事实为 point"
+        },
+        "end_date": {
+          "type": "str",
+          "default": true,
+          "description": "期间终点或时点"
+        },
+        "filed_date": {
+          "type": "str",
+          "default": true,
+          "description": "该事实的申报日期"
+        },
+        "accession": {
+          "type": "str",
+          "default": true,
+          "description": "来源申报 accession"
+        },
+        "frame": {
+          "type": "str",
+          "default": true,
+          "description": "XBRL frame；没有时为 -"
+        },
+        "form": {
+          "type": "str",
+          "default": true,
+          "description": "申报表格"
+        },
+        "fy": {
+          "type": "str",
+          "default": true,
+          "description": "财年"
+        },
+        "fp": {
+          "type": "str",
+          "default": true,
+          "description": "财期"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "事实数值"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "date_param": "filed_date",
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 5,
+        "sample_days": 2
+      },
+      "date_field": "filed_date",
+      "history_start": "1994-01-01",
+      "code_field": "cik"
+    },
+    {
+      "id": "sec_form4_trade",
+      "title": "SEC Form 4 内部人交易",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.sec.gov/edgar",
+      "doc_url": "https://www.sec.gov/edgar",
+      "description": "内部人逐笔：交易日、买卖、股数、价格、交易后持股、10b5-1 标记。按每日索引中的 Form 4 读取申报 XML，不保存全文。来源为 SEC EDGAR，不保存申报全文。必须设置 FINANCEDB_SEC_CONTACT 或 SEC_CONTACT（真实姓名和邮箱），User-Agent 会带上该联系人。采集按每秒不超过 8 次。请注明数据来自 SEC EDGAR。",
+      "api_name": "sec_form4_trade",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "accession",
+        "row_seq"
+      ],
+      "fields": [
+        "accession",
+        "row_seq",
+        "filed_date",
+        "issuer_cik",
+        "issuer_name",
+        "issuer_ticker",
+        "owner_cik",
+        "owner_name",
+        "is_director",
+        "is_officer",
+        "is_ten_percent",
+        "officer_title",
+        "transaction_kind",
+        "transaction_date",
+        "transaction_code",
+        "acquired_disposed",
+        "shares",
+        "price",
+        "shares_owned_following",
+        "is_10b5_1",
+        "security_title"
+      ],
+      "field_info": {
+        "accession": {
+          "type": "str",
+          "default": true,
+          "description": "申报 accession"
+        },
+        "row_seq": {
+          "type": "str",
+          "default": true,
+          "description": "同一申报内的交易序号"
+        },
+        "filed_date": {
+          "type": "str",
+          "default": true,
+          "description": "申报日期"
+        },
+        "issuer_cik": {
+          "type": "str",
+          "default": true,
+          "description": "发行人 CIK"
+        },
+        "issuer_name": {
+          "type": "str",
+          "default": true,
+          "description": "发行人名称"
+        },
+        "issuer_ticker": {
+          "type": "str",
+          "default": true,
+          "description": "发行人交易代码"
+        },
+        "owner_cik": {
+          "type": "str",
+          "default": true,
+          "description": "内部人 CIK"
+        },
+        "owner_name": {
+          "type": "str",
+          "default": true,
+          "description": "内部人姓名"
+        },
+        "is_director": {
+          "type": "str",
+          "default": true,
+          "description": "是否董事"
+        },
+        "is_officer": {
+          "type": "str",
+          "default": true,
+          "description": "是否高管"
+        },
+        "is_ten_percent": {
+          "type": "str",
+          "default": true,
+          "description": "是否 10% 股东"
+        },
+        "officer_title": {
+          "type": "str",
+          "default": true,
+          "description": "职务"
+        },
+        "transaction_kind": {
+          "type": "str",
+          "default": true,
+          "description": "non_derivative 或 derivative"
+        },
+        "transaction_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日"
+        },
+        "transaction_code": {
+          "type": "str",
+          "default": true,
+          "description": "交易代码，如 P、S"
+        },
+        "acquired_disposed": {
+          "type": "str",
+          "default": true,
+          "description": "A 买入或 D 卖出"
+        },
+        "shares": {
+          "type": "float",
+          "default": true,
+          "description": "股数"
+        },
+        "price": {
+          "type": "float",
+          "default": true,
+          "description": "价格"
+        },
+        "shares_owned_following": {
+          "type": "float",
+          "default": true,
+          "description": "交易后持股"
+        },
+        "is_10b5_1": {
+          "type": "str",
+          "default": true,
+          "description": "是否勾选 10b5-1；旧申报可能为空"
+        },
+        "security_title": {
+          "type": "str",
+          "default": true,
+          "description": "证券名称"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "date_param": "filed_date",
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 5,
+        "sample_days": 2
+      },
+      "date_field": "filed_date",
+      "history_start": "1994-01-01",
+      "code_field": "issuer_cik"
+    },
+    {
+      "id": "sec_13f_holding",
+      "title": "SEC 13F 机构持仓",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.sec.gov/edgar",
+      "doc_url": "https://www.sec.gov/edgar",
+      "description": "机构季度持仓明细。2023-01-03 之前申报的市值按千美元换算成美元，value_unit 保留原文单位。来源为 SEC EDGAR，不保存申报全文。必须设置 FINANCEDB_SEC_CONTACT 或 SEC_CONTACT（真实姓名和邮箱），User-Agent 会带上该联系人。采集按每秒不超过 8 次。请注明数据来自 SEC EDGAR。",
+      "api_name": "sec_13f_holding",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "accession",
+        "row_seq"
+      ],
+      "fields": [
+        "accession",
+        "row_seq",
+        "filed_date",
+        "period_of_report",
+        "filer_cik",
+        "filer_name",
+        "cusip",
+        "issuer_name",
+        "class_title",
+        "value_usd",
+        "value_reported",
+        "value_unit",
+        "shares",
+        "share_type",
+        "put_call",
+        "investment_discretion",
+        "voting_sole",
+        "voting_shared",
+        "voting_none"
+      ],
+      "field_info": {
+        "accession": {
+          "type": "str",
+          "default": true,
+          "description": "申报 accession"
+        },
+        "row_seq": {
+          "type": "str",
+          "default": true,
+          "description": "同一申报内的持仓序号"
+        },
+        "filed_date": {
+          "type": "str",
+          "default": true,
+          "description": "申报日期"
+        },
+        "period_of_report": {
+          "type": "str",
+          "default": true,
+          "description": "报告期截止日"
+        },
+        "filer_cik": {
+          "type": "str",
+          "default": true,
+          "description": "机构 CIK"
+        },
+        "filer_name": {
+          "type": "str",
+          "default": true,
+          "description": "机构名称"
+        },
+        "cusip": {
+          "type": "str",
+          "default": true,
+          "description": "CUSIP"
+        },
+        "issuer_name": {
+          "type": "str",
+          "default": true,
+          "description": "证券发行人"
+        },
+        "class_title": {
+          "type": "str",
+          "default": true,
+          "description": "证券类别"
+        },
+        "value_usd": {
+          "type": "float",
+          "default": true,
+          "description": "市值，美元。2023-01-03 前的申报由千美元换算"
+        },
+        "value_reported": {
+          "type": "float",
+          "default": true,
+          "description": "申报原文中的市值数字"
+        },
+        "value_unit": {
+          "type": "str",
+          "default": true,
+          "description": "USD 或 USD_THOUSANDS"
+        },
+        "shares": {
+          "type": "float",
+          "default": true,
+          "description": "数量"
+        },
+        "share_type": {
+          "type": "str",
+          "default": true,
+          "description": "SH 或 PRN"
+        },
+        "put_call": {
+          "type": "str",
+          "default": true,
+          "description": "Put 或 Call，可空"
+        },
+        "investment_discretion": {
+          "type": "str",
+          "default": true,
+          "description": "投资决定权"
+        },
+        "voting_sole": {
+          "type": "float",
+          "default": true,
+          "description": "单独投票权"
+        },
+        "voting_shared": {
+          "type": "float",
+          "default": true,
+          "description": "共享投票权"
+        },
+        "voting_none": {
+          "type": "float",
+          "default": true,
+          "description": "无投票权"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "date_param": "filed_date",
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 5,
+        "sample_days": 2
+      },
+      "date_field": "filed_date",
+      "history_start": "1994-01-01",
+      "code_field": "filer_cik"
+    },
+    {
+      "id": "nyfed_reference_rate",
+      "title": "纽约联储参考利率",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://markets.newyorkfed.org/api/rates/all/search.json",
+      "doc_url": "https://markets.newyorkfed.org/api/rates/all/search.json",
+      "description": "SOFR、EFFR、OBFR、TGCR、BGCR 的工作日利率、分位数和成交量。对外展示必须附带声明：The Federal Reserve Bank of New York makes no warranty, express or implied, as to the accuracy or completeness of the reference rates, and expressly disclaims any warranty of merchantability or fitness for a particular purpose. The New York Fed does not sanction or endorse any particular use of these rates and is not responsible for this reproduction.",
+      "api_name": "nyfed_reference_rate",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "rate_code",
+        "effective_date"
+      ],
+      "fields": [
+        "rate_code",
+        "effective_date",
+        "percent_rate",
+        "percentile_1",
+        "percentile_25",
+        "percentile_75",
+        "percentile_99",
+        "volume_billions",
+        "target_rate_from",
+        "target_rate_to",
+        "revision_indicator"
+      ],
+      "field_info": {
+        "rate_code": {
+          "type": "str",
+          "default": true,
+          "description": "SOFR、EFFR、OBFR、TGCR 或 BGCR"
+        },
+        "effective_date": {
+          "type": "str",
+          "default": true,
+          "description": "生效日"
+        },
+        "percent_rate": {
+          "type": "float",
+          "default": true,
+          "description": "利率，百分数"
+        },
+        "percentile_1": {
+          "type": "float",
+          "default": true,
+          "description": "1% 分位"
+        },
+        "percentile_25": {
+          "type": "float",
+          "default": true,
+          "description": "25% 分位"
+        },
+        "percentile_75": {
+          "type": "float",
+          "default": true,
+          "description": "75% 分位"
+        },
+        "percentile_99": {
+          "type": "float",
+          "default": true,
+          "description": "99% 分位"
+        },
+        "volume_billions": {
+          "type": "float",
+          "default": true,
+          "description": "成交量，十亿美元"
+        },
+        "target_rate_from": {
+          "type": "float",
+          "default": true,
+          "description": "目标区间下沿，主要见于 EFFR"
+        },
+        "target_rate_to": {
+          "type": "float",
+          "default": true,
+          "description": "目标区间上沿，主要见于 EFFR"
+        },
+        "revision_indicator": {
+          "type": "str",
+          "default": true,
+          "description": "修订标记"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 90,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 10,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "effective_date",
+      "history_start": "2016-03-01",
+      "code_field": "rate_code"
+    },
+    {
+      "id": "treasury_auction",
+      "title": "美国国债拍卖结果",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/auctions_query",
+      "doc_url": "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/auctions_query",
+      "description": "拍卖中标利率、贴现率与投标倍数。Source: U.S. Department of the Treasury Fiscal Data API, no registration. Auction results and average interest rates on outstanding debt only. This dataset does not add another Treasury yield curve.",
+      "api_name": "treasury_auction",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "cusip",
+        "auction_date"
+      ],
+      "fields": [
+        "cusip",
+        "auction_date",
+        "security_type",
+        "security_term",
+        "issue_date",
+        "maturity_date",
+        "high_yield",
+        "high_discount_rate",
+        "interest_rate",
+        "bid_to_cover_ratio",
+        "offering_amt",
+        "total_accepted"
+      ],
+      "field_info": {
+        "cusip": {
+          "type": "str",
+          "default": true,
+          "description": "CUSIP"
+        },
+        "auction_date": {
+          "type": "str",
+          "default": true,
+          "description": "拍卖日"
+        },
+        "security_type": {
+          "type": "str",
+          "default": true,
+          "description": "券种"
+        },
+        "security_term": {
+          "type": "str",
+          "default": true,
+          "description": "期限"
+        },
+        "issue_date": {
+          "type": "str",
+          "default": true,
+          "description": "发行日"
+        },
+        "maturity_date": {
+          "type": "str",
+          "default": true,
+          "description": "到期日"
+        },
+        "high_yield": {
+          "type": "float",
+          "default": true,
+          "description": "最高中标收益率"
+        },
+        "high_discount_rate": {
+          "type": "float",
+          "default": true,
+          "description": "最高贴现率"
+        },
+        "interest_rate": {
+          "type": "float",
+          "default": true,
+          "description": "利率"
+        },
+        "bid_to_cover_ratio": {
+          "type": "float",
+          "default": true,
+          "description": "投标倍数"
+        },
+        "offering_amt": {
+          "type": "float",
+          "default": true,
+          "description": "发行额"
+        },
+        "total_accepted": {
+          "type": "float",
+          "default": true,
+          "description": "接受额"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 120,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 14,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "auction_date",
+      "history_start": "1990-01-01",
+      "code_field": "cusip"
+    },
+    {
+      "id": "treasury_avg_rate",
+      "title": "美国未偿债务平均利率",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates",
+      "doc_url": "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates",
+      "description": "财政部公布的未偿债务平均利率。Source: U.S. Department of the Treasury Fiscal Data API, no registration. Auction results and average interest rates on outstanding debt only. This dataset does not add another Treasury yield curve.",
+      "api_name": "treasury_avg_rate",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "record_date",
+        "security_type_desc",
+        "security_desc"
+      ],
+      "fields": [
+        "record_date",
+        "security_type_desc",
+        "security_desc",
+        "avg_interest_rate_amt"
+      ],
+      "field_info": {
+        "record_date": {
+          "type": "str",
+          "default": true,
+          "description": "记录日"
+        },
+        "security_type_desc": {
+          "type": "str",
+          "default": true,
+          "description": "可流通或不可流通等分类"
+        },
+        "security_desc": {
+          "type": "str",
+          "default": true,
+          "description": "债务工具说明"
+        },
+        "avg_interest_rate_amt": {
+          "type": "float",
+          "default": true,
+          "description": "未偿余额平均利率，百分数"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 366,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 40,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "record_date",
+      "history_start": "2001-01-01",
+      "code_field": "security_type_desc"
+    },
+    {
+      "id": "dol_ui_claims",
+      "title": "美国每周失业金申请",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://oui.doleta.gov/unemploy/csv/ar539.csv",
+      "doc_url": "https://oui.doleta.gov/unemploy/csv/ar539.csv",
+      "description": "每周初次申请与持续领取失业金。不重抓本库已有的失业率、非农和 PPI。Weekly initial and continued claims are the U.S. Department of Labor ETA series, not the BLS unemployment rate. The Department of Labor does not endorse derived results. retrieved_on is the retrieval date.",
+      "api_name": "dol_ui_claims",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "series_id",
+        "week_ending"
+      ],
+      "fields": [
+        "series_id",
+        "week_ending",
+        "value",
+        "unit",
+        "source",
+        "retrieved_on"
+      ],
+      "field_info": {
+        "series_id": {
+          "type": "str",
+          "default": true,
+          "description": "INITIAL_CLAIMS 或 CONTINUED_CLAIMS"
+        },
+        "week_ending": {
+          "type": "str",
+          "default": true,
+          "description": "统计周截止日"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "人数"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        },
+        "retrieved_on": {
+          "type": "str",
+          "default": true,
+          "description": "取数日期"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 366,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 28,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "week_ending",
+      "history_start": "1967-01-07",
+      "code_field": "series_id"
+    },
+    {
+      "id": "bls_u6",
+      "title": "美国 U-6 失业率",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://api.bls.gov/publicAPI/v2/timeseries/data/",
+      "doc_url": "https://api.bls.gov/publicAPI/v2/timeseries/data/",
+      "description": "BLS 序列 LNS13327709（U-6）。不重抓本库已有的失业率、非农和 PPI。BLS does not endorse any derived product or this redistribution. retrieved_on is the retrieval date. Unregistered access is limited to 25 requests a day, 25 series a request and 10 years a request; an identical request is reused for one hour.",
+      "api_name": "bls_u6",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "series_id",
+        "obs_date"
+      ],
+      "fields": [
+        "series_id",
+        "obs_date",
+        "value",
+        "unit",
+        "seasonal",
+        "source",
+        "retrieved_on"
+      ],
+      "field_info": {
+        "series_id": {
+          "type": "str",
+          "default": true,
+          "description": "BLS 序列号 LNS13327709"
+        },
+        "obs_date": {
+          "type": "str",
+          "default": true,
+          "description": "观测月的首日"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "U-6 失业率，百分数"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "seasonal": {
+          "type": "str",
+          "default": true,
+          "description": "季调标记"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        },
+        "retrieved_on": {
+          "type": "str",
+          "default": true,
+          "description": "取数日期"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 3600,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 400,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "obs_date",
+      "history_start": "1994-01-01",
+      "code_field": "series_id"
+    },
+    {
+      "id": "bls_release_calendar",
+      "title": "BLS 发布日程",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.bls.gov/schedule/news_release/schedule.htm",
+      "doc_url": "https://www.bls.gov/schedule/news_release/schedule.htm",
+      "description": "BLS 官方发布日和美东时间。页面通常只覆盖当年及邻近发布，更早区间可能为空。BLS does not endorse any derived product or this redistribution. retrieved_on is the retrieval date. Unregistered access is limited to 25 requests a day, 25 series a request and 10 years a request; an identical request is reused for one hour.",
+      "api_name": "bls_release_calendar",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "release_date",
+        "release_time_et",
+        "release_name"
+      ],
+      "fields": [
+        "release_date",
+        "release_time_et",
+        "release_name",
+        "timezone",
+        "source",
+        "retrieved_on"
+      ],
+      "field_info": {
+        "release_date": {
+          "type": "str",
+          "default": true,
+          "description": "发布日"
+        },
+        "release_time_et": {
+          "type": "str",
+          "default": true,
+          "description": "美东时间 HH:MM"
+        },
+        "release_name": {
+          "type": "str",
+          "default": true,
+          "description": "发布名称"
+        },
+        "timezone": {
+          "type": "str",
+          "default": true,
+          "description": "时区，固定 America/New_York"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        },
+        "retrieved_on": {
+          "type": "str",
+          "default": true,
+          "description": "取数日期"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 400,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 40,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "release_date",
+      "history_start": "2020-01-01"
+    },
+    {
+      "id": "cn_credit_curve",
+      "title": "中债信用曲线与利差",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://yield.chinabond.com.cn/cbweb-mn/yc/downBzqxDetail",
+      "doc_url": "https://yield.chinabond.com.cn/cbweb-mn/yc/downBzqxDetail",
+      "description": "来源与 fin-data（ai-agent-platform 10300a2）中债官网任务相同：yield.chinabond.com.cn 到期收益率明细。曲线为 AA+ 中短期票据与国开债。利差为同一交易日、同一期限的 AA+ 中票减国开，单位基点。不含国债到期收益率，不写入 yc_cb。对外再分发前须另行核对中债条款；本库未获得中债单独授权。",
+      "api_name": "cn_credit_curve",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "curve_id",
+        "trade_date",
+        "term"
+      ],
+      "fields": [
+        "curve_id",
+        "curve_name",
+        "trade_date",
+        "term",
+        "yield_pct",
+        "spread_bp",
+        "spread_basis",
+        "source"
+      ],
+      "field_info": {
+        "curve_id": {
+          "type": "str",
+          "default": true,
+          "description": "cdb、mtn_aaplus 或 mtn_aaplus_minus_cdb"
+        },
+        "curve_name": {
+          "type": "str",
+          "default": true,
+          "description": "曲线或利差名称"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "曲线日期"
+        },
+        "term": {
+          "type": "str",
+          "default": true,
+          "description": "期限，年"
+        },
+        "yield_pct": {
+          "type": "float",
+          "default": true,
+          "description": "到期收益率，百分数；利差行为空"
+        },
+        "spread_bp": {
+          "type": "float",
+          "default": true,
+          "description": "利差，基点；收益率行为空"
+        },
+        "spread_basis": {
+          "type": "str",
+          "default": true,
+          "description": "利差口径；收益率行为空"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "date_param": "trade_date",
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 5,
+        "sample_days": 2,
+        "incremental_include_today": true,
+        "incremental_release_time": "18:30"
+      },
+      "date_field": "trade_date",
+      "history_start": "2015-01-01",
+      "code_field": "curve_id"
+    },
+    {
+      "id": "fred_us_macro",
+      "title": "美国 CPI、GDP 与联储资产负债表",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://fred.stlouisfed.org/graph/fredgraph.csv",
+      "doc_url": "https://fred.stlouisfed.org/graph/fredgraph.csv",
+      "description": "与 fin-data macro_store 相同的 FRED 入口：未设置 FRED_API_KEY 时读取 fredgraph.csv，设置后先试 FRED API 并在失败时改读 CSV。仅 CPIAUCSL、CPILFESL、A191RL1Q225SBEA、A191RO1Q156NBEA、WALCL。CPI 与核心 CPI 为同比，两条 GDP 为原值，WALCL 取当月最后一次观测并记在月末，单位百万美元。请署名 FRED 及原发布机构。不接需要密钥的 BEA，不重抓核心 PCE、失业率、零售、新屋、建筑许可和 PPI。 序列：CPIAUCSL、CPILFESL、A191RL1Q225SBEA、A191RO1Q156NBEA、WALCL",
+      "api_name": "fred_us_macro",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "series_id",
+        "obs_date"
+      ],
+      "fields": [
+        "series_id",
+        "series_title",
+        "obs_date",
+        "value",
+        "raw_value",
+        "source_obs_date",
+        "unit",
+        "transform",
+        "source"
+      ],
+      "field_info": {
+        "series_id": {
+          "type": "str",
+          "default": true,
+          "description": "FRED 序列号"
+        },
+        "series_title": {
+          "type": "str",
+          "default": true,
+          "description": "序列说明"
+        },
+        "obs_date": {
+          "type": "str",
+          "default": true,
+          "description": "对外日期。WALCL 为月末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "加工后的发布值"
+        },
+        "raw_value": {
+          "type": "float",
+          "default": true,
+          "description": "同一观测日的原始水平"
+        },
+        "source_obs_date": {
+          "type": "str",
+          "default": true,
+          "description": "FRED 原始观测日"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "transform": {
+          "type": "str",
+          "default": true,
+          "description": "yoy、raw 或 month_end"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "FRED 或 fredgraph.csv"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 30000,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 60,
+        "sample_days": 5,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "08:45",
+        "dimensions": {
+          "series_id": [
+            "CPIAUCSL",
+            "CPILFESL",
+            "A191RL1Q225SBEA",
+            "A191RO1Q156NBEA",
+            "WALCL"
+          ]
+        },
+        "validate_parameters": {
+          "series_id": "series_id"
+        }
+      },
+      "date_field": "obs_date",
+      "history_start": "1947-01-01",
+      "code_field": "series_id"
+    }
+  ]
+}
