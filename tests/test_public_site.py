@@ -23,6 +23,19 @@ SOURCE_MARKS = {
     "bls_release_calendar": "does not endorse",
     "cn_credit_curve": "不写入 yc_cb",
     "fred_us_macro": "fredgraph.csv",
+    "eia_weekly_petroleum": "EIA",
+    "eia_monthly_supply": "EIA",
+    "fred_us_series": "ICE BofA",
+    "cn_retail": "国家统计局",
+    "cn_fai": "国家统计局",
+    "cn_goods_trade": "海关总署",
+    "cn_dev_inv": "国家统计局",
+    "cn_budget_exp": "财政部",
+    "cn_rmb_credit": "中国人民银行",
+    "cn_bop_bpm6": "国家外汇管理局",
+    "us_tic_ltn": "TIC",
+    "cn_cfets_valuation": "中国货币网",
+    "cftc_comex_gold": "CFTC",
 }
 
 

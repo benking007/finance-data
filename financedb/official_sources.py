@@ -15,6 +15,7 @@ from calendar import monthrange
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
+from urllib.parse import urlsplit
 import json
 import os
 import re
@@ -83,6 +84,19 @@ OFFICIAL_DATASET_IDS = (
     "bls_release_calendar",
     "cn_credit_curve",
     "fred_us_macro",
+    "eia_weekly_petroleum",
+    "eia_monthly_supply",
+    "fred_us_series",
+    "cn_retail",
+    "cn_fai",
+    "cn_goods_trade",
+    "cn_dev_inv",
+    "cn_budget_exp",
+    "cn_rmb_credit",
+    "cn_bop_bpm6",
+    "us_tic_ltn",
+    "cn_cfets_valuation",
+    "cftc_comex_gold",
 )
 SEC_DATASETS = {
     "sec_filing_index", "sec_company_facts", "sec_form4_trade", "sec_13f_holding",
@@ -830,6 +844,9 @@ class OfficialClient:
         self._bls_cache: dict[str, tuple[float, dict]] = {}
         self._bls_day = date.min
         self._bls_count = 0
+        self._timeout = timeout
+        self._transport = transport
+        self._cfets = None
         self._http = httpx.Client(timeout=timeout, follow_redirects=True, transport=transport)
 
     def __enter__(self) -> OfficialClient:
@@ -840,6 +857,19 @@ class OfficialClient:
 
     def close(self) -> None:
         self._http.close()
+        if self._cfets is not None:
+            self._cfets.close()
+
+    def _cfets_client(self):
+        if self._cfets is None:
+            import ssl
+            context = ssl.create_default_context()
+            context.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+            options = {"timeout": self._timeout, "follow_redirects": True, "transport": self._transport}
+            if self._transport is None:
+                options["verify"] = context
+            self._cfets = httpx.Client(**options)
+        return self._cfets
 
     def _bucket(self, dataset_id):
         return self._metrics.setdefault(dataset_id, {
@@ -879,8 +909,10 @@ class OfficialClient:
             waited = self._pace(cancelled) or 0.0
             self._add(dataset_id, rate_wait_seconds=waited, requests=1)
             started = time.monotonic()
+            host = urlsplit(url).hostname or ""
+            http = self._cfets_client() if "chinamoney" in host else self._http
             try:
-                response = self._http.request(method, url, headers=headers, **kwargs)
+                response = http.request(method, url, headers=headers, **kwargs)
             except httpx.RequestError as exc:
                 self._add(dataset_id, http_seconds=time.monotonic() - started)
                 error = RequestError(
@@ -1040,6 +1072,10 @@ class OfficialClient:
         return rows
 
     def _query(self, dataset_id, api_name, profile, params, cancelled):
+        from .official_next import query_batch
+        batched = query_batch(self, dataset_id, api_name, profile, params, cancelled)
+        if batched is not None:
+            return batched
         start, end = _window(profile, params)
         if api_name == "sec_filing_index":
             return self._master_index(dataset_id, start, cancelled)

@@ -1128,6 +1128,988 @@
       "date_field": "obs_date",
       "history_start": "1947-01-01",
       "code_field": "series_id"
+    },
+    {
+      "id": "eia_weekly_petroleum",
+      "title": "EIA 周度原油库存与炼厂开工率",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx",
+      "doc_url": "https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx",
+      "description": "美国商业原油库存 WCESTUS1（千桶，不含战略储备）、汽油库存 WGTSTUS1（千桶）和炼厂可运行产能利用率 WPULEUS3（原始百分数）。周观察值。来源为 EIA 公开页面。请注明 EIA。不含库欣现货 RWTC。",
+      "api_name": "eia_weekly_petroleum",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "series_id",
+        "obs_date"
+      ],
+      "fields": [
+        "series_id",
+        "series_title",
+        "obs_date",
+        "value",
+        "unit",
+        "source"
+      ],
+      "field_info": {
+        "series_id": {
+          "type": "str",
+          "default": true,
+          "description": "WCESTUS1、WGTSTUS1 或 WPULEUS3"
+        },
+        "series_title": {
+          "type": "str",
+          "default": true,
+          "description": "序列说明"
+        },
+        "obs_date": {
+          "type": "str",
+          "default": true,
+          "description": "周截止日"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "库存千桶或开工率百分数"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "千桶或 %"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "EIA"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 20000,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 21,
+        "sample_days": 5,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "23:30"
+      },
+      "date_field": "obs_date",
+      "history_start": "1980-01-01",
+      "code_field": "series_id"
+    },
+    {
+      "id": "eia_monthly_supply",
+      "title": "EIA 月度原油产量与致密油",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx?n=PET&s=MCRFPUS2&f=M",
+      "doc_url": "https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx?n=PET&s=MCRFPUS2&f=M",
+      "description": "美国原油月度日均产量 MCRFPUS2，单位千桶/日，不是月总量。致密油为 STEO 八个产区的历史实际值，单位百万桶/日，不入库报告月及以后的预测。来源为 EIA。请注明 EIA。",
+      "api_name": "eia_monthly_supply",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "series_id",
+        "obs_date"
+      ],
+      "fields": [
+        "series_id",
+        "series_title",
+        "obs_date",
+        "value",
+        "unit",
+        "vintage",
+        "source"
+      ],
+      "field_info": {
+        "series_id": {
+          "type": "str",
+          "default": true,
+          "description": "MCRFPUS2 或八个产区代码"
+        },
+        "series_title": {
+          "type": "str",
+          "default": true,
+          "description": "序列或产区"
+        },
+        "obs_date": {
+          "type": "str",
+          "default": true,
+          "description": "月份期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "日均产量"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "千桶/日或百万桶/日"
+        },
+        "vintage": {
+          "type": "str",
+          "default": true,
+          "description": "STEO 报告月份；原油产量为空"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "EIA 或 EIA STEO"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 42000,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 120,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "obs_date",
+      "history_start": "1920-01-01",
+      "code_field": "series_id"
+    },
+    {
+      "id": "fred_us_series",
+      "title": "美国财政、活动与信用利差",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://fred.stlouisfed.org/graph/fredgraph.csv",
+      "doc_url": "https://fred.stlouisfed.org/graph/fredgraph.csv",
+      "description": "与 fred_us_macro 同一 FRED 入口：未设置 FRED_API_KEY 时读取 fredgraph.csv，设置后先试 FRED API 并在失败时改读 CSV。含财政收支和债务存量、劳动参与率、平均时薪、工业产出、密歇根大学消费者信心、Freddie Mac 30 年按揭（按周保留，不收成月末）、S&P CoreLogic Case-Shiller 房价、BEA 贸易差额和经常账户、芝加哥联储 NFCI、美联储广义美元，以及 ICE BofA 美国投资级和高收益期权调整利差。请署名 FRED、美国财政部、BLS、美联储、密歇根大学、Freddie Mac、S&P CoreLogic Case-Shiller、BEA、芝加哥联储和 ICE BofA。不写入 fred_us_macro，不入库核心 PCE。",
+      "api_name": "fred_us_series",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "series_id",
+        "obs_date"
+      ],
+      "fields": [
+        "series_id",
+        "series_title",
+        "obs_date",
+        "value",
+        "raw_value",
+        "source_obs_date",
+        "unit",
+        "transform",
+        "source"
+      ],
+      "field_info": {
+        "series_id": {
+          "type": "str",
+          "default": true,
+          "description": "FRED 序列号"
+        },
+        "series_title": {
+          "type": "str",
+          "default": true,
+          "description": "序列说明，含原发布机构"
+        },
+        "obs_date": {
+          "type": "str",
+          "default": true,
+          "description": "对外日期。周频序列保留周观察日"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "加工后的发布值"
+        },
+        "raw_value": {
+          "type": "float",
+          "default": true,
+          "description": "同一观测日的原始水平"
+        },
+        "source_obs_date": {
+          "type": "str",
+          "default": true,
+          "description": "FRED 原始观测日"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "transform": {
+          "type": "str",
+          "default": true,
+          "description": "raw 或 yoy。按揭利率是 raw，按周保留"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "FRED 或 fredgraph.csv"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 42000,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 120,
+        "sample_days": 5,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "08:45",
+        "dimensions": {
+          "series_id": [
+            "MTSR133FMS",
+            "MTSO133FMS",
+            "MTSDS133FMS",
+            "GFDEBTN",
+            "CIVPART",
+            "AHETPI",
+            "INDPRO",
+            "UMCSENT",
+            "MORTGAGE30US",
+            "CSUSHPINSA",
+            "BOPGSTB",
+            "IEABC",
+            "NFCI",
+            "DTWEXBGS",
+            "BAMLC0A0CM",
+            "BAMLH0A0HYM2"
+          ]
+        },
+        "validate_parameters": {
+          "series_id": "series_id"
+        }
+      },
+      "date_field": "obs_date",
+      "history_start": "1919-01-01",
+      "code_field": "series_id"
+    },
+    {
+      "id": "cn_retail",
+      "title": "社会消费品零售总额",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.stats.gov.cn/sj/zxfb/",
+      "doc_url": "https://www.stats.gov.cn/sj/zxfb/",
+      "description": "国家统计局发布的城镇和乡村社会消费品零售总额，含当月、累计及同比。1 至 2 月合并公布时不拆成 1 月。请注明国家统计局。",
+      "api_name": "cn_retail",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "indicator_code",
+        "period_end"
+      ],
+      "fields": [
+        "indicator_code",
+        "indicator_name",
+        "period_end",
+        "value",
+        "unit",
+        "pub_date",
+        "source"
+      ],
+      "field_info": {
+        "indicator_code": {
+          "type": "str",
+          "default": true,
+          "description": "指标代码"
+        },
+        "indicator_name": {
+          "type": "str",
+          "default": true,
+          "description": "指标名称"
+        },
+        "period_end": {
+          "type": "str",
+          "default": true,
+          "description": "观察期期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "发布值"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "pub_date": {
+          "type": "str",
+          "default": true,
+          "description": "稿件发布日期"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 4500,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 75,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "period_end",
+      "history_start": "2016-01-01",
+      "code_field": "indicator_code"
+    },
+    {
+      "id": "cn_fai",
+      "title": "固定资产投资累计同比",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.stats.gov.cn/sj/zxfb/",
+      "doc_url": "https://www.stats.gov.cn/sj/zxfb/",
+      "description": "国家统计局已披露的固定资产投资分项累计同比：国有控股、建筑安装工程、设备工器具购置和其他费用。不自行重算同比。请注明国家统计局。",
+      "api_name": "cn_fai",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "indicator_code",
+        "period_end"
+      ],
+      "fields": [
+        "indicator_code",
+        "indicator_name",
+        "period_end",
+        "value",
+        "unit",
+        "pub_date",
+        "source"
+      ],
+      "field_info": {
+        "indicator_code": {
+          "type": "str",
+          "default": true,
+          "description": "指标代码"
+        },
+        "indicator_name": {
+          "type": "str",
+          "default": true,
+          "description": "指标名称"
+        },
+        "period_end": {
+          "type": "str",
+          "default": true,
+          "description": "观察期期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "发布值"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "pub_date": {
+          "type": "str",
+          "default": true,
+          "description": "稿件发布日期"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 4500,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 90,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "period_end",
+      "history_start": "2016-01-01",
+      "code_field": "indicator_code"
+    },
+    {
+      "id": "cn_goods_trade",
+      "title": "人民币货物进出口",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.stats.gov.cn/sj/zxfb/",
+      "doc_url": "https://www.stats.gov.cn/sj/zxfb/",
+      "description": "国家统计局国民经济运行稿中的人民币货物进出口，当期与累计的金额和增速，以及同表出口减进口。金额来自海关总署。请注明国家统计局和海关总署。",
+      "api_name": "cn_goods_trade",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "indicator_code",
+        "period_end"
+      ],
+      "fields": [
+        "indicator_code",
+        "indicator_name",
+        "period_end",
+        "value",
+        "unit",
+        "pub_date",
+        "source"
+      ],
+      "field_info": {
+        "indicator_code": {
+          "type": "str",
+          "default": true,
+          "description": "指标代码"
+        },
+        "indicator_name": {
+          "type": "str",
+          "default": true,
+          "description": "指标名称"
+        },
+        "period_end": {
+          "type": "str",
+          "default": true,
+          "description": "观察期期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "发布值"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "pub_date": {
+          "type": "str",
+          "default": true,
+          "description": "稿件发布日期"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 4500,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 75,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "period_end",
+      "history_start": "2016-01-01",
+      "code_field": "indicator_code"
+    },
+    {
+      "id": "cn_dev_inv",
+      "title": "房地产开发投资",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.stats.gov.cn/sj/zxfb/",
+      "doc_url": "https://www.stats.gov.cn/sj/zxfb/",
+      "description": "国家统计局发布的房地产开发投资、住宅、办公楼和商业营业用房累计额，以及官方可比同比。不从历史绝对值重算同比。请注明国家统计局。",
+      "api_name": "cn_dev_inv",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "indicator_code",
+        "period_end"
+      ],
+      "fields": [
+        "indicator_code",
+        "indicator_name",
+        "period_end",
+        "value",
+        "unit",
+        "pub_date",
+        "source"
+      ],
+      "field_info": {
+        "indicator_code": {
+          "type": "str",
+          "default": true,
+          "description": "指标代码"
+        },
+        "indicator_name": {
+          "type": "str",
+          "default": true,
+          "description": "指标名称"
+        },
+        "period_end": {
+          "type": "str",
+          "default": true,
+          "description": "观察期期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "发布值"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "pub_date": {
+          "type": "str",
+          "default": true,
+          "description": "稿件发布日期"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 4500,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 75,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "period_end",
+      "history_start": "2016-01-01",
+      "code_field": "indicator_code"
+    },
+    {
+      "id": "cn_budget_exp",
+      "title": "全国一般公共预算累计支出",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://gks.mof.gov.cn/tongjishuju/",
+      "doc_url": "https://gks.mof.gov.cn/tongjishuju/",
+      "description": "财政部公布的全国一般公共预算累计支出和同比。不含政府性基金，不含财政收入，不含每年 2 月的年度财政 JSON。下降记为负数。请注明财政部。",
+      "api_name": "cn_budget_exp",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "indicator_code",
+        "period_end"
+      ],
+      "fields": [
+        "indicator_code",
+        "indicator_name",
+        "period_end",
+        "value",
+        "unit",
+        "pub_date",
+        "source"
+      ],
+      "field_info": {
+        "indicator_code": {
+          "type": "str",
+          "default": true,
+          "description": "指标代码"
+        },
+        "indicator_name": {
+          "type": "str",
+          "default": true,
+          "description": "指标名称"
+        },
+        "period_end": {
+          "type": "str",
+          "default": true,
+          "description": "观察期期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "发布值"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "pub_date": {
+          "type": "str",
+          "default": true,
+          "description": "稿件发布日期"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 4500,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 90,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "period_end",
+      "history_start": "2016-01-01",
+      "code_field": "indicator_code"
+    },
+    {
+      "id": "cn_rmb_credit",
+      "title": "金融机构人民币信贷收支",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.pbc.gov.cn/diaochatongjisi/116219/116319/index.html",
+      "doc_url": "https://www.pbc.gov.cn/diaochatongjisi/116219/116319/index.html",
+      "description": "中国人民银行金融机构人民币信贷收支表，单位亿元。只收这份表，不收存款类金融机构表。项目代码用表中的行名，缺行不补，单元格为空则不写该行。请注明中国人民银行。",
+      "api_name": "cn_rmb_credit",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "item_code",
+        "period_end"
+      ],
+      "fields": [
+        "item_code",
+        "item_name",
+        "period_end",
+        "value",
+        "unit",
+        "source"
+      ],
+      "field_info": {
+        "item_code": {
+          "type": "str",
+          "default": true,
+          "description": "PDF 中的行名"
+        },
+        "item_name": {
+          "type": "str",
+          "default": true,
+          "description": "行名"
+        },
+        "period_end": {
+          "type": "str",
+          "default": true,
+          "description": "月份期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "亿元"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "亿元"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "中国人民银行"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 4500,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 75,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "period_end",
+      "history_start": "2016-01-01",
+      "code_field": "item_code"
+    },
+    {
+      "id": "cn_bop_bpm6",
+      "title": "国际收支与金融账户",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.safe.gov.cn/safe/2019/0627/13519.html",
+      "doc_url": "https://www.safe.gov.cn/safe/2019/0627/13519.html",
+      "description": "国家外汇管理局 BPM6 季度国际收支里的金融账户，单位亿美元，单季而不是累计。修订覆盖同一指标和季度。增量窗口 800 天；更早的修订需要重新跑历史。请注明国家外汇管理局。",
+      "api_name": "cn_bop_bpm6",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "indicator_code",
+        "period_end"
+      ],
+      "fields": [
+        "indicator_code",
+        "indicator_name",
+        "period_end",
+        "value",
+        "unit",
+        "pub_date",
+        "source"
+      ],
+      "field_info": {
+        "indicator_code": {
+          "type": "str",
+          "default": true,
+          "description": "指标代码"
+        },
+        "indicator_name": {
+          "type": "str",
+          "default": true,
+          "description": "指标名称"
+        },
+        "period_end": {
+          "type": "str",
+          "default": true,
+          "description": "观察期期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "发布值"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "单位"
+        },
+        "pub_date": {
+          "type": "str",
+          "default": true,
+          "description": "稿件发布日期"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "来源"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 20000,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 800,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "period_end",
+      "history_start": "1982-01-01",
+      "code_field": "indicator_code"
+    },
+    {
+      "id": "us_tic_ltn",
+      "title": "外资净买入美国长期国债",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://ticdata.treasury.gov/Publish/slt_table1.txt",
+      "doc_url": "https://ticdata.treasury.gov/Publish/slt_table1.txt",
+      "description": "美国财政部 TIC 中外国和国际组织净买入美国长期国债（Notes/Bonds，不含 Bills），单位百万美元。只取 grand total。请注明美国财政部 TIC。",
+      "api_name": "us_tic_ltn",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "series_id",
+        "obs_date"
+      ],
+      "fields": [
+        "series_id",
+        "series_title",
+        "obs_date",
+        "value",
+        "unit",
+        "source"
+      ],
+      "field_info": {
+        "series_id": {
+          "type": "str",
+          "default": true,
+          "description": "TIC_LT_NOTES"
+        },
+        "series_title": {
+          "type": "str",
+          "default": true,
+          "description": "序列说明"
+        },
+        "obs_date": {
+          "type": "str",
+          "default": true,
+          "description": "月份期末"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "百万美元"
+        },
+        "unit": {
+          "type": "str",
+          "default": true,
+          "description": "百万美元"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "美国财政部 TIC"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 12000,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 120,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "obs_date",
+      "history_start": "2000-01-01",
+      "code_field": "series_id"
+    },
+    {
+      "id": "cn_cfets_valuation",
+      "title": "中国货币网债券估值",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.chinamoney.org.cn/ags/ms/cm-u-bk-bond/ClsBndVal",
+      "doc_url": "https://www.chinamoney.org.cn/ags/ms/cm-u-bk-bond/ClsBndVal",
+      "description": "中国货币网公开债券估值的最新已披露子集：净价、全价、收益率、修正久期、凸性和基点价值。每天取数，不做 6 小时调度。历史最多保留窗口末端附近 10 个已披露交易日，不逐年回补。来源为中国货币网。",
+      "api_name": "cn_cfets_valuation",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "bond_code",
+        "value_date"
+      ],
+      "fields": [
+        "bond_code",
+        "bond_name",
+        "value_date",
+        "clean_price",
+        "dirty_price",
+        "yield_pct",
+        "duration",
+        "convexity",
+        "bpv",
+        "source"
+      ],
+      "field_info": {
+        "bond_code": {
+          "type": "str",
+          "default": true,
+          "description": "债券代码"
+        },
+        "bond_name": {
+          "type": "str",
+          "default": true,
+          "description": "债券名称"
+        },
+        "value_date": {
+          "type": "str",
+          "default": true,
+          "description": "估值日"
+        },
+        "clean_price": {
+          "type": "float",
+          "default": true,
+          "description": "净价"
+        },
+        "dirty_price": {
+          "type": "float",
+          "default": true,
+          "description": "全价"
+        },
+        "yield_pct": {
+          "type": "float",
+          "default": true,
+          "description": "收益率，百分数"
+        },
+        "duration": {
+          "type": "float",
+          "default": true,
+          "description": "修正久期"
+        },
+        "convexity": {
+          "type": "float",
+          "default": true,
+          "description": "凸性"
+        },
+        "bpv": {
+          "type": "float",
+          "default": true,
+          "description": "基点价值"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "中国货币网"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 40,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 10,
+        "sample_days": 5,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "18:00"
+      },
+      "date_field": "value_date",
+      "history_start": "2020-01-01",
+      "code_field": "bond_code"
+    },
+    {
+      "id": "cftc_comex_gold",
+      "title": "COMEX 黄金分类持仓",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://publicreporting.cftc.gov/resource/6dca-aqww.json",
+      "doc_url": "https://publicreporting.cftc.gov/resource/6dca-aqww.json",
+      "description": "CFTC 公共报告中的 COMEX 黄金非商业多头、空头、净头寸和持仓量。report_date 是 CFTC 报告日，不是采集任务的运行日。只此一个品种。请注明 CFTC。",
+      "api_name": "cftc_comex_gold",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "report_date"
+      ],
+      "fields": [
+        "report_date",
+        "noncomm_long",
+        "noncomm_short",
+        "noncomm_net",
+        "open_interest",
+        "source"
+      ],
+      "field_info": {
+        "report_date": {
+          "type": "str",
+          "default": true,
+          "description": "CFTC 报告日"
+        },
+        "noncomm_long": {
+          "type": "float",
+          "default": true,
+          "description": "非商业多头"
+        },
+        "noncomm_short": {
+          "type": "float",
+          "default": true,
+          "description": "非商业空头"
+        },
+        "noncomm_net": {
+          "type": "float",
+          "default": true,
+          "description": "非商业净头寸"
+        },
+        "open_interest": {
+          "type": "float",
+          "default": true,
+          "description": "持仓量"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "CFTC"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 20000,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 21,
+        "sample_days": 5,
+        "clip_out_of_window": true
+      },
+      "date_field": "report_date",
+      "history_start": "1986-01-01"
     }
   ]
 }
