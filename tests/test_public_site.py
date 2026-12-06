@@ -4,9 +4,26 @@ import unittest
 
 from fastapi.testclient import TestClient
 
+from financedb.official_sources import OFFICIAL_DATASET_IDS
 from financedb.public_api import personal_openapi
 from financedb.public_site import create_public_site
 from financedb.realtime import realtime_catalog
+
+
+SOURCE_MARKS = {
+    "sec_filing_index": "FINANCEDB_SEC_CONTACT",
+    "sec_company_facts": "FINANCEDB_SEC_CONTACT",
+    "sec_form4_trade": "FINANCEDB_SEC_CONTACT",
+    "sec_13f_holding": "千美元",
+    "nyfed_reference_rate": "Federal Reserve Bank of New York",
+    "treasury_auction": "Fiscal Data",
+    "treasury_avg_rate": "Fiscal Data",
+    "dol_ui_claims": "Department of Labor",
+    "bls_u6": "does not endorse",
+    "bls_release_calendar": "does not endorse",
+    "cn_credit_curve": "不写入 yc_cb",
+    "fred_us_macro": "fredgraph.csv",
+}
 
 
 WEBSITE = "https://www.example.test"
@@ -103,3 +120,22 @@ class PublicSiteTest(unittest.TestCase):
                     for field in dataset["fields"]:
                         self.assertIn(f"<code>{field}</code>", detail.text)
             self.assertEqual(browser.get("/realtime/daily").status_code, 404)
+
+    def test_docs_cover_official_datasets_with_fields_examples_and_source_notices(self):
+        with TestClient(self.app("docs"), base_url=DOCS) as browser:
+            index = browser.get("/")
+            self.assertEqual(index.status_code, 200)
+            self.assertIn("官方公开数据", index.text)
+            for dataset_id in OFFICIAL_DATASET_IDS:
+                with self.subTest(dataset=dataset_id):
+                    self.assertIn(f'href="/datasets/{dataset_id}"', index.text)
+                    page = browser.get(f"/datasets/{dataset_id}")
+                    self.assertEqual(page.status_code, 200, page.text)
+                    self.assertIn("字段字典", page.text)
+                    self.assertIn("合成响应示例", page.text)
+                    self.assertIn(SOURCE_MARKS[dataset_id], page.text)
+                    self.assertIn(f"/v1/datasets/{dataset_id}/rows", page.text)
+                    self.assertNotIn('"cik": null', page.text)
+                    self.assertNotIn('"series_id": null', page.text)
+                    self.assertNotIn('"rate_code": null', page.text)
+                    self.assertNotIn('"curve_id": null', page.text)

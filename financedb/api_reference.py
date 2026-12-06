@@ -107,7 +107,117 @@ def _definition_operation(dataset, preferred, fields=(), *, local, csv_allowed):
                       "读取一个数据集的字段字典和入库覆盖范围。", [_generic_dataset_parameter(entry["id"])], coverage, example)
 
 
+# Synthetic rows for the public reference. They illustrate field shape only.
+_OFFICIAL_SAMPLES = {
+    "sec_filing_index": {
+        "query": {"code": "0000320193", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "cik": "0000320193", "company_name": "Example Issuer", "form_type": "10-K",
+            "filing_date": "2024-01-02", "accession": "0000320193-24-000001",
+            "filename": "edgar/data/320193/000032019324000001/0000320193-24-000001.txt",
+        },
+    },
+    "sec_company_facts": {
+        "query": {"code": "0000320193", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "cik": "0000320193", "entity_name": "Example Issuer", "taxonomy": "us-gaap", "tag": "Assets",
+            "unit": "USD", "start_date": "point", "end_date": "2023-09-30", "filed_date": "2024-01-02",
+            "accession": "0000320193-24-000001", "frame": "CY2023", "form": "10-K", "fy": "2023", "fp": "FY",
+            "value": "100",
+        },
+    },
+    "sec_form4_trade": {
+        "query": {"code": "0000320193", "start": "2024-01-03", "end": "2024-01-03"},
+        "row": {
+            "accession": "0000320193-24-000002", "row_seq": "1", "filed_date": "2024-01-03",
+            "issuer_cik": "0000320193", "issuer_name": "Example Issuer", "issuer_ticker": "EXM",
+            "owner_cik": "0001214156", "owner_name": "Example Insider", "is_director": "1", "is_officer": "1",
+            "is_ten_percent": "0", "officer_title": "CEO", "transaction_kind": "non_derivative",
+            "transaction_date": "2024-01-02", "transaction_code": "S", "acquired_disposed": "D",
+            "shares": "1000", "price": "180.5", "shares_owned_following": "5000", "is_10b5_1": "1",
+            "security_title": "Common Stock",
+        },
+    },
+    "sec_13f_holding": {
+        "query": {"code": "0001067983", "start": "2022-11-14", "end": "2022-11-14"},
+        "row": {
+            "accession": "0001067983-22-000001", "row_seq": "1", "filed_date": "2022-11-14",
+            "period_of_report": "2022-09-30", "filer_cik": "0001067983", "filer_name": "Example Adviser",
+            "cusip": "037833100", "issuer_name": "Example Issuer", "class_title": "COM",
+            "value_usd": "1000000", "value_reported": "1000", "value_unit": "USD_THOUSANDS",
+            "shares": "10", "share_type": "SH", "put_call": "", "investment_discretion": "SOLE",
+            "voting_sole": "10", "voting_shared": "0", "voting_none": "0",
+        },
+    },
+    "nyfed_reference_rate": {
+        "query": {"code": "SOFR", "start": "2024-01-08", "end": "2024-01-08"},
+        "row": {
+            "rate_code": "SOFR", "effective_date": "2024-01-08", "percent_rate": "5.31",
+            "percentile_1": "5.25", "percentile_25": "5.30", "percentile_75": "5.32", "percentile_99": "5.40",
+            "volume_billions": "1200", "target_rate_from": None, "target_rate_to": None, "revision_indicator": "",
+        },
+    },
+    "treasury_auction": {
+        "query": {"code": "91282CJL6", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "cusip": "91282CJL6", "auction_date": "2024-01-02", "security_type": "Note", "security_term": "10-Year",
+            "issue_date": "2024-01-16", "maturity_date": "2034-01-15", "high_yield": "4.1",
+            "high_discount_rate": None, "interest_rate": "4.125", "bid_to_cover_ratio": "2.5",
+            "offering_amt": "40000000000", "total_accepted": "40000000000",
+        },
+    },
+    "treasury_avg_rate": {
+        "query": {"code": "Marketable", "start": "2024-01-31", "end": "2024-01-31"},
+        "row": {
+            "record_date": "2024-01-31", "security_type_desc": "Marketable", "security_desc": "Treasury Notes",
+            "avg_interest_rate_amt": "2.85",
+        },
+    },
+    "dol_ui_claims": {
+        "query": {"code": "INITIAL_CLAIMS", "start": "2024-01-06", "end": "2024-01-06"},
+        "row": {
+            "series_id": "INITIAL_CLAIMS", "week_ending": "2024-01-06", "value": "200000", "unit": "人",
+            "source": "DOL ETA", "retrieved_on": "2024-01-11",
+        },
+    },
+    "bls_u6": {
+        "query": {"code": "LNS13327709", "start": "2024-01-01", "end": "2024-01-01"},
+        "row": {
+            "series_id": "LNS13327709", "obs_date": "2024-01-01", "value": "7.2", "unit": "%",
+            "seasonal": "S", "source": "BLS", "retrieved_on": "2024-01-11",
+        },
+    },
+    "bls_release_calendar": {
+        "query": {"start": "2024-01-10", "end": "2024-01-10"},
+        "row": {
+            "release_date": "2024-01-10", "release_time_et": "08:30", "release_name": "Employment Situation",
+            "timezone": "America/New_York", "source": "BLS", "retrieved_on": "2024-01-11",
+        },
+    },
+    "cn_credit_curve": {
+        "query": {"code": "mtn_aaplus_minus_cdb", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "curve_id": "mtn_aaplus_minus_cdb", "curve_name": "AA+中票减国开（同期限，基点）",
+            "trade_date": "2024-01-02", "term": "10", "yield_pct": None, "spread_bp": "50",
+            "spread_basis": "mtn_aaplus - cdb, same term, basis points", "source": "中债官网-到期",
+        },
+    },
+    "fred_us_macro": {
+        "query": {"code": "CPIAUCSL", "start": "2024-01-01", "end": "2024-01-01"},
+        "row": {
+            "series_id": "CPIAUCSL", "series_title": "美国 CPI 同比", "obs_date": "2024-01-01",
+            "value": "3.1", "raw_value": "308.4", "source_obs_date": "2024-01-01", "unit": "%",
+            "transform": "yoy", "source": "fredgraph.csv",
+        },
+    },
+}
+
+
 def _rows_example(entry, fields):
+    sample = _OFFICIAL_SAMPLES.get(entry["id"])
+    if sample:
+        row = sample["row"]
+        return {"dataset_id": entry["id"], "rows": [row], "fields": list(row), "next_cursor": None, "page_count": 1}
     example = {}
     for field in fields:
         name, kind = field["name"], (field.get("type") or "").lower()
@@ -151,12 +261,16 @@ def _rows_operation(dataset, preferred, fields=(), *, csv_allowed, code_supporte
     columns = [item["name"] for item in fields[:3]]
     example = _rows_example(entry, fields[:3])
     example_query = {"limit": "5"}
-    if entry["id"] == "daily" and dataset:
+    sample = _OFFICIAL_SAMPLES.get(entry["id"])
+    if sample:
+        example_query.update(sample["query"])
+        example_query["fields"] = ",".join(example["fields"])
+    elif entry["id"] == "daily" and dataset:
         if dataset.get("code_field"):
             example_query["code"] = "600000.SH"
         if dataset.get("date_field"):
             example_query.update(start="2026-11-01", end="2026-11-25")
-    if columns:
+    if columns and not sample:
         example_query["fields"] = ",".join(columns)
     return _operation("rows", "读取数据记录", _dataset_url(dataset) + "/rows",
                       "查询当前数据库内的记录。有日期的记录按日期倒序排列，保留精度的十进制值可能以 JSON 字符串返回。",
