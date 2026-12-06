@@ -31,6 +31,11 @@ def main():
     probe.add_argument("--trade-date", required=True, help="Completed trading date in YYYYMMDD format")
     tick = commands.add_parser("import-tick", help="Import authorized futures Tick CSV files")
     tick.add_argument("files", nargs="+", type=Path)
+    history = commands.add_parser(
+        "import-fin-data-history",
+        help="Copy one local fin-data SQLite export into empty business tables",
+    )
+    history.add_argument("--source", required=True, type=Path, help="SQLite file with the four fin-data tables")
     web = commands.add_parser("serve", help="Run the local dashboard and versioned API")
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", default=8765, type=int)
@@ -116,6 +121,9 @@ def database_command(args, parser):
         if args.command == "import-tick":
             from .ingest import import_tick_csv
             return import_tick_csv(store, profiles["fut_tick"], args.files)
+        if args.command == "import-fin-data-history":
+            from .fin_data_import import import_fin_data_history
+            return import_fin_data_history(store, args.source, profiles)
         from .ingest import SHANGHAI, TushareClient, category_worker_count, recent_history_range, run_ingestion
         from .official_sources import RoutingClient
         from .ops import dataset_order, runnable
