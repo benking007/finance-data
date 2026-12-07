@@ -61,7 +61,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 ## 采集行为
 
-`moneyflow_dc` 触顶后续页仍用原来的 `offset`/`limit`。分页核验失败后，按 `stock_basic` 和交易所补充名录逐代码补采。样本里不在这两份名录中的代码（例如 `600849.SH`、`900933.SH`）会一起补采，但不计入必须覆盖，整日检查点可以完成。
+`moneyflow_dc` 触顶后续页仍用原来的 `offset`/`limit`。未分页响应已经多于 `row_limit`，且带结尾校验的续页只复现这批记录时，整天直接完成，不再按代码拆分。只复现恰好等于上限的样本时，仍不能据此结案，改为按 `stock_basic` 和交易所补充名录逐代码补采。样本里不在这两份名录中的代码（例如 `600849.SH`、`900933.SH`）会一起补采，但不计入必须覆盖。
 
 `bls_release_calendar` 按窗口内的自然年请求 `https://www.bls.gov/schedule/{year}/`。非 200 仍由 `OfficialClient._send` / `_query` 报 `BLS 发布日程 HTTP {状态码}`。
 

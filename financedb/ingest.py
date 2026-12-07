@@ -1394,7 +1394,16 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         counts = Counter(markers)
         if Counter(_page_fingerprints(first_page)) - counts:
             raise PaginationError("分页缺少触顶样本中的已知记录")
-        if len(rows) <= len(first_page):
+        # Replaying a sample that stopped on the configured cap does not prove
+        # the day. A response already longer than that cap, reproduced in full
+        # by a walk that has ended, is the whole day; splitting it by code
+        # only leaves capped children unfinished.
+        oversize_complete = (
+            request.get("cap_verified_oversize_completes")
+            and len(first_page) > cap
+            and len(rows) == len(first_page)
+        )
+        if len(rows) <= len(first_page) and not oversize_complete:
             raise PaginationError(NO_ROWS_BEYOND_PAGINATION_SAMPLE)
         if len(counts) != len(rows):
             size = min(len(initial), cap)
