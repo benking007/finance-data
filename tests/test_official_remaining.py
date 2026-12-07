@@ -1,0 +1,296 @@
+"""Remaining official batch: fixtures only, no live upstreams."""
+
+from datetime import timedelta
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from xml.sax.saxutils import escape
+from zipfile import ZipFile
+import json
+import unittest
+
+import httpx
+
+from financedb.business_tables import business_tables
+from financedb.catalog import load_profiles
+from financedb.fin_data_import import map_snapshot
+from financedb.ingest import run_ingestion
+from financedb.official_remaining import (
+    BIS_POLICY_AREAS, HUBEI_PINNED, SF_FLOW_ITEMS, _today, parse_bis_policy, parse_cftc_other,
+    parse_ecb_fx, parse_ecb_key_rates, parse_etf_holdings, parse_fed_package, parse_fiscal_year,
+    parse_gas_storage, parse_gov_fund, parse_hubei_labor, parse_ishares_snapshot, parse_lme_stock,
+    parse_sf_flow,
+)
+from financedb.official_sources import OFFICIAL_DATASET_IDS, OfficialClient
+from financedb.ingest import IngestError
+from financedb.public_query import PublicQuery
+from financedb.storage import Store
+
+
+def page(title, body, published="2024-03-18"):
+    return (
+        f"<html><head><meta name=\"pubDate\" content=\"{published}\"><title>{title}</title></head>"
+        f"<body>{body}</body></html>"
+    )
+
+
+def xlsx(sheets):
+    shared = []
+
+    def cell(column, row_number, value):
+        letters = ""
+        index = column
+        while index:
+            index, remainder = divmod(index - 1, 26)
+            letters = chr(65 + remainder) + letters
+        ref = f"{letters}{row_number}"
+        if isinstance(value, str):
+            shared.append(value)
+            return f'<c r="{ref}" t="s"><v>{len(shared) - 1}</v></c>'
+        return f'<c r="{ref}"><v>{value}</v></c>'
+
+    payload = BytesIO()
+    with ZipFile(payload, "w") as archive:
+        overrides = "".join(
+            f'<Override PartName="/xl/worksheets/sheet{index}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            for index in range(1, len(sheets) + 1)
+        )
+        archive.writestr("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                         "<Default Extension=\"xml\" ContentType=\"application/xml\"/>" + overrides + "</Types>")
+        rels = "".join(
+            f'<Relationship Id="rId{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{index}.xml"/>'
+            for index in range(1, len(sheets) + 1)
+        )
+        archive.writestr("xl/_rels/workbook.xml.rels", "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                         + rels + "</Relationships>")
+        sheet_nodes = "".join(
+            f'<sheet name="{escape(name)}" sheetId="{index}" r:id="rId{index}"/>'
+            for index, (name, _rows) in enumerate(sheets, 1)
+        )
+        archive.writestr("xl/workbook.xml", "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+                         "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>"
+                         + sheet_nodes + "</sheets></workbook>")
+        for index, (_name, rows) in enumerate(sheets, 1):
+            body = ["<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"]
+            for row_number, row in enumerate(rows, 1):
+                body.append(f'<row r="{row_number}">')
+                for column, value in enumerate(row, 1):
+                    if value is not None:
+                        body.append(cell(column, row_number, value))
+                body.append("</row>")
+            body.append("</sheetData></worksheet>")
+            archive.writestr(f"xl/worksheets/sheet{index}.xml", "".join(body))
+        strings = "".join(f"<si><t>{escape(value)}</t></si>" for value in shared)
+        archive.writestr("xl/sharedStrings.xml", "<?xml version=\"1.0\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                         + strings + "</sst>")
+    return payload.getvalue()
+
+
+SF_ROW = "".join(f"<tr><td>其中：{name}</td><td>{index + 1}</td></tr>" for index, name in enumerate(SF_FLOW_ITEMS))
+
+
+class RemainingParserTest(unittest.TestCase):
+    def test_parsers_keep_official_values_and_drop_excluded_rows(self):
+        rates = parse_ecb_key_rates(
+            "KEY,TIME_PERIOD,OBS_VALUE\n"
+            "B.U2.EUR.4F.KR.DFR.LEV,2024-01-01,4\n"
+            "B.U2.EUR.4F.KR.MRR_FR.LEV,2024-02-01,4.5\n"
+        )
+        self.assertEqual({(row["series_id"], row["obs_date"]) for row in rates}, {("DFR", "2024-01-01"), ("MRR_FR", "2024-02-01")})
+        self.assertNotIn(("DFR", "2024-02-01"), {(row["series_id"], row["obs_date"]) for row in rates})
+        fx = parse_ecb_fx("KEY,TIME_PERIOD,OBS_VALUE\nEXR.D.USD.EUR.SP00.A,2024-01-02,1.09\nEXR.D.RUB.EUR.SP00.A,2024-01-02,90\n")
+        self.assertEqual([(row["currency"], row["quote"]) for row in fx], [("USD", "foreign per 1 EUR")])
+        bis = parse_bis_policy(
+            "REF_AREA,TIME_PERIOD,OBS_VALUE,TITLE\n"
+            "US,2024-01-02,5.5,Central bank policy rates - United States - Daily\n"
+            "DE,2024-01-02,1,Central bank policy rates - Germany - Daily\n"
+            "XM,2024-01-03,,Central bank policy rates - Euro area - Daily\n"
+            "XM,2024-01-02,4,Central bank policy rates - Euro area - Daily\n"
+        )
+        self.assertEqual({row["ref_area"] for row in bis}, {"US", "XM"})
+        self.assertNotIn("DE", BIS_POLICY_AREAS)
+        self.assertIn("XM", BIS_POLICY_AREAS)
+        h6 = parse_fed_package(
+            "Series Description,M2\nUnit,Bil. of $\nMultiplier,1000000000\nCurrency,USD\nTime Period,M2SL\n2024-01,21000\n",
+            "H6",
+        )[0]
+        self.assertEqual((h6["value"], h6["multiplier"], h6["obs_date"]), ("21000", "1000000000", "2024-01-31"))
+        h10 = parse_fed_package(
+            "Unit,USD,JPY\nCurrency,EUR,JPY\nTime Period,RXI$US_N.A,RXI_N.A\n2024-01-02,1.08,148.2\n",
+            "H10",
+        )
+        self.assertEqual({row["series_id"]: row["quote"] for row in h10}, {
+            "RXI$US_N.A": "USD per 1 EUR",
+            "RXI_N.A": "JPY per 1 USD",
+        })
+        cot = parse_cftc_other([
+            {"cftc_contract_market_code": "088691", "contract_market_name": "GOLD", "report_date_as_yyyy_mm_dd": "2024-01-02",
+             "noncomm_positions_long_all": "9", "noncomm_positions_short_all": "1", "open_interest_all": "10"},
+            {"cftc_contract_market_code": "067651", "contract_market_name": "WTI CRUDE OIL", "report_date_as_yyyy_mm_dd": "2024-01-02",
+             "noncomm_positions_long_all": "300", "noncomm_positions_short_all": "100", "open_interest_all": "800"},
+            {"cftc_contract_market_code": "088692", "contract_market_name": "MICRO GOLD", "report_date_as_yyyy_mm_dd": "2024-01-02",
+             "noncomm_positions_long_all": "1", "noncomm_positions_short_all": "1", "open_interest_all": "2"},
+        ])
+        self.assertEqual([row["market_code"] for row in cot], ["067651"])
+        self.assertEqual(cot[0]["noncomm_net"], "200")
+        gas = parse_gas_storage(xlsx([("gas", [
+            ["Date", "Lower 48", "East", "5-year"],
+            ["2024-01-05", 3500, 800, 3400],
+        ])]))
+        self.assertEqual(gas, [{
+            "series_id": "L48_BCF", "series_title": "美国本土48州地下工作气库存", "obs_date": "2024-01-05",
+            "value": "3500", "unit": "十亿立方英尺", "source": "EIA",
+        }])
+        with self.assertRaises(IngestError):
+            parse_lme_stock(xlsx([("Closing Stock", [
+                ["BusinessDate", *["AA", "AH", "CA", "CO", "NA", "NI", "PB", "SN", "ZS"], "Total"],
+                ["2024-01-02", 1, 1, 1, 1, 1, 1, 1, 1, 1, 99],
+            ])]))
+        self.assertEqual(parse_ishares_snapshot("Shares Outstanding 10 as of Jan 2, 2024", "IAU"), [])
+        holdings = parse_etf_holdings(xlsx([("holdings", [
+            ["2024-01-02"],
+            ["Name", "Ticker", "Weight", "Shares Held", "Price"],
+            ["Cash", "USD", 1, 10, 1],
+            ["Apple", "AAPL", 7.1, 100, 190],
+        ])]), "SPY")
+        self.assertEqual(holdings[0]["ticker"], "AAPL")
+        self.assertNotIn("price", holdings[0])
+        sf = parse_sf_flow(page("2024年1—2月社会融资规模增量统计表", f"<table><tr><td>社会融资规模</td><td>9999</td></tr>{SF_ROW}</table>"))
+        self.assertEqual({row["item_code"] for row in sf}, set(SF_FLOW_ITEMS))
+        self.assertNotIn("社会融资规模", {row["item_code"] for row in sf})
+        with self.assertRaises(IngestError):
+            parse_sf_flow(page("2024年1—2月社会融资规模增量统计表", "<table><tr><td>社会融资规模</td><td>1</td></tr></table>"))
+        fund = parse_gov_fund(page(
+            "2024年1—2月财政收支情况",
+            "全国政府性基金预算收入800亿元，同比增长3%。",
+        ))
+        self.assertEqual([row["indicator_code"] for row in fund], ["fund_rev_cum", "fund_rev_yoy"])
+        with self.assertRaises(IngestError):
+            parse_hubei_labor(page("2024年1—6月湖北就业", "<p>全国城镇调查失业率 5.0</p>"), HUBEI_PINNED)
+        with self.assertRaises(IngestError):
+            parse_fiscal_year(page("2024年全年财政收支情况", "全国一般公共预算收入210000亿元。"), "")
+
+    def test_profiles_publish_every_new_table_without_touching_old_keys(self):
+        profiles = load_profiles()
+        self.assertEqual(len(OFFICIAL_DATASET_IDS), 43)
+        for dataset_id in (
+            "ecb_key_rate", "ecb_yield_curve", "ecb_fx", "bis_policy_rate", "fed_h6_money", "fed_h10_fx",
+            "cftc_futures_cot", "eia_weekly_stocks", "lme_closing_stock", "issuer_bullion_holding",
+            "us_etf_constituent", "cn_sf_flow", "cn_budget_rev", "cn_gov_fund", "cn_house_sales",
+            "cn_cb_assets", "cn_annual_release", "hb_labor_ss",
+        ):
+            self.assertEqual(profiles[dataset_id]["provider"], "official")
+            self.assertNotIn("public", profiles[dataset_id])
+            self.assertNotIn("已获单独授权", profiles[dataset_id]["description"])
+        self.assertEqual(profiles["cftc_comex_gold"]["key"], ["report_date"])
+        self.assertEqual(profiles["eia_weekly_petroleum"]["key"], ["series_id", "obs_date"])
+        self.assertEqual(business_tables["cftc_comex_gold"].name, "cftc_comex_gold")
+        store = Store(self._url())
+        self.addCleanup(store.close)
+        store.initialize()
+        catalog = PublicQuery(store, profiles, b"x" * 32).datasets(SimpleNamespace(scopes=None, csv=False))
+        ids = {item["id"] for item in catalog["datasets"]}
+        self.assertTrue(set(OFFICIAL_DATASET_IDS) <= ids)
+        self.assertIn("LME", next(item["description"] for item in catalog["datasets"] if item["id"] == "lme_closing_stock"))
+
+    def test_one_shot_import_keeps_only_public_lme_totals(self):
+        def batch(batch_id, source):
+            return {
+                "batch_id": batch_id, "product_id": 289, "scope_kind": "future", "scope_key": "CA",
+                "window_start": "2024-01-01", "window_end": "2024-01-31", "source_name": source,
+                "method_version": "v1", "recorded_at": 1,
+            }
+        def fact(batch_id, metal, value):
+            return {
+                "batch_id": batch_id, "record_key": f"{metal}:2024-01-02", "event_date": "2024-01-02",
+                "payload_json": json.dumps({"tradeDate": "2024-01-02", "futureCode": metal, "inventoryClose": value}),
+            }
+        mapped, _summary = map_snapshot({
+            "us_macro_monthly": [],
+            "gold_cot_weekly": [],
+            "open_supplementary_batch": [
+                batch("public", "LME:official-public-closing-stock"),
+                batch("licensed", "LME:licensed-warehouse-export"),
+            ],
+            "open_supplementary_fact": [fact("public", "CA", 100), fact("licensed", "CA", 999)],
+        })
+        self.assertEqual(mapped["lme_closing_stock"], [{
+            "metal_code": "CA", "trade_date": "2024-01-02", "inventory_close": "100",
+            "unit": "公吨", "source": "LME",
+        }])
+
+    def test_history_uses_fixtures_and_does_not_repeat_a_finished_partition(self):
+        recent = (_today() - timedelta(days=10)).isoformat()
+
+        def respond(request):
+            url = str(request.url)
+            if "data-api.ecb.europa.eu" in url and "DFR" in url:
+                return httpx.Response(200, text="KEY,TIME_PERIOD,OBS_VALUE\nB.U2.EUR.4F.KR.DFR.LEV,2024-01-02,4\n")
+            if "6dca-aqww" in url:
+                return httpx.Response(200, json=[
+                    {"cftc_contract_market_code": "088691", "contract_market_name": "GOLD", "report_date_as_yyyy_mm_dd": "2024-01-02",
+                     "noncomm_positions_long_all": "9", "noncomm_positions_short_all": "1", "open_interest_all": "10"},
+                    {"cftc_contract_market_code": "067651", "contract_market_name": "WTI", "report_date_as_yyyy_mm_dd": "2024-01-02",
+                     "noncomm_positions_long_all": "300", "noncomm_positions_short_all": "100", "open_interest_all": "800"},
+                ])
+            if "Stocks-summary" in url:
+                return httpx.Response(200, text=(
+                    f'<html><a href="https://www.lme.com/stocks.xlsx">Stocks December 2026</a></html>'
+                ))
+            if url.endswith("stocks.xlsx"):
+                metals = ["AA", "AH", "CA", "CO", "NA", "NI", "PB", "SN", "ZS"]
+                return httpx.Response(200, content=xlsx([("Closing Stock", [
+                    ["BusinessDate", *metals, "Total"],
+                    [recent, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9],
+                ])]))
+            raise AssertionError(url)
+
+        store = Store(self._url())
+        self.addCleanup(store.close)
+        store.initialize()
+        profiles = load_profiles()
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        ecb = run_ingestion(
+            store, profiles, ["ecb_key_rate"], client=client, mode="history",
+            start="2024-01-01", end="2024-01-05", today="2024-02-01",
+        )
+        self.assertEqual(ecb["datasets"][0]["status"], "complete", ecb)
+        self.assertEqual(store.query_rows(profiles["ecb_key_rate"])["rows"][0]["series_id"], "DFR")
+        again = OfficialClient(transport=httpx.MockTransport(lambda request: (_ for _ in ()).throw(AssertionError(request.url))), min_interval=0)
+        resumed = run_ingestion(
+            store, profiles, ["ecb_key_rate"], client=again, mode="history",
+            start="2024-01-01", end="2024-01-05", today="2024-02-01",
+        )
+        again.close()
+        self.assertEqual(resumed["attempted_partitions"], 0)
+        cftc = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        other = run_ingestion(
+            store, profiles, ["cftc_futures_cot"], client=cftc, mode="history",
+            start="2024-01-01", end="2024-01-05", today="2024-02-01",
+        )
+        cftc.close()
+        self.assertEqual(other["datasets"][0]["status"], "complete", other)
+        markets = {row["market_code"] for row in store.query_rows(profiles["cftc_futures_cot"])["rows"]}
+        self.assertEqual(markets, {"067651"})
+        self.assertEqual(store.query_rows(profiles["cftc_comex_gold"])["rows"], [])
+        lme = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        stocks = run_ingestion(
+            store, profiles, ["lme_closing_stock"], client=lme, mode="history",
+            start=recent, end=recent, today=recent,
+        )
+        lme.close()
+        client.close()
+        self.assertEqual(stocks["datasets"][0]["status"], "complete", stocks)
+        saved = store.query_rows(profiles["lme_closing_stock"], code="CA")["rows"]
+        self.assertEqual(saved[0]["inventory_close"], "1")
+        self.assertEqual(len(store.query_rows(profiles["lme_closing_stock"])["rows"]), 9)
+
+    def _url(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return f"sqlite:///{Path(temp.name, 'finance.sqlite3')}"
+
+
+if __name__ == "__main__":
+    unittest.main()

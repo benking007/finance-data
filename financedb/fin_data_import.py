@@ -44,6 +44,7 @@ TARGET_DATASETS = (
     "cn_bop_bpm6",
     "us_tic_ltn",
     "cn_cfets_valuation",
+    "lme_closing_stock",
 )
 NOT_IMPORTED = (
     "MORTGAGE30US",
@@ -75,7 +76,9 @@ MONTHLY_CODE = "150011055"
 TIC_CODE = "150011007"
 # Product 216 is the summed tight-oil series. Product 220 is Cushing spot.
 SKIPPED_PRODUCTS = {216, 220}
-IMPORT_PRODUCTS = {192, 194, 195, 197, 198, 199, 201, 211, 215, 218, 219, 298}
+IMPORT_PRODUCTS = {192, 194, 195, 197, 198, 199, 201, 211, 215, 218, 219, 289, 298}
+LME_PUBLIC_SOURCE = "LME:official-public-closing-stock"
+LME_METALS = {"AA", "AH", "CA", "CO", "NA", "NI", "PB", "SN", "ZS"}
 
 RETAIL_NAME = {code: name for name, codes in RETAIL_CODES.items() for code in codes}
 FAI_NAME = {}
@@ -263,6 +266,9 @@ def _map_facts(batches, facts, rows, skipped):
         if product == 298:
             _map_cfets(payload, fact, rows, skipped, rank)
             continue
+        if product == 289:
+            _map_lme(batch, payload, fact, rows, skipped, rank)
+            continue
         if product == 199:
             _map_credit(payload, fact, rows, skipped, rank)
             continue
@@ -318,6 +324,26 @@ def _map_facts(batches, facts, rows, skipped):
         if published:
             row["pub_date"] = published
         _keep(rows[dataset_id], (code, observed), row, rank)
+
+
+def _map_lme(batch, payload, fact, rows, skipped, rank):
+    if str(batch.get("source_name") or "") != LME_PUBLIC_SOURCE:
+        skipped["其他"] += 1
+        return
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    metal = str(data.get("futureCode") or batch.get("scope_key") or "").strip().upper()
+    observed = _day(data.get("tradeDate")) or _day(fact.get("event_date"))
+    value = _decimal(data.get("inventoryClose"))
+    if metal not in LME_METALS or not observed or value is None or value < 0:
+        skipped["其他"] += 1
+        return
+    _keep(rows["lme_closing_stock"], (metal, observed), {
+        "metal_code": metal,
+        "trade_date": observed,
+        "inventory_close": _num(value),
+        "unit": "公吨",
+        "source": "LME",
+    }, rank)
 
 
 def _map_credit(payload, fact, rows, skipped, rank):
