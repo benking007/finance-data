@@ -13,6 +13,33 @@ SOURCE = "https://tushare.pro/document/2"
 CATALOG_DIR = Path(__file__).resolve().parents[1] / "catalog"
 
 
+def is_tushare_link(value) -> bool:
+    """True when a string is a direct tushare.pro URL, including subdomains."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    host = (urlsplit(value.strip()).hostname or "").rstrip(".").lower()
+    return host == "tushare.pro" or host.endswith(".tushare.pro")
+
+
+def catalog_api_view(snapshot: dict) -> dict:
+    """Copy a catalog snapshot for HTTP clients without tushare.pro links.
+
+    ``source`` and each entry's ``document_url`` stay in the payload. A direct
+    link is replaced with null. Dataset ids, ``doc_id`` and business keys are unchanged.
+    """
+    view = dict(snapshot)
+    if "source" in view and is_tushare_link(view.get("source")):
+        view["source"] = None
+    entries = []
+    for entry in snapshot.get("entries") or ():
+        copied = dict(entry)
+        if "document_url" in copied and is_tushare_link(copied.get("document_url")):
+            copied["document_url"] = None
+        entries.append(copied)
+    view["entries"] = entries
+    return view
+
+
 def load_profiles() -> dict[str, dict]:
     """Return collection profiles. Public documentation hints are not runnable plans."""
     payload = json.loads((CATALOG_DIR / "profiles.json").read_text(encoding="utf-8"))

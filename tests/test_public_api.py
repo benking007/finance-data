@@ -162,8 +162,16 @@ class PublicApiTest(unittest.TestCase):
 
     def test_business_catalog_projection_and_csv(self):
         with TestClient(self.app(), base_url=ORIGIN) as browser:
-            catalog = self.get(browser, "/v1/datasets").json()["datasets"]
+            listed = self.get(browser, "/v1/datasets")
+            self.assertNotIn("tushare.pro", listed.text)
+            catalog = listed.json()["datasets"]
             self.assertEqual({row["id"] for row in catalog}, set(self.profiles))
+            self.assertTrue(all("doc_url" not in row and "source_url" not in row for row in catalog))
+            detail = self.get(browser, "/v1/datasets/daily")
+            self.assertNotIn("tushare.pro", detail.text)
+            self.assertNotIn("doc_url", detail.json())
+            rows = self.get(browser, ROWS + "?limit=1")
+            self.assertNotIn("tushare.pro", rows.text)
             for name in ("operation_state", "dataset_counts", "schema_versions"):
                 self.assertEqual(self.get(browser, f"/v1/datasets/{name}/rows").status_code, 404)
             self.assertEqual(self.get(browser, "/v1/datasets/daily").json()["code_field"], "ts_code")
