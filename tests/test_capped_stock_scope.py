@@ -10,6 +10,30 @@ DAY = "2026-12-04"
 STAMP = "20261204"
 
 
+class OverCapMoneyflowClient:
+    """Unpaged response is the whole day and is longer than the configured cap."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    def announcement_codes(self, *, cancelled=None):
+        return ["900901.SH"]
+
+    def query(self, profile, params, *, cancelled=None):
+        dataset = profile["id"]
+        self.calls.append((dataset, params.copy()))
+        if dataset == "stock_basic":
+            return [{"ts_code": "000001.SZ"}, {"ts_code": "600000.SH"}]
+        if "ts_code" in params:
+            # A per-code request that ignores the filter would cap again and
+            # leave the child unfinished. The day must not depend on it.
+            return list(self.rows)
+        if "offset" in params:
+            return self.rows[params["offset"]:params["offset"] + params["limit"]]
+        return list(self.rows)
+
+
 class CappedStockClient:
     def __init__(self, rows, *, offsets=False):
         self.rows = rows
@@ -106,6 +130,22 @@ class CappedStockScopeTest(unittest.TestCase):
         self.assertEqual(parent["status"], "complete")
         self.assertNotIn("名录外", parent["message"])
         self.assertEqual(parent["message"], split_scope_message(self.profiles["moneyflow_dc"], parent["params"]))
+
+    def test_over_cap_day_completes_when_verified_pages_match_the_full_sample(self):
+        self.profiles["moneyflow_dc"] = self.profiles["moneyflow_dc"] | {"row_limit": 4}
+        rows = [{"ts_code": f"60000{index}.SH", "trade_date": STAMP, "net_amount": "1.25"} for index in range(6)]
+        client = OverCapMoneyflowClient(rows)
+        report = self.collect("moneyflow_dc", client)
+        self.assertEqual(report["status"], "complete", report)
+        parent = self.parent("moneyflow_dc")
+        self.assertEqual(parent["status"], "complete")
+        self.assertEqual(parent["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assertEqual(parent["source_count"], len(rows))
+        self.assertCountEqual(
+            [row["ts_code"] for row in self.store.query_rows(self.profiles["moneyflow_dc"])["rows"]],
+            [row["ts_code"] for row in rows],
+        )
+        self.assertFalse(any(dataset == "moneyflow_dc" and "ts_code" in params for dataset, params in client.calls))
 
     def test_audit_uses_the_fresh_supplement_without_writing_its_rows(self):
         rows = [self.unlock("000001.SZ", "甲"), self.unlock("600000.SH", "乙"), self.unlock("838163.BJ", "丙")]
