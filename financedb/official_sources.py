@@ -12,6 +12,7 @@ not used. Treasury yield curves are not collected here.
 from __future__ import annotations
 
 from calendar import monthrange
+from collections import OrderedDict
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
@@ -104,6 +105,12 @@ SEC_DATASETS = {
 FINANCIAL_FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A", "40-F", "40-F/A"}
 FORM4_FORMS = {"4", "4/A"}
 FORM13F_FORMS = {"13F-HR", "13F-HR/A"}
+# One OfficialClient serves every SEC dataset. Incremental windows are a few
+# days; history must not keep every daily index for the life of the process.
+SEC_INDEX_CACHE_LIMIT = 32
+_COMPANY_FACT_KEYS = (
+    "cik", "taxonomy", "tag", "unit", "start_date", "end_date", "accession", "frame", "filed_date",
+)
 # Filings made on or after this date report 13F market value in dollars.
 # Earlier filings report thousands of dollars and are scaled on the way in.
 THIRTEEN_F_DOLLAR_START = date(2023, 1, 3)
@@ -393,6 +400,36 @@ def parse_13f_submission(text: str, filing: dict) -> list[dict]:
     return _unique(rows, ("accession", "row_seq"))
 
 
+def _company_fact_row(cik: str, entity_name: str, tag, unit, item, filed_start: str, filed_end: str) -> dict | None:
+    """One us-gaap fact whose filed date sits in the partition window."""
+    if not isinstance(item, dict):
+        return None
+    filed = str(item.get("filed") or "")[:10]
+    if len(filed) != 10 or not (filed_start <= filed <= filed_end):
+        return None
+    end = _iso(str(item.get("end") or ""))
+    accession = str(item.get("accn") or "").strip()
+    value = _decimal(item.get("val"))
+    if not end or not accession or value is None:
+        return None
+    return {
+        "cik": cik,
+        "entity_name": entity_name,
+        "taxonomy": "us-gaap",
+        "tag": str(tag),
+        "unit": str(unit),
+        "start_date": _iso(str(item.get("start") or "")) or "point",
+        "end_date": end,
+        "filed_date": filed,
+        "accession": accession,
+        "frame": str(item.get("frame") or "").strip() or "-",
+        "form": str(item.get("form") or ""),
+        "fy": str(item.get("fy") or ""),
+        "fp": str(item.get("fp") or ""),
+        "value": _num(value),
+    }
+
+
 def parse_company_facts(payload: dict, *, cik: str, entity_name: str, filed_on: str) -> list[dict]:
     facts = ((payload or {}).get("facts") or {}).get("us-gaap") or {}
     name = (payload or {}).get("entityName") or entity_name
@@ -409,30 +446,382 @@ def parse_company_facts(payload: dict, *, cik: str, entity_name: str, filed_on: 
             if not isinstance(items, list):
                 continue
             for item in items:
-                if not isinstance(item, dict) or str(item.get("filed") or "")[:10] != filed_on:
+                row = _company_fact_row(cik, name, tag, unit, item, filed_on, filed_on)
+                if row is not None:
+                    rows.append(row)
+    return _unique(rows, _COMPANY_FACT_KEYS)
+
+
+class _JsonCursor:
+    """Walk JSON bytes, building values only for the objects the caller asks for."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.i = 0
+        self.n = len(data)
+
+    def _ws(self) -> None:
+        data, i, n = self.data, self.i, self.n
+        while i < n and data[i] in b" \t\r\n":
+            i += 1
+        self.i = i
+
+    def _peek(self) -> int:
+        self._ws()
+        if self.i >= self.n:
+            raise ValueError("JSON 提前结束")
+        return self.data[self.i]
+
+    def _expect(self, byte: int) -> None:
+        if self._peek() != byte:
+            raise ValueError("JSON 格式无效")
+        self.i += 1
+
+    def _literal(self, text: bytes):
+        self._ws()
+        if not self.data.startswith(text, self.i):
+            raise ValueError("JSON 字面量无效")
+        self.i += len(text)
+        if text == b"true":
+            return True
+        if text == b"false":
+            return False
+        return None
+
+    def _skip_string(self) -> None:
+        self._expect(0x22)
+        data, i, n = self.data, self.i, self.n
+        while i < n:
+            char = data[i]
+            if char == 0x5C:
+                if i + 1 >= n:
+                    break
+                i += 6 if data[i + 1] == 0x75 else 2
+                continue
+            if char == 0x22:
+                self.i = i + 1
+                return
+            i += 1
+        raise ValueError("JSON 字符串未结束")
+
+    def _parse_string(self) -> str:
+        self._expect(0x22)
+        data, n = self.data, self.n
+        i = self.i
+        chars: list[str] = []
+        while i < n:
+            char = data[i]
+            if char == 0x22:
+                self.i = i + 1
+                return "".join(chars)
+            if char == 0x5C:
+                if i + 1 >= n:
+                    break
+                escaped = data[i + 1]
+                plain = {
+                    0x22: '"', 0x5C: "\\", 0x2F: "/", 0x62: "\b", 0x66: "\f",
+                    0x6E: "\n", 0x72: "\r", 0x74: "\t",
+                }
+                if escaped in plain:
+                    chars.append(plain[escaped])
+                    i += 2
                     continue
-                end = _iso(str(item.get("end") or ""))
-                accession = str(item.get("accn") or "").strip()
-                value = _decimal(item.get("val"))
-                if not end or not accession or value is None:
+                if escaped == 0x75 and i + 5 < n:
+                    try:
+                        chars.append(chr(int(data[i + 2:i + 6], 16)))
+                    except ValueError as exc:
+                        raise ValueError("JSON 字符串转义无效") from exc
+                    i += 6
                     continue
-                rows.append({
-                    "cik": cik,
-                    "entity_name": name,
-                    "taxonomy": "us-gaap",
-                    "tag": str(tag),
-                    "unit": str(unit),
-                    "start_date": _iso(str(item.get("start") or "")) or "point",
-                    "end_date": end,
-                    "filed_date": filed_on,
-                    "accession": accession,
-                    "frame": str(item.get("frame") or "").strip() or "-",
-                    "form": str(item.get("form") or ""),
-                    "fy": str(item.get("fy") or ""),
-                    "fp": str(item.get("fp") or ""),
-                    "value": _num(value),
-                })
-    return _unique(rows, ("cik", "taxonomy", "tag", "unit", "start_date", "end_date", "accession", "frame", "filed_date"))
+                raise ValueError("JSON 字符串转义无效")
+            if char < 0x20:
+                raise ValueError("JSON 字符串含控制字符")
+            if char < 0x80:
+                chars.append(chr(char))
+                i += 1
+                continue
+            width = 2 if char < 0xE0 else 3 if char < 0xF0 else 4 if char < 0xF8 else 0
+            if not width or i + width > n:
+                raise ValueError("JSON 字符串编码无效")
+            try:
+                chars.append(data[i:i + width].decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise ValueError("JSON 字符串编码无效") from exc
+            i += width
+        raise ValueError("JSON 字符串未结束")
+
+    def _skip_number(self) -> None:
+        self._ws()
+        start = self.i
+        data, n = self.data, self.n
+        i = start
+        if i < n and data[i] == 0x2D:
+            i += 1
+        digits = i
+        while i < n and 48 <= data[i] <= 57:
+            i += 1
+        if i == digits:
+            raise ValueError("JSON 数字无效")
+        if i < n and data[i] == 0x2E:
+            i += 1
+            fraction = i
+            while i < n and 48 <= data[i] <= 57:
+                i += 1
+            if i == fraction:
+                raise ValueError("JSON 数字无效")
+        if i < n and data[i] in b"eE":
+            i += 1
+            if i < n and data[i] in b"+-":
+                i += 1
+            exponent = i
+            while i < n and 48 <= data[i] <= 57:
+                i += 1
+            if i == exponent:
+                raise ValueError("JSON 数字无效")
+        self.i = i
+
+    def _parse_number(self) -> Decimal:
+        self._ws()
+        start = self.i
+        self._skip_number()
+        try:
+            return Decimal(self.data[start:self.i].decode("ascii"))
+        except InvalidOperation as exc:
+            raise ValueError("JSON 数字无效") from exc
+
+    def _skip_value(self) -> None:
+        char = self._peek()
+        if char == 0x22:
+            self._skip_string()
+        elif char == 0x7B:
+            self._skip_object()
+        elif char == 0x5B:
+            self._skip_array()
+        elif char == 0x74:
+            self._literal(b"true")
+        elif char == 0x66:
+            self._literal(b"false")
+        elif char == 0x6E:
+            self._literal(b"null")
+        else:
+            self._skip_number()
+
+    def _skip_object(self) -> None:
+        self._expect(0x7B)
+        while True:
+            if self._peek() == 0x7D:
+                self.i += 1
+                return
+            self._skip_string()
+            self._expect(0x3A)
+            self._skip_value()
+            if self._peek() == 0x2C:
+                self.i += 1
+                continue
+            if self._peek() == 0x7D:
+                self.i += 1
+                return
+            raise ValueError("JSON 对象格式无效")
+
+    def _skip_array(self) -> None:
+        self._expect(0x5B)
+        while True:
+            if self._peek() == 0x5D:
+                self.i += 1
+                return
+            self._skip_value()
+            if self._peek() == 0x2C:
+                self.i += 1
+                continue
+            if self._peek() == 0x5D:
+                self.i += 1
+                return
+            raise ValueError("JSON 数组格式无效")
+
+    def _walk_object(self, on_key) -> None:
+        self._expect(0x7B)
+        while True:
+            if self._peek() == 0x7D:
+                self.i += 1
+                return
+            key = self._parse_string()
+            self._expect(0x3A)
+            on_key(key)
+            if self._peek() == 0x2C:
+                self.i += 1
+                continue
+            if self._peek() == 0x7D:
+                self.i += 1
+                return
+            raise ValueError("JSON 对象格式无效")
+
+    def _parse_fact(self) -> dict:
+        self._expect(0x7B)
+        item = {}
+        wanted = {"start", "end", "accn", "fy", "fp", "form", "filed", "frame", "val"}
+        while True:
+            if self._peek() == 0x7D:
+                self.i += 1
+                return item
+            key = self._parse_string()
+            self._expect(0x3A)
+            if key in wanted:
+                item[key] = self._parse_scalar()
+            else:
+                self._skip_value()
+            if self._peek() == 0x2C:
+                self.i += 1
+                continue
+            if self._peek() == 0x7D:
+                self.i += 1
+                return item
+            raise ValueError("JSON 对象格式无效")
+
+    def _parse_scalar(self):
+        char = self._peek()
+        if char == 0x22:
+            return self._parse_string()
+        if char == 0x74:
+            return self._literal(b"true")
+        if char == 0x66:
+            return self._literal(b"false")
+        if char == 0x6E:
+            return self._literal(b"null")
+        if char in b"{[":
+            self._skip_value()
+            return None
+        return self._parse_number()
+
+
+def rows_from_company_facts(payload: bytes | str, *, cik: str, entity_name: str,
+                            filed_start: str, filed_end: str | None = None) -> list[dict]:
+    """Read companyfacts JSON without retaining taxonomies or dates this dataset drops.
+
+    Only us-gaap concepts, their units, and facts filed inside
+    ``filed_start``..``filed_end`` become rows. Other taxonomies, labels, and
+    historical facts are skipped and not kept.
+    """
+    if isinstance(payload, str):
+        data = payload.encode("utf-8")
+    else:
+        data = payload
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    filed_end = filed_end or filed_start
+    cursor = _JsonCursor(data)
+    cursor._ws()
+    if cursor.i >= cursor.n:
+        raise ValueError("SEC companyfacts 不是有效 JSON")
+    if cursor._peek() != 0x7B:
+        cursor._skip_value()
+        cursor._ws()
+        if cursor.i < cursor.n:
+            raise ValueError("SEC companyfacts 不是有效 JSON")
+        return []
+    rows: list[dict] = []
+    context = {"cik": cik, "entity_name": entity_name}
+
+    def on_root(key: str) -> None:
+        if key == "entityName":
+            if cursor._peek() == 0x22:
+                name = cursor._parse_string().strip()
+                if name:
+                    context["entity_name"] = name
+            else:
+                cursor._skip_value()
+        elif key == "facts":
+            _read_facts(cursor, rows, context, filed_start, filed_end)
+        else:
+            cursor._skip_value()
+
+    cursor._walk_object(on_root)
+    cursor._ws()
+    if cursor.i < cursor.n:
+        raise ValueError("SEC companyfacts 不是有效 JSON")
+    name = context["entity_name"]
+    for row in rows:
+        row["entity_name"] = name
+    return _unique(rows, _COMPANY_FACT_KEYS)
+
+
+def _read_facts(cursor: _JsonCursor, rows: list[dict], context: dict, filed_start: str, filed_end: str) -> None:
+    if cursor._peek() != 0x7B:
+        cursor._skip_value()
+        return
+
+    def on_taxonomy(key: str) -> None:
+        if key == "us-gaap":
+            _read_taxonomy(cursor, rows, context, filed_start, filed_end)
+        else:
+            cursor._skip_value()
+
+    cursor._walk_object(on_taxonomy)
+
+
+def _read_taxonomy(cursor: _JsonCursor, rows: list[dict], context: dict, filed_start: str, filed_end: str) -> None:
+    if cursor._peek() != 0x7B:
+        cursor._skip_value()
+        return
+
+    def on_tag(tag: str) -> None:
+        _read_concept(cursor, rows, context, tag, filed_start, filed_end)
+
+    cursor._walk_object(on_tag)
+
+
+def _read_concept(cursor: _JsonCursor, rows: list[dict], context: dict, tag: str,
+                  filed_start: str, filed_end: str) -> None:
+    if cursor._peek() != 0x7B:
+        cursor._skip_value()
+        return
+
+    def on_field(key: str) -> None:
+        if key == "units":
+            _read_units(cursor, rows, context, tag, filed_start, filed_end)
+        else:
+            cursor._skip_value()
+
+    cursor._walk_object(on_field)
+
+
+def _read_units(cursor: _JsonCursor, rows: list[dict], context: dict, tag: str,
+                filed_start: str, filed_end: str) -> None:
+    if cursor._peek() != 0x7B:
+        cursor._skip_value()
+        return
+
+    def on_unit(unit: str) -> None:
+        _read_fact_array(cursor, rows, context, tag, unit, filed_start, filed_end)
+
+    cursor._walk_object(on_unit)
+
+
+def _read_fact_array(cursor: _JsonCursor, rows: list[dict], context: dict, tag: str, unit: str,
+                     filed_start: str, filed_end: str) -> None:
+    if cursor._peek() != 0x5B:
+        cursor._skip_value()
+        return
+    cursor.i += 1
+    while True:
+        if cursor._peek() == 0x5D:
+            cursor.i += 1
+            return
+        if cursor._peek() == 0x7B:
+            item = cursor._parse_fact()
+            row = _company_fact_row(
+                context["cik"], context["entity_name"], tag, unit, item, filed_start, filed_end,
+            )
+            if row is not None:
+                rows.append(row)
+        else:
+            cursor._skip_value()
+        if cursor._peek() == 0x2C:
+            cursor.i += 1
+            continue
+        if cursor._peek() == 0x5D:
+            cursor.i += 1
+            return
+        raise ValueError("JSON 数组格式无效")
 
 
 def apply_fred_transform(points: list[tuple[date, Decimal]], freq: str, transform: str):
@@ -840,7 +1229,7 @@ class OfficialClient:
         self._lock = Lock()
         self._metrics_lock = Lock()
         self._metrics = {}
-        self._index_cache: dict[str, list[dict]] = {}
+        self._index_cache: OrderedDict[str, list[dict]] = OrderedDict()
         self._bls_cache: dict[str, tuple[float, dict]] = {}
         self._bls_day = date.min
         self._bls_count = 0
@@ -937,13 +1326,22 @@ class OfficialClient:
     def _sec_headers(self):
         return {"User-Agent": sec_user_agent(), "Accept-Encoding": "gzip, deflate", "Accept": "*/*"}
 
+    def _cache_index(self, key: str, rows: list[dict]) -> list[dict]:
+        cache = self._index_cache
+        cache[key] = rows
+        cache.move_to_end(key)
+        while len(cache) > SEC_INDEX_CACHE_LIMIT:
+            cache.popitem(last=False)
+        return rows
+
     def _master_index(self, dataset_id, day: date, cancelled) -> list[dict]:
         key = day.isoformat()
-        if key in self._index_cache:
-            return self._index_cache[key]
+        cached = self._index_cache.get(key)
+        if cached is not None:
+            self._index_cache.move_to_end(key)
+            return cached
         if day.weekday() >= 5:
-            self._index_cache[key] = []
-            return []
+            return self._cache_index(key, [])
         quarter = (day.month - 1) // 3 + 1
         url = (
             "https://www.sec.gov/Archives/edgar/daily-index/"
@@ -951,16 +1349,14 @@ class OfficialClient:
         )
         response = self._send(dataset_id, "GET", url, cancelled=cancelled, headers=self._sec_headers())
         if response.status_code == 404:
-            self._index_cache[key] = []
-            return []
+            return self._cache_index(key, [])
         if response.status_code != 200:
             raise RequestError(f"SEC 每日索引 HTTP {response.status_code}", retryable=response.status_code >= 500, stop_dataset=True)
         text = response.content.decode("utf-8", "replace")
         if "\ufffd" in text[:200]:
             text = response.content.decode("latin-1")
         rows = [row for row in parse_master_index(text) if row["filing_date"] == key]
-        self._index_cache[key] = rows
-        return rows
+        return self._cache_index(key, rows)
 
     def _submission(self, dataset_id, filing: dict, cancelled) -> str:
         filename = filing["filename"].lstrip("/")
@@ -976,20 +1372,55 @@ class OfficialClient:
             )
         return response.content.decode("utf-8", "replace")
 
-    def _company_facts(self, dataset_id, cik: str, cancelled) -> dict | None:
+    def _company_fact_rows(self, dataset_id, cik: str, entity_name: str, filed_start: str,
+                           filed_end: str, cancelled) -> list[dict]:
+        """Fetch one company's facts and keep only the partition's us-gaap rows.
+
+        The response body is released before this returns. Historical facts and
+        other taxonomies are never materialized.
+        """
         response = self._send(
             dataset_id, "GET", f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json",
             cancelled=cancelled, headers=self._sec_headers(),
         )
-        if response.status_code == 404:
-            return None
-        if response.status_code != 200:
-            raise RequestError(f"SEC companyfacts HTTP {response.status_code}", retryable=True, stop_dataset=True)
         try:
-            payload = response.json(parse_float=Decimal)
-        except ValueError as exc:
-            raise RequestError("SEC companyfacts 不是有效 JSON", retryable=True, stop_dataset=True) from exc
-        return payload if isinstance(payload, dict) else None
+            if response.status_code == 404:
+                return []
+            if response.status_code != 200:
+                raise RequestError(f"SEC companyfacts HTTP {response.status_code}", retryable=True, stop_dataset=True)
+            body = response.content
+            try:
+                return rows_from_company_facts(
+                    body, cik=cik, entity_name=entity_name, filed_start=filed_start, filed_end=filed_end,
+                )
+            except IngestError:
+                raise
+            except ValueError as exc:
+                raise RequestError("SEC companyfacts 不是有效 JSON", retryable=True, stop_dataset=True) from exc
+        finally:
+            response.close()
+
+    def iter_company_facts(self, profile, params, *, cancelled=None, metrics=True):
+        """Yield one company's rows, then drop them before the next company is read."""
+        dataset_id = profile.get("id") or profile["api_name"]
+        start, end = _window(profile, params)
+        filed_start, filed_end = start.isoformat(), end.isoformat()
+        seen = set()
+        total = 0
+        try:
+            for filing in self._master_index(dataset_id, start, cancelled):
+                if filing["form_type"] not in FINANCIAL_FORMS or filing["cik"] in seen:
+                    continue
+                seen.add(filing["cik"])
+                rows = self._company_fact_rows(
+                    dataset_id, filing["cik"], filing["company_name"], filed_start, filed_end, cancelled,
+                )
+                total += len(rows)
+                if rows:
+                    yield rows
+        finally:
+            if metrics:
+                self._add(dataset_id, response_rows=total)
 
     def _fred_points(self, dataset_id, series_id: str, start: str, cancelled):
         key = (os.environ.get("FRED_API_KEY") or "").strip()
@@ -1080,17 +1511,12 @@ class OfficialClient:
         if api_name == "sec_filing_index":
             return self._master_index(dataset_id, start, cancelled)
         if api_name == "sec_company_facts":
+            # Direct query() callers still receive the day's rows. Ingestion does
+            # not use this list: it writes each company from iter_company_facts
+            # and releases that company before the next download.
             rows = []
-            seen = set()
-            for filing in self._master_index(dataset_id, start, cancelled):
-                if filing["form_type"] not in FINANCIAL_FORMS or filing["cik"] in seen:
-                    continue
-                seen.add(filing["cik"])
-                payload = self._company_facts(dataset_id, filing["cik"], cancelled)
-                if payload:
-                    rows.extend(parse_company_facts(
-                        payload, cik=filing["cik"], entity_name=filing["company_name"], filed_on=start.isoformat(),
-                    ))
+            for company_rows in self.iter_company_facts(profile, params, cancelled=cancelled, metrics=False):
+                rows.extend(company_rows)
             return rows
         if api_name == "sec_form4_trade":
             rows = []

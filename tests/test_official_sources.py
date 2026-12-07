@@ -1,7 +1,7 @@
 """Official incremental datasets: profiles, fixtures, ops and the public catalog."""
 
 import argparse
-from datetime import date
+from datetime import date, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,9 +20,10 @@ from financedb.catalog import catalog_snapshot, load_profiles
 from financedb.ingest import plan_partitions, run_ingestion
 from financedb.official_sources import (
     BLS_NOTICE, CHINABOND_NOTICE, DOL_NOTICE, FRED_NOTICE, NYFED_NOTICE, OFFICIAL_DATASET_IDS,
-    SEC_NOTICE, TREASURY_NOTICE, OfficialClient, apply_fred_transform, credit_curve_rows,
-    normalize_13f_value, parse_13f_submission, parse_bls_schedule, parse_bls_series,
+    SEC_INDEX_CACHE_LIMIT, SEC_NOTICE, TREASURY_NOTICE, OfficialClient, apply_fred_transform,
+    credit_curve_rows, normalize_13f_value, parse_13f_submission, parse_bls_schedule, parse_bls_series,
     parse_claims_csv, parse_company_facts, parse_form4_submission, parse_master_index,
+    rows_from_company_facts,
 )
 from financedb.ops import JobManager, history_backfill_tree, runnable
 from financedb.public_query import PublicQuery
@@ -299,6 +300,189 @@ class OfficialSourceTest(unittest.TestCase):
             client.close()
         self.assertEqual(result["datasets"][0]["status"], "failed")
         self.assertIn("FINANCEDB_SEC_CONTACT", result["datasets"][0]["message"])
+
+    def test_company_facts_keep_only_the_filing_window(self):
+        skipped = "x" * 200_000
+        payload = {
+            "facts": {
+                "dei": {"EntityRegistrantName": {"label": skipped, "units": {"pure": [
+                    {"end": "2024-01-02", "val": 9, "accn": "0000000000-24-000009", "filed": "2024-01-02"},
+                ]}}},
+                "us-gaap": {"Assets": {
+                    "label": skipped,
+                    "description": skipped,
+                    "units": {"USD": [
+                        {"end": "2022-09-24", "val": 1, "accn": "0000320193-23-000001", "fy": 2022, "fp": "FY",
+                         "form": "10-K", "filed": "2023-11-03"},
+                        {"end": "2023-09-30", "val": 123.5, "accn": "0000320193-24-000001", "fy": 2023, "fp": "FY",
+                         "form": "10-K", "filed": "2024-01-02", "frame": "CY2023", "start": "2022-10-01"},
+                        {"end": "2023-12-30", "val": 130, "accn": "0000320193-24-000004", "fy": 2024, "fp": "Q1",
+                         "form": "10-Q", "filed": "2024-01-03"},
+                    ], "shares": [
+                        {"end": "2023-09-30", "val": 1000, "accn": "0000320193-24-000001", "filed": "2024-01-02"},
+                    ]},
+                }},
+            },
+            "entityName": "Soci\u00e9t\u00e9",
+        }
+        encoded = json.dumps(payload).encode()
+        self.assertGreater(len(encoded), len(skipped))
+        rows = rows_from_company_facts(
+            encoded, cik="0000320193", entity_name="Fallback", filed_start="2024-01-02", filed_end="2024-01-02",
+        )
+        self.assertEqual([(row["tag"], row["unit"], row["value"], row["filed_date"]) for row in rows], [
+            ("Assets", "USD", "123.5", "2024-01-02"),
+            ("Assets", "shares", "1000", "2024-01-02"),
+        ])
+        self.assertEqual(rows[0]["entity_name"], "Société")
+        self.assertEqual(rows[0]["start_date"], "2022-10-01")
+        self.assertNotIn(skipped, json.dumps(rows))
+        window = rows_from_company_facts(
+            encoded, cik="0000320193", entity_name="Fallback", filed_start="2024-01-02", filed_end="2024-01-03",
+        )
+        self.assertEqual([row["filed_date"] for row in window], ["2024-01-02", "2024-01-03", "2024-01-02"])
+        same = parse_company_facts(FACTS, cik="0000320193", entity_name="Apple Inc", filed_on="2024-01-02")
+        streamed = rows_from_company_facts(
+            json.dumps(FACTS).encode(), cik="0000320193", entity_name="Apple Inc", filed_start="2024-01-02",
+        )
+        self.assertEqual(streamed, same)
+        self.assertEqual(rows_from_company_facts(b"[]", cik="1", entity_name="", filed_start="2024-01-02"), [])
+        with self.assertRaises(ValueError):
+            rows_from_company_facts(b"{", cik="1", entity_name="", filed_start="2024-01-02")
+
+    def test_company_facts_are_written_one_company_at_a_time(self):
+        index = """Description: Daily Index
+CIK|Company Name|Form Type|Date Filed|File Name
+--------------------------------------------------------------------------------
+320193|Apple Inc|10-K|20240102|edgar/data/320193/000032019324000001/0000320193-24-000001.txt
+320193|Apple Inc|10-Q|20240102|edgar/data/320193/000032019324000003/0000320193-24-000003.txt
+789019|Microsoft Corp|10-Q|20240102|edgar/data/789019/000078901924000001/0000789019-24-000001.txt
+999999|Skip Co|8-K|20240102|edgar/data/999999/000099999924000001/0000999999-24-000001.txt
+"""
+        apple_value = {"current": 123.5}
+
+        def payload(name, tag, value, accession, form):
+            return json.dumps({
+                "facts": {
+                    "dei": {"Ignored": {"label": "y" * 10000, "units": {"pure": [
+                        {"end": "2024-01-02", "val": 1, "accn": "0000000000-24-000009", "filed": "2024-01-02"},
+                    ]}}},
+                    "us-gaap": {tag: {"units": {"USD": [
+                        {"end": "2020-09-26", "val": 1, "accn": "0000000000-20-000001", "filed": "2020-11-01",
+                         "form": form, "fy": 2020, "fp": "FY"},
+                        {"end": "2023-09-30", "val": value, "accn": accession, "filed": "2024-01-02",
+                         "form": form, "fy": 2023, "fp": "FY", "frame": "CY2023"},
+                    ]}}},
+                },
+                "entityName": name,
+            }).encode()
+
+        paths = []
+
+        def respond(request):
+            paths.append(request.url.path)
+            if request.url.path.endswith("master.20240102.idx"):
+                return httpx.Response(200, text=index)
+            if request.url.path.endswith("CIK0000320193.json"):
+                return httpx.Response(200, content=payload(
+                    "Apple Inc.", "Assets", apple_value["current"], "0000320193-24-000001", "10-K",
+                ))
+            if request.url.path.endswith("CIK0000789019.json"):
+                return httpx.Response(200, content=payload(
+                    "Microsoft Corporation", "Liabilities", 50, "0000789019-24-000001", "10-Q",
+                ))
+            raise AssertionError(request.url)
+
+        store = Store(self.url)
+        self.addCleanup(store.close)
+        store.initialize()
+        batches = []
+        commits = []
+        original_apply = store.apply_business_rows
+        original_commit = store.commit_partition
+
+        def apply(profile, rows):
+            batches.append(sorted({row["cik"] for row in rows}))
+            return original_apply(profile, rows)
+
+        def commit(profile, partition_id, params, rows, **kwargs):
+            if profile.get("id") == "sec_company_facts":
+                commits.append((len(rows), kwargs.get("source_count"), kwargs.get("row_count"), kwargs.get("status")))
+            return original_commit(profile, partition_id, params, rows, **kwargs)
+
+        store.apply_business_rows = apply
+        store.commit_partition = commit
+        profile = self.profiles["sec_company_facts"]
+        with patch.dict(os.environ, {"FINANCEDB_SEC_CONTACT": "Test Contact tester@example.com"}, clear=False):
+            client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+            result = run_ingestion(
+                store, self.profiles, ["sec_company_facts"], client=client, mode="history",
+                start="2024-01-02", end="2024-01-02", today="2024-01-03",
+            )
+            queried = client.query(profile, {"filed_date": "2024-01-02"})
+            client.close()
+        self.assertEqual(result["datasets"][0]["status"], "complete", result)
+        self.assertEqual(batches, [["0000320193"], ["0000789019"]])
+        self.assertEqual(commits, [(0, 2, 2, "complete")])
+        self.assertEqual(store.row_count("sec_company_facts"), 2)
+        apple = store.query_rows(profile, code="0000320193")["rows"]
+        self.assertEqual([(row["tag"], row["value"], row["entity_name"]) for row in apple], [
+            ("Assets", "123.5", "Apple Inc."),
+        ])
+        microsoft = store.query_rows(profile, code="0000789019")["rows"]
+        self.assertEqual(microsoft[0]["entity_name"], "Microsoft Corporation")
+        self.assertEqual(microsoft[0]["value"], "50")
+        self.assertEqual([row["tag"] for row in queried], ["Assets", "Liabilities"])
+        self.assertEqual(sum(path.endswith("CIK0000320193.json") for path in paths), 2)
+        self.assertFalse(any("CIK0000999999" in path for path in paths))
+
+        apple_value["current"] = 200
+        paths.clear()
+        batches.clear()
+        with patch.dict(os.environ, {"FINANCEDB_SEC_CONTACT": "Test Contact tester@example.com"}, clear=False):
+            again = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+            refreshed = run_ingestion(
+                store, self.profiles, ["sec_company_facts"], client=again, mode="history",
+                start="2024-01-02", end="2024-01-02", today="2024-01-03", refresh_dataset="sec_company_facts",
+            )
+            again.close()
+        self.assertEqual(refreshed["datasets"][0]["status"], "complete", refreshed)
+        self.assertEqual(store.row_count("sec_company_facts"), 2)
+        self.assertEqual(store.query_rows(profile, code="0000320193")["rows"][0]["value"], "200")
+        self.assertEqual(batches, [["0000320193"], ["0000789019"]])
+
+    def test_sec_index_cache_drops_the_oldest_day(self):
+        calls = []
+
+        def respond(request):
+            calls.append(request.url.path)
+            return httpx.Response(404)
+
+        with patch.dict(os.environ, {"FINANCEDB_SEC_CONTACT": "Test Contact tester@example.com"}, clear=False):
+            client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+            self.addCleanup(client.close)
+            days = []
+            day = date(2024, 1, 2)
+            while len(days) < SEC_INDEX_CACHE_LIMIT + 3:
+                if day.weekday() < 5:
+                    days.append(day)
+                day += timedelta(days=1)
+            for item in days:
+                self.assertEqual(client._master_index("sec_filing_index", item, None), [])
+            self.assertEqual(len(client._index_cache), SEC_INDEX_CACHE_LIMIT)
+            self.assertNotIn(days[0].isoformat(), client._index_cache)
+            self.assertIn(days[-1].isoformat(), client._index_cache)
+            before = len(calls)
+            self.assertEqual(client._master_index("sec_filing_index", days[3], None), [])
+            self.assertEqual(len(calls), before)
+            extra = days[-1] + timedelta(days=1)
+            while extra.weekday() >= 5:
+                extra += timedelta(days=1)
+            client._master_index("sec_filing_index", extra, None)
+            self.assertEqual(len(client._index_cache), SEC_INDEX_CACHE_LIMIT)
+            self.assertIn(days[3].isoformat(), client._index_cache)
+            self.assertNotIn(days[4].isoformat(), client._index_cache)
+            self.assertEqual(SEC_INDEX_CACHE_LIMIT, 32)
 
     def test_operations_and_public_api_list_the_new_datasets(self):
         snapshot = catalog_snapshot(self.profiles)
