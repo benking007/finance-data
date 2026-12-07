@@ -775,7 +775,7 @@ def parse_cfets(payload, expected: str) -> list[dict]:
     if not isinstance(records, list):
         raise IngestError("货币网估值没有记录列表")
     rows = []
-    seen = set()
+    kept = set()
     for item in records:
         if not isinstance(item, dict):
             continue
@@ -783,9 +783,6 @@ def parse_cfets(payload, expected: str) -> list[dict]:
         when = str(item.get("showDate") or "")[:10]
         if not re.fullmatch(r"[0-9A-Za-z.]{6,24}", code) or when != expected:
             raise IngestError("货币网估值的债券代码或日期对不上")
-        if code in seen:
-            raise IngestError(f"货币网同一天重复给出 {code}")
-        seen.add(code)
         duration = _decimal(item.get("mdfdDrtn"))
         dirty = _decimal(item.get("vfullPrice"))
         if duration is None or dirty is None:
@@ -800,8 +797,13 @@ def parse_cfets(payload, expected: str) -> list[dict]:
             number = _decimal(item.get(raw_name))
             if number is not None:
                 row[field] = _num(number)
-        rows.append(row)
-    return _unique(rows, ("bond_code", "value_date"))
+        # One day's list can repeat a bond. Keep the first row that has a
+        # duration and a dirty price so the partition still completes.
+        identity = (row["bond_code"], row["value_date"])
+        if identity not in kept:
+            kept.add(identity)
+            rows.append(row)
+    return rows
 
 
 def _clip(rows: list[dict], field: str, start: date, end: date) -> list[dict]:

@@ -13,10 +13,11 @@ import unittest
 import httpx
 
 from financedb.catalog import catalog_snapshot, load_profiles
-from financedb.ingest import run_ingestion
+from financedb.ingest import IngestError, run_ingestion
 from financedb.business_tables import business_tables, project_fields
 from financedb.official_next import (
-    FRED_NEXT, _fred_rows, parse_budget, parse_credit_text, parse_fai, parse_retail, parse_tight_oil, parse_trade,
+    FRED_NEXT, _fred_rows, parse_budget, parse_cfets, parse_credit_text, parse_fai, parse_retail, parse_tight_oil,
+    parse_trade,
 )
 from financedb.official_sources import OFFICIAL_DATASET_IDS, OfficialClient
 from financedb.public_query import PublicQuery
@@ -376,6 +377,56 @@ class NextOfficialTest(unittest.TestCase):
         self.assertTrue(any(row["series_id"] == "permian" and row["obs_date"] == "2024-01-31" for row in supply))
         self.assertFalse(any(row["obs_date"] == "2024-03-31" and row["series_id"] == "permian" for row in supply))
         self.assertIn("MCRFPUS2", {row["series_id"] for row in supply})
+
+    def test_same_day_repeated_bond_keeps_first_priced_row_and_completes(self):
+        day = "2024-01-02"
+        priced = {
+            "bondName": "22国开19", "showDate": day,
+            "vnetPrice": "100.1", "vyield": "2.35", "vltnCnvxty": "80", "bssPntVl": "0.08",
+        }
+        records = [
+            {"bondcode": "220219", "bondName": "22国开19", "showDate": day},
+            {"bondcode": "220219", "vfullPrice": "101.2", "mdfdDrtn": "8.1", **priced},
+            {"bondcode": "220219", "bondName": "22国开19-后一条", "showDate": day,
+             "vfullPrice": "109.9", "vnetPrice": "108", "vyield": "1.11", "mdfdDrtn": "7.2"},
+            {"bondcode": "220219", "vfullPrice": "101.2", "mdfdDrtn": "8.1", **priced},
+            {"bondcode": "230001.IB", "bondName": "示例国债", "showDate": day, "vfullPrice": "99.5", "mdfdDrtn": "3"},
+        ]
+        rows = parse_cfets({"head": {"rep_code": "200"}, "records": records}, day)
+        self.assertEqual([row["bond_code"] for row in rows], ["220219", "230001.IB"])
+        self.assertEqual(rows[0]["dirty_price"], "101.2")
+        self.assertEqual(rows[0]["bond_name"], "22国开19")
+        self.assertEqual(rows[0]["yield_pct"], "2.35")
+        self.assertEqual(rows[0]["value_date"], day)
+        with self.assertRaisesRegex(IngestError, "日期对不上"):
+            parse_cfets({"head": {"rep_code": "200"}, "records": [
+                {"bondcode": "220219", "showDate": "2024-01-03", "vfullPrice": "101.2", "mdfdDrtn": "8.1"},
+            ]}, day)
+
+        def respond(request):
+            url = str(request.url)
+            self.assertIn("chinamoney.org.cn", url)
+            if "ClsBndValCount" in url:
+                return httpx.Response(200, json={"data": {"total": 2}})
+            if "ClsBndVal" in url:
+                return httpx.Response(200, json={"head": {"rep_code": "200"}, "records": records})
+            raise AssertionError(url)
+
+        store = Store(self.url)
+        self.addCleanup(store.close)
+        store.initialize()
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        outcome = run_ingestion(
+            store, self.profiles, ["cn_cfets_valuation"], client=client, mode="history",
+            start=day, end=day, today="2024-04-01",
+        )
+        client.close()
+        self.assertEqual(outcome["datasets"][0]["status"], "complete", outcome)
+        saved = store.query_rows(self.profiles["cn_cfets_valuation"], code="220219")["rows"]
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["dirty_price"], "101.2")
+        self.assertEqual(saved[0]["bond_name"], "22国开19")
+        self.assertEqual(len(store.query_rows(self.profiles["cn_cfets_valuation"])["rows"]), 2)
 
 
 if __name__ == "__main__":
