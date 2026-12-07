@@ -1545,6 +1545,10 @@ class _FetchedPartition:
     incomplete_reason: str | None = None
     pagination_error: str | None = None
     partial_rows: list[dict[str, Any]] | None = None
+    # sec_company_facts writes each company before the next download. The
+    # checkpoint then records these counts without reading the whole day back.
+    written_source_count: int | None = None
+    written_row_count: int | None = None
 
 
 def _verified_fund_history(client, profile, selectors, cancelled):
@@ -2029,11 +2033,36 @@ class _DatasetPull:
                 raise
             return False
 
+    def _company_facts_batches(self, partition):
+        if self.auditor is not None or self.membership_preview or self.profile.get("api_name") != "sec_company_facts":
+            return None
+        client = getattr(self.client, "official", None) or self.client
+        iterate = getattr(client, "iter_company_facts", None)
+        if not callable(iterate):
+            return None
+        return iterate(self.profile, partition.params, cancelled=self._network_cancelled)
+
+    def _fetch_company_facts(self, partition, batches):
+        source_count = 0
+        row_count = 0
+        for company_rows in batches:
+            validated = _validated_rows(self.profile, partition, company_rows)
+            source_count += len(validated)
+            row_count += len(validated)
+            if validated:
+                self._stored(self.store.apply_business_rows, self.profile, validated)
+        return _FetchedPartition(
+            [], [], False, False, written_source_count=source_count, written_row_count=row_count,
+        )
+
     def _fetch(self, partition, probe_needs_daily=False):
         _check_cancelled(self._network_cancelled)
         if partition.probe_children:
             empty = not probe_needs_daily and self._probe_empty_range(partition, self.profile)
             return _FetchedPartition([], [], False, False, probe_needs_daily=not empty)
+        batches = self._company_facts_batches(partition)
+        if batches is not None:
+            return self._fetch_company_facts(partition, batches)
         try:
             result = fetch_validated_partition(self.client, self.profile, partition, self._network_cancelled)
         except MissingSourceData:
@@ -2087,7 +2116,7 @@ class _DatasetPull:
         except IngestError:
             return False
 
-    def _record(self, partition_id, partition, rows, *, status, source_count, message=""):
+    def _record(self, partition_id, partition, rows, *, status, source_count, message="", row_count=None):
         if self.auditor is not None:
             return self._stored(self.auditor.observe, self.profile, partition_id, partition, rows,
                                 status=status, source_count=source_count)
@@ -2097,6 +2126,8 @@ class _DatasetPull:
             checkpoint = {"checkpoint_observed_at": self.snapshot_observed_at} if self.snapshot_observed_at else {}
             if self.current_membership_observed_at:
                 checkpoint["current_membership_observed_at"] = self.current_membership_observed_at
+            if row_count is not None:
+                checkpoint["row_count"] = row_count
             saved = self._stored(self.store.commit_partition, self.profile, partition_id, partition.params, rows,
                                  status=status, source_count=source_count, message=message, **checkpoint)
         except SQLAlchemyError as exc:
@@ -2182,6 +2213,26 @@ class _DatasetPull:
                 raise error
             return False
         self._gateway_failures = 0
+
+        if result.written_source_count is not None:
+            row_count = result.written_row_count or 0
+            state = "complete" if row_count else "empty"
+            try:
+                saved = self._record(
+                    partition_id, partition, [], status=state, source_count=result.written_source_count,
+                    row_count=row_count,
+                )
+            except BusinessFieldError as exc:
+                self._failure(partition_id, partition, IngestError(str(exc)))
+                return False
+            if saved is None:
+                return False
+            count = saved.get("row_count", row_count)
+            self.meter.completed += 1
+            self.meter.empty_partitions += int(not row_count)
+            self.meter.rows += count
+            self.meter.emit("partition_progress", partition_status=state, row_count=count, **details)
+            return True
 
         if result.capped or result.probe_needs_daily:
             coverage_gaps = []

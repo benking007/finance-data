@@ -750,7 +750,7 @@ class Store:
         return result
 
     def commit_partition(self, profile, partition_id, params, rows, *, status="complete", source_count=None, message="",
-                         checkpoint_observed_at=None, current_membership_observed_at=None):
+                         checkpoint_observed_at=None, current_membership_observed_at=None, row_count=None):
         dataset_id = _profile_id(profile)
         table = business_tables[dataset_id]
         observed_at = timestamp()
@@ -759,7 +759,8 @@ class Store:
         batch = {
             "dataset_id": dataset_id, "partition_id": partition_id, "params": json_text(params),
             "status": status, "source_count": len(rows) if source_count is None else int(source_count),
-            "row_count": len(current), "message": message[:1024], "updated_at": checkpoint_observed_at or observed_at,
+            "row_count": len(current) if row_count is None else int(row_count),
+            "message": message[:1024], "updated_at": checkpoint_observed_at or observed_at,
         }
         with self._write_transaction() as conn:
             if current_membership_observed_at is not None:

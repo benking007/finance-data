@@ -39,6 +39,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 不改已经入库的 Tushare 表，也不改已经入库的官方表的列和业务键。
 - 测试用夹具，不请求真实上游。
 - SEC 必须设置 `FINANCEDB_SEC_CONTACT`（或 `SEC_CONTACT`），内容是真实姓名和邮箱。
+- `sec_company_facts` 不把整份 companyfacts 历史解析进内存。只保留 us-gaap 里落在该分片申报日窗口的概念、单位和事实；每家公司按业务键覆盖写入后就释放，不把当天所有公司堆成一次回读。SEC 每日索引缓存最多 32 天，超出后淘汰最久未用的日期。
 - `FRED_API_KEY` 可以空着。空着时读 `fredgraph.csv`；设了之后先试 FRED API，失败再改读 CSV。
 
 ## 已在 main 的官方表
