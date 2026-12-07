@@ -45,7 +45,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 ## 已在 main 的官方表
 
-第一批随 PR #1 进入 main，合并提交 `9f533d7`，12 张。第二批随 PR #2 进入 main，合并提交 `06628736`，13 张。名称和范围见 [datasets.md](datasets.md)。
+第一批随 PR #1 进入 main，合并提交 `9f533d7`，12 张。第二批随 PR #2 进入 main，合并提交 `06628736`，13 张。第三批 18 张都进公开 API。名称和范围见 [datasets.md](datasets.md)。
 
 `fred_us_macro` 只有五条：`CPIAUCSL`、`CPILFESL`、`A191RL1Q225SBEA`、`A191RO1Q156NBEA`、`WALCL`。不要往这张表加序列。第二批的财政、活动和 ICE 利差在 `fred_us_series`。
 

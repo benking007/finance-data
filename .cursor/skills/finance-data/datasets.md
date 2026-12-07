@@ -52,3 +52,30 @@ PR #2，合并提交 `06628736`。
 `eia_weekly_petroleum` 是 `WCESTUS1`、`WGTSTUS1`、`WPULEUS3`，不含库欣现货 `RWTC`。`eia_monthly_supply` 是 `MCRFPUS2`（千桶/日）和八个致密油产区的已实现月份；预测月不入库。
 
 统计局、财政部、央行这几张的历史下界是 `2016-01-01`。`cn_bop_bpm6` 的增量窗口是 800 天，更早的修订要重跑历史。`cn_cfets_valuation` 按日取最新已披露子集，最多约 10 个交易日，不逐年回补。
+
+## 第三批
+
+18 张，都进公开 API 和在线说明书。
+
+| id | 标题 |
+| --- | --- |
+| `ecb_key_rate` | ECB 三大政策利率。只存公布日，不前向填充 |
+| `ecb_yield_curve` | 欧元区国债曲线，AAA 与全部国家，六个期限 |
+| `ecb_fx` | 1 欧元兑 20 个仍在公布的货币 |
+| `bis_policy_rate` | BIS 政策利率。名单冻结，欧元区只用 `XM` |
+| `fed_h6_money` | H.6 货币存量。`value` 不乘 `multiplier` |
+| `fed_h10_fx` | H.10 汇率。报价方向按文件原样 |
+| `cftc_futures_cot` | 同一 CFTC 资源里除黄金以外的期货分类持仓 |
+| `eia_weekly_stocks` | 战略储备、馏分油、本土 48 州天然气合计。不含现货价 |
+| `lme_closing_stock` | LME 九种金属每个营业日的全球合计。不接逐仓 |
+| `issuer_bullion_holding` | GLD、GLDM 档案实物持仓；IAU、SLV 只在写明吨或盎司的日期落行 |
+| `us_etf_constituent` | SPY、QQQ 官方成分与权重。不回补文件里没有的日期 |
+| `cn_sf_flow` | 2021 年起社融增量 12 个当月分项。合计仍在 `sf_month` |
+| `cn_budget_rev` | 一般公共预算累计收入 |
+| `cn_gov_fund` | 政府性基金预算收支 |
+| `cn_house_sales` | 商品房销售面积 |
+| `cn_cb_assets` | 货币当局总资产 |
+| `cn_annual_release` | 全年财政、保险资产、年末外储、年度货物贸易顺差。每行有官方稿 URL |
+| `hb_labor_ss` | 湖北就业与社保。不是全国城镇调查失业率 |
+
+`cftc_comex_gold` 仍只有黄金。`eia_weekly_petroleum` 仍只有原来的三条。`fred_us_macro` 和 `fred_us_series` 不收 H.6、H.10。

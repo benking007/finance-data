@@ -21,7 +21,7 @@ python -m financedb import-fin-data-history --source fin-data-export.sqlite
 
 不要传入 fin-data 的数据库地址。带 `://` 的参数会被拒绝。
 
-会变换后导入的范围：`cftc_comex_gold`；`eia_weekly_petroleum`（产品 218、219）；`eia_monthly_supply` 里的 `MCRFPUS2`（产品 215）；`cn_retail`、`cn_fai`、`cn_goods_trade`、`cn_dev_inv`、`cn_budget_exp`、`cn_rmb_credit`、`cn_bop_bpm6`、`us_tic_ltn`（产品 192、194、195、198、197、199、201、211）；`cn_cfets_valuation`（产品 298）；`fred_us_series` 里除 `MORTGAGE30US` 以外的序列。同一事实取更新的、窗口盖住该日的那一批。
+会变换后导入的范围：`cftc_comex_gold`；`eia_weekly_petroleum`（产品 218、219）；`eia_monthly_supply` 里的 `MCRFPUS2`（产品 215）；`cn_retail`、`cn_fai`、`cn_goods_trade`、`cn_dev_inv`、`cn_budget_exp`、`cn_rmb_credit`、`cn_bop_bpm6`、`us_tic_ltn`（产品 192、194、195、198、197、199、201、211）；`cn_cfets_valuation`（产品 298）；`fred_us_series` 里除 `MORTGAGE30US` 以外的序列；`lme_closing_stock`（产品 289，且来源名是 `LME:official-public-closing-stock`）。同一事实取更新的、窗口盖住该日的那一批。`LME:licensed-warehouse-export` 不导入。
 
 不导入：
 
@@ -29,6 +29,9 @@ python -m financedb import-fin-data-history --source fin-data-export.sqlite
 - 致密油八个产区。产品 216 只存加总 `150011054`，拆不回八个产区。
 - 产品 220 的库欣现货 `RWTC`。
 - `cn_macro_monthly` 的问财口径。导出文件里可以有这张表，导入程序不读它。
+- `global_metal_etp_holdings` 和 `global_metal_etp_flow`。金银 ETF 持仓改从发行商页面抓。
+- 产品 205 的湖北就业与社保事实。增量从湖北人社页面抓。
+- 年度财政、保险资产、外储和货物贸易顺差的 JSON。年度表改从官方稿抓，不从月度表抄。
 
 `fred_us_series` 的同比序列（`AHETPI`、`INDPRO`）只能带上已经算好的同比，源表没有原始水平，`raw_value` 留空。`us_macro_monthly` 的采集起点是 2015-01-01，更早的不在这张源表里。
 
@@ -36,16 +39,12 @@ python -m financedb import-fin-data-history --source fin-data-export.sqlite
 
 本库还没有这些独立上游的采集器。迁完，或明确停用之后，再关 fin-data。
 
-- LME 公开库存
 - 华证 ESG
-- 金银 ETF 发行商持仓
 - BIS 有效汇率
 - SIA 半导体销售额
 - 德国联邦银行 10 年期实际利率
 - 库欣 WTI 现货（`RWTC`）
 - 问财宏观
-- 每年 2 月的年度财政 JSON
-- 就业与社保（fin-data 产品 205）
 - OECD CLI
 - 中国货币网汇率中间价原文（本库只有债券估值 `cn_cfets_valuation`）
 

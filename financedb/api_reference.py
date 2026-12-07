@@ -303,6 +303,135 @@ _OFFICIAL_SAMPLES = {
             "noncomm_net": "120", "open_interest": "500", "source": "CFTC",
         },
     },
+    "ecb_key_rate": {
+        "query": {"code": "DFR", "start": "2024-01-01", "end": "2024-01-01"},
+        "row": {
+            "series_id": "DFR", "series_title": "存款便利", "obs_date": "2024-01-01",
+            "value": "4", "unit": "%", "source": "ECB",
+        },
+    },
+    "ecb_yield_curve": {
+        "query": {"code": "AAA", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "curve_id": "AAA", "tenor": "10Y", "obs_date": "2024-01-02",
+            "value": "2.5", "unit": "%", "source": "ECB",
+        },
+    },
+    "ecb_fx": {
+        "query": {"code": "USD", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "currency": "USD", "obs_date": "2024-01-02", "rate": "1.09",
+            "quote": "foreign per 1 EUR", "source": "ECB",
+        },
+    },
+    "bis_policy_rate": {
+        "query": {"code": "US", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "ref_area": "US", "area_name": "United States", "obs_date": "2024-01-02",
+            "rate": "5.5", "unit": "%", "source": "BIS",
+        },
+    },
+    "fed_h6_money": {
+        "query": {"code": "M2SL", "start": "2024-01-31", "end": "2024-01-31"},
+        "row": {
+            "series_id": "M2SL", "series_title": "M2", "obs_date": "2024-01-31",
+            "value": "21000", "multiplier": "1000000000", "unit": "Bil. of $", "source": "Federal Reserve Board",
+        },
+    },
+    "fed_h10_fx": {
+        "query": {"code": "RXI_N.A", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "series_id": "RXI_N.A", "currency": "JPY", "obs_date": "2024-01-02",
+            "rate": "148.2", "quote": "JPY per 1 USD", "unit": "JPY", "source": "Federal Reserve Board",
+        },
+    },
+    "cftc_futures_cot": {
+        "query": {"code": "067651", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "market_code": "067651", "market_name": "WTI CRUDE OIL", "report_date": "2024-01-02",
+            "noncomm_long": "300", "noncomm_short": "100", "noncomm_net": "200",
+            "open_interest": "800", "source": "CFTC",
+        },
+    },
+    "eia_weekly_stocks": {
+        "query": {"code": "WCSSTUS1", "start": "2024-01-05", "end": "2024-01-05"},
+        "row": {
+            "series_id": "WCSSTUS1", "series_title": "美国战略储备原油库存", "obs_date": "2024-01-05",
+            "value": "360000", "unit": "千桶", "source": "EIA",
+        },
+    },
+    "lme_closing_stock": {
+        "query": {"code": "CA", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "metal_code": "CA", "trade_date": "2024-01-02", "inventory_close": "100",
+            "unit": "公吨", "source": "LME",
+        },
+    },
+    "issuer_bullion_holding": {
+        "query": {"code": "GLD", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "ticker": "GLD", "as_of": "2024-01-02", "tons": "900", "ounces": "28000000",
+            "nav_usd": "60000000000", "source": "SPDR",
+        },
+    },
+    "us_etf_constituent": {
+        "query": {"code": "SPY", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "fund": "SPY", "holdings_date": "2024-01-02", "ticker": "AAPL", "name": "Apple",
+            "weight": "7.1", "shares": "170000000", "source": "SSGA",
+        },
+    },
+    "cn_sf_flow": {
+        "query": {"code": "人民币贷款", "start": "2024-01-31", "end": "2024-01-31"},
+        "row": {
+            "item_code": "人民币贷款", "item_name": "人民币贷款", "period_end": "2024-01-31",
+            "value": "4500", "unit": "亿元", "source": "中国人民银行",
+        },
+    },
+    "cn_budget_rev": {
+        "query": {"code": "rev_cum", "start": "2024-02-29", "end": "2024-02-29"},
+        "row": {
+            "indicator_code": "rev_cum", "indicator_name": "全国一般公共预算累计收入", "period_end": "2024-02-29",
+            "value": "4500", "unit": "亿元", "pub_date": "2024-03-18", "source": "财政部",
+        },
+    },
+    "cn_gov_fund": {
+        "query": {"code": "fund_rev_cum", "start": "2024-02-29", "end": "2024-02-29"},
+        "row": {
+            "indicator_code": "fund_rev_cum", "indicator_name": "全国政府性基金预算收入累计", "period_end": "2024-02-29",
+            "value": "800", "unit": "亿元", "pub_date": "2024-03-18", "source": "财政部",
+        },
+    },
+    "cn_house_sales": {
+        "query": {"code": "area_cum", "start": "2024-02-29", "end": "2024-02-29"},
+        "row": {
+            "indicator_code": "area_cum", "indicator_name": "商品房销售面积累计", "period_end": "2024-02-29",
+            "value": "1200", "unit": "万平方米", "pub_date": "2024-03-18", "source": "国家统计局",
+        },
+    },
+    "cn_cb_assets": {
+        "query": {"code": "total_assets", "start": "2024-01-31", "end": "2024-01-31"},
+        "row": {
+            "item_code": "total_assets", "item_name": "货币当局总资产", "period_end": "2024-01-31",
+            "value": "450000", "unit": "亿元", "source": "中国人民银行",
+        },
+    },
+    "cn_annual_release": {
+        "query": {"code": "fiscal_rev_year", "start": "2024-12-31", "end": "2024-12-31"},
+        "row": {
+            "indicator_code": "fiscal_rev_year", "indicator_name": "全年一般公共预算收入", "year": "2024",
+            "period_end": "2024-12-31", "value": "210000", "unit": "亿元", "pub_date": "2025-02-01",
+            "source_url": "https://gks.mof.gov.cn/example.html", "source": "财政部",
+        },
+    },
+    "hb_labor_ss": {
+        "query": {"code": "城镇新增就业", "start": "2024-06-30", "end": "2024-06-30"},
+        "row": {
+            "item_code": "城镇新增就业", "item_name": "城镇新增就业", "period_end": "2024-06-30",
+            "value": "12.5", "unit": "万人", "pub_date": "2024-07-15",
+            "source_url": "https://rst.hubei.gov.cn/example.shtml", "source": "湖北省人力资源和社会保障厅",
+        },
+    },
 }
 
 
