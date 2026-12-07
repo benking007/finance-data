@@ -36,6 +36,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 数据集写在 `catalog/official_profiles.json`，`provider` 为 `official`，`category` 为「官方公开数据」。`load_profiles()` 会把它和 Tushare 的 `catalog/profiles.json` 合在一起。业务表名等于数据集 `id`。
 - HTTP 读取走 `OfficialClient`。历史和增量走 `plan_partitions` 和已有检查点。命令是 `python -m financedb ingest history --dataset <id>` 和 `python -m financedb ingest incremental --dataset <id>`。
 - 公开 API 是 `GET /v1/datasets/{id}` 和 `GET /v1/datasets/{id}/rows`。在线说明书是 `/datasets/{id}`，示例放在 `financedb/api_reference.py` 的合成行里，不拿真实上游响应当示例。
+- 给 C 端的响应不带 `tushare.pro` 直链。`GET /v1/realtime` 仍返回 `doc_url`，值为 `null`，不按 `doc_id` 拼链接。说明书 `/realtime` 的页面和示例 JSON 同样不放该直链。`GET /v1/source-catalog` 保留 `document_url` 和顶层 `source`，其中的直链改为 `null`。采集目录里的 `doc_url` 仍用来按 `doc_id` 对齐数据集。不改数据集 `id`、`doc_id` 和业务键。行情字段 `source` 的值 `tushare` 是来源名，不是链接。
 - 不改已经入库的 Tushare 表，也不改已经入库的官方表的列和业务键。
 - 测试用夹具，不请求真实上游。
 - SEC 必须设置 `FINANCEDB_SEC_CONTACT`（或 `SEC_CONTACT`），内容是真实姓名和邮箱。

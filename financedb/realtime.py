@@ -90,7 +90,7 @@ realtime_tables = {
 
 
 def realtime_catalog():
-    return [{"id": key, "title": item.title, "doc_url": f"https://tushare.pro/document/2?doc_id={item.doc_id}",
+    return [{"id": key, "title": item.title, "doc_url": None,
              "fields": [column.name for column in realtime_tables[key].c if column.name != "_snapshot_version"],
              "frequency": "1MIN" if item.minute else None}
             for key, item in REALTIME_DATASETS.items()]

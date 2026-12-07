@@ -105,6 +105,10 @@ class RealtimePublicApiTest(unittest.TestCase):
             self.assertEqual(unauthorized.status_code, 401)
             catalog = browser.get("/v1/realtime", headers=self.header)
             self.assertEqual([item["id"] for item in catalog.json()["datasets"]], ["rt_k"])
+            published = catalog.json()["datasets"][0]
+            self.assertIn("doc_url", published)
+            self.assertIsNone(published["doc_url"])
+            self.assertNotIn("tushare.pro", catalog.text)
             self.assertEqual(self.get(browser, [SHANGHAI_CODE], "/v1/realtime/rt_sw_k").status_code, 404)
             self.assertEqual(self.get(browser, ["*.SH"]).status_code, 422)
             self.assertEqual(self.get(browser, [f"000{i:03}.SZ" for i in range(21)]).status_code, 422)

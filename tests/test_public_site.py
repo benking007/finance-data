@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from financedb.official_sources import OFFICIAL_DATASET_IDS
 from financedb.public_api import personal_openapi
-from financedb.public_site import create_public_site
+from financedb.public_site import _doc_anchor, _realtime_dataset_page, create_public_site
 from financedb.realtime import realtime_catalog
 
 
@@ -115,8 +115,9 @@ class PublicSiteTest(unittest.TestCase):
                     self.assertIn(f'href="/realtime/{dataset["id"]}"', guide.text)
                     self.assertIn(dataset["title"], guide.text)
             for phrase in (f"{API}/v1/realtime", "X-API-Key", "codes=", "合成响应示例",
-                           "source_time", "stale", "missing_codes"):
+                           "source_time", "stale", "missing_codes", "&quot;doc_url&quot;: null"):
                 self.assertIn(phrase, guide.text)
+            self.assertNotIn("tushare.pro", guide.text)
             self.assertFalse(self.accounts_path.exists())
 
     def test_realtime_dataset_pages_show_code_examples_and_their_own_fields(self):
@@ -132,7 +133,23 @@ class PublicSiteTest(unittest.TestCase):
                     self.assertIn(f"{API}/v1/realtime/{dataset_id}?codes=", detail.text)
                     for field in dataset["fields"]:
                         self.assertIn(f"<code>{field}</code>", detail.text)
+                    self.assertNotIn("tushare.pro", detail.text)
             self.assertEqual(browser.get("/realtime/daily").status_code, 404)
+
+    def test_realtime_doc_page_keeps_working_without_a_doc_url(self):
+        self.assertEqual(_doc_anchor(None), "")
+        self.assertEqual(_doc_anchor("https://tushare.pro/document/2?doc_id=372"), "")
+        self.assertIn("https://www.sec.gov/edgar", _doc_anchor("https://www.sec.gov/edgar"))
+        item = realtime_catalog()[0]
+        self.assertIn("doc_url", item)
+        self.assertIsNone(item["doc_url"])
+        rendered = _realtime_dataset_page({}, item, API)
+        self.assertNotIn("tushare.pro", rendered)
+        self.assertIn(item["title"], rendered)
+        missing = {key: value for key, value in item.items() if key != "doc_url"}
+        without_field = _realtime_dataset_page({}, missing, API)
+        self.assertEqual(without_field.count(item["title"]), rendered.count(item["title"]))
+        self.assertNotIn("tushare.pro", without_field)
 
     def test_docs_cover_official_datasets_with_fields_examples_and_source_notices(self):
         with TestClient(self.app("docs"), base_url=DOCS) as browser:

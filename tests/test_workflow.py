@@ -317,6 +317,11 @@ class WorkflowTest(unittest.TestCase):
             snapshot = response.json()
             funds = [entry for entry in snapshot["entries"] if entry["category"] == "公募基金"]
             self.assertEqual([entry["title"] for entry in funds], expected)
+            self.assertIsNone(snapshot["source"])
+            self.assertTrue(all("document_url" in entry and entry["document_url"] is None
+                                for entry in snapshot["entries"]))
+            self.assertTrue(all("doc_id" in entry for entry in snapshot["entries"]))
+            self.assertNotIn("tushare.pro", response.text)
             self.assertEqual(snapshot["coverage"]["公募基金"], {
                 "total": 9, "configured": 9, "offline_excluded": 0, "pending_review": 0, "other": 0,
             })

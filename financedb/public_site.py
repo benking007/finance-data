@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .api_reference import dataset_entry, dataset_paths, reference_dataset
 from .business_tables import business_tables
-from .catalog import catalog_snapshot, load_profiles
+from .catalog import catalog_snapshot, is_tushare_link, load_profiles
 from .public_accounts import mount_public_accounts
 from .realtime import realtime_catalog
 from .realtime_query import PLATFORM_REFRESH_SECONDS, STALE_SECONDS
@@ -83,6 +83,16 @@ def _origin(address):
 
 def _pack(value):
     return escape(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def _doc_anchor(url) -> str:
+    """Render an upstream document link. Missing values and tushare.pro links are omitted."""
+    if is_tushare_link(url) or not isinstance(url, str) or not url.strip():
+        return ""
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    return f'<a href="{escape(url.strip())}">接口说明</a>'
 
 
 def _groups(entries):
@@ -296,6 +306,8 @@ def _realtime_dataset_page(entries, dataset, api):
     fields = (*dataset["fields"], "source", "source_layer", "age_seconds", "stale")
     frequency = dataset["frequency"]
     frequency_note = f'此数据集的 <code>freq</code> 固定为 {escape(frequency)}。' if frequency else ""
+    doc_anchor = _doc_anchor(dataset.get("doc_url"))
+    doc_note = f" {doc_anchor}" if doc_anchor else ""
     return f"""<div class="frame docs-layout">{_sidebar(entries, key)}<article class="documentation">
 <p class="breadcrumb"><a href="/">API 说明书</a> / <a href="/realtime">实时行情</a></p>
 <h1>{escape(title)}</h1><p><code class="dataset-id">{escape(key)}</code></p>
@@ -306,7 +318,7 @@ def _realtime_dataset_page(entries, dataset, api):
 {_command(f'{api}/v1/realtime/{quote(key)}?{query}')}
 <p>确认该服务已开放此数据集，并查看批量返回的合成响应示例。<a href="/realtime#directory">开放目录</a> · <a href="/realtime#query">响应示例</a></p></section>
 <section id="fields"><h2>字段字典</h2>
-<p>行情字段随实际来源而变化，未提供的值可能为空或省略。成交字段的量纲见该市场的上游文档。<a href="{escape(dataset['doc_url'])}">Tushare 接口说明</a></p>
+<p>行情字段随实际来源而变化，未提供的值可能为空或省略。成交字段的量纲见该市场的上游文档。{doc_note}</p>
 {_realtime_fields(fields, REALTIME_BUSINESS_FIELDS | REALTIME_RESPONSE_FIELDS)}</section></article></div>"""
 
 

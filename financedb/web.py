@@ -35,7 +35,7 @@ from .api_reference import (
     API_KEY_HEADER, API_TITLE, API_VERSION, MAX_QUERY_YEARS, dataset_entry, dataset_paths, reference_dataset, reference_index,
 )
 from .business_tables import business_tables
-from .catalog import catalog_snapshot, load_profiles
+from .catalog import catalog_api_view, catalog_snapshot, load_profiles
 from .storage import DEFAULT_DATABASE_URL, Store
 
 
@@ -803,7 +803,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         def source_catalog(policy: KeyPolicy = Depends(access)):
             if not policy.admin:
                 raise HTTPException(403, "此 API 密钥未授权查看完整来源目录")
-            return directory
+            return catalog_api_view(directory)
 
         @app.get("/v1/datasets/{dataset_id}/partitions", summary="查看本地导入分片", tags=["本地管理"])
         def partitions(dataset_id: str, limit: int = Query(default=50, ge=1, le=100),
