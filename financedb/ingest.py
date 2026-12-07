@@ -1104,9 +1104,15 @@ def _split(
                     display_limit = 50 if profile.get("id") == "fina_mainbz" else 5
                     example = ", ".join(str(code)[:128] for code in sorted(outside, key=str)[:display_limit])
                     detail = f"名录外 {code_param} 共 {len(outside)} 个（{example}）"
-                    if not (candidate_sources or request.get("cap_include_observed")) or coverage_gaps is None:
+                    # Optional outside codes are still fetched with the observed
+                    # sample, but they are not required to certify the day.
+                    optional_outside = request.get("cap_outside_optional")
+                    if not optional_outside and (
+                        not (candidate_sources or request.get("cap_include_observed")) or coverage_gaps is None
+                    ):
                         raise IngestError(f"触顶样本含{detail}，无法验证拆分覆盖范围")
-                    coverage_gaps.append(detail)
+                    if coverage_gaps is not None and not optional_outside:
+                        coverage_gaps.append(detail)
                     if not candidate_sources:
                         # The observed codes are valid selectors but do not
                         # establish that the list covers every code.

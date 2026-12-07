@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from calendar import monthrange
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from html.parser import HTMLParser
 from io import BytesIO
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -1018,6 +1019,16 @@ def _cfets(client, dataset_id, start, end, cancelled):
     return _unique(rows, ("bond_code", "value_date")) if rows else []
 
 
+_YOY_QUANTUM = Decimal("1e-18")
+
+
+def _published_value(value: Decimal, transform: str) -> str:
+    """Store year-over-year percents at the DECIMAL(45, 18) scale. Raw levels stay exact."""
+    if transform == "yoy":
+        value = value.quantize(_YOY_QUANTUM)
+    return _num(value)
+
+
 def _fred_rows(client, dataset_id, profile, params, cancelled):
     series_id = str(params.get("series_id") or "")
     spec = FRED_NEXT.get(series_id)
@@ -1033,7 +1044,7 @@ def _fred_rows(client, dataset_id, profile, params, cancelled):
             "series_id": series_id,
             "series_title": spec["series_title"],
             "obs_date": observed.isoformat(),
-            "value": _num(value),
+            "value": _published_value(value, spec["transform"]),
             "raw_value": _num(raw),
             "source_obs_date": source_date.isoformat(),
             "unit": spec["unit"],
