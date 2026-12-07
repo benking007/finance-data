@@ -17,7 +17,7 @@ PR #1，合并提交 `9f533d7`。
 | `treasury_avg_rate` | 美国未偿债务平均利率 |
 | `dol_ui_claims` | 美国每周失业金申请 |
 | `bls_u6` | 美国 U-6 失业率 |
-| `bls_release_calendar` | BLS 发布日程 |
+| `bls_release_calendar` | BLS 发布日程。按自然年读取 `https://www.bls.gov/schedule/{year}/`；非 200 仍按 HTTP 状态报错 |
 | `cn_credit_curve` | 中债信用曲线与利差 |
 | `fred_us_macro` | 美国 CPI、GDP 与联储资产负债表 |
 
@@ -47,7 +47,7 @@ PR #2，合并提交 `06628736`。
 | `cn_cfets_valuation` | 中国货币网债券估值 |
 | `cftc_comex_gold` | COMEX 黄金分类持仓 |
 
-`fred_us_series` 的序列号是 `MTSR133FMS`、`MTSO133FMS`、`MTSDS133FMS`、`GFDEBTN`、`CIVPART`、`AHETPI`、`INDPRO`、`UMCSENT`、`MORTGAGE30US`、`CSUSHPINSA`、`BOPGSTB`、`IEABC`、`NFCI`、`DTWEXBGS`、`BAMLC0A0CM`、`BAMLH0A0HYM2`。`MORTGAGE30US` 按周保留。`AHETPI` 和 `INDPRO` 存同比，同时保留原始水平。ICE 两条是 `BAMLC0A0CM` 和 `BAMLH0A0HYM2`，单位百分点。
+`fred_us_series` 的序列号是 `MTSR133FMS`、`MTSO133FMS`、`MTSDS133FMS`、`GFDEBTN`、`CIVPART`、`AHETPI`、`INDPRO`、`UMCSENT`、`MORTGAGE30US`、`CSUSHPINSA`、`BOPGSTB`、`IEABC`、`NFCI`、`DTWEXBGS`、`BAMLC0A0CM`、`BAMLH0A0HYM2`。`MORTGAGE30US` 按周保留。`AHETPI` 和 `INDPRO` 存同比，同时保留原始水平。同比 `value` 入库前量化到 18 位小数，列仍是 `DECIMAL(45, 18)`；`raw_value` 不量化。ICE 两条是 `BAMLC0A0CM` 和 `BAMLH0A0HYM2`，单位百分点。
 
 `eia_weekly_petroleum` 是 `WCESTUS1`、`WGTSTUS1`、`WPULEUS3`，不含库欣现货 `RWTC`。`eia_monthly_supply` 是 `MCRFPUS2`（千桶/日）和八个致密油产区的已实现月份；预测月不入库。
 

@@ -90,6 +90,23 @@ class CappedStockScopeTest(unittest.TestCase):
         self.assertEqual(parent["message"], split_scope_message(self.profiles["moneyflow_dc"], parent["params"]))
         self.assertEqual(client.scope_calls, 1)
 
+    def test_moneyflow_day_completes_when_sample_codes_are_outside_the_directory(self):
+        rows = [{"ts_code": code, "trade_date": STAMP, "net_amount": "2.50"}
+                for code in ("000001.SZ", "600849.SH", "900933.SH", "600000.SH", "900901.SH")]
+        client = CappedStockClient(rows)
+        report = self.collect("moneyflow_dc", client)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertCountEqual(
+            [row["ts_code"] for row in self.store.query_rows(self.profiles["moneyflow_dc"])["rows"]],
+            [row["ts_code"] for row in rows],
+        )
+        self.assertIn(("moneyflow_dc", {"trade_date": STAMP, "ts_code": "600849.SH"}), client.calls)
+        self.assertIn(("moneyflow_dc", {"trade_date": STAMP, "ts_code": "900933.SH"}), client.calls)
+        parent = self.parent("moneyflow_dc")
+        self.assertEqual(parent["status"], "complete")
+        self.assertNotIn("名录外", parent["message"])
+        self.assertEqual(parent["message"], split_scope_message(self.profiles["moneyflow_dc"], parent["params"]))
+
     def test_audit_uses_the_fresh_supplement_without_writing_its_rows(self):
         rows = [self.unlock("000001.SZ", "甲"), self.unlock("600000.SH", "乙"), self.unlock("838163.BJ", "丙")]
         targets = ["share_float", "stock_basic", "bse_mapping"]

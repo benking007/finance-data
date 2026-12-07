@@ -133,7 +133,10 @@ FRED_SERIES = {
     "WALCL": {"freq": "w", "transform": "month_end", "unit": "百万美元", "series_title": "美联储资产负债表"},
 }
 BLS_SERIES_URL = "https://api.bls.gov/publicAPI/v2/timeseries/data/"
-BLS_SCHEDULE_URL = "https://www.bls.gov/schedule/news_release/schedule.htm"
+
+
+def bls_schedule_url(year: int) -> str:
+    return f"https://www.bls.gov/schedule/{year}/"
 CLAIMS_URL = "https://oui.doleta.gov/unemploy/csv/ar539.csv"
 NYFED_URL = "https://markets.newyorkfed.org/api/rates/all/search.json"
 AUCTION_URL = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/auctions_query"
@@ -1568,11 +1571,16 @@ class OfficialClient:
             rows = parse_bls_series(payload, retrieved_on=_today().isoformat())
             return _clip(rows, "obs_date", start, end)
         if api_name == "bls_release_calendar":
-            response = self._send(dataset_id, "GET", BLS_SCHEDULE_URL, cancelled=cancelled, headers={"User-Agent": "finance-data/1.0 (BLS schedule)"})
-            if response.status_code != 200:
-                raise RequestError(f"BLS 发布日程 HTTP {response.status_code}", retryable=True, stop_dataset=True)
-            rows = parse_bls_schedule(response.text, retrieved_on=_today().isoformat())
-            return _clip(rows, "release_date", start, end)
+            rows = []
+            for year in range(start.year, end.year + 1):
+                response = self._send(
+                    dataset_id, "GET", bls_schedule_url(year), cancelled=cancelled,
+                    headers={"User-Agent": "finance-data/1.0 (BLS schedule)"},
+                )
+                if response.status_code != 200:
+                    raise RequestError(f"BLS 发布日程 HTTP {response.status_code}", retryable=True, stop_dataset=True)
+                rows.extend(parse_bls_schedule(response.text, retrieved_on=_today().isoformat()))
+            return _clip(_unique(rows, ("release_date", "release_time_et", "release_name")), "release_date", start, end)
         if api_name == "cn_credit_curve":
             if start.weekday() >= 5:
                 return []

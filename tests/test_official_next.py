@@ -1,6 +1,7 @@
 """Next official batch: fixtures only, no live upstreams."""
 
 from datetime import date
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,8 +14,9 @@ import httpx
 
 from financedb.catalog import catalog_snapshot, load_profiles
 from financedb.ingest import run_ingestion
+from financedb.business_tables import business_tables, project_fields
 from financedb.official_next import (
-    FRED_NEXT, parse_budget, parse_credit_text, parse_fai, parse_retail, parse_tight_oil, parse_trade,
+    FRED_NEXT, _fred_rows, parse_budget, parse_credit_text, parse_fai, parse_retail, parse_tight_oil, parse_trade,
 )
 from financedb.official_sources import OFFICIAL_DATASET_IDS, OfficialClient
 from financedb.public_query import PublicQuery
@@ -164,6 +166,45 @@ class NextOfficialTest(unittest.TestCase):
         self.assertEqual(len(tight), 8)
         self.assertEqual(FRED_NEXT["MORTGAGE30US"]["transform"], "raw")
         self.assertEqual(FRED_NEXT["MORTGAGE30US"]["freq"], "w")
+
+    def test_yoy_value_is_quantized_before_storage_and_raw_level_is_unchanged(self):
+        levels = [Decimal("31.79"), *([Decimal("32.00")] * 11), Decimal("32.86")]
+        points = []
+        for index, level in enumerate(levels):
+            month = index % 12 + 1
+            year = 2025 + index // 12
+            points.append((date(year, month, 1), level))
+
+        class Client:
+            def _fred_points(self, dataset_id, series_id, start, cancelled):
+                return points, "fredgraph.csv"
+
+        profile = self.profiles["fred_us_series"]
+        rows = _fred_rows(Client(), "fred_us_series", profile, {
+            "series_id": "AHETPI", "start_date": "2026-01-01", "end_date": "2026-12-31",
+        }, None)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        expected = ((Decimal("32.86") / Decimal("31.79") - 1) * 100).quantize(Decimal("1e-18"))
+        text = format(expected, "f").rstrip("0").rstrip(".")
+        self.assertEqual(row["value"], text or "0")
+        self.assertLessEqual(len(row["value"].partition(".")[2]), 18)
+        self.assertEqual(row["raw_value"], "32.86")
+        self.assertEqual(row["series_id"], "AHETPI")
+        self.assertEqual(row["obs_date"], "2026-01-01")
+        stored = project_fields(business_tables["fred_us_series"], row)
+        self.assertEqual(stored["value"], row["value"])
+        self.assertEqual(stored["raw_value"], "32.86")
+
+        class RawClient:
+            def _fred_points(self, dataset_id, series_id, start, cancelled):
+                return [(date(2026, 1, 2), Decimal("1.123456789012345678901234"))], "fredgraph.csv"
+
+        raw = _fred_rows(RawClient(), "fred_us_series", profile, {
+            "series_id": "NFCI", "start_date": "2026-01-01", "end_date": "2026-01-31",
+        }, None)[0]
+        self.assertEqual(raw["value"], "1.123456789012345678901234")
+        self.assertEqual(raw["raw_value"], "1.123456789012345678901234")
 
     def test_profiles_do_not_change_existing_tables_and_publish_cfets_and_ice(self):
         self.assertEqual(self.profiles["fred_us_macro"]["request"]["dimensions"]["series_id"], [

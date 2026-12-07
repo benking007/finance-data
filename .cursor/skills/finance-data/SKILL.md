@@ -59,6 +59,14 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 下面这些独立上游还没有采集器，fin-data 不能关。迁完或明确停用后再关。清单见 [migration.md](migration.md)。
 
+## 采集行为
+
+`moneyflow_dc` 触顶后续页仍用原来的 `offset`/`limit`。分页核验失败后，按 `stock_basic` 和交易所补充名录逐代码补采。样本里不在这两份名录中的代码（例如 `600849.SH`、`900933.SH`）会一起补采，但不计入必须覆盖，整日检查点可以完成。
+
+`bls_release_calendar` 按窗口内的自然年请求 `https://www.bls.gov/schedule/{year}/`。非 200 仍由 `OfficialClient._send` / `_query` 报 `BLS 发布日程 HTTP {状态码}`。
+
+`fred_us_series` 的同比 `value` 在 `_fred_rows` 入库前量化到 18 位小数。`raw_value`、业务键和其他列不变。
+
 ## 习惯
 
 每完成一批接入，更新 [datasets.md](datasets.md) 的表清单和 [migration.md](migration.md) 的未迁范围，再合并进 main。

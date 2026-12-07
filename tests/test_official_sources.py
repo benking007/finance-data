@@ -17,7 +17,7 @@ import httpx
 
 from financedb.__main__ import database_command
 from financedb.catalog import catalog_snapshot, load_profiles
-from financedb.ingest import plan_partitions, run_ingestion
+from financedb.ingest import RequestError, plan_partitions, run_ingestion
 from financedb.official_sources import (
     BLS_NOTICE, CHINABOND_NOTICE, DOL_NOTICE, FRED_NOTICE, NYFED_NOTICE, OFFICIAL_DATASET_IDS,
     SEC_INDEX_CACHE_LIMIT, SEC_NOTICE, TREASURY_NOTICE, OfficialClient, apply_fred_transform,
@@ -200,6 +200,37 @@ class OfficialSourceTest(unittest.TestCase):
         calendar = parse_bls_schedule(SCHEDULE, retrieved_on="2024-01-08")
         self.assertEqual(calendar[0]["release_time_et"], "08:30")
         self.assertEqual(calendar[0]["timezone"], "America/New_York")
+
+    def test_bls_release_calendar_reads_each_year_and_reports_http_status(self):
+        pages = {
+            2024: "<table><tr><td>December 20, 2024</td><td>08:30 AM</td><td>Employment Situation</td></tr></table>",
+            2025: (
+                "<table><tr><td>January 10, 2025</td><td>08:30 AM</td><td>Consumer Price Index</td></tr>"
+                "<tr><td>December 16, 2025</td><td>10:00 AM</td><td>State Employment</td></tr></table>"
+            ),
+        }
+        seen = []
+
+        def respond(request):
+            seen.append(request.url.path)
+            self.assertNotIn("schedule.htm", request.url.path)
+            year = int(request.url.path.strip("/").split("/")[-1])
+            if year == 2026:
+                return httpx.Response(404, text="missing")
+            return httpx.Response(200, text=pages[year])
+
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        self.addCleanup(client.close)
+        profile = self.profiles["bls_release_calendar"]
+        rows = client.query(profile, {"start_date": "2024-12-01", "end_date": "2025-01-31"})
+        self.assertEqual(seen, ["/schedule/2024/", "/schedule/2025/"])
+        self.assertEqual(
+            [(row["release_date"], row["release_name"]) for row in rows],
+            [("2024-12-20", "Employment Situation"), ("2025-01-10", "Consumer Price Index")],
+        )
+        with self.assertRaisesRegex(RequestError, "BLS 发布日程 HTTP 404"):
+            client.query(profile, {"start_date": "2026-01-01", "end_date": "2026-01-31"})
+        self.assertIn("/schedule/2026/", seen)
 
     def test_history_can_resume_and_incremental_can_start_from_fixtures(self):
         calls = []
