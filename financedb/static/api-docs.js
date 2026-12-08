@@ -379,7 +379,7 @@ function renderOperation(operation, fields = []) {
 function safeSource(url) {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "https:" && parsed.hostname === "tushare.pro" ? parsed.href : null;
+    return parsed.protocol === "https:" ? parsed.href : null;
   } catch {
     return null;
   }
@@ -473,7 +473,7 @@ function renderDataset(dataset, requestedOperation) {
     const fields = operation.path.endsWith("/partitions") ? [] : dataset.fields;
     main.append(renderOperation(operation, fields));
   }
-  const source = safeSource(dataset.source_url);
+  const source = dataset.source_doc_url ? safeSource(dataset.source_doc_url) : null;
   if (source) {
     const footer = node("p", null, "reference-source");
     const link = linked("查看 Tushare 来源文档", source);
