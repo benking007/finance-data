@@ -15,6 +15,7 @@ through per-user dataset grants:
 """
 
 from datetime import datetime, timezone
+import logging
 import os
 import re
 
@@ -26,6 +27,8 @@ from .business_tables import business_tables
 from .ingest import SHANGHAI
 from .realtime import RESTRICTED_REALTIME, _number, _source_stamp, _utc_stamp, write_realtime
 
+
+LOGGER = logging.getLogger(__name__)
 
 JIN_URL = "https://res.huangjinjiage.com.cn/jin.js"
 EASTMONEY_ULIST_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
@@ -237,25 +240,36 @@ def precious_open(now):
     return (weekday == 0 and hour >= 6) or 1 <= weekday <= 4 or (weekday == 5 and hour < 6)
 
 
-def _get(client, url, **kwargs):
+def _failure(exc):
+    # HTTPStatusError text carries the full URL, including the Eastmoney ut parameter.
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    detail = str(exc).strip()
+    return f"{type(exc).__name__}: {detail[:160]}" if detail else type(exc).__name__
+
+
+def _get(client, label, url, errors, **kwargs):
     try:
         response = client.get(url, timeout=TIMEOUT, **kwargs)
         response.raise_for_status()
         return response
-    except (httpx.HTTPError, OSError):
+    except (httpx.HTTPError, OSError) as exc:
+        errors.append(f"{label} {_failure(exc)}")
+        LOGGER.warning("Precious realtime source %s failed: %s", label, _failure(exc))
         return None
 
 
 def update_precious(store, *, transport=None, now=None):
     """Refresh both restricted tables once and return one report per table."""
     observed = now or datetime.now(timezone.utc)
+    errors = []
     with httpx.Client(transport=transport, follow_redirects=False,
                       headers={"User-Agent": "Mozilla/5.0 financedb"}) as client:
-        jin = _get(client, JIN_URL)
-        eastmoney = _get(client, EASTMONEY_ULIST_URL, params={
+        jin = _get(client, "jin.js", JIN_URL, errors)
+        eastmoney = _get(client, "东方财富", EASTMONEY_ULIST_URL, errors, params={
             "secids": f"118.{AU9999}", "fields": "f2,f3,f12,f14,f17,f18",
             "ut": os.getenv("FINANCEDB_EASTMONEY_UT", "").strip() or EASTMONEY_UT})
-        tencent = _get(client, TENCENT_FX_URL)
+        tencent = _get(client, "腾讯汇率", TENCENT_FX_URL, errors)
     jin_text = jin.content.decode("gbk", "replace") if jin is not None else ""
     try:
         eastmoney_body = eastmoney.json() if eastmoney is not None else None
@@ -263,7 +277,11 @@ def update_precious(store, *, transport=None, now=None):
         eastmoney_body = None
     fx_live = parse_tencent_fx(tencent.content.decode("gbk", "replace")) if tencent is not None else None
     precious = precious_rows(jin_text, eastmoney_body, observed=observed)
+    if jin is not None and not precious.keys() & JIN_PRODUCTS.keys():
+        errors.append(f"jin.js 未解析到 {'、'.join(JIN_PRODUCTS.values())}（{len(jin.content)} 字节）")
+        LOGGER.warning("Precious realtime jin.js returned no hf_ entries (%d bytes)", len(jin.content))
     cross = cross_spread_row(precious, fx_live, daily_fallbacks(store), observed=observed)
+    reasons = f"；{'；'.join(errors)}" if errors else ""
     reports = []
     for dataset_id, rows in (("rt_precious", precious), ("gold_cross_spread", {CROSS_CODE: cross})):
         report = {"id": dataset_id, "title": RESTRICTED_REALTIME[dataset_id]}
@@ -275,9 +293,9 @@ def update_precious(store, *, transport=None, now=None):
         if dataset_id == "rt_precious":
             missing = sorted({AU9999, *JIN_PRODUCTS} - rows.keys())
             status = "complete" if not missing else "partial" if rows else "failed"
-            message = f"缺少 {', '.join(missing)}" if missing else None
+            message = f"缺少 {', '.join(missing)}{reasons}" if missing else None
         else:
             status = "complete" if cross["available"] else "partial"
-            message = None if cross["available"] else "现货价差的输入不全，available=false"
+            message = None if cross["available"] else f"现货价差的输入不全，available=false{reasons}"
         reports.append(report | {"status": status, "rows": len(rows), "message": message})
     return reports
