@@ -32432,7 +32432,7 @@
       "request": {
         "strategy": "date",
         "trading_days": true,
-        "exchange": "SSE",
+        "calendar_dataset": "hk_tradecal",
         "date_param": "trade_date",
         "code_param": "ts_code",
         "cap_split": [
@@ -32523,7 +32523,7 @@
       "request": {
         "strategy": "date",
         "trading_days": true,
-        "exchange": "SSE",
+        "calendar_dataset": "hk_tradecal",
         "date_param": "trade_date",
         "code_param": "ts_code",
         "incremental_include_today": false,
