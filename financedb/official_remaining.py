@@ -13,6 +13,7 @@ from decimal import Decimal
 from urllib.parse import urlencode, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 import csv
+import html
 import io
 import re
 
@@ -505,8 +506,16 @@ def parse_spdr_archive(raw: bytes, ticker: str) -> list[dict]:
     return _unique(output, ("ticker", "as_of"))
 
 
+def _visible_text(raw: str) -> str:
+    text = re.sub(r"<!--.*?-->", "", raw, flags=re.S)
+    text = re.sub(r"<(script|style)\b.*?</\1\s*>", " ", text, flags=re.S | re.I)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+    return re.sub(r"\s+", " ", text)
+
+
 def parse_ishares_snapshot(raw: str, ticker: str) -> list[dict]:
-    text = re.sub(r"\s+", " ", raw)
+    # The fund page wraps each label, value and "as of" date in separate tags.
+    text = _visible_text(raw)
     if re.search(r"shares outstanding", text, re.I) and "Tonnes in Trust" not in text and "Ounces in Trust" not in text:
         return []
     found = {}
