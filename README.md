@@ -203,15 +203,15 @@ export FINANCEDB_DATABASE_URL='mysql+pymysql://USER:PASSWORD@HOST:3306/DATABASE?
 export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite3'
 ```
 
-公开注册创建普通账户。运营人员可先注册账户，再在服务器上使用相同的账号库运行 `.venv/bin/python -m financedb public-admin USERNAME`。该账户重新进入官网后可打开「管理用户」，查看各用户的今日用量并调整每日额度。普通账户默认每天 3,000 次，额度在北京时间 00:00 重置。API 默认每账户每分钟最多 120 次，可用 `FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE` 调整。
+公开注册创建普通账户。运营人员可先注册账户，再在服务器上使用相同的账号库运行 `.venv/bin/python -m financedb public-admin USERNAME`。该账户重新进入官网后可打开「管理用户」，查看各用户的今日用量，调整每日额度和可访问的数据集。普通账户默认每天 3,000 次，额度在北京时间 00:00 重置。API 默认每账户每分钟最多 120 次，可用 `FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE` 调整。
 
 ### 数据集授权
 
-公开 API 按用户名白名单开放离线业务表，默认拒绝。没有授权的账户在 `GET /v1/datasets` 看到空目录；读取 `GET /v1/datasets/{id}`、`/rows` 或 `?format=csv` 时返回 HTTP 403，`error_code` 为 `dataset_forbidden`。未登记的数据集仍返回 404。授权保存在公开网站账号库（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）的 `account_dataset_grants` 表，和业务库是 SQLite 还是 MySQL 无关，修改后下一次请求即生效，不需要重启。`GET /v1/realtime` 不看这份白名单，仍只按 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 开放。
+公开 API 按用户名白名单开放离线业务表，默认拒绝。没有授权的账户在 `GET /v1/datasets` 看到空目录；读取 `GET /v1/datasets/{id}`、`/rows` 或 `?format=csv` 时返回 HTTP 403，`error_code` 为 `dataset_forbidden`。未登记的数据集仍返回 404。授权保存在公开网站账号库（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）的 `account_dataset_grants` 表，和业务库是 SQLite 还是 MySQL 无关，修改后下一次请求即生效，不需要重启。`GET /v1/realtime` 的 Tushare 实时表不看这份白名单，仍只按 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 开放；`rt_precious`、`gold_cross_spread` 只对已授权账户开放。
 
 升级后，账号库在服务首次打开时自动补建 `account_dataset_grants`，已有账户没有任何授权，原来能读的 API Key 会收到 403，直到管理员授权。官网管理员也一样需要授权。旧版程序无法打开已补表的账号库，回退前请先备份。
 
-运营站（`financedb serve`）的「数据运营」页底部有「公开 API 数据集授权」。运营站管理员输入官网用户名或在用户列表点「编辑」，按分类勾选或全选数据集，点「保存授权」。运营站从 `FINANCEDB_PUBLIC_ACCOUNTS_PATH` 打开公开账号库，需与官网、API 指向同一文件。只有运营站管理员能查看或修改授权。
+授权在官网的「管理用户」（`/admin/users`，生产为 `https://open-api.invstbot.com/admin/users`）里按用户管理。官网管理员在用户行的「数据集授权」列点「管理」，按分类勾选或全选数据集（包括按用户授权的实时表 `rt_precious`、`gold_cross_spread`），点「保存授权」。只有官网管理员能查看或修改授权。本地运营站（`financedb serve`）不管理官网用户，也不提供授权界面。
 
 批量授权在服务器上用同一账号库运行 `public-grant`。`--dataset` 和 `--category` 可重复，`--all-datasets` 选择全部可读表，`--all-users` 作用于所有已注册账户，`--revoke` 撤销，`--list` 只查看：
 

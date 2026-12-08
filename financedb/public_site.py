@@ -397,7 +397,7 @@ def create_public_site(role, *, website_url, docs_url, api_url, openapi, account
         return _page("API 说明书 · 金融数据库", role, _docs_index(entries, website, api), website, docs)
 
     if role == "website":
-        mount_public_accounts(app, origin=website, docs_url=docs, accounts_path=accounts_path,
+        mount_public_accounts(app, origin=website, docs_url=docs, profiles=profiles, accounts_path=accounts_path,
                               preview=preview)
 
     if role == "docs":

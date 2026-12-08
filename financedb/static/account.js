@@ -8,6 +8,8 @@ const nextPaths = {operations: "/operations", users: "/admin/users"};
 const authSuffix = Object.hasOwn(nextPaths, nextPage) ? `?next=${nextPage}` : "";
 let viewer = null;
 let canRevokeApiKey = false;
+let grantsEnabled = false;
+const grants = {catalog: null, user: null, saved: new Set(), saving: false, counts: new Map()};
 
 function showAccountStatus(id, message = "", failed = false) {
   const target = accountElement(id);
@@ -140,8 +142,151 @@ function renderUser(user) {
   });
   form.append(limit, button);
   limitCell.append(form);
+  if (grantsEnabled) {
+    const grantCell = appendCell(row, "");
+    const count = makeElement("span", `${quotaNumber.format(user.dataset_count ?? 0)} 个`);
+    const manage = makeElement("button", "管理", "link-button");
+    manage.type = "button";
+    manage.setAttribute("aria-label", `管理 ${user.username} 的数据集授权`);
+    manage.addEventListener("click", () => void openGrants(user));
+    grants.counts.set(user.id, count);
+    grantCell.append(count, " ", manage);
+  }
   return row;
 }
+
+function makeElement(tag, text, className) {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
+
+function grantBoxes() {
+  return [...accountElement("account-grants-categories").querySelectorAll("input[data-dataset]")];
+}
+
+function updateGrantControls() {
+  const boxes = grantBoxes();
+  const checked = new Set(boxes.filter((box) => box.checked).map((box) => box.dataset.dataset));
+  for (const group of accountElement("account-grants-categories").querySelectorAll(".grants-category")) {
+    const items = [...group.querySelectorAll("input[data-dataset]")];
+    const selected = items.filter((box) => box.checked).length;
+    const all = group.querySelector("input[data-category]");
+    all.checked = selected === items.length;
+    all.indeterminate = selected > 0 && selected < items.length;
+    group.querySelector(".grants-category-count").textContent = `${selected}/${items.length}`;
+  }
+  const saved = grants.saved;
+  const dirty = checked.size !== saved.size || [...checked].some((id) => !saved.has(id));
+  accountElement("account-grants-count").textContent =
+    `已选 ${quotaNumber.format(checked.size)} / ${quotaNumber.format(boxes.length)}${dirty ? "，未保存" : ""}`;
+  accountElement("account-grants-save").disabled = !dirty || grants.saving;
+}
+
+function filterGrants() {
+  const term = accountElement("account-grants-search").value.trim().toLowerCase();
+  for (const group of accountElement("account-grants-categories").querySelectorAll(".grants-category")) {
+    let visible = 0;
+    for (const label of group.querySelectorAll(".grants-items label")) {
+      const match = !term || label.dataset.search.includes(term);
+      label.hidden = !match;
+      visible += match;
+    }
+    group.hidden = visible === 0;
+  }
+}
+
+function renderGrants(datasets) {
+  grants.saved = new Set(datasets);
+  const groups = new Map();
+  for (const item of grants.catalog) {
+    if (!groups.has(item.category)) groups.set(item.category, []);
+    groups.get(item.category).push(item);
+  }
+  accountElement("account-grants-categories").replaceChildren(...[...groups].map(([category, items]) => {
+    const group = makeElement("fieldset", undefined, "grants-category");
+    const legend = makeElement("legend");
+    const all = makeElement("label", undefined, "checkbox");
+    const allBox = makeElement("input");
+    allBox.type = "checkbox";
+    allBox.dataset.category = category;
+    allBox.addEventListener("change", () => {
+      for (const box of group.querySelectorAll("input[data-dataset]")) {
+        if (!box.closest("label").hidden) box.checked = allBox.checked;
+      }
+      updateGrantControls();
+    });
+    all.append(allBox, makeElement("span", `全选 ${category}`), makeElement("span", "", "muted fine grants-category-count"));
+    legend.append(all);
+    const list = makeElement("div", undefined, "grants-items");
+    for (const item of items) {
+      const label = makeElement("label", undefined, "checkbox");
+      label.dataset.search = `${item.id} ${item.title}`.toLowerCase();
+      const box = makeElement("input");
+      box.type = "checkbox";
+      box.dataset.dataset = item.id;
+      box.checked = grants.saved.has(item.id);
+      box.addEventListener("change", updateGrantControls);
+      label.append(box, makeElement("span", item.title), makeElement("code", item.id));
+      list.append(label);
+    }
+    group.append(legend, list);
+    return group;
+  }));
+  filterGrants();
+  updateGrantControls();
+}
+
+async function openGrants(user) {
+  const panel = accountElement("account-grants");
+  showAccountStatus("account-grants-status", `正在读取 ${user.username} 的授权…`);
+  try {
+    if (!grants.catalog) grants.catalog = (await accountRequest("/auth/admin/datasets")).datasets;
+    const result = await accountRequest(`/auth/admin/users/${encodeURIComponent(user.id)}/datasets`);
+    grants.user = {id: result.user_id, username: result.username};
+    accountElement("account-grants-title").textContent = result.username;
+    panel.hidden = false;
+    renderGrants(result.datasets);
+    showAccountStatus("account-grants-status", result.datasets.length ? "" : `${result.username} 目前没有任何数据集授权。`);
+    panel.scrollIntoView({block: "start"});
+  } catch (error) {
+    panel.hidden = !grants.user;
+    showAccountStatus("account-users-status", error.message, true);
+  }
+}
+
+accountElement("account-grants-search").addEventListener("input", filterGrants);
+accountElement("account-grants-clear").addEventListener("click", () => {
+  for (const box of grantBoxes()) box.checked = false;
+  updateGrantControls();
+});
+accountElement("account-grants-close").addEventListener("click", () => {
+  accountElement("account-grants").hidden = true;
+  grants.user = null;
+});
+accountElement("account-grants-editor").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (accountElement("account-grants-save").disabled || !grants.user) return;
+  const {id, username} = grants.user;
+  const datasets = grantBoxes().filter((box) => box.checked).map((box) => box.dataset.dataset);
+  grants.saving = true;
+  updateGrantControls();
+  showAccountStatus("account-grants-status", `正在保存 ${username} 的授权…`);
+  try {
+    const result = await accountRequest(`/auth/admin/users/${encodeURIComponent(id)}/datasets`, "PUT", {datasets});
+    grants.saved = new Set(result.datasets);
+    const count = grants.counts.get(result.user_id);
+    if (count) count.textContent = `${quotaNumber.format(result.datasets.length)} 个`;
+    showAccountStatus("account-grants-status",
+      `已保存 ${result.username} 的授权，共 ${quotaNumber.format(result.datasets.length)} 个数据集。`);
+  } catch (error) {
+    showAccountStatus("account-grants-status", error.message, true);
+  } finally {
+    grants.saving = false;
+    updateGrantControls();
+  }
+});
 
 accountElement("account-login-form").addEventListener("submit", (event) => void submitCredentials(event, false));
 accountElement("account-register-form").addEventListener("submit", (event) => void submitCredentials(event, true));
@@ -230,6 +375,7 @@ async function initializeAccount() {
     const session = await accountRequest("/auth/session");
     viewer = session.user;
     canRevokeApiKey = Boolean(session.can_revoke_api_key);
+    grantsEnabled = Boolean(session.dataset_grants);
     accountElement("account-nav").hidden = !viewer;
     if (accountPath === "/account") accountElement("account-nav").setAttribute("aria-current", "page");
     accountElement("account-logout").hidden = !viewer;
@@ -247,6 +393,10 @@ async function initializeAccount() {
     } else if (accountPath === "/admin/users") {
       page("account-users", "用户管理");
       showAccountStatus("account-users-status", "正在读取用户…");
+      if (grantsEnabled) {
+        accountElement("account-grants-column").hidden = false;
+        accountElement("account-users-lead").textContent = "查看用户的调用情况，调整每日 API 额度和可访问的数据集。";
+      }
       const result = await accountRequest("/auth/admin/users");
       accountElement("account-user-rows").replaceChildren(...result.users.map(renderUser));
       showAccountStatus("account-users-status", result.users.length ? "" : "暂无用户。");

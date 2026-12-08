@@ -188,7 +188,7 @@ class Accounts:
 
     def _require_admin(self, conn, admin_id):
         if not self._find_user(conn, admin_id)["is_admin"]:
-            raise AccountForbidden("仅管理员可以管理账号额度")
+            raise AccountForbidden("仅管理员可以管理账号")
 
     @staticmethod
     def _issue_session(conn, user_id, now):
@@ -342,14 +342,36 @@ class Accounts:
                         GROUP BY account_users.id ORDER BY account_users.username
                     """)]
 
+    @classmethod
+    def _replace_grants(cls, conn, user_id, wanted):
+        conn.execute("DELETE FROM account_dataset_grants WHERE user_id = ?", (user_id,))
+        conn.executemany("INSERT INTO account_dataset_grants (user_id, dataset_id) VALUES (?, ?)",
+                         [(user_id, dataset_id) for dataset_id in wanted])
+        return cls._grants(conn, user_id)
+
     def set_dataset_grants(self, username, dataset_ids):
         wanted = _dataset_ids(dataset_ids)
         with self._connection(write=True) as conn:
-            user_id = self._user_id(conn, username)
-            conn.execute("DELETE FROM account_dataset_grants WHERE user_id = ?", (user_id,))
-            conn.executemany("INSERT INTO account_dataset_grants (user_id, dataset_id) VALUES (?, ?)",
-                             [(user_id, dataset_id) for dataset_id in wanted])
-            return self._grants(conn, user_id)
+            return self._replace_grants(conn, self._user_id(conn, username), wanted)
+
+    def grant_counts(self, admin_id):
+        with self._connection() as conn:
+            self._require_admin(conn, admin_id)
+            return {row[0]: row[1] for row in conn.execute(
+                "SELECT user_id, COUNT(*) FROM account_dataset_grants GROUP BY user_id")}
+
+    def user_dataset_grants(self, admin_id, user_id):
+        with self._connection() as conn:
+            self._require_admin(conn, admin_id)
+            user = self._find_user(conn, user_id)
+            return user["username"], self._grants(conn, user_id)
+
+    def set_user_dataset_grants(self, admin_id, user_id, dataset_ids):
+        wanted = _dataset_ids(dataset_ids)
+        with self._connection(write=True) as conn:
+            self._require_admin(conn, admin_id)
+            user = self._find_user(conn, user_id)
+            return user["username"], self._replace_grants(conn, user_id, wanted)
 
     def change_dataset_grants(self, usernames, dataset_ids, *, revoke=False):
         changed = _dataset_ids(dataset_ids)

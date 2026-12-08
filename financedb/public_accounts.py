@@ -9,26 +9,30 @@ from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from .accounts import (
     SESSION_SECONDS, AccountConflict, AccountForbidden, AccountNotFound, Accounts, InvalidCredentials,
     public_accounts_path,
 )
 from .public_transport import matches_public_origin, public_authority
-from .web import AccountInput, DailyLimitInput, STATIC, parse_trusted_proxies, resolve_client_ip
+from .web import AUDIT, AccountInput, DailyLimitInput, STATIC, grantable_datasets, parse_trusted_proxies, resolve_client_ip
 
 
 SESSION_COOKIE = "financedb_public_session"
 ACCOUNT_PAGES = {"/login", "/register", "/account", "/admin/users"}
 
 
-async def _read_form(request, model):
+class DatasetGrantsInput(BaseModel):
+    datasets: list[str] = Field(max_length=2000)
+
+
+async def _read_form(request, model, limit=4096):
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
         raise HTTPException(415, "请提交 JSON 数据")
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > 4096:
+        if len(body) + len(chunk) > limit:
             raise HTTPException(413, "请求内容过大")
         body.extend(chunk)
     try:
@@ -45,12 +49,18 @@ async def _quota(request: Request) -> DailyLimitInput:
     return await _read_form(request, DailyLimitInput)
 
 
-def mount_public_accounts(app, *, origin, docs_url, accounts_path=None, preview=False):
+async def _dataset_grants(request: Request) -> DatasetGrantsInput:
+    return await _read_form(request, DatasetGrantsInput, limit=65536)
+
+
+def mount_public_accounts(app, *, origin, docs_url, profiles, accounts_path=None, preview=False):
     authority = public_authority(origin, preview)
     scheme = urlsplit(origin).scheme
     browser_origin = f"{scheme}://{authority}"
     trusted_proxies = parse_trusted_proxies(os.getenv("FINANCEDB_TRUSTED_PROXIES"), default_loopback=True)
     accounts = Accounts(accounts_path or public_accounts_path())
+    grant_catalog = grantable_datasets(profiles)
+    grantable = {item["id"] for item in grant_catalog}
     cookie_options = {"path": "/", "httponly": True, "secure": scheme == "https", "samesite": "strict"}
     credential_attempts = {}
     guard = Lock()
@@ -62,7 +72,7 @@ def mount_public_accounts(app, *, origin, docs_url, accounts_path=None, preview=
             return await call_next(request)
         if not matches_public_origin(request, origin, authority):
             response = JSONResponse({"detail": "请使用配置的官网地址"}, status_code=403)
-        elif request.method in {"POST", "PATCH", "DELETE"} and request.headers.getlist("origin") != [browser_origin]:
+        elif request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.headers.getlist("origin") != [browser_origin]:
             response = JSONResponse({"detail": "请从本站页面提交操作"}, status_code=403)
         else:
             response = await call_next(request)
@@ -169,7 +179,7 @@ def mount_public_accounts(app, *, origin, docs_url, accounts_path=None, preview=
     @app.get("/auth/session", include_in_schema=False)
     def session(request: Request):
         return {"user": accounts.session_user(session_token(request)), "registration_enabled": True,
-                "can_revoke_api_key": True, "operations": False}
+                "can_revoke_api_key": True, "operations": False, "dataset_grants": True}
 
     @app.post("/auth/register", include_in_schema=False)
     def register(request: Request, form: AccountInput = Depends(_credentials)):
@@ -200,7 +210,8 @@ def mount_public_accounts(app, *, origin, docs_url, accounts_path=None, preview=
     @app.get("/auth/admin/users", include_in_schema=False)
     def list_users(request: Request):
         user = require_user(request, admin=True)
-        return {"users": accounts.list_users(user["id"])}
+        counts = accounts.grant_counts(user["id"])
+        return {"users": [{**item, "dataset_count": counts.get(item["id"], 0)} for item in accounts.list_users(user["id"])]}
 
     @app.patch("/auth/admin/users/{user_id}", include_in_schema=False)
     def set_user_limit(user_id: int, request: Request, form: DailyLimitInput = Depends(_quota)):
@@ -212,3 +223,34 @@ def mount_public_accounts(app, *, origin, docs_url, accounts_path=None, preview=
         except AccountForbidden as error:
             raise HTTPException(403, str(error)) from None
         return {"user": updated}
+
+    def grant_operation(method, *args):
+        try:
+            return method(*args)
+        except AccountNotFound as error:
+            raise HTTPException(404, str(error)) from None
+        except AccountForbidden as error:
+            raise HTTPException(403, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+
+    @app.get("/auth/admin/datasets", include_in_schema=False)
+    def list_grantable_datasets(request: Request):
+        require_user(request, admin=True)
+        return {"datasets": grant_catalog}
+
+    @app.get("/auth/admin/users/{user_id}/datasets", include_in_schema=False)
+    def user_grants(user_id: int, request: Request):
+        user = require_user(request, admin=True)
+        username, datasets = grant_operation(accounts.user_dataset_grants, user["id"], user_id)
+        return {"user_id": user_id, "username": username, "datasets": datasets}
+
+    @app.put("/auth/admin/users/{user_id}/datasets", include_in_schema=False)
+    def set_user_grants(user_id: int, request: Request, form: DatasetGrantsInput = Depends(_dataset_grants)):
+        user = require_user(request, admin=True)
+        unknown = set(form.datasets) - grantable
+        if unknown:
+            raise HTTPException(422, "包含未登记或不可对外读取的数据集：" + "、".join(sorted(unknown)[:5]))
+        username, datasets = grant_operation(accounts.set_user_dataset_grants, user["id"], user_id, form.datasets)
+        AUDIT.info("Public dataset grants admin=%s user=%s datasets=%d", user["username"], username, len(datasets))
+        return {"user_id": user_id, "username": username, "datasets": datasets}
