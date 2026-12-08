@@ -56,6 +56,9 @@ CALENDAR_DATASETS = {"trade_cal", "fut_trade_cal", "hk_tradecal", "us_tradecal"}
 DEPENDENCY_FIELDS = ("code_source", "cap_code_source", "date_code_source", "date_cap_code_source", "calendar_dataset")
 HIGH_TIER_REQUESTS_PER_MINUTE = 500
 NO_ROWS_BEYOND_PAGINATION_SAMPLE = "分页未返回触顶样本以外的记录，无法验证覆盖范围"
+# One day can carry thousands of SEC documents. These datasets are written,
+# audited and repaired one company or one filing at a time.
+STREAMED_SEC_DATASETS = frozenset({"sec_company_facts", "sec_form4_trade", "sec_13f_holding"})
 
 
 def request_dependencies(request: Mapping[str, Any]) -> Iterator[str]:
@@ -1584,11 +1587,12 @@ class _FetchedPartition:
     incomplete_reason: str | None = None
     pagination_error: str | None = None
     partial_rows: list[dict[str, Any]] | None = None
-    # sec_company_facts writes each company before the next download. The
+    # Streamed SEC datasets write each batch before the next download. The
     # checkpoint then records these counts without reading the whole day back.
     written_source_count: int | None = None
     written_row_count: int | None = None
     warnings: tuple[str, ...] = ()
+    audit_batches: list[dict[str, Any]] | None = None
 
 
 def _verified_fund_history(client, profile, selectors, cancelled):
@@ -1812,6 +1816,27 @@ def probe_factor_cross_section(client, profile, factor_name: str, trade_date: st
     limit = profile["row_limit"]
     return {"factor_name": name, "trade_date": stamp, "rows": len(rows), "stocks": stocks,
             "row_limit": limit, "capped": len(rows) >= limit}
+
+
+def _sec_batches(client, profile, params, cancelled, *, only=None):
+    if profile.get("api_name") not in STREAMED_SEC_DATASETS:
+        return None
+    client = getattr(client, "official", None) or client
+    iterate = getattr(client, "iter_sec_batches", None)
+    if not callable(iterate):
+        return None
+    return iterate(profile, params, cancelled=cancelled, **({"only": only} if only is not None else {}))
+
+
+def fetch_streamed_batch(client, profile, partition, batch, cancelled):
+    """Read one company or filing of a streamed SEC partition for approved repair."""
+    _check_cancelled(cancelled)
+    batches = _sec_batches(client, profile, partition.params, cancelled, only=batch)
+    if batches is None:
+        raise IngestError("该数据集不支持按批修复，请重新走查")
+    raw = [row for _key, rows in batches for row in rows]
+    _check_cancelled(cancelled)
+    return _FetchedPartition(raw, _validated_rows(profile, partition, raw), False, False)
 
 
 def fetch_validated_partition(client, profile, partition, cancelled):
@@ -2074,26 +2099,29 @@ class _DatasetPull:
                 raise
             return False
 
-    def _company_facts_batches(self, partition):
-        if self.auditor is not None or self.membership_preview or self.profile.get("api_name") != "sec_company_facts":
+    def _streamed_batches(self, partition):
+        if self.membership_preview:
             return None
-        client = getattr(self.client, "official", None) or self.client
-        iterate = getattr(client, "iter_company_facts", None)
-        if not callable(iterate):
-            return None
-        return iterate(self.profile, partition.params, cancelled=self._network_cancelled)
+        return _sec_batches(self.client, self.profile, partition.params, self._network_cancelled)
 
-    def _fetch_company_facts(self, partition, batches):
-        source_count = 0
+    def _fetch_streamed(self, partition, batches):
         row_count = 0
-        for company_rows in batches:
-            validated = _validated_rows(self.profile, partition, company_rows)
-            source_count += len(validated)
+        differences = []
+        for batch, rows in batches:
+            validated = _validated_rows(self.profile, partition, rows)
             row_count += len(validated)
-            if validated:
+            if not validated:
+                continue
+            if self.auditor is not None:
+                # Only differing batches keep a digest; rows are dropped here.
+                record = self._stored(self.auditor.compare_batch, self.profile, batch, validated)
+                if record:
+                    differences.append(record)
+            else:
                 self._stored(self.store.apply_business_rows, self.profile, validated)
         return _FetchedPartition(
-            [], [], False, False, written_source_count=source_count, written_row_count=row_count,
+            [], [], False, False, written_source_count=row_count, written_row_count=row_count,
+            audit_batches=differences,
         )
 
     def _fetch(self, partition, probe_needs_daily=False):
@@ -2101,9 +2129,9 @@ class _DatasetPull:
         if partition.probe_children:
             empty = not probe_needs_daily and self._probe_empty_range(partition, self.profile)
             return _FetchedPartition([], [], False, False, probe_needs_daily=not empty)
-        batches = self._company_facts_batches(partition)
+        batches = self._streamed_batches(partition)
         if batches is not None:
-            return self._fetch_company_facts(partition, batches)
+            return self._fetch_streamed(partition, batches)
         try:
             result = fetch_validated_partition(self.client, self.profile, partition, self._network_cancelled)
         except MissingSourceData:
@@ -2157,10 +2185,12 @@ class _DatasetPull:
         except IngestError:
             return False
 
-    def _record(self, partition_id, partition, rows, *, status, source_count, message="", row_count=None):
+    def _record(self, partition_id, partition, rows, *, status, source_count, message="", row_count=None,
+                audit_batches=None):
         if self.auditor is not None:
+            batches = {"batches": audit_batches} if audit_batches is not None else {}
             return self._stored(self.auditor.observe, self.profile, partition_id, partition, rows,
-                                status=status, source_count=source_count)
+                                status=status, source_count=source_count, **batches)
         if self.membership_preview:
             return {"row_count": 0}
         try:
@@ -2261,14 +2291,14 @@ class _DatasetPull:
             try:
                 saved = self._record(
                     partition_id, partition, [], status=state, source_count=result.written_source_count,
-                    row_count=row_count,
+                    row_count=row_count, audit_batches=result.audit_batches,
                 )
             except BusinessFieldError as exc:
                 self._failure(partition_id, partition, IngestError(str(exc)))
                 return False
             if saved is None:
                 return False
-            count = saved.get("row_count", row_count)
+            count = row_count if self.auditor is not None else saved.get("row_count", row_count)
             self.meter.completed += 1
             self.meter.empty_partitions += int(not row_count)
             self.meter.rows += count

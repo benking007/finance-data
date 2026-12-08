@@ -9,8 +9,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from .business_tables import BusinessFieldError, business_tables, project_fields
 from .catalog import retention_policy
 from .ingest import (
-    IngestCancelled, IngestError, Partition, RequestError, fetch_validated_partition,
-    profile_for_mode, roster_filter_key, run_ingestion,
+    STREAMED_SEC_DATASETS, IngestCancelled, IngestError, Partition, RequestError, fetch_streamed_batch,
+    fetch_validated_partition, profile_for_mode, roster_filter_key, run_ingestion,
 )
 from .storage import json_text, normalize_date
 
@@ -87,7 +87,16 @@ class _Audit:
         return sorted(self._values[source, field or self._codes[source], event_date and event_date.isoformat(),
                                    roster_filter_key(filters)])
 
-    def observe(self, profile, partition_id, partition, rows, *, status, source_count):
+    def compare_batch(self, profile, batch, rows):
+        """Diff one streamed SEC batch and keep only its digests, not its rows."""
+        diff = self.store.compare_business_rows(profile, rows)
+        counts = {kind: len(diff[kind]) for kind in ("missing", "changed")}
+        if not any(counts.values()):
+            return None
+        return {"batch": batch, **counts, "source_digest": _changes_digest(profile, {"source": rows}),
+                "digest": _changes_digest(profile, diff)}
+
+    def observe(self, profile, partition_id, partition, rows, *, status, source_count, batches=None):
         dataset_id = profile.get("id") or profile["api_name"]
         # A completed split parent has no response of its own.
         if status == "complete" and not rows and not source_count:
@@ -95,15 +104,21 @@ class _Audit:
             return {"row_count": 0}
         result = self.results.get(dataset_id)
         if result is not None:
-            diff = self.store.compare_business_rows(profile, rows)
-            counts = {kind: len(diff[kind]) for kind in ("missing", "changed")}
-            if any(counts.values()):
-                item = {"dataset_id": dataset_id, "partition_id": partition_id,
-                        "params": partition.params, "code": partition.code, "api_name": partition.api_name,
-                        "start": partition.start.isoformat() if partition.start else None,
-                        "end": partition.end.isoformat() if partition.end else None,
-                        "source_digest": _changes_digest(profile, {"source": rows}),
-                        "digest": _changes_digest(profile, diff)}
+            item = {"dataset_id": dataset_id, "partition_id": partition_id,
+                    "params": partition.params, "code": partition.code, "api_name": partition.api_name,
+                    "start": partition.start.isoformat() if partition.start else None,
+                    "end": partition.end.isoformat() if partition.end else None}
+            if batches is not None:
+                counts = {kind: sum(batch[kind] for batch in batches) for kind in ("missing", "changed")}
+                for batch in batches:
+                    self.plan.append({**item, "batch": batch["batch"], "source_digest": batch["source_digest"],
+                                      "digest": batch["digest"]})
+            else:
+                diff = self.store.compare_business_rows(profile, rows)
+                counts = {kind: len(diff[kind]) for kind in ("missing", "changed")}
+            if batches is None and any(counts.values()):
+                item.update(source_digest=_changes_digest(profile, {"source": rows}),
+                            digest=_changes_digest(profile, diff))
                 if partition.batch_codes:
                     item.update(batch_codes=list(partition.batch_codes), control_codes=sorted(partition.control_codes),
                                 expected_keys=[list(key) for key in sorted(partition.expected_keys, key=json_text)])
@@ -184,7 +199,12 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
                               batch_codes=tuple(item.get("batch_codes", ())),
                               control_codes=frozenset(item.get("control_codes", ())))
         try:
-            fetched = fetch_validated_partition(client, profile, partition, cancelled)
+            if profile.get("api_name") in STREAMED_SEC_DATASETS:
+                if item.get("batch") is None:
+                    raise IngestError("该分片按批走查，请重新走查")
+                fetched = fetch_streamed_batch(client, profile, partition, item["batch"], cancelled)
+            else:
+                fetched = fetch_validated_partition(client, profile, partition, cancelled)
             if fetched.verification_error:
                 raise fetched.verification_error
             if fetched.incomplete_reason:

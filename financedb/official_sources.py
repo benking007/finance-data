@@ -27,7 +27,9 @@ from zipfile import ZipFile
 
 import httpx
 
-from .ingest import SHANGHAI, HourlyQuotaError, IngestError, RequestError, _check_cancelled, _wait
+from .ingest import (
+    SHANGHAI, STREAMED_SEC_DATASETS, HourlyQuotaError, IngestError, RequestError, _check_cancelled, _wait,
+)
 
 
 NYFED_NOTICE = (
@@ -1237,6 +1239,12 @@ def _clip(rows: list[dict], field: str, start: date, end: date) -> list[dict]:
     return kept
 
 
+SEC_FILING_PARSERS = {
+    "sec_form4_trade": (FORM4_FORMS, parse_form4_submission),
+    "sec_13f_holding": (FORM13F_FORMS, parse_13f_submission),
+}
+
+
 class OfficialClient:
     """Read official HTTP sources with the same query() shape as the Tushare client."""
 
@@ -1421,24 +1429,43 @@ class OfficialClient:
         finally:
             response.close()
 
-    def iter_company_facts(self, profile, params, *, cancelled=None, metrics=True):
-        """Yield one company's rows, then drop them before the next company is read."""
+    def iter_sec_batches(self, profile, params, *, cancelled=None, metrics=True, only=None):
+        """Yield ``(batch, rows)`` one company or one filing at a time.
+
+        ``batch`` is the CIK for sec_company_facts and the accession for Form 4
+        and 13F. Callers write or compare each batch before the next document is
+        downloaded, so a day's rows are never held together. ``only`` limits the
+        read to a single batch.
+        """
         dataset_id = profile.get("id") or profile["api_name"]
+        api_name = profile["api_name"]
         start, end = _window(profile, params)
-        filed_start, filed_end = start.isoformat(), end.isoformat()
-        seen = set()
         total = 0
         try:
+            if api_name == "sec_company_facts":
+                filed_start, filed_end = start.isoformat(), end.isoformat()
+                seen = set()
+                for filing in self._master_index(dataset_id, start, cancelled):
+                    cik = filing["cik"]
+                    if filing["form_type"] not in FINANCIAL_FORMS or cik in seen or only not in (None, cik):
+                        continue
+                    seen.add(cik)
+                    rows = self._company_fact_rows(
+                        dataset_id, cik, filing["company_name"], filed_start, filed_end, cancelled,
+                    )
+                    total += len(rows)
+                    if rows:
+                        yield cik, rows
+                return
+            forms, parse = SEC_FILING_PARSERS[api_name]
             for filing in self._master_index(dataset_id, start, cancelled):
-                if filing["form_type"] not in FINANCIAL_FORMS or filing["cik"] in seen:
+                accession = filing["accession"]
+                if filing["form_type"] not in forms or only not in (None, accession):
                     continue
-                seen.add(filing["cik"])
-                rows = self._company_fact_rows(
-                    dataset_id, filing["cik"], filing["company_name"], filed_start, filed_end, cancelled,
-                )
+                rows = parse(self._submission(dataset_id, filing, cancelled), filing)
                 total += len(rows)
                 if rows:
-                    yield rows
+                    yield accession, rows
         finally:
             if metrics:
                 self._add(dataset_id, response_rows=total)
@@ -1531,28 +1558,12 @@ class OfficialClient:
         start, end = _window(profile, params)
         if api_name == "sec_filing_index":
             return self._master_index(dataset_id, start, cancelled)
-        if api_name == "sec_company_facts":
-            # Direct query() callers still receive the day's rows. Ingestion does
-            # not use this list: it writes each company from iter_company_facts
-            # and releases that company before the next download.
-            rows = []
-            for company_rows in self.iter_company_facts(profile, params, cancelled=cancelled, metrics=False):
-                rows.extend(company_rows)
-            return rows
-        if api_name == "sec_form4_trade":
-            rows = []
-            for filing in self._master_index(dataset_id, start, cancelled):
-                if filing["form_type"] not in FORM4_FORMS:
-                    continue
-                rows.extend(parse_form4_submission(self._submission(dataset_id, filing, cancelled), filing))
-            return rows
-        if api_name == "sec_13f_holding":
-            rows = []
-            for filing in self._master_index(dataset_id, start, cancelled):
-                if filing["form_type"] not in FORM13F_FORMS:
-                    continue
-                rows.extend(parse_13f_submission(self._submission(dataset_id, filing, cancelled), filing))
-            return rows
+        if api_name in STREAMED_SEC_DATASETS:
+            # Direct query() callers still receive the day's rows. Ingestion,
+            # audit and repair read iter_sec_batches instead of this list.
+            return [row for _batch, rows in self.iter_sec_batches(
+                {**profile, "api_name": api_name}, params, cancelled=cancelled, metrics=False,
+            ) for row in rows]
         if api_name == "nyfed_reference_rate":
             response = self._send(dataset_id, "GET", NYFED_URL, cancelled=cancelled, params={
                 "startDate": start.isoformat(), "endDate": end.isoformat(),
