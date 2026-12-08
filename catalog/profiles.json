@@ -21731,7 +21731,7 @@
       "category": "股票数据",
       "doc_id": 292,
       "doc_url": "https://tushare.pro/document/2?doc_id=292",
-      "description": "按研报日期采集券商盈利预测；同日不同券商、作者和预测期按记录内容分别存储。",
+      "description": "按研报日期采集券商盈利预测；同日不同券商、作者和预测期按记录内容分别存储。触顶时核验分页。未分页响应已经多于单次上限，且续页只复现这批记录时，整天直接完成。恰好等于上限时按股票名录逐代码补采，并核对样本记录都在子分片中重现。样本里不在名录中的代码仍补采，但不阻止整日检查点完成。",
       "api_name": "report_rc",
       "mode": "history",
       "key": [],
@@ -21880,13 +21880,9 @@
       "request": {
         "strategy": "date",
         "date_param": "report_date",
-        "cap_split": [
-          "ts_code"
-        ],
+        "cap_preset": "verified_code_split",
         "cap_code_source": "stock_basic",
         "code_param": "ts_code",
-        "cap_include_observed": true,
-        "cap_outside_optional": true,
         "incremental_next_day_release_time": "09:30"
       },
       "date_field": "report_date",
@@ -24642,24 +24638,13 @@
       },
       "request": {
         "strategy": "date",
-        "cap_split": [
-          "ts_code"
-        ],
+        "cap_preset": "verified_code_split",
         "cap_code_source": "stock_basic",
         "trading_days": true,
         "exchange": "SSE",
         "date_param": "trade_date",
         "code_param": "ts_code",
-        "cap_code_supplement": "exchange_announcements",
-        "verify_capped_pagination": true,
-        "verify_explicit_capped_pagination": true,
-        "capped_pagination_date_range": false,
-        "capped_pagination_fallback_to_split": true,
-        "cap_include_observed": true,
-        "cap_outside_optional": true,
-        "cap_verified_oversize_completes": true,
-        "cap_verify_observed_rows": true,
-        "retain_capped_rows": true
+        "cap_code_supplement": "exchange_announcements"
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
@@ -32435,19 +32420,8 @@
         "calendar_dataset": "hk_tradecal",
         "date_param": "trade_date",
         "code_param": "ts_code",
-        "cap_split": [
-          "ts_code"
-        ],
+        "cap_preset": "verified_code_split",
         "cap_code_source": "hk_basic",
-        "verify_capped_pagination": true,
-        "verify_explicit_capped_pagination": true,
-        "capped_pagination_date_range": false,
-        "capped_pagination_fallback_to_split": true,
-        "cap_include_observed": true,
-        "cap_outside_optional": true,
-        "cap_verified_oversize_completes": true,
-        "cap_verify_observed_rows": true,
-        "retain_capped_rows": true,
         "incremental_include_today": false,
         "incremental_next_day_release_time": "09:30"
       },

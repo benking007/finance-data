@@ -61,6 +61,8 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 ## 采集行为
 
+`moneyflow_dc`、`ccass_hold`、`report_rc` 的触顶规则写成 `request.cap_preset: "verified_code_split"`，由 `load_profiles()` 按 `financedb/catalog.py` 的 `CAP_PRESETS` 展开成原来的各个字段（`cap_split`、`verify_capped_pagination`、`cap_verify_observed_rows`、`retain_capped_rows` 等），展开后不留 `cap_preset`。预设字段不能再在 profile 里重复写。名录来源 `cap_code_source` 和 `moneyflow_dc` 的 `cap_code_supplement` 仍各自写在 profile 里。改预设会同时改三张表，只改一张就不要用预设。
+
 `moneyflow_dc` 触顶后续页仍用原来的 `offset`/`limit`。未分页响应已经多于 `row_limit`，且带结尾校验的续页只复现这批记录时，整天直接完成，不再按代码拆分。只复现恰好等于上限的样本时，仍不能据此结案，改为按 `stock_basic` 和交易所补充名录逐代码补采。样本里不在这两份名录中的代码（例如 `600849.SH`、`900933.SH`）会一起补采，但不计入必须覆盖。
 
 `ccass_hold` 和 `ccass_hold_detail` 按 `hk_tradecal` 生成日分片（`request.calendar_dataset`，不设 `exchange`），不用上交所 `trade_cal`。港股开市、A 股休市的日子（国庆、五一、春节等长假中港股照常交易的日期，例如 20251002、20251003）照常采。同批采集时先跑 `hk_tradecal`。港股开市但上游当天返回空，记空分区并完成，以后不再重采；这两张表不设 `require_nonempty`。`hk_tradecal` 还没覆盖的日期按开市处理。
@@ -69,9 +71,11 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 `ccass_hold` 同一 `trade_date` 和 `ts_code` 上，持股量、参与者数目、占比都相同，名称只差反斜杠（`INT'L` 与 `INT\'L`）时，把名称里的 `\'` 收成 `'` 后留一行。`00120.HK`（COSMOPOL INT'L）和 `00345.HK`（VITASOY INT'L）按这个处理，按代码补采的子分片同样收成一行。整行完全相同的重复仍收成一行。持股量、参与者数目或占比不同则拒绝整片，不留第一行。`ETF67.HK` 不在 `hk_basic`，在 20260507、20260508、20260511 至 20260515 这 7 天是两只证券（安碩恆生科技约 15 亿股，工銀南方中國约 790–810 万股），这些日期继续失败。
 
-`report_rc` 触顶后按 `stock_basic` 逐代码补采。样本里不在名录中的代码（例如 `900932.BJ`）会一起补采，但不计入必须覆盖，不能让这一天一直失败。不为此改 `stock_basic` 的列或业务键。
+`report_rc` 用同一预设：触顶后先用 `offset`/`limit` 核验续页。未分页响应已经多于 `row_limit`，且续页只复现这批记录时，整天直接完成。只复现恰好等于上限的样本时，仍按 `stock_basic` 逐代码补采。`report_rc` 没有业务键，子分片按整行核对样本记录都重现（`cap_verify_observed_rows`），缺一条就保留触顶样本、整日记为 partial。样本里不在名录中的代码（例如 `900932.BJ`）会一起补采，但不计入必须覆盖，不能让这一天一直失败。不为此改 `stock_basic` 的列或业务键，也不给 `report_rc` 加业务键。
 
-`cn_annual_release` 的四个索引在 `ANNUAL_INDEXES`。外汇局 `https://www.safe.gov.cn/safe/whfx/index.html` 运行时返回 404，以前会让整表停止。某个索引不存在时跳过该来源：其余来源里带官方稿 URL 的行照常入库；这一窗没有这样的行，就记成空分区并完成。不把没有官方稿 URL 的行写入。表保持公开。外汇局现栏目是 `https://www.safe.gov.cn/safe/whcb/index.html`，稿名是「官方储备资产」，年末数字在表格附件里，这次不从附件造行。
+`cn_annual_release` 的四个索引在 `ANNUAL_INDEXES`。外汇局 `https://www.safe.gov.cn/safe/whfx/index.html` 运行时返回 404，以前会让整表停止。某个索引不存在时跳过该来源：其余来源里带官方稿 URL 的行照常入库；这一窗没有这样的行，就记成空分区并完成。不把没有官方稿 URL 的行写入。表保持公开。
+
+`official_remaining` 里索引列出的单篇稿返回 404 时（`_articles` 管的 `cn_sf_flow`、`cn_budget_rev`、`cn_gov_fund`、`cn_house_sales`，以及 `cn_annual_release` 的年度稿、`cn_cb_assets` 的货币当局资产负债表），只跳过那一篇，其余稿照常入库，分区记成 complete（没有行就是 empty）。采集函数返回 `SourceRows`，`warnings` 里写「…不存在，已跳过：URL」，`_apply` 把它写进分区检查点的 `message` 和本次结果的 `message`，不计入 failed。已完成的分区不会因为这条警告重跑。索引页本身 404 的处理不变：`_index_pages` 首页 404 仍停表，`cn_annual_release` 缺索引仍跳过该来源。外汇局现栏目是 `https://www.safe.gov.cn/safe/whcb/index.html`，稿名是「官方储备资产」，年末数字在表格附件里，这次不从附件造行。
 
 `bls_release_calendar` 按窗口内的自然年请求 `https://www.bls.gov/schedule/{year}/`。非 200 仍由 `OfficialClient._send` / `_query` 报 `BLS 发布日程 HTTP {状态码}`。
 
