@@ -21885,6 +21885,8 @@
         ],
         "cap_code_source": "stock_basic",
         "code_param": "ts_code",
+        "cap_include_observed": true,
+        "cap_outside_optional": true,
         "incremental_next_day_release_time": "09:30"
       },
       "date_field": "report_date",

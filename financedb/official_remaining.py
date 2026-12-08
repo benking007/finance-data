@@ -101,6 +101,9 @@ FED_PACKAGES = {
     "H6": "798e2796917702a5f8423426ba7e6b42",
     "H10": "60f32914ab61dfab590e0e470153e3ae",
 }
+# SAFE's old whfx column returns 404. The live column is whcb, and its
+# year-end figures sit in spreadsheet attachments, not in the prose parser.
+# A missing index is skipped; rows still need an official article URL.
 ANNUAL_INDEXES = (
     ("https://gks.mof.gov.cn/tongjishuju/", ("财政收支情况", "全年"), "parse_fiscal_year"),
     ("https://www.nfra.gov.cn/cn/view/pages/ItemList.html?itemId=927&itemPId=923", ("保险业经营情况",), "parse_insurance_year"),
@@ -1018,15 +1021,18 @@ def _query_annual(client, dataset_id, start, end, cancelled):
     for index_url, keywords, parser_name in ANNUAL_INDEXES:
         response = _get(client, dataset_id, index_url, cancelled, "年度发布")
         if response is None:
-            raise RequestError("年度发布索引不存在", stop_dataset=True)
+            # That source has no index for this window. The other sources can
+            # still finish it. An empty window is a completed empty partition.
+            continue
         parser = parsers[parser_name]
         for url in _host_links(parse_html(_text_response(response)), index_url, keywords):
             article = _get(client, dataset_id, url, cancelled, "年度发布")
             if article is None:
                 raise RequestError("年度发布稿不存在", stop_dataset=True)
             for row in parser(_text_response(article), url):
-                if row["source_url"] and _in_span(row["period_end"], start, end):
-                    rows.append(row)
+                source_url = str(row.get("source_url") or "").strip()
+                if source_url and _in_span(row["period_end"], start, end):
+                    rows.append({**row, "source_url": source_url})
     return _unique(rows, ("indicator_code", "period_end")) if rows else []
 
 

@@ -63,6 +63,10 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 `moneyflow_dc` 触顶后续页仍用原来的 `offset`/`limit`。未分页响应已经多于 `row_limit`，且带结尾校验的续页只复现这批记录时，整天直接完成，不再按代码拆分。只复现恰好等于上限的样本时，仍不能据此结案，改为按 `stock_basic` 和交易所补充名录逐代码补采。样本里不在这两份名录中的代码（例如 `600849.SH`、`900933.SH`）会一起补采，但不计入必须覆盖。
 
+`report_rc` 触顶后按 `stock_basic` 逐代码补采。样本里不在名录中的代码（例如 `900932.BJ`）会一起补采，但不计入必须覆盖，不能让这一天一直失败。不为此改 `stock_basic` 的列或业务键。
+
+`cn_annual_release` 的四个索引在 `ANNUAL_INDEXES`。外汇局 `https://www.safe.gov.cn/safe/whfx/index.html` 运行时返回 404，以前会让整表停止。某个索引不存在时跳过该来源：其余来源里带官方稿 URL 的行照常入库；这一窗没有这样的行，就记成空分区并完成。不把没有官方稿 URL 的行写入。表保持公开。外汇局现栏目是 `https://www.safe.gov.cn/safe/whcb/index.html`，稿名是「官方储备资产」，年末数字在表格附件里，这次不从附件造行。
+
 `bls_release_calendar` 按窗口内的自然年请求 `https://www.bls.gov/schedule/{year}/`。非 200 仍由 `OfficialClient._send` / `_query` 报 `BLS 发布日程 HTTP {状态码}`。
 
 `fred_us_series` 的同比 `value` 在 `_fred_rows` 入库前量化到 18 位小数。`raw_value`、业务键和其他列不变。
