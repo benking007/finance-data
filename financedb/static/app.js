@@ -1032,6 +1032,11 @@ async function loadHistoryTableCoverage(state = app.ops) {
   app.historyCoverageRequest = null;
   const datasetId = app.historyTable?.dataset_id;
   const status = element("history-backfill-coverage");
+  if (app.historyTable?.group) {
+    status.hidden = false;
+    feedback(status, "一次回刷本组全部表，早于某张表历史起点的日期按该表起点算；以相同日期再次启动会跳过已完成分片。");
+    return;
+  }
   status.hidden = !datasetId;
   if (!datasetId) {
     feedback(status);
@@ -1082,8 +1087,11 @@ function appendHistoryLevel(entries, root = false) {
   select.addEventListener("change", () => {
     while (label.nextElementSibling) label.nextElementSibling.remove();
     const selected = select.value === "" ? null : entries[Number(select.value)];
-    app.historyTable = selected?.dataset_id ? selected : null;
-    if (selected?.children?.length) appendHistoryLevel(selected.children);
+    app.historyTable = selected?.dataset_id || (selected?.group && !selected.children) ? selected : null;
+    if (selected?.children?.length) {
+      const whole = {title: `整组回刷（${number.format(selected.children.length)} 张表）`, group: selected.group};
+      appendHistoryLevel(selected.group ? [whole, ...selected.children] : selected.children);
+    }
     updateHistoryBackfillControls();
     void loadHistoryTableCoverage();
   });
@@ -1146,9 +1154,10 @@ function renderHistoryBackfill(state) {
 
   const groups = job.categories || [];
   const datasets = job.datasets || [];
-  const table = historyTableLabel(findHistoryTable(app.historyTree, job.dataset_id)) || job.dataset_id;
+  const table = job.group ? `${job.title} · ${number.format(job.group_datasets?.length || 0)} 张表`
+    : historyTableLabel(findHistoryTable(app.historyTree, job.dataset_id)) || job.dataset_id;
   kv(element("history-backfill-metadata"), [
-    ["数据表", table], ["数据日期", dateRange(job)], ["启动时间", displayTime(job.started_at)],
+    [job.group ? "分组" : "数据表", table], ["数据日期", dateRange(job)], ["启动时间", displayTime(job.started_at)],
   ]);
   drawProgress(element("history-backfill-progress"), element("history-backfill-percent"), progressOf(groups, datasets, status), status);
   const group = groups[0];
@@ -1773,6 +1782,7 @@ function jobHistoryTitle(entry) {
     return targets.length > 1 ? `${label} · ${number.format(targets.length)} 张表`
       : `${label} · ${entry.title || targets[0] || entry.dataset_id}`;
   }
+  if (entry.trigger === "history_backfill" && entry.group) return `整组回刷 · ${entry.title}`;
   if (entry.trigger === "history_backfill") {
     const label = historyTableLabel(findHistoryTable(app.historyTree, entry.dataset_id)) || entry.dataset_id;
     return `单表回刷 · ${label}`;
@@ -2052,11 +2062,12 @@ element("history-backfill-end").addEventListener("input", updateHistoryBackfillC
 element("history-backfill-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (element("history-backfill-submit").disabled) return;
-  const dataset_id = app.historyTable.dataset_id;
+  const {dataset_id, group} = app.historyTable;
   const start = element("history-backfill-start").value;
   const end = element("history-backfill-end").value;
-  await performOperation("/ops/jobs/history-backfill", "POST", {dataset_id, start, end},
-    "单表历史回刷任务已提交。", "history-backfill-feedback");
+  const target = group ? {group} : {dataset_id};
+  await performOperation("/ops/jobs/history-backfill", "POST", {...target, start, end},
+    group ? "整组历史回刷任务已提交。" : "单表历史回刷任务已提交。", "history-backfill-feedback");
 });
 element("history-backfill-stop").addEventListener("click", () => {
   const job = app.ops?.history_backfill;

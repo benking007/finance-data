@@ -1,11 +1,13 @@
 """Choose a collection database and restore encrypted operator credentials."""
 
+from contextvars import ContextVar
 import ipaddress
 import json
 import os
 import re
 import ssl
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.engine import URL, make_url
@@ -84,6 +86,59 @@ def _initialize_private(store):
     if inspect(store.engine).has_table(operations.name) and store.read_operation("release_manifest") is not None:
         raise ValueError("发布数据库不能作为采集目标")
     store.initialize()
+
+
+WORKBENCH_STATE = (TARGET_OPERATION, TOKEN_OPERATION, "job_history", "schedule")
+WORKBENCH_JOB = ContextVar("workbench_job", default=False)
+
+
+class WorkbenchOnly(RuntimeError):
+    def __init__(self, reason):
+        super().__init__(
+            f"这个库由数据运营工作台管理（{reason}），不能在工作台之外写入。"
+            "生产上的采集、历史回刷、派生指标计算和库结构变更只在工作台 /operations 里做，工作台可见、可停、可续跑。"
+            "命令行只用于本地开发库，请用 --database-url 指向单独的开发库。"
+        )
+
+
+def workbench_store_owner(store):
+    """Return why an open store belongs to an operations workbench, or None."""
+    engine = getattr(store, "engine", None)
+    if engine is None or not callable(getattr(store, "read_operation", None)):
+        return None
+    try:
+        if not inspect(engine).has_table(operations.name):
+            return None
+        saved = [name for name in WORKBENCH_STATE if store.read_operation(name) is not None]
+    except SQLAlchemyError:
+        return None
+    if TARGET_OPERATION in saved:
+        return "库里保存了运营工作台的目标数据库设置"
+    if saved:
+        return "库里有运营工作台的任务或计划记录"
+    return None
+
+
+def workbench_owner(database_url):
+    """Return why a database belongs to an operations workbench, or None for a development database."""
+    url = make_url(database_url)
+    sqlite = url.get_backend_name() == "sqlite"
+    if sqlite:
+        if not url.database or url.database == ":memory:":
+            return None
+        path = Path(url.database).expanduser().resolve()
+        if not path.exists():
+            return None
+        if Path(f"{path}.credentials.key").exists():
+            return f"{path} 旁有运营工作台的凭据密钥"
+    try:
+        store = Store(url, read_only=sqlite)
+    except ValueError:
+        return None
+    try:
+        return workbench_store_owner(store)
+    finally:
+        store.close()
 
 
 def _mysql_error_code(error):

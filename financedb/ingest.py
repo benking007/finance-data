@@ -35,6 +35,7 @@ from .announcement_scope import (
     directory_label, fetch_exchange_codes, valid_codes,
 )
 from .storage import PAGINATION_VERIFIED_MESSAGE, json_text, split_scope_message, storage_error_details
+from .targets import WORKBENCH_JOB, WorkbenchOnly, workbench_store_owner
 
 API_URL = "https://api.tushare.pro"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -2595,6 +2596,10 @@ def run_ingestion(
         raise ValueError(f"未知采集模式 {mode}")
     if auditor is not None and mode != "incremental":
         raise ValueError("走查仅支持各数据集的增量范围")
+    if auditor is None and not WORKBENCH_JOB.get():
+        owner = workbench_store_owner(store)
+        if owner:
+            raise WorkbenchOnly(owner)
     if recent_history and mode != "history":
         raise ValueError("最近一年回补仅支持历史采集")
     start_date = _date(start) if start else None

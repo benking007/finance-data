@@ -164,8 +164,8 @@ class DataAuditTest(unittest.TestCase):
             factory = lambda token: FixtureClient(rows)
             with patch("financedb.ops.load_profiles", return_value=self.profiles):
                 manager = JobManager(url, client_factory=factory)
-                manager.set_token("audit-fixture-token", remember=True)
                 run_ingestion(manager.store, self.profiles, self.targets, client=FixtureClient(local), mode="incremental")
+                manager.set_token("audit-fixture-token", remember=True)
                 existing = manager.store.list_partitions("daily")
                 with TestClient(create_app(url, job_manager=manager, accounts_path=accounts), base_url=ORIGIN,
                                 client=("127.0.0.1", 49000)) as browser:
