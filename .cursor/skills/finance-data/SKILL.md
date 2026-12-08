@@ -9,7 +9,7 @@ description: 改 finance-data 的采集、表、运营页、公开 API 或做 fi
 
 ## 仓库
 
-Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite `data/finance-v2.sqlite3`，生产用 MySQL（`FINANCEDB_DATABASE_URL`，驱动 `mysql+pymysql`）。
+Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite `data/finance-v2.sqlite3`。生产业务库是 MySQL（驱动 `mysql+pymysql`），由工作台「目标数据库」保存，不在 `FINANCEDB_DATABASE_URL` 里，见下文「生产数据只在工作台处理」。
 
 运营站：
 
@@ -29,16 +29,26 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 账号库和业务库分开。运营账号默认 `data/accounts.sqlite3`。公开网站账号默认 `data/public-accounts.sqlite3`（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）。
 
+## 生产数据只在工作台处理
+
+用户 2026-12-08 定的硬规则：生产上的采集、历史回刷、派生指标计算都只在数据运营工作台（`/operations`）做，工作台里看得到、停得了、能从检查点续跑。任何 agent 或终端都不处理生产数据。回复和文档里不写在生产终端跑 `ingest`、`init`、`import-*`、`migrate`、`build-release`、`public-grant`、`public-admin` 的步骤，也不在终端直接调用 `run_ingestion`。命令行只用于本地开发库。
+
+- 生产部署：`FINANCEDB_DATABASE_URL` 指向本机私有库 `sqlite:////var/lib/finance-data/private-v2.sqlite3`，里面只有运营账号、加密凭据和已保存的目标库设置。业务库是工作台保存的 MySQL（`targets.DatabaseTargets`），密码用私有库旁的 `<库文件>.credentials.key` 解密，只有 finance-data 用户读得到。命令行默认就连这个私有库，从来不会代入工作台保存的 MySQL。
+- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
+- 防护（不要拆）：`targets.workbench_owner(url)` 判断一个库归不归工作台管。判断依据有三条：SQLite 文件旁有 `.credentials.key`；`operation_state` 里存了 `database_target`；或者有 `tushare_token`、`job_history`、`schedule` 记录。`__main__.WRITE_COMMANDS`（`init`、`demo`、`ingest`、`import-tick`、`import-fin-data-history`、`migrate`、`build-release`）碰到这种库，或 `--target-url` 指向这种库，都报 `WorkbenchOnly` 并退出 1。`status` 对这种库只读，不建表。`run_ingestion` 入口也会检查：只有 `JobManager` 的任务线程和实时线程设置了 `targets.WORKBENCH_JOB`，其他调用者写这种库都会被拒。测试要往工作台库里预置数据时，先写数据再保存 Token，或者在 `WORKBENCH_JOB` 上下文里写。
+- 本地开发：用 `--database-url` 指向一个单独的开发库，例如 `sqlite:///data/dev.sqlite3`。和本地 `serve` 共用的库一旦有工作台记录，命令行也会拒绝写入。
+- 库结构升级（`init`）、跨库复制（`migrate`）、发布库（`build-release`）、fin-data 历史导入（`import-fin-data-history`）在工作台里还没有入口，生产上要做时先问用户，不要在终端绕过。
+
 ## 公开 API 数据集授权
 
 公开 API 按用户名白名单开放离线业务表，默认拒绝，管理员账户也不例外。授权在公开账号库的 `account_dataset_grants`（`user_id`、`dataset_id`），由 `Accounts.__init__` 用 `CREATE TABLE IF NOT EXISTS` 补建，`_assert_isolated_schema` 的允许表名同步加了它。账号库只有 SQLite，业务库用 SQLite 或 MySQL 都不影响授权。不往业务库加授权表。
 
 - `public_api.authenticated` 每次请求读 `Accounts.granted_datasets(user_id)`，生成 `scopes={id: None}`。`PublicQuery._columns`：未登记的表 404 `dataset_not_found`，已登记但未授权 403 `dataset_forbidden`，错误信封仍走 `_problem`，不带行数和日期。目录只列已授权的表。CSV 和游标翻页同样受限，撤销后旧游标也是 403。
 - `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」。
-- `public-grant --all-datasets` 不含这两张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
+- 命令行 `public-grant --all-datasets` 不含这两张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
 - 授权在开放站点（官网 website 进程，生产 `https://open-api.invstbot.com/admin/users`）的「用户管理」里按用户管理，只有开放站点管理员（`public-admin` 提升的账户）能看能改。每行有「数据集授权」列（已授权个数和「管理」），点开后按分类勾选、全选、筛选，「保存授权」整体替换。接口在 `public_accounts.mount_public_accounts`：`GET /auth/admin/datasets`（可授权目录）、`GET|PUT /auth/admin/users/{user_id}/datasets`（PUT 整体替换，走 `Accounts.set_user_dataset_grants`，校验同源 `Origin`；请求体上限 64 KiB），`GET /auth/admin/users` 多带 `dataset_count`。可授权的表是 `web.grantable_datasets(profiles)`：有业务表的数据集，加上两张受限实时表（分类「实时行情（按用户授权）」）。
 - 运营工作台（`financedb serve`、`/operations`）不管公开站点的用户，也没有授权界面和 `/ops/public-grants` 接口，不要加回去。`account.html`、`account.js` 两边共用，授权部分只在 `/auth/session` 带 `dataset_grants: true`（仅开放站点）时显示。
-- 已有账户升级后没有任何授权。批量授权用 `python -m financedb public-grant`（`--all-users`、`--dataset`、`--category`、`--all-datasets`、`--revoke`、`--list`）。保持升级前读取范围：`public-grant --all-users --all-datasets`。
+- 已有账户升级后没有任何授权。生产上一律由开放站点管理员在 `/admin/users` 勾选，不在生产终端跑 `public-grant`。命令行 `public-grant`（`--all-users`、`--dataset`、`--category`、`--all-datasets`、`--revoke`、`--list`）和 `public-admin` 只用于本地开发账号库。
 - 新加的测试账户要先 `set_dataset_grants`，否则读表会 403。
 
 ## 接入
@@ -46,7 +56,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 新的官方数据只加进现有链路，不另起框架：
 
 - 数据集写在 `catalog/official_profiles.json`，`provider` 为 `official`，`category` 为「官方公开数据」。`load_profiles()` 会把它和 Tushare 的 `catalog/profiles.json` 合在一起。业务表名等于数据集 `id`。
-- HTTP 读取走 `OfficialClient`。历史和增量走 `plan_partitions` 和已有检查点。命令是 `python -m financedb ingest history --dataset <id>` 和 `python -m financedb ingest incremental --dataset <id>`。
+- HTTP 读取走 `OfficialClient`。历史和增量走 `plan_partitions` 和已有检查点。生产上在工作台用「单表历史回刷」补历史，在「按表定时增量」启用增量。本地开发库可以用 `python -m financedb --database-url sqlite:///data/dev.sqlite3 ingest history|incremental --dataset <id>` 试跑。
 - 公开 API 是 `GET /v1/datasets/{id}` 和 `GET /v1/datasets/{id}/rows`，新表要管理员授权后用户才能读。在线说明书是 `/datasets/{id}`，示例放在 `financedb/api_reference.py` 的合成行里，不拿真实上游响应当示例。
 - 给 C 端的响应不带 `tushare.pro` 直链。`GET /v1/realtime` 仍返回 `doc_url`，值为 `null`，不按 `doc_id` 拼链接。说明书 `/realtime` 的页面和示例 JSON 同样不放该直链。`GET /v1/source-catalog` 保留 `document_url` 和顶层 `source`，其中的直链改为 `null`。本地运营站对非管理员（普通注册用户和不带 `admin` 的 API 密钥）同样不给直链：`/v1/datasets` 和 `/v1/datasets/{id}` 保留 `source_url`，值是 tushare.pro 直链时改为 `null`；`/v1/api-reference*` 只对管理员带 `source_url`。管理员看到的不变。运营页和说明书页的「来源文档」链接只看 `source_doc_url`：服务端只在管理员且链接是 tushare.pro 时填值，其他情况为 `null`；前端有值就显示，不在 `financedb/static/` 的任何文件里写 tushare.pro 字样或主机名判断，静态资源不鉴权，普通用户也能下载。采集目录里的 `doc_url` 仍用来按 `doc_id` 对齐数据集。不改数据集 `id`、`doc_id` 和业务键。行情字段 `source` 的值 `tushare` 是来源名，不是链接。
 - 不改已经入库的 Tushare 表，也不改已经入库的官方表的列和业务键。
@@ -61,21 +71,13 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 本库第一次存计算值，用户 2026-12-08 同意，只用于 invstbot 例行任务（方案在 Project 存储 `plans/routine-task-data.plan.md`）。
 
 - 数据集写在 `catalog/computed_profiles.json`，`provider` 为 `computed`，`category` 为「派生指标」，`mode` 用 `history`（`derived` 被 ingest 和运营页当作不采集）。`load_profiles()` 把它和另外两份 profile 合在一起。
-- 计算在 `financedb/computed.py`。`run_ingestion` 用 `with_computed` 把 computed profile 交给 `ComputedClient`，它只经 `Store.scan_rows` 读本库业务表，不连 fin-data，不请求外部上游，也不需要 Tushare Token（`catalog.needs_tushare`）。分片、检查点、调度、运营页、走查、公开 API 都走原链路；命令仍是 `python -m financedb ingest history|incremental --dataset <id>`。
+- 计算在 `financedb/computed.py`。`run_ingestion` 用 `with_computed` 把 computed profile 交给 `ComputedClient`，它只经 `Store.scan_rows` 读本库业务表，不连 fin-data，不请求外部上游，也不需要 Tushare Token（`catalog.needs_tushare`）。分片、检查点、调度、运营页、走查、公开 API 都走原链路。
+- 生产上的历史回刷在工作台「单表历史回刷」里选「派生指标」→「整组回刷（4 张表）」，一次提交四张表（`JobManager.start_history_backfill(group="computed")`，走单表回刷通道，同一时间只跑一个回刷）；也可以单选一张表。增量在「按表定时增量」里按表启用。本地开发库才用 `ingest`。
+- 历史分片 id 由 `api_name`、`fields`、`params`（含 `market`、`start_date`、`end_date`）、`request.version` 和 scope `history` 算出。窗口从开始日期起每 `window_days` 天切一段，所以只要开始日期不变（`equity_tech_indicator` 填 2026-01-01），重跑就会跳过已完成的分片，只多出结束日期之后的新窗口。改开始日期会让窗口全部错位、整段重算（按业务键覆盖，不会写坏）。增量的 scope 是 `incremental:<日期>`，不复用历史分片。
 - 输入缺一天就不写那天，增量回看 10 天，迟到的输入在下次增量补上。不拿前值顶。
 - 四张表：`equity_tech_indicator`、`metal_indicator_daily`、`gold_factor_daily`、`bullion_holding_change`，口径见 [datasets.md](datasets.md)。指标照 ai-agent-platform `58e9272c` 的 `tech_snapshot.py` 和 `gold_factors/factor_core.py` 逐行移植成纯 Python，不加 pandas、numpy。改口径要先和 invstbot 对齐。
 - `equity_tech_indicator` 每天只用截至当天的 120 根日线，按当天复权因子前复权（即那天收盘后跑 `tech_snapshot.py` 得到的值）。以后除权不改已存的行，不用整段重算。
-- invstbot 在公开站点的账号是 `lingwu`。授权在部署后由用户在生产上执行（增量合并，不冲掉已有授权）：
-
-```bash
-python -m financedb public-grant lingwu \
-  --dataset daily --dataset adj_factor --dataset fund_daily --dataset fund_adj \
-  --dataset hk_daily --dataset hk_adjfactor --dataset us_daily --dataset us_adjfactor \
-  --dataset daily_basic --dataset issuer_bullion_holding \
-  --dataset equity_tech_indicator --dataset metal_indicator_daily \
-  --dataset gold_factor_daily --dataset bullion_holding_change
-python -m financedb public-grant lingwu --list
-```
+- invstbot 在公开站点的账号是 `lingwu`。部署后由开放站点管理员在 `https://open-api.invstbot.com/admin/users` 找到 `lingwu`，在「数据集授权」里勾选这 14 张表后保存。保存是整体替换，要保留已勾的表：`daily`、`adj_factor`、`fund_daily`、`fund_adj`、`hk_daily`、`hk_adjfactor`、`us_daily`、`us_adjfactor`、`daily_basic`、`issuer_bullion_holding`、`equity_tech_indicator`、`metal_indicator_daily`、`gold_factor_daily`、`bullion_holding_change`。
 
 ## 贵金属实时
 
@@ -85,11 +87,7 @@ python -m financedb public-grant lingwu --list
 - `gold_cross_spread`：代码固定 `AU9999-XAU`，由同一轮 `rt_precious` 算：`spread_usd_per_oz = round(Au99.99×31.1034768/汇率, 2) − XAU`，`spread_pct` 三位小数；`fut_spread_usd_per_oz` 用本库 `fut_mapping`（`AU.SHF`）最新主力的 `fut_daily` 收盘对 `GC`。汇率先用腾讯 `whUSDCNY`，取不到用本库 `fx_daily` `USDCNH.FXCM` 最新 `bid_close`（`fx_source` 写明）。缺腿时 `available=false`、价差为空，不拿旧值顶。
 - 运营站实时循环在北京时间周一 06:00 至周六 06:00 每 120 秒刷新一次，手动刷新也会带上；必须设 `FINANCEDB_PRECIOUS_REALTIME=1` 才会请求这三个上游，默认不请求。不需要 Tushare Token，但运营站的实时循环仍要求已设 Token 才启动。
 - `/v1/realtime/{id}` 读这两张只走平台快照，不做逐请求的上游直连；`stale` 和 `age_seconds` 照原有规则算（超过 240 秒为 stale）。
-- 授权（部署后由用户在开放站点 `/admin/users` 给 `lingwu` 勾选，或在生产执行）：
-
-```bash
-python -m financedb public-grant lingwu --dataset rt_precious --dataset gold_cross_spread
-```
+- 授权：部署后由开放站点管理员在 `/admin/users` 给 `lingwu` 勾选「实时行情（按用户授权）」下的 `rt_precious`、`gold_cross_spread`。
 
 `rt_k`、`rt_etf_k`、`rt_hk_k` 仍留在 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不走按用户授权。
 

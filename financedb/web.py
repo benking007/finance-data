@@ -126,7 +126,8 @@ class JobInput(BaseModel):
 
 
 class HistoryBackfillInput(BaseModel):
-    dataset_id: str = Field(min_length=1, max_length=128)
+    dataset_id: str | None = Field(default=None, min_length=1, max_length=128)
+    group: str | None = Field(default=None, min_length=1, max_length=32)
     start: str = Field(min_length=1, max_length=10)
     end: str = Field(min_length=1, max_length=10)
 

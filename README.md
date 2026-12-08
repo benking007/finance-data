@@ -4,6 +4,12 @@
 
 跨服务数据依赖见 [fin-data 非 Tushare 数据盘点](fin-data%20非%20Tushare%20数据盘点.md)，内含可按上游和更新方式筛选的数据清单。
 
+## 生产数据只在运营工作台处理
+
+生产上的采集、历史回刷、派生指标计算和增量都在「数据运营」工作台（`/operations`）里做。工作台里能看到进度，可以停止，停止或中断后用同一日期范围再次提交即可从检查点续跑。不要在生产终端运行写业务库的命令，也不要直接调用 `run_ingestion`。
+
+生产部署的 `FINANCEDB_DATABASE_URL` 指向本机私有库，里面只有运营账号、加密凭据和工作台保存的目标库设置。业务库是工作台「目标数据库」里保存的 MySQL，命令行不会代入。命令行的 `init`、`demo`、`ingest`、`import-tick`、`import-fin-data-history`、`migrate`、`build-release` 遇到归工作台管理的库会直接拒绝，提示改去工作台。工作台管理的库指：SQLite 旁有凭据密钥，或者 `operation_state` 里有目标库设置、Token、任务或计划记录。`status` 对这种库只读。命令行只用于本地开发库。
+
 ## 运营后台
 
 本地服务启动后，使用同一个站点打开[数据运营](http://127.0.0.1:8765/operations)、[数据目录](http://127.0.0.1:8765/)和 [API 文档](http://127.0.0.1:8765/docs)。首页和 API 文档的导航也提供「数据运营」入口。
@@ -22,7 +28,7 @@ python3.11 -m venv .venv
 
 一个分类的全部数据集完成全库离线后，目标库会记为「已初始化」。后续「全库离线」直接跳过该分类，剩余分类需要的标的名录沿用已核验的本地快照。分类增量、走查和单表历史回刷继续独立运行。升级时，应用会读取当前目标库中已有的全库任务结果，识别期权数据、港股数据、量化因子库、债券专题、宏观经济、外汇数据和现货数据这七类的完成记录。管理员也可在当前目标库点击「标记本批已初始化」直接记录这批确认已完成的分类。
 
-「单表历史回刷」按官方分类列出支持日期查询的历史表。选表后会显示当前目标库中最早和最新的已入库日期。填写开始和结束日期后可运行单表任务。全库离线期间也可启动，两个任务分别显示进度并可各自停止。同时最多运行一个单表回刷任务。确有需要时，采集器会同步标的名录等依赖。以相同日期再次启动可以复用已提交分片。实际可取日期受各数据源的历史范围约束。
+「单表历史回刷」按官方分类列出支持日期查询的历史表。选表后会显示当前目标库中最早和最新的已入库日期。填写开始和结束日期后可运行单表任务。「派生指标」分类可选「整组回刷」，一次回刷全部派生表，早于某张表历史起点的日期按该表起点算。全库离线期间也可启动，两个任务分别显示进度并可各自停止。同时最多运行一个单表回刷任务。确有需要时，采集器会同步标的名录等依赖。以相同日期再次启动可以复用已提交分片。实际可取日期受各数据源的历史范围约束。
 
 「新鲜度检测」提供当前名录、名单和已初始化历史表的同步入口。有明确日频规则的历史表使用本地交易日历和接口增量截止时间判断缺口，点击「单表刷新」补采。发布周期或交易日历无法核验的表列在「暂无法判断」。不同数据表可以同时刷新，各自显示进度。任务结束后会重新检测。
 
@@ -135,7 +141,9 @@ export FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE=500
 
 部署在自有域名时，让服务继续监听 `127.0.0.1:8765`，在服务环境中设置 `FINANCEDB_SITE_ORIGIN=https://finance.example.com`，并用可信 HTTPS 反向代理把同域请求转发到该端口。代理须保留原始 `Host`。初次配置应先通过站点注册管理员，再开放给其他用户。
 
-## SQLite 测试与命令行
+## 本地开发库与命令行
+
+命令行只用于本地开发库。用 `--database-url` 指向一个单独的开发库，不要指向生产私有库、生产 MySQL，或本地 `serve` 已经在用的库。这些库里有工作台记录，写入命令会被拒绝。
 
 演示库是独立的 SQLite 文件，包含生成的行情和统计样本。
 
@@ -144,9 +152,10 @@ export FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE=500
 .venv/bin/python -m financedb --database-url sqlite:///data/demo.sqlite3 serve --port 8766
 ```
 
-真实数据的命令行操作可在安全环境变量中注入 `TUSHARE_TOKEN` 后运行。目录、状态和 Tick 导入无需该 Token。
+在开发库上试采集时，在安全环境变量中注入 `TUSHARE_TOKEN`。目录、状态和 Tick 导入无需该 Token。
 
 ```bash
+export FINANCEDB_DATABASE_URL=sqlite:///data/dev.sqlite3
 .venv/bin/python -m financedb catalog
 .venv/bin/python -m financedb status
 .venv/bin/python -m financedb ingest sample --dataset stock_basic --dataset daily
@@ -168,7 +177,7 @@ SQLite 和 MySQL 为 256 个可落库的数据集建立独立实体表，表名�
 
 业务表按数据目录的字段清单建表。采集按已配置的业务键写入。有些接口没有稳定的业务键，这些接口按业务字段值去重。Tick 的文件摘要和行范围记录在导入检查点中，Tick 表保留内容相同的原始记录。API 的日期筛选、标的筛选和分页均基于业务字段。
 
-从结构版本 2 升级时，在停止采集和服务、备份数据库后，对每个需要保留的业务库运行 `.venv/bin/python -m financedb init`，也可运行 `.venv/bin/alembic upgrade head`。务必为命令显式指定正在使用的业务库连接。升级逐表核对业务字段并删除旧系统列，其中期货 Tick 表还会删除文件摘要和原始行号。这会保留业务记录、已有修订和采集检查点。同一数据库完成升级后再启动服务。部署独立发布库时，可升级该库或重新生成发布快照。升级前生成的 API 分页游标需要从第一页重新获取。
+从结构版本 2 升级时，先停止采集和服务并备份数据库，再对开发库运行 `.venv/bin/python -m financedb init`，也可运行 `.venv/bin/alembic upgrade head`。务必为命令显式指定开发库连接。工作台管理的生产库会拒绝命令行升级，工作台还没有结构升级入口，需要升级时先和负责人确认做法。升级逐表核对业务字段并删除旧系统列，其中期货 Tick 表还会删除文件摘要和原始行号。这会保留业务记录、已有修订和采集检查点。同一数据库完成升级后再启动服务。部署独立发布库时，可升级该库或重新生成发布快照。升级前生成的 API 分页游标需要从第一页重新获取。
 
 ```sql
 SELECT ts_code, trade_date, close
@@ -182,13 +191,13 @@ LIMIT 20;
 
 ## MySQL
 
-需要用命令行直接管理 MySQL 时，将 `FINANCEDB_DATABASE_URL` 置为 `mysql+pymysql://USER:PASSWORD@HOST:3306/DATABASE?charset=utf8mb4`，运行 `.venv/bin/python -m financedb init` 或 `.venv/bin/alembic upgrade head`。命令行使用自己的连接参数，网页中保存的目标库设置不会代入。旧库升级需要 `ALTER` 和相关建表权限，MySQL 会逐表执行 DDL，若中断可使用同一连接续跑。业务表需允许无显式主键，服务器的强制主键或自动隐形主键配置会阻止升级。SQLite 和 MySQL 使用相同逻辑表、字段映射和 API。
+生产 MySQL 在工作台「目标数据库」中连接和初始化。命令行只可管理本地开发用的 MySQL：将 `FINANCEDB_DATABASE_URL` 置为 `mysql+pymysql://USER:PASSWORD@HOST:3306/DATABASE?charset=utf8mb4`，运行 `.venv/bin/python -m financedb init` 或 `.venv/bin/alembic upgrade head`。命令行使用自己的连接参数，网页中保存的目标库设置不会代入；连到有工作台记录的库时会拒绝写入。旧库升级需要 `ALTER` 和相关建表权限，MySQL 会逐表执行 DDL，若中断可使用同一连接续跑。业务表需允许无显式主键，服务器的强制主键或自动隐形主键配置会阻止升级。SQLite 和 MySQL 使用相同逻辑表、字段映射和 API。
 
-已有 MySQL 的 `factor_value.factor_value` 为 `DECIMAL` 时，停止采集和服务后，用正在使用的 MySQL 连接执行一次 `financedb init`。此操作将该列改为 `LONGTEXT`，保留业务行和采集检查点。启动新版服务后，在原库上继续采集。SQLite 已使用文本列，可直接续跑。
+开发用 MySQL 的 `factor_value.factor_value` 为 `DECIMAL` 时，停止采集和服务后，用该连接执行一次 `financedb init`。此操作将该列改为 `LONGTEXT`，保留业务行和采集检查点。启动新版服务后，在原库上继续采集。SQLite 已使用文本列，可直接续跑。
 
-已有库升级后处理当日集合竞价前，使用正在使用的目标库连接运行 `financedb init`。该命令将 `stk_auction.price` 从整数扩展为精确小数，保留已有数据和检查点。服务重启后，按原日期范围续跑可补齐失败分片。[Tushare 集合竞价样例](https://tushare.pro/document/2?doc_id=369)
+开发库升级后处理当日集合竞价前，用该库连接运行 `financedb init`。该命令将 `stk_auction.price` 从整数扩展为精确小数，保留已有数据和检查点。服务重启后，按原日期范围续跑可补齐失败分片。[Tushare 集合竞价样例](https://tushare.pro/document/2?doc_id=369)
 
-在支持分表的同版本数据库之间复制时，将 `FINANCEDB_TARGET_DATABASE_URL` 指向空库，保持 `FINANCEDB_DATABASE_URL` 指向源库，运行 `.venv/bin/python -m financedb migrate`。复制读取一致性快照，核对行数和表摘要。切换时暂停采集并执行最后一次复制，核对后修改查询和采集的连接配置。复制失败可指向新的空库重跑。
+在开发环境中，支持分表的同版本数据库之间复制时，将 `FINANCEDB_TARGET_DATABASE_URL` 指向空库，保持 `FINANCEDB_DATABASE_URL` 指向源库，运行 `.venv/bin/python -m financedb migrate`。复制读取一致性快照，核对行数和表摘要。切换时暂停采集并执行最后一次复制，核对后修改查询和采集的连接配置。复制失败可指向新的空库重跑。
 
 ## 对外 API、官网与在线说明书
 
@@ -203,7 +212,7 @@ export FINANCEDB_DATABASE_URL='mysql+pymysql://USER:PASSWORD@HOST:3306/DATABASE?
 export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite3'
 ```
 
-公开注册创建普通账户。运营人员可先注册账户，再在服务器上使用相同的账号库运行 `.venv/bin/python -m financedb public-admin USERNAME`。该账户重新进入官网后可打开「管理用户」，查看各用户的今日用量，调整每日额度和可访问的数据集。普通账户默认每天 3,000 次，额度在北京时间 00:00 重置。API 默认每账户每分钟最多 120 次，可用 `FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE` 调整。
+公开注册创建普通账户。开放站点管理员进入官网「管理用户」后，查看各用户的今日用量，调整每日额度和可访问的数据集。普通账户默认每天 3,000 次，额度在北京时间 00:00 重置。API 默认每账户每分钟最多 120 次，可用 `FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE` 调整。
 
 ### 数据集授权
 
@@ -213,9 +222,11 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite
 
 授权在官网的「管理用户」（`/admin/users`，生产为 `https://open-api.invstbot.com/admin/users`）里按用户管理。官网管理员在用户行的「数据集授权」列点「管理」，按分类勾选或全选数据集（包括按用户授权的实时表 `rt_precious`、`gold_cross_spread`），点「保存授权」。只有官网管理员能查看或修改授权。本地运营站（`financedb serve`）不管理官网用户，也不提供授权界面。
 
-批量授权在服务器上用同一账号库运行 `public-grant`。`--dataset` 和 `--category` 可重复，`--all-datasets` 选择全部可读表，`--all-users` 作用于所有已注册账户，`--revoke` 撤销，`--list` 只查看：
+生产授权只在官网「管理用户」里做，不在服务器终端运行 `public-grant`。本地开发账号库可以用 `public-grant` 批量授权：`--dataset` 和 `--category` 可重复，`--all-datasets` 选择全部可读表，`--all-users` 作用于所有已注册账户，`--revoke` 撤销，`--list` 只查看。`public-admin USERNAME` 把开发账号库里的账户提升为官网管理员：
 
 ```sh
+export FINANCEDB_PUBLIC_ACCOUNTS_PATH=data/dev-public-accounts.sqlite3
+.venv/bin/python -m financedb public-admin alice
 .venv/bin/python -m financedb public-grant --all-users --category 官方公开数据
 .venv/bin/python -m financedb public-grant alice bob --dataset daily --dataset fund_nav
 .venv/bin/python -m financedb public-grant alice --all-datasets
@@ -223,7 +234,7 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite
 .venv/bin/python -m financedb public-grant alice --list
 ```
 
-要让升级前的全部账户保持原来的读取范围，可运行一次 `public-grant --all-users --all-datasets`。此后新注册的账户仍默认无授权。
+新注册的账户默认无授权，由官网管理员按用户勾选。
 
 在公开 API 服务的环境配置中设置 `FINANCEDB_UNLIMITED_MINUTE_USERS`，可为指定账号取消分钟上限。多个用户名用逗号分隔，匹配时忽略大小写和首尾空格。留空时所有账号均使用默认分钟上限。名单内账号仍按原有每日额度计数，每个账号同时最多处理 8 个请求。修改后重启公开 API 服务即可生效。
 
@@ -270,7 +281,7 @@ printf 'X-API-Key: %s\n' "$FINANCEDB_API_KEY" | curl --fail-with-body -H @- 'htt
 
 ## 旧版发布模式
 
-真实 Tushare 数据的公开展示、查询、下载和下游使用范围以单独许可为准。公开模式只连接独立的发布库。将获授权的数据集和字段写成 JSON 文件，例如 `{"daily":["ts_code","trade_date","close"]}`。在配置独立的 `FINANCEDB_PUBLISH_DATABASE_URL` 后运行 `.venv/bin/python -m financedb build-release --fields approved-fields.json`，从当前私库创建只含这些字段的空发布库快照。
+真实 Tushare 数据的公开展示、查询、下载和下游使用范围以单独许可为准。公开模式只连接独立的发布库。将获授权的数据集和字段写成 JSON 文件，例如 `{"daily":["ts_code","trade_date","close"]}`。在开发环境配置独立的 `FINANCEDB_PUBLISH_DATABASE_URL` 后运行 `.venv/bin/python -m financedb build-release --fields approved-fields.json`，从开发库创建只含这些字段的空发布库快照。工作台管理的库会拒绝命令行生成发布库。
 
 部署时注入以下配置。生产服务使用只读数据库账号，部署于 HTTPS 反向代理之后。
 

@@ -11,13 +11,13 @@ fin-data 在 ai-agent-platform。本库不在运行时依赖它。
 - `open_supplementary_batch`
 - `open_supplementary_fact`
 
-目标业务表必须是空的。命令：
+目标业务表必须是空的。导入命令只能写本地开发库，碰到工作台管理的库会拒绝（见 SKILL.md「生产数据只在工作台处理」）：
 
 ```bash
-python -m financedb import-fin-data-history --source fin-data-export.sqlite
+python -m financedb --database-url sqlite:///data/dev.sqlite3 import-fin-data-history --source fin-data-export.sqlite
 ```
 
-导入只写业务行，不写采集检查点。之后的增量仍是 `python -m financedb ingest incremental --dataset <id>`，从官方源抓。
+工作台还没有导入入口，生产上要导入先问用户。导入只写业务行，不写采集检查点。之后的增量在工作台「按表定时增量」里启用，从官方源抓。
 
 不要传入 fin-data 的数据库地址。带 `://` 的参数会被拒绝。
 

@@ -30,7 +30,7 @@ from .realtime_sessions import realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
 from .storage import timestamp
-from .targets import DatabaseTargets
+from .targets import WORKBENCH_JOB, DatabaseTargets
 
 LOCAL_ZONE = ZoneInfo("Asia/Shanghai")
 ACTIVE = {"starting", "running", "stopping"}
@@ -49,6 +49,7 @@ INITIALIZATION_BATCH = ("期权数据", "港股数据", "量化因子库", "债�
 BACKFILL_OPERATION = "latest_history_backfill"
 DATA_AUDIT_OPERATION = "latest_data_audit"
 HISTORY_BACKFILL = "backfill"
+HISTORY_BACKFILL_GROUPS = {"computed"}
 TABLE_REFRESH = "table_refresh"
 FAST_INCREMENTAL = "incremental_fast"
 SLOW_INCREMENTAL = "incremental"
@@ -106,8 +107,18 @@ def history_backfill_tree(profiles, inventory):
             if profiles[dataset_id].get("provider") == provider and historical_table(profiles[dataset_id])
         ]
         if group:
-            tree.append({"title": profiles[group[0]["dataset_id"]]["category"], "children": group})
+            node = {"title": profiles[group[0]["dataset_id"]]["category"], "children": group}
+            if provider in HISTORY_BACKFILL_GROUPS:
+                node["group"] = provider
+            tree.append(node)
     return tree
+
+
+def history_group_datasets(profiles, group):
+    if group not in HISTORY_BACKFILL_GROUPS:
+        return []
+    return [dataset_id for dataset_id in dataset_order(profiles)
+            if profiles[dataset_id].get("provider") == group and historical_table(profiles[dataset_id])]
 
 
 def dataset_order(dataset_ids):
@@ -508,7 +519,11 @@ class JobManager:
             return self._launch(mode, selected, first, last, "manual", is_full=is_full,
                                 initialized_datasets=initialized)
 
-    def start_history_backfill(self, *, dataset_id, start, end):
+    def start_history_backfill(self, *, dataset_id=None, group=None, start, end):
+        if group is not None:
+            if dataset_id is not None:
+                raise ValueError("请只选择一张数据表或一个分组")
+            return self._start_group_backfill(group, start, end)
         profile = self.profiles.get(dataset_id, {})
         if not historical_table(profile):
             raise ValueError("该数据表不支持按日期回刷历史")
@@ -528,6 +543,27 @@ class JobManager:
             datasets = self._with_dependencies([dataset_id], "history")
             return self._launch("history", datasets, first, last, "history_backfill",
                                 display_scope=[dataset_id], lane=HISTORY_BACKFILL)
+
+    def _start_group_backfill(self, group, start, end):
+        members = history_group_datasets(self.profiles, group)
+        if not members:
+            raise ValueError("该分组不支持整组回刷历史")
+        first, last = _date_input(start), _date_input(end)
+        if first is None or last is None:
+            raise ValueError("请选择开始日期和结束日期")
+        if first > last:
+            raise ValueError("开始日期必须早于或等于结束日期")
+        if last > datetime.now(LOCAL_ZONE).date():
+            raise ValueError("结束日期不能晚于今天")
+        selected = [dataset_id for dataset_id in members
+                    if _date_input(self.profiles[dataset_id].get("history_start")) is None
+                    or _date_input(self.profiles[dataset_id]["history_start"]) <= last]
+        if not selected:
+            raise ValueError("指定范围早于该分组所有表的历史起点")
+        with self._lock:
+            datasets = self._with_dependencies(selected, "history")
+            return self._launch("history", datasets, first, last, "history_backfill",
+                                display_scope=selected, lane=HISTORY_BACKFILL, backfill_group=group)
 
     def start_category_job(self, *, category):
         with self._lock:
@@ -566,7 +602,8 @@ class JobManager:
 
     def _launch(self, mode, datasets, first, last, trigger, *, category=None, scheduled_target=None,
                 scheduled_categories=None, is_full=False, display_scope=None,
-                initialized_datasets=None, display_groups=None, lane=None, table_targets=None, snapshot_times=None):
+                initialized_datasets=None, display_groups=None, lane=None, table_targets=None, snapshot_times=None,
+                backfill_group=None):
         self.query_store()
         initialized_datasets = initialized_datasets or {}
         work = [key for key in datasets if key not in initialized_datasets]
@@ -611,7 +648,10 @@ class JobManager:
                 job.update(dataset_id=dataset_id, title=self.profiles[dataset_id].get("title", dataset_id))
         if snapshot_times:
             job["snapshot_times"] = snapshot_times
-        if kind in {HISTORY_BACKFILL, TABLE_REFRESH}:
+        if backfill_group:
+            job.update(group=backfill_group, title=self.profiles[next(iter(visible))].get("category", backfill_group),
+                       group_datasets=dataset_order(visible))
+        elif kind in {HISTORY_BACKFILL, TABLE_REFRESH}:
             job["dataset_id"], = visible
         if kind == TABLE_REFRESH:
             profile = self.profiles[job["dataset_id"]]
@@ -970,6 +1010,7 @@ class JobManager:
         self._save_category_plans(data)
 
     def _run(self, run, datasets, first, last, token, initialized_datasets):
+        WORKBENCH_JOB.set(True)
         job = run.job
         final_status, message = "failed", "采集任务未完成"
         with self._lock:
@@ -1063,9 +1104,10 @@ class JobManager:
                     job_state = self._job_state(run)
                     record = next(item for item in self._history if item["id"] == job["id"])
                     record.update(job)
-                    if job.get("is_full") or job.get("category") or job.get("scheduled_categories") or job.get("dataset_id"):
+                    if (job.get("is_full") or job.get("category") or job.get("scheduled_categories")
+                            or job.get("dataset_id") or job.get("group")):
                         record["categories"] = job_state["categories"]
-                    if job.get("dataset_id") or job.get("table_targets"):
+                    if job.get("dataset_id") or job.get("group") or job.get("table_targets"):
                         record["datasets"] = job_state["datasets"]
                     self.store.write_operation("job_history", self._history)
                     self._persist_job_views(job_state)
@@ -1540,6 +1582,7 @@ class JobManager:
             self._realtime_wake.set()
 
     def _watch_realtime(self):
+        WORKBENCH_JOB.set(True)
         initialized_store = None
         calendar_window = None
         calendar_attempts = {}

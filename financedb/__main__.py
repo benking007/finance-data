@@ -11,6 +11,17 @@ from .public_cli import PUBLIC_COMMANDS, add_public_commands, run_public_command
 from .storage import DEFAULT_DATABASE_URL, SCHEMA_VERSION, Store
 
 
+WRITE_COMMANDS = {"init", "demo", "ingest", "import-tick", "import-fin-data-history", "migrate", "build-release"}
+
+
+def refuse_workbench_database(database_url):
+    from .targets import WorkbenchOnly, workbench_owner
+
+    reason = workbench_owner(database_url)
+    if reason:
+        raise WorkbenchOnly(reason)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="financedb")
     parser.add_argument("--database-url", default=os.environ.get("FINANCEDB_DATABASE_URL", DEFAULT_DATABASE_URL))
@@ -50,6 +61,10 @@ def main():
     try:
         if args.command in PUBLIC_COMMANDS:
             return run_public_command(args)
+        if args.command in WRITE_COMMANDS:
+            refuse_workbench_database(args.database_url)
+            if getattr(args, "target_url", None):
+                refuse_workbench_database(args.target_url)
         if args.command == "serve":
             import uvicorn
             from .web import create_app
@@ -106,13 +121,24 @@ def main():
 
 
 def database_command(args, parser):
+    if args.command == "status":
+        from .targets import workbench_owner
+
+        managed = workbench_owner(args.database_url) is not None
+        store = Store(args.database_url, read_only=managed and args.database_url.startswith("sqlite"))
+        try:
+            if managed:
+                store.validate_schema()
+            else:
+                store.initialize()
+            return {"datasets": store.list_stats(), "recent_partitions": store.list_partitions()}
+        finally:
+            store.close()
     store = Store(args.database_url)
     try:
         store.initialize(upgrade=args.command == "init")
         if args.command == "init":
             return {"backend": store.backend, "schema_version": SCHEMA_VERSION}
-        if args.command == "status":
-            return {"datasets": store.list_stats(), "recent_partitions": store.list_partitions()}
         from .catalog import load_profiles
         profiles = load_profiles()
         if args.command == "demo":
