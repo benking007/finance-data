@@ -85,6 +85,13 @@ def _validate_user_id(user_id):
         raise AccountNotFound("账号不存在")
 
 
+def _dataset_ids(values):
+    values = [values] if isinstance(values, str) else list(values)
+    if not all(isinstance(value, str) and 1 <= len(value) <= 128 for value in values):
+        raise ValueError("数据集编号无效")
+    return sorted(set(values))
+
+
 def _account(row, today, *, used=None):
     if used is None:
         used = row["daily_used"] if row["quota_date"] == today else 0
@@ -135,13 +142,20 @@ class Accounts:
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS account_sessions_expiry ON account_sessions (expires_at)")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS account_dataset_grants (
+                    user_id INTEGER NOT NULL REFERENCES account_users (id) ON DELETE CASCADE,
+                    dataset_id TEXT NOT NULL,
+                    PRIMARY KEY (user_id, dataset_id)
+                ) WITHOUT ROWID
+            """)
 
     @staticmethod
     def _assert_isolated_schema(conn):
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
         )}
-        if tables - {"account_users", "account_sessions"}:
+        if tables - {"account_users", "account_sessions", "account_dataset_grants"}:
             raise ValueError("账号库必须使用独立的 SQLite 文件")
 
     @contextmanager
@@ -294,6 +308,61 @@ class Accounts:
             user_id = row["id"]
             conn.execute("UPDATE account_users SET is_admin = 1 WHERE id = ?", (user_id,))
             return _account(self._find_user(conn, user_id), _now().date().isoformat())
+
+    @staticmethod
+    def _user_id(conn, username):
+        row = conn.execute("SELECT id FROM account_users WHERE username = ?", (_username(username),)).fetchone()
+        if row is None:
+            raise AccountNotFound("账号不存在")
+        return row["id"]
+
+    @staticmethod
+    def _grants(conn, user_id):
+        return [row[0] for row in conn.execute(
+            "SELECT dataset_id FROM account_dataset_grants WHERE user_id = ? ORDER BY dataset_id", (user_id,))]
+
+    def granted_datasets(self, user_id):
+        _validate_user_id(user_id)
+        with self._connection() as conn:
+            return frozenset(self._grants(conn, user_id))
+
+    def dataset_grants(self, username):
+        with self._connection() as conn:
+            return self._grants(conn, self._user_id(conn, username))
+
+    def grant_summaries(self):
+        with self._connection() as conn:
+            return [{"username": row["username"], "is_admin": bool(row["is_admin"]),
+                     "has_api_key": row["api_key_suffix"] is not None, "dataset_count": row["dataset_count"]}
+                    for row in conn.execute("""
+                        SELECT account_users.username, account_users.is_admin, account_users.api_key_suffix,
+                               COUNT(account_dataset_grants.dataset_id) AS dataset_count
+                        FROM account_users
+                        LEFT JOIN account_dataset_grants ON account_dataset_grants.user_id = account_users.id
+                        GROUP BY account_users.id ORDER BY account_users.username
+                    """)]
+
+    def set_dataset_grants(self, username, dataset_ids):
+        wanted = _dataset_ids(dataset_ids)
+        with self._connection(write=True) as conn:
+            user_id = self._user_id(conn, username)
+            conn.execute("DELETE FROM account_dataset_grants WHERE user_id = ?", (user_id,))
+            conn.executemany("INSERT INTO account_dataset_grants (user_id, dataset_id) VALUES (?, ?)",
+                             [(user_id, dataset_id) for dataset_id in wanted])
+            return self._grants(conn, user_id)
+
+    def change_dataset_grants(self, usernames, dataset_ids, *, revoke=False):
+        changed = _dataset_ids(dataset_ids)
+        with self._connection(write=True) as conn:
+            user_ids = {self._user_id(conn, username): _username(username) for username in usernames}
+            for user_id in user_ids:
+                if revoke:
+                    conn.executemany("DELETE FROM account_dataset_grants WHERE user_id = ? AND dataset_id = ?",
+                                     [(user_id, dataset_id) for dataset_id in changed])
+                else:
+                    conn.executemany("INSERT OR IGNORE INTO account_dataset_grants (user_id, dataset_id) VALUES (?, ?)",
+                                     [(user_id, dataset_id) for dataset_id in changed])
+            return {username: self._grants(conn, user_id) for user_id, username in user_ids.items()}
 
     def set_daily_limit(self, admin_id, user_id, daily_limit):
         if type(daily_limit) is not int or not 0 <= daily_limit <= MAX_DAILY_LIMIT:

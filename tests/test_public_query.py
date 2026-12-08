@@ -73,6 +73,9 @@ class PublicQueryTest(unittest.TestCase):
         self.assertEqual(error.exception.status, 403)
         with self.assertRaises(PublicQueryError) as error:
             service.dataset("daily", SimpleNamespace(scopes={}, csv=False))
+        self.assertEqual((error.exception.status, error.exception.error_code), (403, "dataset_forbidden"))
+        with self.assertRaises(PublicQueryError) as error:
+            service.rows("no_such_dataset", SimpleNamespace(scopes={}, csv=False))
         self.assertEqual(error.exception.status, 404)
 
         projected = service.rows("daily", LIMITED)

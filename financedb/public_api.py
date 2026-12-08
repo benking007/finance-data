@@ -33,7 +33,6 @@ from .web import parse_account_rate_limit
 
 
 API_KEY = APIKeyHeader(name=API_KEY_HEADER, scheme_name="ApiKey", auto_error=False)
-QUERY_POLICY = SimpleNamespace(scopes=None, csv=True)
 DIRECT_REALTIME_REQUESTS_PER_MINUTE = 20
 
 
@@ -106,7 +105,7 @@ def _routes(app):
         try:
             if accounts.api_user(key, consume=True) is None:
                 raise HTTPException(401, "请求需要有效的 API Key")
-            yield QUERY_POLICY
+            yield SimpleNamespace(scopes=dict.fromkeys(accounts.granted_datasets(user_id)), csv=True)
         finally:
             with guard:
                 active[user_id] -= 1
@@ -190,7 +189,7 @@ def personal_openapi(origin):
         }
         if path.endswith("/rows"):
             responses["200"]["content"]["text/csv"] = {"schema": {"type": "string"}}
-        for code, description in ((401, "API Key 缺失、无效或已撤销"), (403, "操作未授权"),
+        for code, description in ((401, "API Key 缺失、无效或已撤销"), (403, "账号未获授权读取该数据集，或操作未授权"),
                                   (404, "数据集未开放"), (409, "分页游标已失效"),
                                   (422, "查询参数无效"), (429, "达到请求额度"), (503, "服务暂不可用")):
             responses[str(code)] = {"description": description, "content": {"application/json": {"schema": error}}}
