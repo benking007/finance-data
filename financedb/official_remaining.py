@@ -16,7 +16,7 @@ import csv
 import io
 import re
 
-from .ingest import IngestError, RequestError
+from .ingest import IngestError, RequestError, SourceRows
 from .official_next import (
     _clip, _end_month, _get, _in_span, _period, _published, _require, _span, _text_response,
     parse_html, read_xlsx,
@@ -887,15 +887,23 @@ def _fed(client, dataset_id, release: str, start, end, cancelled) -> str:
     return _text_response(response)
 
 
+def _missing_article(label: str, url: str) -> str:
+    return f"{label}不存在，已跳过：{url}"
+
+
 def _articles(client, dataset_id, start, end, cancelled, discovery, keywords, parser, field):
     rows = []
+    skipped = []
     for url in _index_pages(client, dataset_id, discovery, keywords, cancelled):
         response = _get(client, dataset_id, url, cancelled, dataset_id)
         if response is None:
-            raise RequestError("官方发布稿不存在", stop_dataset=True)
+            # An index can keep a link to a removed article. The other
+            # articles still complete the window; the warning stays on it.
+            skipped.append(_missing_article("官方发布稿", url))
+            continue
         parsed = parser(_text_response(response))
         rows.extend(row for row in parsed if _in_span(row[field], start, end))
-    return _unique(rows, ("indicator_code", "period_end")) if rows else []
+    return SourceRows(_unique(rows, ("indicator_code", "period_end")) if rows else [], skipped)
 
 
 def _index_pages(client, dataset_id, discovery, keywords, cancelled) -> list[str]:
@@ -1018,6 +1026,7 @@ def _query_annual(client, dataset_id, start, end, cancelled):
         "parse_trade_year": parse_trade_year,
     }
     rows = []
+    skipped = []
     for index_url, keywords, parser_name in ANNUAL_INDEXES:
         response = _get(client, dataset_id, index_url, cancelled, "年度发布")
         if response is None:
@@ -1028,16 +1037,18 @@ def _query_annual(client, dataset_id, start, end, cancelled):
         for url in _host_links(parse_html(_text_response(response)), index_url, keywords):
             article = _get(client, dataset_id, url, cancelled, "年度发布")
             if article is None:
-                raise RequestError("年度发布稿不存在", stop_dataset=True)
+                skipped.append(_missing_article("年度发布稿", url))
+                continue
             for row in parser(_text_response(article), url):
                 source_url = str(row.get("source_url") or "").strip()
                 if source_url and _in_span(row["period_end"], start, end):
                     rows.append({**row, "source_url": source_url})
-    return _unique(rows, ("indicator_code", "period_end")) if rows else []
+    return SourceRows(_unique(rows, ("indicator_code", "period_end")) if rows else [], skipped)
 
 
 def _query_cb(client, dataset_id, start, end, cancelled):
     rows = []
+    skipped = []
     for year in range(start.year, end.year + 1):
         index = f"https://www.pbc.gov.cn/diaochatongjisi/116219/116319/{year}ntjsj/index.html"
         response = _get(client, dataset_id, index, cancelled, "央行")
@@ -1056,9 +1067,10 @@ def _query_cb(client, dataset_id, start, end, cancelled):
             continue
         document = _get(client, dataset_id, links[0], cancelled, "央行")
         if document is None:
-            raise RequestError("货币当局资产负债表不存在", stop_dataset=True)
+            skipped.append(_missing_article(f"{year} 年货币当局资产负债表", links[0]))
+            continue
         rows.extend(parse_cb_assets(_text_response(document)))
-    return _clip(_unique(rows, ("item_code", "period_end")) if rows else [], "period_end", start, end)
+    return SourceRows(_clip(_unique(rows, ("item_code", "period_end")) if rows else [], "period_end", start, end), skipped)
 
 
 def query_remaining(client, dataset_id, api_name, profile, params, cancelled):

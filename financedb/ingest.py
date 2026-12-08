@@ -138,6 +138,17 @@ class GatewayError(RequestError):
     """An HTTP gateway or service availability failure."""
 
 
+class SourceRows(list):
+    """Rows from a source that skipped some documents.
+
+    The warnings are saved with the partition checkpoint, which still completes.
+    """
+
+    def __init__(self, rows=(), warnings=()):
+        super().__init__(rows)
+        self.warnings = tuple(dict.fromkeys(str(item) for item in warnings if item))
+
+
 class EndpointQuotaError(RequestError):
     """Tushare returned an explicit per-minute limit for the endpoint."""
 
@@ -1577,6 +1588,7 @@ class _FetchedPartition:
     # checkpoint then records these counts without reading the whole day back.
     written_source_count: int | None = None
     written_row_count: int | None = None
+    warnings: tuple[str, ...] = ()
 
 
 def _verified_fund_history(client, profile, selectors, cancelled):
@@ -1812,6 +1824,7 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     pagination_error = None
     raw = _fetch_partition(client, request_profile, partition.params, cancelled)
     _check_cancelled(cancelled)
+    warnings = getattr(raw, "warnings", ())
     capped = bool(cap and len(raw) >= cap and not paginated)
     if capped and partition.batch_codes:
         raise IngestError(f"批量代码分片达到单次行数上限 {cap}，无法核验代码筛选和覆盖")
@@ -1848,7 +1861,7 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     if partition.control_codes:
         code_field = request.get("partition_code_field", profile.get("code_field"))
         rows = [row for row in rows if row[code_field] not in partition.control_codes]
-    return _FetchedPartition(raw, rows, capped, paginated, pagination_error=pagination_error)
+    return _FetchedPartition(raw, rows, capped, paginated, pagination_error=pagination_error, warnings=warnings)
 
 
 class _DatasetPull:
@@ -2373,9 +2386,10 @@ class _DatasetPull:
             return children_complete
 
         state = "complete" if rows else "empty"
+        warning = "；".join(result.warnings)
         try:
             saved = self._record(partition_id, partition, rows, status=state, source_count=len(raw),
-                                 message=PAGINATION_VERIFIED_MESSAGE if result.paginated else "")
+                                 message=PAGINATION_VERIFIED_MESSAGE if result.paginated else warning)
         except BusinessFieldError as exc:
             self._failure(partition_id, partition, IngestError(str(exc)))
             return False
@@ -2385,6 +2399,8 @@ class _DatasetPull:
         self.meter.completed += 1
         self.meter.empty_partitions += int(not rows)
         self.meter.rows += count
+        if warning:
+            self.meter.message = warning
         self.meter.emit("partition_progress", partition_status=state, row_count=count, **details)
         return True
 

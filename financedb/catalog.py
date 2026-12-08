@@ -12,6 +12,39 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 SOURCE = "https://tushare.pro/document/2"
 CATALOG_DIR = Path(__file__).resolve().parents[1] / "catalog"
 
+# A capped day first walks the same offset/limit pages. An over-cap response
+# replayed by a verified walk completes the day; a sample of exactly the cap
+# is split by code, and codes outside the directory do not block it.
+CAP_PRESETS = {
+    "verified_code_split": {
+        "cap_split": ["ts_code"],
+        "verify_capped_pagination": True,
+        "verify_explicit_capped_pagination": True,
+        "capped_pagination_date_range": False,
+        "capped_pagination_fallback_to_split": True,
+        "cap_include_observed": True,
+        "cap_outside_optional": True,
+        "cap_verified_oversize_completes": True,
+        "cap_verify_observed_rows": True,
+        "retain_capped_rows": True,
+    },
+}
+
+
+def _expand_cap_preset(profile: dict) -> None:
+    request = profile.get("request")
+    if not isinstance(request, dict) or "cap_preset" not in request:
+        return
+    name = request.pop("cap_preset")
+    if name not in CAP_PRESETS:
+        raise ValueError(f"未知的触顶预设：{name}（{profile['id']}）")
+    preset = CAP_PRESETS[name]
+    overlap = sorted(set(preset).intersection(request))
+    if overlap:
+        raise ValueError(f"{profile['id']} 的触顶预设与显式字段重复：{', '.join(overlap)}")
+    profile["request"] = {**request, **{key: list(value) if isinstance(value, list) else value
+                                        for key, value in preset.items()}}
+
 
 def is_tushare_link(value) -> bool:
     """True when a string is a direct tushare.pro URL, including subdomains."""
@@ -51,6 +84,7 @@ def load_profiles() -> dict[str, dict]:
     for profile in payload["profiles"]:
         if profile["id"] in profiles:
             raise ValueError(f"数据集 ID 重复：{profile['id']}")
+        _expand_cap_preset(profile)
         profiles[profile["id"]] = profile
     return profiles
 

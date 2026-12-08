@@ -294,6 +294,112 @@ class RemainingParserTest(unittest.TestCase):
         partitions = empty_store.list_partitions("cn_annual_release")
         self.assertEqual({item["status"] for item in partitions}, {"empty"})
 
+    def _collect(self, store, dataset, respond):
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        try:
+            return run_ingestion(
+                store, load_profiles(), [dataset], client=client, mode="history",
+                start="2024-01-01", end="2024-12-31", today="2025-01-15",
+            )["datasets"][0]
+        finally:
+            client.close()
+
+    def _store(self):
+        store = Store(self._url())
+        self.addCleanup(store.close)
+        store.initialize()
+        return store
+
+    def test_missing_annual_article_is_skipped_with_a_warning(self):
+        good = "https://gks.mof.gov.cn/tongjishuju/2024/full.html"
+        gone = "https://gks.mof.gov.cn/tongjishuju/2024/removed.html"
+        fiscal = page(
+            "2024年全年财政收支情况",
+            "全国一般公共预算收入210000亿元。全国一般公共预算支出180000亿元。",
+        )
+        index = ('<html><a href="2024/removed.html">2024年全年财政收支情况（旧稿）</a>'
+                 '<a href="2024/full.html">2024年全年财政收支情况</a></html>')
+
+        def respond(request):
+            url = str(request.url)
+            if url == "https://gks.mof.gov.cn/tongjishuju/":
+                return httpx.Response(200, text=index)
+            if url == good:
+                return httpx.Response(200, text=fiscal)
+            if url == gone or "nfra.gov.cn" in url or "safe.gov.cn" in url or "stats.gov.cn" in url:
+                return httpx.Response(404, text="missing")
+            raise AssertionError(url)
+
+        store = self._store()
+        profiles = load_profiles()
+        report = self._collect(store, "cn_annual_release", respond)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(report["failed"], 0)
+        self.assertIn(gone, report["message"])
+        rows = store.query_rows(profiles["cn_annual_release"])["rows"]
+        self.assertTrue(rows)
+        self.assertTrue(all(row["source_url"] == good for row in rows))
+        partitions = store.list_partitions("cn_annual_release")
+        self.assertEqual({item["status"] for item in partitions}, {"complete"})
+        self.assertTrue(all(gone in item["message"] and "已跳过" in item["message"] for item in partitions))
+
+        def unavailable(request):
+            raise AssertionError(request.url)
+
+        resumed = run_ingestion(
+            store, profiles, ["cn_annual_release"],
+            client=OfficialClient(transport=httpx.MockTransport(unavailable), min_interval=0), mode="history",
+            start="2024-01-01", end="2024-12-31", today="2025-01-15",
+        )
+        self.assertEqual(resumed["attempted_partitions"], 0)
+
+    def test_missing_monthly_article_does_not_stop_the_other_articles(self):
+        gone = "https://gks.mof.gov.cn/tongjishuju/2024/feb.html"
+        index = ('<html><a href="2024/feb.html">2024年1—2月财政收支情况</a>'
+                 '<a href="2024/mar.html">2024年1—3月财政收支情况</a></html>')
+        march = page("2024年1—3月财政收支情况", "全国政府性基金预算收入1200亿元，同比增长4%。")
+
+        def respond(request):
+            url = str(request.url)
+            if url == "https://gks.mof.gov.cn/tongjishuju/":
+                return httpx.Response(200, text=index)
+            if url == "https://gks.mof.gov.cn/tongjishuju/2024/mar.html":
+                return httpx.Response(200, text=march)
+            if url in {gone, "https://gks.mof.gov.cn/tongjishuju/index_1.html"}:
+                return httpx.Response(404, text="missing")
+            raise AssertionError(url)
+
+        store = self._store()
+        report = self._collect(store, "cn_gov_fund", respond)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(report["failed"], 0)
+        rows = store.query_rows(load_profiles()["cn_gov_fund"])["rows"]
+        self.assertEqual({row["period_end"] for row in rows}, {"2024-03-31"})
+        partitions = store.list_partitions("cn_gov_fund")
+        self.assertTrue(partitions)
+        self.assertTrue(all(gone in item["message"] for item in partitions))
+
+    def test_missing_central_bank_sheet_leaves_an_empty_window_with_a_warning(self):
+        index = "https://www.pbc.gov.cn/diaochatongjisi/116219/116319/2024ntjsj/index.html"
+        gone = "https://www.pbc.gov.cn/diaochatongjisi/116219/116319/2024ntjsj/sheet.htm"
+
+        def respond(request):
+            url = str(request.url)
+            if url == index:
+                return httpx.Response(200, text='<table><tr><td>货币当局资产负债表</td><td><a href="sheet.htm">htm</a></td></tr></table>')
+            if url == gone:
+                return httpx.Response(404, text="missing")
+            raise AssertionError(url)
+
+        store = self._store()
+        report = self._collect(store, "cn_cb_assets", respond)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(report["failed"], 0)
+        self.assertEqual(store.row_count("cn_cb_assets"), 0)
+        partitions = store.list_partitions("cn_cb_assets")
+        self.assertEqual({item["status"] for item in partitions}, {"empty"})
+        self.assertTrue(all(gone in item["message"] for item in partitions))
+
     def test_history_uses_fixtures_and_does_not_repeat_a_finished_partition(self):
         recent = (_today() - timedelta(days=10)).isoformat()
 
