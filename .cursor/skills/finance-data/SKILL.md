@@ -90,6 +90,8 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 `bls_release_calendar` 按窗口内的自然年请求 `https://www.bls.gov/schedule/{year}/`。非 200 仍由 `OfficialClient._send` / `_query` 报 `BLS 发布日程 HTTP {状态码}`。
 
+`issuer_bullion_holding` 的 IAU、SLV 来自 iShares 产品页。页面把标签、数值和「as of」日期放在不同的标签里，中间夹着 React 注释，`parse_ishares_snapshot` 先去掉注释、脚本和标签再匹配「Tonnes in Trust / Ounces in Trust / Net Assets of Fund … as of …」。2026-12-08 之前的版本匹配不上，所以表里没有 IAU、SLV 行。iShares 没有历史档案，这两只只从修复后第一次采集起累积，不从 fin-data 导入。列和业务键不变。
+
 `fred_us_series` 的同比 `value` 在 `_fred_rows` 入库前量化到 18 位小数。`raw_value`、业务键和其他列不变。
 
 ## 习惯

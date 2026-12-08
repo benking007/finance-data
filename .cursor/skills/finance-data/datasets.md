@@ -68,7 +68,7 @@ PR #2，合并提交 `06628736`。
 | `cftc_futures_cot` | 同一 CFTC 资源里除黄金以外的期货分类持仓 |
 | `eia_weekly_stocks` | 战略储备、馏分油、本土 48 州天然气合计。不含现货价 |
 | `lme_closing_stock` | LME 九种金属每个营业日的全球合计。不接逐仓 |
-| `issuer_bullion_holding` | GLD、GLDM 档案实物持仓；IAU、SLV 只在写明吨或盎司的日期落行 |
+| `issuer_bullion_holding` | GLD、GLDM 档案实物持仓；IAU、SLV 只在写明吨或盎司的日期落行，没有历史档案，从 iShares 页面解析修复后首次采集起累积 |
 | `us_etf_constituent` | SPY、QQQ 官方成分与权重。不回补文件里没有的日期 |
 | `cn_sf_flow` | 2021 年起社融增量 12 个当月分项。合计仍在 `sf_month` |
 | `cn_budget_rev` | 一般公共预算累计收入 |

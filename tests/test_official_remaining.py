@@ -28,6 +28,23 @@ from financedb.public_query import PublicQuery
 from financedb.storage import Store
 
 
+# Synthetic values in the tag layout of the iShares fund page: label, value and
+# date sit in separate elements, with React comment markers and an info bubble.
+ISHARES_TAGGED_PAGE = (
+    "<html><head><script>var x = 'Tonnes in Trust 1 as of Jan 1, 2000';</script></head><body>"
+    '<div data-id="t"><span><span>Tonnes in<!-- --> </span><span>Trust</span>'
+    '<button title="One metric tonne is 32,150.7465 troy ounces"></button></span>'
+    '<span data-id="keyFundFacts-tonnes-data">12,345.67</span>'
+    "<div>as of<!-- --> <!-- -->Jan 02, 2024</div></div>"
+    '<div data-id="o"><span>Ounces in Trust</span><span>396,912,345.50</span>'
+    "<div>as of<!-- --> <!-- -->Jan 02, 2024</div></div>"
+    '<div><span>Net Assets of Fund</span><div aria-label="$9,876,543,210 as of Jan 02, 2024">'
+    "<span>$9,876,543,210</span><div>as of Jan 02, 2024</div></div></div>"
+    "<p>Tonnes in Trust and Ounces in Trust quoted on this webpage are based on trade date activity.</p>"
+    "</body></html>"
+)
+
+
 def page(title, body, published="2024-03-18"):
     return (
         f"<html><head><meta name=\"pubDate\" content=\"{published}\"><title>{title}</title></head>"
@@ -148,6 +165,15 @@ class RemainingParserTest(unittest.TestCase):
                 ["2024-01-02", 1, 1, 1, 1, 1, 1, 1, 1, 1, 99],
             ])]))
         self.assertEqual(parse_ishares_snapshot("Shares Outstanding 10 as of Jan 2, 2024", "IAU"), [])
+        self.assertEqual(parse_ishares_snapshot(ISHARES_TAGGED_PAGE, "SLV"), [{
+            "ticker": "SLV", "as_of": "2024-01-02", "source": "iShares",
+            "tons": "12345.67", "ounces": "396912345.5", "nav_usd": "9876543210",
+        }])
+        self.assertEqual(parse_ishares_snapshot(
+            '<div><span>Shares Outstanding</span><span>10</span><div>as of<!-- --> Jan 2, 2024</div></div>', "IAU"), [])
+        with self.assertRaises(IngestError):
+            parse_ishares_snapshot(ISHARES_TAGGED_PAGE.replace("Jan 02, 2024</div></div><div data-id=\"o\"",
+                                                               "Jan 03, 2024</div></div><div data-id=\"o\""), "SLV")
         holdings = parse_etf_holdings(xlsx([("holdings", [
             ["2024-01-02"],
             ["Name", "Ticker", "Weight", "Shares Held", "Price"],
