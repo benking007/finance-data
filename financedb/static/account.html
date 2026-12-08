@@ -85,18 +85,39 @@
 
     <section id="account-users" hidden>
       <header class="page-header">
-        <div><h1>用户管理</h1><p>查看用户的调用情况并调整每日 API 额度。</p></div>
+        <div><h1>用户管理</h1><p id="account-users-lead">查看用户的调用情况并调整每日 API 额度。</p></div>
         <a class="button" href="/account">我的账户</a>
       </header>
       <div class="panel account-user-table">
         <div class="table-scroller" tabindex="0" aria-label="用户与 API 额度">
           <table class="data-table">
-            <thead><tr><th scope="col">用户名</th><th scope="col">角色</th><th scope="col">今日已用</th><th scope="col">今日剩余</th><th scope="col">每日额度</th></tr></thead>
+            <thead><tr><th scope="col">用户名</th><th scope="col">角色</th><th scope="col">今日已用</th><th scope="col">今日剩余</th><th scope="col">每日额度</th><th scope="col" id="account-grants-column" hidden>数据集授权</th></tr></thead>
             <tbody id="account-user-rows"></tbody>
           </table>
         </div>
         <p id="account-users-status" class="feedback" role="status"></p>
       </div>
+      <section id="account-grants" class="panel account-panel account-grants" aria-labelledby="account-grants-heading" hidden>
+        <div class="account-panel-heading">
+          <div>
+            <h2 id="account-grants-heading">数据集授权</h2>
+            <p class="muted fine">注册用户默认读不到任何数据集，管理员也一样。勾选该用户可以通过 API 读取的表，保存后下一次请求即生效。受限实时表（贵金属实时价、沪伦金价差）同样只对已授权用户开放。</p>
+          </div>
+          <button class="link-button" type="button" id="account-grants-close">收起</button>
+        </div>
+        <form id="account-grants-editor" class="grants-editor">
+          <div class="grants-toolbar">
+            <strong id="account-grants-title"></strong>
+            <span id="account-grants-count" class="muted fine" role="status"></span>
+            <label class="visually-hidden" for="account-grants-search">筛选数据集</label>
+            <input id="account-grants-search" type="search" placeholder="筛选表名或编号">
+            <button class="link-button" id="account-grants-clear" type="button">全部取消</button>
+            <button class="primary" id="account-grants-save" type="submit" disabled>保存授权</button>
+          </div>
+          <div id="account-grants-categories" class="grants-categories"></div>
+        </form>
+        <p id="account-grants-status" class="feedback" role="status"></p>
+      </section>
     </section>
   </main>
 </body>

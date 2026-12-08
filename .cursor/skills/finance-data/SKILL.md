@@ -36,7 +36,8 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - `public_api.authenticated` 每次请求读 `Accounts.granted_datasets(user_id)`，生成 `scopes={id: None}`。`PublicQuery._columns`：未登记的表 404 `dataset_not_found`，已登记但未授权 403 `dataset_forbidden`，错误信封仍走 `_problem`，不带行数和日期。目录只列已授权的表。CSV 和游标翻页同样受限，撤销后旧游标也是 403。
 - `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」。
 - `public-grant --all-datasets` 不含这两张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
-- 运营站入口是 `/operations` 的「公开 API 数据集授权」，接口 `GET /ops/public-grants`、`GET|PUT /ops/public-grants/{username}`（PUT 整体替换，校验同源和运营站管理员）。可授权的表是 `web.grantable_datasets(profiles)`，即有业务表的数据集。运营站用 `FINANCEDB_PUBLIC_ACCOUNTS_PATH` 打开公开账号库，不能和运营账号库同一文件。
+- 授权在开放站点（官网 website 进程，生产 `https://open-api.invstbot.com/admin/users`）的「用户管理」里按用户管理，只有开放站点管理员（`public-admin` 提升的账户）能看能改。每行有「数据集授权」列（已授权个数和「管理」），点开后按分类勾选、全选、筛选，「保存授权」整体替换。接口在 `public_accounts.mount_public_accounts`：`GET /auth/admin/datasets`（可授权目录）、`GET|PUT /auth/admin/users/{user_id}/datasets`（PUT 整体替换，走 `Accounts.set_user_dataset_grants`，校验同源 `Origin`；请求体上限 64 KiB），`GET /auth/admin/users` 多带 `dataset_count`。可授权的表是 `web.grantable_datasets(profiles)`：有业务表的数据集，加上两张受限实时表（分类「实时行情（按用户授权）」）。
+- 运营工作台（`financedb serve`、`/operations`）不管公开站点的用户，也没有授权界面和 `/ops/public-grants` 接口，不要加回去。`account.html`、`account.js` 两边共用，授权部分只在 `/auth/session` 带 `dataset_grants: true`（仅开放站点）时显示。
 - 已有账户升级后没有任何授权。批量授权用 `python -m financedb public-grant`（`--all-users`、`--dataset`、`--category`、`--all-datasets`、`--revoke`、`--list`）。保持升级前读取范围：`public-grant --all-users --all-datasets`。
 - 新加的测试账户要先 `set_dataset_grants`，否则读表会 403。
 
@@ -84,7 +85,7 @@ python -m financedb public-grant lingwu --list
 - `gold_cross_spread`：代码固定 `AU9999-XAU`，由同一轮 `rt_precious` 算：`spread_usd_per_oz = round(Au99.99×31.1034768/汇率, 2) − XAU`，`spread_pct` 三位小数；`fut_spread_usd_per_oz` 用本库 `fut_mapping`（`AU.SHF`）最新主力的 `fut_daily` 收盘对 `GC`。汇率先用腾讯 `whUSDCNY`，取不到用本库 `fx_daily` `USDCNH.FXCM` 最新 `bid_close`（`fx_source` 写明）。缺腿时 `available=false`、价差为空，不拿旧值顶。
 - 运营站实时循环在北京时间周一 06:00 至周六 06:00 每 120 秒刷新一次，手动刷新也会带上；必须设 `FINANCEDB_PRECIOUS_REALTIME=1` 才会请求这三个上游，默认不请求。不需要 Tushare Token，但运营站的实时循环仍要求已设 Token 才启动。
 - `/v1/realtime/{id}` 读这两张只走平台快照，不做逐请求的上游直连；`stale` 和 `age_seconds` 照原有规则算（超过 240 秒为 stale）。
-- 授权（部署后由用户在生产执行）：
+- 授权（部署后由用户在开放站点 `/admin/users` 给 `lingwu` 勾选，或在生产执行）：
 
 ```bash
 python -m financedb public-grant lingwu --dataset rt_precious --dataset gold_cross_spread

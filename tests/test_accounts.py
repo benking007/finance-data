@@ -159,6 +159,26 @@ class AccountsTest(unittest.TestCase):
             conn.execute("DELETE FROM account_users WHERE username = 'veteran'")
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM account_dataset_grants").fetchone()[0], 2)
 
+    def test_admin_reads_and_replaces_grants_by_user_id(self):
+        admin, _ = self.accounts.register("site-admin", PASSWORD)
+        member, _ = self.accounts.register("member", PASSWORD)
+        self.assertEqual(self.accounts.user_dataset_grants(admin["id"], member["id"]), ("member", []))
+        self.assertEqual(self.accounts.set_user_dataset_grants(admin["id"], member["id"], ["rt_precious", "daily", "daily"]),
+                         ("member", ["daily", "rt_precious"]))
+        self.assertEqual(self.accounts.grant_counts(admin["id"]), {member["id"]: 2})
+        self.assertEqual(self.accounts.set_user_dataset_grants(admin["id"], member["id"], ["daily"]), ("member", ["daily"]))
+        self.assertEqual(self.accounts.granted_datasets(member["id"]), frozenset({"daily"}))
+        for call in (lambda: self.accounts.user_dataset_grants(member["id"], member["id"]),
+                     lambda: self.accounts.set_user_dataset_grants(member["id"], member["id"], ["income"]),
+                     lambda: self.accounts.grant_counts(member["id"])):
+            with self.assertRaises(AccountForbidden):
+                call()
+        with self.assertRaises(AccountNotFound):
+            self.accounts.set_user_dataset_grants(admin["id"], 999999, ["daily"])
+        with self.assertRaises(ValueError):
+            self.accounts.set_user_dataset_grants(admin["id"], member["id"], [""])
+        self.assertEqual(self.accounts.dataset_grants("member"), ["daily"])
+
     def test_account_store_uses_wal_and_rejects_business_database_untouched(self):
         with sqlite3.connect(self.path) as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
