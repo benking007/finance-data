@@ -40,7 +40,8 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 不改已经入库的 Tushare 表，也不改已经入库的官方表的列和业务键。
 - 测试用夹具，不请求真实上游。
 - SEC 必须设置 `FINANCEDB_SEC_CONTACT`（或 `SEC_CONTACT`），内容是真实姓名和邮箱。
-- `sec_company_facts` 不把整份 companyfacts 历史解析进内存。只保留 us-gaap 里落在该分片申报日窗口的概念、单位和事实；每家公司按业务键覆盖写入后就释放，不把当天所有公司堆成一次回读。SEC 每日索引缓存最多 32 天，超出后淘汰最久未用的日期。
+- `sec_company_facts` 不把整份 companyfacts 历史解析进内存。只保留 us-gaap 里落在该分片申报日窗口的概念、单位和事实。SEC 每日索引缓存最多 32 天，超出后淘汰最久未用的日期。
+- `sec_company_facts`、`sec_form4_trade`、`sec_13f_holding`（`STREAMED_SEC_DATASETS`）经 `OfficialClient.iter_sec_batches` 逐批读：companyfacts 一家公司一批（批号是 CIK），Form 4 和 13F 一份申报一批（批号是 accession）。采集时每批经 `apply_business_rows` 按业务键覆盖写入后就释放，检查点只在当天结束时写一次，行数用已写入的累计数，不按空列表记 0 行；当天没有行记成 `empty`。走查同样逐批比对，只留有差异的批的摘要，计划项带 `batch`；修复只重下该公司或该申报。没有 `batch` 的旧计划项要求重新走查。直接调用 `query()` 仍返回整天的行，只给夹具和临时查询用，采集、走查和修复都不走它。
 - `FRED_API_KEY` 可以空着。空着时读 `fredgraph.csv`；设了之后先试 FRED API，失败再改读 CSV。
 
 ## 已在 main 的官方表
