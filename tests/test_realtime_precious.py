@@ -153,12 +153,32 @@ class PreciousStoreTest(unittest.TestCase):
         self.assertEqual(spread["fx_source"], "tencent:whUSDCNY")
 
     def test_upstream_outage_keeps_spread_unavailable(self):
-        reports = update_precious(self.store, transport=httpx.MockTransport(lambda request: httpx.Response(502)),
-                                  now=OBSERVED)
+        with self.assertLogs("financedb.realtime_precious", "WARNING"):
+            reports = update_precious(self.store, transport=httpx.MockTransport(lambda request: httpx.Response(502)),
+                                      now=OBSERVED)
         self.assertEqual([(item["status"], item["rows"]) for item in reports], [("failed", 0), ("partial", 1)])
         spread = read_realtime(self.store, "gold_cross_spread", ("AU9999-XAU",))["AU9999-XAU"]
         self.assertFalse(spread["available"])
         self.assertEqual(spread["fx_source"], "fx_daily:USDCNH.FXCM")
+        self.assertEqual(reports[0]["message"],
+                         "缺少 AU9999, GC, XAGUSD, XAUUSD；jin.js HTTP 502；东方财富 HTTP 502；腾讯汇率 HTTP 502")
+        self.assertNotIn("ut=", reports[1]["message"])
+
+    def test_failure_reasons_reach_the_report(self):
+        def respond(request):
+            if request.url.host == "res.huangjinjiage.com.cn":
+                return httpx.Response(200, content=b"<html>challenge</html>")
+            if request.url.host == "push2.eastmoney.com":
+                return httpx.Response(200, json=EASTMONEY)
+            raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED]", request=request)
+
+        with self.assertLogs("financedb.realtime_precious", "WARNING"):
+            reports = update_precious(self.store, transport=httpx.MockTransport(respond), now=OBSERVED)
+        self.assertEqual([(item["status"], item["rows"]) for item in reports], [("partial", 1), ("partial", 1)])
+        self.assertEqual(reports[0]["message"],
+                         "缺少 GC, XAGUSD, XAUUSD；腾讯汇率 ConnectError: [SSL: CERTIFICATE_VERIFY_FAILED]；"
+                         "jin.js 未解析到 hf_XAU、hf_XAG、hf_GC（22 字节）")
+        self.assertTrue(reports[1]["message"].startswith("现货价差的输入不全，available=false；腾讯汇率"))
 
 
 class RestrictedRealtimeApiTest(unittest.TestCase):
