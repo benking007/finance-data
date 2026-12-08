@@ -32225,6 +32225,494 @@
       "request": {
         "strategy": "snapshot"
       }
+    },
+    {
+      "id": "ggt_daily",
+      "title": "港股通每日成交统计",
+      "category": "股票数据",
+      "doc_id": 196,
+      "doc_url": "https://tushare.pro/document/2?doc_id=196",
+      "description": "按官方接口采集港股通每日成交统计。金额单位亿元，笔数单位万笔。不是沪深股通十大成交股。",
+      "api_name": "ggt_daily",
+      "mode": "history",
+      "key": [
+        "trade_date"
+      ],
+      "fields": [
+        "trade_date",
+        "buy_amount",
+        "buy_volume",
+        "sell_amount",
+        "sell_volume"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日期"
+        },
+        "buy_amount": {
+          "type": "float",
+          "default": true,
+          "description": "买入成交金额（亿元）"
+        },
+        "buy_volume": {
+          "type": "float",
+          "default": true,
+          "description": "买入成交笔数（万笔）"
+        },
+        "sell_amount": {
+          "type": "float",
+          "default": true,
+          "description": "卖出成交金额（亿元）"
+        },
+        "sell_volume": {
+          "type": "float",
+          "default": true,
+          "description": "卖出成交笔数（万笔）"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "trading_days": true,
+        "exchange": "SSE",
+        "date_param": "trade_date",
+        "incremental_include_today": true,
+        "incremental_release_time": "20:15"
+      },
+      "date_field": "trade_date",
+      "row_limit": 1000,
+      "history_probe_start": "2014-11-17",
+      "history_probe_basis": "港交所公布沪港通于 2014 年 11 月 17 日启动，官网写数据从 2014 年开始。",
+      "history_bound_sources": [
+        "https://tushare.pro/document/2?doc_id=196"
+      ]
+    },
+    {
+      "id": "ggt_monthly",
+      "title": "港股通每月成交统计",
+      "category": "股票数据",
+      "doc_id": 197,
+      "doc_url": "https://tushare.pro/document/2?doc_id=197",
+      "description": "按官方接口采集港股通每月成交统计。金额单位亿元，笔数单位万笔。空月不补零，也不并进日表。",
+      "api_name": "ggt_monthly",
+      "mode": "history",
+      "key": [
+        "month"
+      ],
+      "fields": [
+        "month",
+        "day_buy_amt",
+        "day_buy_vol",
+        "day_sell_amt",
+        "day_sell_vol",
+        "total_buy_amt",
+        "total_buy_vol",
+        "total_sell_amt",
+        "total_sell_vol"
+      ],
+      "field_info": {
+        "month": {
+          "type": "str",
+          "default": true,
+          "description": "统计月份"
+        },
+        "day_buy_amt": {
+          "type": "float",
+          "default": true,
+          "description": "当月日均买入成交金额（亿元）"
+        },
+        "day_buy_vol": {
+          "type": "float",
+          "default": true,
+          "description": "当月日均买入成交笔数（万笔）"
+        },
+        "day_sell_amt": {
+          "type": "float",
+          "default": true,
+          "description": "当月日均卖出成交金额（亿元）"
+        },
+        "day_sell_vol": {
+          "type": "float",
+          "default": true,
+          "description": "当月日均卖出成交笔数（万笔）"
+        },
+        "total_buy_amt": {
+          "type": "float",
+          "default": true,
+          "description": "总买入成交金额（亿元）"
+        },
+        "total_buy_vol": {
+          "type": "float",
+          "default": true,
+          "description": "总买入成交笔数（万笔）"
+        },
+        "total_sell_amt": {
+          "type": "float",
+          "default": true,
+          "description": "总卖出成交金额（亿元）"
+        },
+        "total_sell_vol": {
+          "type": "float",
+          "default": true,
+          "description": "总卖出成交笔数（万笔）"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "date_param": "month",
+        "date_format": "%Y%m",
+        "unit": "month",
+        "incremental_include_today": true,
+        "incremental_release_time": "20:15"
+      },
+      "date_field": "month",
+      "row_limit": 1000,
+      "history_probe_start": "2014-11-01",
+      "history_probe_basis": "官网写数据从 2014 年开始。月表用月份，不并进 ggt_daily。",
+      "history_bound_sources": [
+        "https://tushare.pro/document/2?doc_id=197"
+      ]
+    },
+    {
+      "id": "ccass_hold",
+      "title": "中央结算系统持股汇总",
+      "category": "股票数据",
+      "doc_id": 295,
+      "doc_url": "https://tushare.pro/document/2?doc_id=295",
+      "description": "按官方接口采集中央结算系统持股汇总。持股量和占比按官网类型保留为文本。不是游资明细，也不是沪深股通名单。",
+      "api_name": "ccass_hold",
+      "mode": "history",
+      "key": [
+        "trade_date",
+        "ts_code"
+      ],
+      "fields": [
+        "trade_date",
+        "ts_code",
+        "name",
+        "shareholding",
+        "hold_nums",
+        "hold_ratio"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日期"
+        },
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "股票代号"
+        },
+        "name": {
+          "type": "str",
+          "default": true,
+          "description": "股票名称"
+        },
+        "shareholding": {
+          "type": "str",
+          "default": true,
+          "description": "于中央结算系统的持股量(股)"
+        },
+        "hold_nums": {
+          "type": "str",
+          "default": true,
+          "description": "参与者数目（个）"
+        },
+        "hold_ratio": {
+          "type": "str",
+          "default": true,
+          "description": "占已发行股份的百分比（%）"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "trading_days": true,
+        "exchange": "SSE",
+        "date_param": "trade_date",
+        "code_param": "ts_code",
+        "incremental_include_today": false,
+        "incremental_next_day_release_time": "09:30"
+      },
+      "date_field": "trade_date",
+      "code_field": "ts_code",
+      "row_limit": 5000,
+      "history_probe_start": "1990-01-01",
+      "history_probe_basis": "官网写覆盖全部历史，未给出起点，此处用保守下界。当日数据在下一交易日早上入库。",
+      "history_bound_sources": [
+        "https://tushare.pro/document/2?doc_id=295"
+      ]
+    },
+    {
+      "id": "ccass_hold_detail",
+      "title": "中央结算系统持股明细",
+      "category": "股票数据",
+      "doc_id": 274,
+      "doc_url": "https://tushare.pro/document/2?doc_id=274",
+      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。",
+      "api_name": "ccass_hold_detail",
+      "mode": "history",
+      "key": [
+        "trade_date",
+        "ts_code",
+        "col_participant_id"
+      ],
+      "fields": [
+        "trade_date",
+        "ts_code",
+        "name",
+        "col_participant_id",
+        "col_participant_name",
+        "col_shareholding",
+        "col_shareholding_percent"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日期"
+        },
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "股票代号"
+        },
+        "name": {
+          "type": "str",
+          "default": true,
+          "description": "股票名称"
+        },
+        "col_participant_id": {
+          "type": "str",
+          "default": true,
+          "description": "参与者编号"
+        },
+        "col_participant_name": {
+          "type": "str",
+          "default": true,
+          "description": "机构名称"
+        },
+        "col_shareholding": {
+          "type": "str",
+          "default": true,
+          "description": "持股量(股)"
+        },
+        "col_shareholding_percent": {
+          "type": "str",
+          "default": true,
+          "description": "占已发行股份/权证/单位百分比(%)"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "trading_days": true,
+        "exchange": "SSE",
+        "date_param": "trade_date",
+        "code_param": "ts_code",
+        "incremental_include_today": false,
+        "incremental_next_day_release_time": "09:30"
+      },
+      "date_field": "trade_date",
+      "code_field": "ts_code",
+      "row_limit": 6000,
+      "history_probe_start": "1990-01-01",
+      "history_probe_basis": "官网写覆盖全历史，未给出起点，此处用保守下界。当日数据在下一交易日早上入库。",
+      "history_bound_sources": [
+        "https://tushare.pro/document/2?doc_id=274"
+      ]
+    },
+    {
+      "id": "dc_concept",
+      "title": "东财概念题材",
+      "category": "股票数据",
+      "doc_id": 421,
+      "doc_url": "https://tushare.pro/document/2?doc_id=421",
+      "description": "按官方接口采集东财概念题材列表，不是 dc_index。官网写明只限个人学习和研究，未获得东方财富单独商业授权。历史从 2026-02-03 起。",
+      "api_name": "dc_concept",
+      "mode": "history",
+      "key": [
+        "theme_code",
+        "trade_date"
+      ],
+      "fields": [
+        "theme_code",
+        "trade_date",
+        "name",
+        "pct_change",
+        "hot",
+        "sort",
+        "strength",
+        "z_t_num",
+        "main_change",
+        "lead_stock",
+        "lead_stock_code",
+        "lead_stock_pct_change"
+      ],
+      "field_info": {
+        "theme_code": {
+          "type": "str",
+          "default": true,
+          "description": "题材代码"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日期"
+        },
+        "name": {
+          "type": "str",
+          "default": true,
+          "description": "名称"
+        },
+        "pct_change": {
+          "type": "str",
+          "default": true,
+          "description": "涨跌幅"
+        },
+        "hot": {
+          "type": "str",
+          "default": true,
+          "description": "热度"
+        },
+        "sort": {
+          "type": "str",
+          "default": true,
+          "description": "排名"
+        },
+        "strength": {
+          "type": "str",
+          "default": true,
+          "description": "强度"
+        },
+        "z_t_num": {
+          "type": "str",
+          "default": true,
+          "description": "涨停数量"
+        },
+        "main_change": {
+          "type": "str",
+          "default": true,
+          "description": "主力净流入（元）"
+        },
+        "lead_stock": {
+          "type": "str",
+          "default": true,
+          "description": "领涨股票"
+        },
+        "lead_stock_code": {
+          "type": "str",
+          "default": true,
+          "description": "领涨股票代码"
+        },
+        "lead_stock_pct_change": {
+          "type": "str",
+          "default": true,
+          "description": "领涨股票涨跌幅"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "trading_days": true,
+        "exchange": "SSE",
+        "date_param": "trade_date",
+        "code_param": "theme_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "20:15"
+      },
+      "date_field": "trade_date",
+      "code_field": "theme_code",
+      "row_limit": 5000,
+      "history_probe_start": "2026-02-03",
+      "history_probe_basis": "官网写数据从 2026-02-03 开始。",
+      "history_bound_sources": [
+        "https://tushare.pro/document/2?doc_id=421"
+      ]
+    },
+    {
+      "id": "dc_concept_cons",
+      "title": "东财概念题材成分",
+      "category": "股票数据",
+      "doc_id": 422,
+      "doc_url": "https://tushare.pro/document/2?doc_id=422",
+      "description": "按官方接口采集东财概念题材成分，不是 dc_member。官网对题材接口写明只限个人学习和研究，未获得东方财富单独商业授权。历史从 2026-02-03 起。",
+      "api_name": "dc_concept_cons",
+      "mode": "history",
+      "key": [
+        "ts_code",
+        "trade_date",
+        "theme_code"
+      ],
+      "fields": [
+        "ts_code",
+        "trade_date",
+        "name",
+        "theme_code",
+        "industry_code",
+        "industry",
+        "reason",
+        "hot_num"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "股票代码"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日期"
+        },
+        "name": {
+          "type": "str",
+          "default": true,
+          "description": "名称"
+        },
+        "theme_code": {
+          "type": "str",
+          "default": true,
+          "description": "题材代码"
+        },
+        "industry_code": {
+          "type": "str",
+          "default": true,
+          "description": "所属行业代码"
+        },
+        "industry": {
+          "type": "str",
+          "default": true,
+          "description": "所属行业"
+        },
+        "reason": {
+          "type": "str",
+          "default": true,
+          "description": "入选原因"
+        },
+        "hot_num": {
+          "type": "str",
+          "default": true,
+          "description": "热点排行"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "trading_days": true,
+        "exchange": "SSE",
+        "date_param": "trade_date",
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "20:15"
+      },
+      "date_field": "trade_date",
+      "code_field": "ts_code",
+      "row_limit": 3000,
+      "history_probe_start": "2026-02-03",
+      "history_probe_basis": "官网写数据从 2026-02-03 开始。",
+      "history_bound_sources": [
+        "https://tushare.pro/document/2?doc_id=422"
+      ]
     }
   ]
 }

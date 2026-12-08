@@ -63,10 +63,10 @@ class WorkflowTest(unittest.TestCase):
 
     def test_official_inventory(self):
         snapshot = catalog_snapshot()
-        self.assertEqual(len(snapshot["entries"]), 274)
-        self.assertEqual(len({entry["doc_id"] for entry in snapshot["entries"]}), 274)
+        self.assertEqual(len(snapshot["entries"]), 280)
+        self.assertEqual(len({entry["doc_id"] for entry in snapshot["entries"]}), 280)
         self.assertEqual(len(snapshot["categories"]), 15)
-        self.assertEqual(snapshot["configured_count"], 237)
+        self.assertEqual(snapshot["configured_count"], 243)
         self.assertEqual(snapshot["offline_excluded_count"], 18)
         old_accounts = next(entry for entry in snapshot["entries"] if "stk_account_old" in entry["profile_ids"])
         self.assertEqual(old_accounts["collection_status"], "offline_excluded")
