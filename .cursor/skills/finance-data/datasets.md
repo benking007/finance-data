@@ -88,7 +88,7 @@ PR #2，合并提交 `06628736`。
 | --- | --- | --- |
 | `ggt_daily` | 港股通每日成交统计。金额亿元，笔数万笔 | `hsgt_top10` |
 | `ggt_monthly` | 港股通每月成交统计。空月不补零 | `ggt_daily` |
-| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本 | `hm_detail`、`stock_hsgt` |
-| `ccass_hold_detail` | 中央结算系统持股明细 | `ccass_hold` |
+| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日 | `hm_detail`、`stock_hsgt` |
+| `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日 | `ccass_hold` |
 | `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
 | `dc_concept_cons` | 东财概念题材成分 | `dc_member` |
