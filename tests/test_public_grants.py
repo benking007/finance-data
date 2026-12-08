@@ -118,6 +118,13 @@ class PublicGrantsTest(unittest.TestCase):
             self.assertNotEqual(main(), 0)
         self.assertEqual(self.public.dataset_grants("analyst"), official)
 
+        everything = set(run("analyst", "--all-datasets")["analyst"]["datasets"])
+        self.assertFalse({"rt_precious", "gold_cross_spread"} & everything)
+        named = run("analyst", "--dataset", "rt_precious", "--dataset", "gold_cross_spread")["analyst"]["datasets"]
+        self.assertTrue({"rt_precious", "gold_cross_spread"} <= set(named))
+        cleared = run("analyst", "--all-datasets", "--revoke")["analyst"]["datasets"]
+        self.assertEqual(cleared, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,9 @@ from .catalog import load_profiles
 from .ingest import RateLimiter, TushareClient
 from .public_query import PublicQuery, PublicQueryError
 from .public_transport import matches_public_origin, public_authority
-from .realtime import REALTIME_DATASETS, parse_realtime_codes, realtime_catalog
+from .realtime import (
+    REALTIME_DATASETS, RESTRICTED_REALTIME, parse_realtime_codes, realtime_catalog, restricted_realtime_catalog,
+)
 from .realtime_internet import InternetQuotes
 from .realtime_query import PLATFORM_REFRESH_SECONDS, RealtimeQuery, RealtimeUnavailable
 from .storage import Store
@@ -146,7 +148,8 @@ def _routes(app):
     def realtime_datasets(request: Request, policy=Depends(authenticated)):
         _query_params(request, set())
         allowed = request.app.state.realtime_datasets
-        return {"datasets": [item for item in realtime_catalog() if item["id"] in allowed],
+        granted = [item for item in restricted_realtime_catalog() if item["id"] in policy.scopes]
+        return {"datasets": [item for item in realtime_catalog() if item["id"] in allowed] + granted,
                 "platform_refresh_seconds": PLATFORM_REFRESH_SECONDS}
 
     @app.get("/v1/realtime/{dataset_id}", summary="按代码批量获取最新行情", tags=["实时行情"],
@@ -158,7 +161,10 @@ def _routes(app):
                                          description="逗号分隔的证券代码，最多 20 个，例如 600000.SH,000001.SZ"),
                       policy=Depends(authenticated)):
         _query_params(request, {"codes"})
-        if dataset_id not in request.app.state.realtime_datasets:
+        if dataset_id in RESTRICTED_REALTIME:
+            if dataset_id not in policy.scopes:
+                raise PublicQueryError("dataset_forbidden", "当前账号未获授权读取该实时数据集", 403)
+        elif dataset_id not in request.app.state.realtime_datasets:
             raise HTTPException(404, "实时数据集不存在或未开放")
         try:
             parsed = parse_realtime_codes(codes)
@@ -217,7 +223,7 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
             store = resources.enter_context(closing(Store(database_url, read_only=True)))
             store.validate_schema()
             cache_store = store
-            if realtime_datasets and realtime_database_url and realtime_database_url != database_url:
+            if realtime_database_url and realtime_database_url != database_url:
                 cache_store = resources.enter_context(closing(Store(realtime_database_url, read_only=True)))
             state_path = Path(accounts_path).expanduser().resolve()
             for data_store in (store, cache_store):
@@ -231,15 +237,15 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
             app.state.unlimited_minute_users = unlimited_minute_users
             app.state.query = resources.enter_context(closing(PublicQuery(store, load_profiles(), token_bytes(32))))
             app.state.realtime_datasets = realtime_datasets
+            internet = tushare = None
             if realtime_datasets:
                 internet = resources.enter_context(closing(InternetQuotes()))
-                tushare = None
                 if tushare_token:
                     limiter = RateLimiter.from_environment()
                     limiter.endpoint_per_minute = min(limiter.endpoint_per_minute, DIRECT_REALTIME_REQUESTS_PER_MINUTE)
                     tushare = resources.enter_context(closing(TushareClient(tushare_token, attempts=1,
                                                                             timeout=2, workers=1, limiter=limiter)))
-                app.state.realtime_query = RealtimeQuery(cache_store, internet, tushare)
+            app.state.realtime_query = RealtimeQuery(cache_store, internet, tushare)
             yield
 
     app = _new_app(origin, lifespan)

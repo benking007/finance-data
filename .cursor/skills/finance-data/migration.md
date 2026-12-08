@@ -52,4 +52,6 @@ python -m financedb import-fin-data-history --source fin-data-export.sqlite
 
 invstbot 例行任务（ai-agent-platform `58e9272c`）的日频计算已改由本库派生表提供：`tech_snapshot.py` → `equity_tech_indicator`，`metals_snapshot.py` 的金银比和两个分位 → `metal_indicator_daily`，`gold_factors` 六因子 → `gold_factor_daily`（输入改读本库表，不再读 fin-data 的 `panel.csv`），GLD、SLV 吨数变化 → `bullion_holding_change`。fin-data 的 `gold_etf_holdings_history` 不导入。
 
+fin-data 的 `/api/v1/realtime/precious-metals`（`hf_XAU`、`hf_XAG`、`hf_GC`）、`/api/v1/realtime/sge` 的 `AU9999` 和 `/gold-spread` 的现货、期货价差，已由受限实时表 `rt_precious`、`gold_cross_spread` 提供，只给 invstbot。fin-data 其余贵金属产品（铂、钯、T+D 等）、AU 持仓排名和价差解读文字没有迁。
+
 升级稿第 6 节点名、并且这次已经加进 Tushare 目录的是 `ggt_daily`、`ggt_monthly`、`ccass_hold`、`ccass_hold_detail`、`dc_concept`、`dc_concept_cons`。基金销售保有上游仍是 503，没有加。北向分时、网页行情、五档盘口、F10 正文、研报 PDF、组合看板、模拟盘和筛选执行仍然没有采集器。

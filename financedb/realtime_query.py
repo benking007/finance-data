@@ -8,7 +8,7 @@ import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
 from .ingest import IngestError
-from .realtime import REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime
+from .realtime import REALTIME_DATASETS, REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime
 
 
 STALE_SECONDS = 2 * PLATFORM_REFRESH_SECONDS
@@ -67,7 +67,9 @@ class RealtimeQuery:
                 if quote is not None and (layer == "platform" or not quote["stale"]):
                     found[code] = quote
 
-        if self._live_slots.acquire(blocking=False):
+        # Restricted snapshots have no per-request upstream; serve the stored snapshot.
+        live = dataset_id in REALTIME_DATASETS
+        if live and self._live_slots.acquire(blocking=False):
             try:
                 if self.internet is not None:
                     try:

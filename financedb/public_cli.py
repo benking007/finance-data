@@ -83,8 +83,10 @@ def _grant(args, accounts):
         raise ValueError("未登记或不可对外读取的数据集：" + "、".join(sorted(unknown)))
     if unknown := set(args.categories) - categories:
         raise ValueError("未知分类：" + "、".join(sorted(unknown)))
+    # --all-datasets grants offline tables only; restricted realtime tables must be named.
     chosen = {item["id"] for item in catalog
-              if args.all_datasets or item["id"] in args.datasets or item["category"] in args.categories}
+              if (args.all_datasets and (args.revoke or not item.get("restricted")))
+              or item["id"] in args.datasets or item["category"] in args.categories}
     try:
         if args.list:
             if chosen or args.revoke:
