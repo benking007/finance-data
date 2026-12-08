@@ -79,3 +79,16 @@ PR #2，合并提交 `06628736`。
 | `hb_labor_ss` | 湖北就业与社保。不是全国城镇调查失业率 |
 
 `cftc_comex_gold` 仍只有黄金。`eia_weekly_petroleum` 仍只有原来的三条。`fred_us_macro` 和 `fred_us_series` 不收 H.6、H.10。
+
+## 补进的 Tushare 表
+
+这六张原先不在目录里。列和业务键按 Tushare 文档，不改已有表。
+
+| id | 标题 | 不并进 |
+| --- | --- | --- |
+| `ggt_daily` | 港股通每日成交统计。金额亿元，笔数万笔 | `hsgt_top10` |
+| `ggt_monthly` | 港股通每月成交统计。空月不补零 | `ggt_daily` |
+| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本 | `hm_detail`、`stock_hsgt` |
+| `ccass_hold_detail` | 中央结算系统持股明细 | `ccass_hold` |
+| `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
+| `dc_concept_cons` | 东财概念题材成分 | `dc_member` |

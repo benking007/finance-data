@@ -49,3 +49,5 @@ python -m financedb import-fin-data-history --source fin-data-export.sqlite
 - 中国货币网汇率中间价原文（本库只有债券估值 `cn_cfets_valuation`）
 
 盘点稿在仓库根目录的 `fin-data 非 Tushare 数据盘点.md`，对照的是 ai-agent-platform `10300a2`。
+
+升级稿第 6 节点名、并且这次已经加进 Tushare 目录的是 `ggt_daily`、`ggt_monthly`、`ccass_hold`、`ccass_hold_detail`、`dc_concept`、`dc_concept_cons`。基金销售保有上游仍是 503，没有加。北向分时、网页行情、五档盘口、F10 正文、研报 PDF、组合看板、模拟盘和筛选执行仍然没有采集器。
