@@ -27,7 +27,7 @@ from .ingest import SHANGHAI
 from .realtime import RESTRICTED_REALTIME, _number, _source_stamp, _utc_stamp, write_realtime
 
 
-JIN_URL = "http://res.huangjinjiage.com.cn/jin.js"
+JIN_URL = "https://res.huangjinjiage.com.cn/jin.js"
 EASTMONEY_ULIST_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 EASTMONEY_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 TENCENT_FX_URL = "https://qt.gtimg.cn/q=whUSDCNY"
@@ -256,7 +256,7 @@ def update_precious(store, *, transport=None, now=None):
             "secids": f"118.{AU9999}", "fields": "f2,f3,f12,f14,f17,f18",
             "ut": os.getenv("FINANCEDB_EASTMONEY_UT", "").strip() or EASTMONEY_UT})
         tencent = _get(client, TENCENT_FX_URL)
-    jin_text = jin.content.decode("utf-8", "replace") if jin is not None else ""
+    jin_text = jin.content.decode("gbk", "replace") if jin is not None else ""
     try:
         eastmoney_body = eastmoney.json() if eastmoney is not None else None
     except ValueError:

@@ -130,7 +130,9 @@ class PreciousStoreTest(unittest.TestCase):
         def respond(request):
             requested.append(request.url.host)
             if request.url.host == "res.huangjinjiage.com.cn":
-                return httpx.Response(200, content=JIN.encode())
+                if request.url.scheme == "http":
+                    return httpx.Response(301, headers={"Location": "https://res.huangjinjiage.com.cn/jin.js"})
+                return httpx.Response(200, content=JIN.encode("gbk"))
             if request.url.host == "push2.eastmoney.com":
                 self.assertEqual(request.url.params["secids"], "118.AU9999")
                 return httpx.Response(200, json=EASTMONEY)
@@ -144,6 +146,7 @@ class PreciousStoreTest(unittest.TestCase):
         self.assertEqual(sorted(requested), ["push2.eastmoney.com", "qt.gtimg.cn", "res.huangjinjiage.com.cn"])
         stored = read_realtime(self.store, "rt_precious", ("XAUUSD", "AU9999"))
         self.assertEqual(stored["XAUUSD"]["change_percent"], 0.4)
+        self.assertEqual(stored["XAUUSD"]["source"], "黄金价格网 jin.js")
         spread = read_realtime(self.store, "gold_cross_spread", ("AU9999-XAU",))["AU9999-XAU"]
         self.assertTrue(spread["available"])
         self.assertEqual(spread["au_main_contract"], "AU2702.SHF")
