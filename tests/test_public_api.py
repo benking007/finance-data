@@ -14,6 +14,7 @@ from financedb.public_accounts import SESSION_COOKIE
 from financedb.public_api import create_public_api, personal_openapi
 from financedb.public_site import create_public_site
 from financedb.storage import Store
+from financedb.web import grantable_datasets
 
 
 ORIGIN = "https://api.example.test"
@@ -32,6 +33,7 @@ class PublicApiTest(unittest.TestCase):
         self.accounts = Accounts(self.accounts_path)
         self.user, self.session = self.accounts.register("reader", PASSWORD)
         self.key, _ = self.accounts.generate_api_key(self.user["id"])
+        self.accounts.set_dataset_grants("reader", ["daily"])
         self.profiles = load_profiles()
         self.profile = self.profiles["daily"]
         with closing(Store(self.database_url)) as store:
@@ -95,6 +97,7 @@ class PublicApiTest(unittest.TestCase):
     def test_minute_quota_is_per_account_and_preserved_on_key_rotation(self):
         other, _ = self.accounts.register("other-reader", PASSWORD)
         other_key, _ = self.accounts.generate_api_key(other["id"])
+        self.accounts.set_dataset_grants("other-reader", ["daily"])
         with patch.dict("os.environ", {"FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE": "1",
                                        "FINANCEDB_UNLIMITED_MINUTE_USERS": ""}):
             with TestClient(self.app(), base_url=ORIGIN) as browser:
@@ -110,6 +113,7 @@ class PublicApiTest(unittest.TestCase):
     def test_minute_exemption_matches_username_and_preserves_daily_quota(self):
         exempt, _ = self.accounts.register("bulk-reader", PASSWORD)
         exempt_key, _ = self.accounts.generate_api_key(exempt["id"])
+        self.accounts.set_dataset_grants("bulk-reader", ["daily"])
         self.accounts.set_daily_limit(self.user["id"], exempt["id"], 2)
         self.assertFalse(exempt["is_admin"])
         with patch.dict("os.environ", {"FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE": "1",
@@ -161,6 +165,7 @@ class PublicApiTest(unittest.TestCase):
         self.assertEqual(self.accounts.api_user(self.key)["used_today"], 9)
 
     def test_business_catalog_projection_and_csv(self):
+        self.accounts.set_dataset_grants("reader", [item["id"] for item in grantable_datasets(self.profiles)])
         with TestClient(self.app(), base_url=ORIGIN) as browser:
             listed = self.get(browser, "/v1/datasets")
             self.assertNotIn("tushare.pro", listed.text)
@@ -185,6 +190,43 @@ class PublicApiTest(unittest.TestCase):
             self.assertEqual(self.get(browser, ROWS + "?limit=1&limit=2").status_code, 422)
             self.assertEqual(self.get(browser, ROWS + "?unknown=1").status_code, 422)
 
+    def test_dataset_grants_deny_by_default_and_limit_catalog_rows_and_csv(self):
+        stranger, _ = self.accounts.register("stranger", PASSWORD, first_is_admin=False)
+        key, _ = self.accounts.generate_api_key(stranger["id"])
+        csv_path = ROWS + "?format=csv&fields=close,trade_date"
+        with TestClient(self.app(), base_url=ORIGIN) as browser:
+            self.assertEqual(self.get(browser, "/v1/datasets", key).json(), {"datasets": []})
+            for path in ("/v1/datasets/daily", ROWS, csv_path, "/v1/datasets/us_daily/rows"):
+                denied = self.get(browser, path, key)
+                self.assertEqual(denied.status_code, 403, path)
+                body = denied.json()
+                self.assertEqual(set(body), {"error_code", "message", "request_id"})
+                self.assertEqual(body["error_code"], "dataset_forbidden")
+                self.assertEqual(body["request_id"], denied.headers["X-Request-ID"])
+                self.assertNotIn("20261124", denied.text)
+            self.assertEqual(self.get(browser, "/v1/datasets/no_such_dataset", key).status_code, 404)
+            self.assertEqual(self.get(browser, "/v1/datasets/operation_state/rows", key).status_code, 404)
+
+            self.accounts.set_dataset_grants("stranger", ["daily", "cn_credit_curve"])
+            listed = self.get(browser, "/v1/datasets", key).json()["datasets"]
+            self.assertEqual({row["id"] for row in listed}, {"daily", "cn_credit_curve"})
+            self.assertEqual(self.get(browser, "/v1/datasets/daily", key).status_code, 200)
+            first = self.get(browser, ROWS + "?limit=1", key)
+            self.assertEqual(first.status_code, 200, first.text)
+            csv = self.get(browser, csv_path, key)
+            self.assertEqual(csv.status_code, 200, csv.text)
+            self.assertIn("11.3,20261124", csv.text)
+            self.assertEqual(self.get(browser, "/v1/datasets/us_daily", key).status_code, 403)
+
+            self.accounts.change_dataset_grants(["stranger"], ["daily"], revoke=True)
+            next_page = ROWS + f"?limit=1&cursor={first.json()['next_cursor']}"
+            self.assertEqual(self.get(browser, next_page, key).status_code, 403)
+            self.assertEqual(self.get(browser, csv_path, key).status_code, 403)
+            self.assertEqual([row["id"] for row in self.get(browser, "/v1/datasets", key).json()["datasets"]],
+                             ["cn_credit_curve"])
+            self.assertEqual(self.get(browser, "/v1/realtime", key).json()["datasets"], [])
+        self.assertEqual(self.accounts.api_user(key)["used_today"], 16)
+
     def test_key_issued_on_website_is_accepted_by_separate_api(self):
         site = create_public_site("website", website_url=WEBSITE, docs_url=DOCS, api_url=ORIGIN,
                                   openapi=personal_openapi(ORIGIN), accounts_path=self.accounts_path)
@@ -199,8 +241,10 @@ class PublicApiTest(unittest.TestCase):
             with TestClient(self.app(), base_url=ORIGIN) as api:
                 cookie = f"{SESSION_COOKIE}={browser.cookies[SESSION_COOKIE]}"
                 self.assertEqual(api.get(ROWS, headers={"Cookie": cookie}).status_code, 401)
+                self.assertEqual(self.get(api, ROWS, key).status_code, 403)
+                self.accounts.set_dataset_grants("website-reader", ["daily"])
                 self.assertEqual(self.get(api, ROWS, key).status_code, 200)
-                self.assertEqual(browser.get("/auth/session").json()["user"]["used_today"], 1)
+                self.assertEqual(browser.get("/auth/session").json()["user"]["used_today"], 2)
                 self.assertEqual(browser.delete("/account/api-key", headers=headers).status_code, 200)
                 self.assertEqual(self.get(api, ROWS, key).status_code, 401)
 

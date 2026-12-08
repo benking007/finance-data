@@ -4,7 +4,7 @@ import json
 import os
 
 
-PUBLIC_COMMANDS = {"serve-public", "public-admin"}
+PUBLIC_COMMANDS = {"serve-public", "public-admin", "public-grant"}
 ROLE_PORTS = {"website": 8770, "docs": 8771, "api": 8772}
 
 
@@ -19,6 +19,15 @@ def add_public_commands(commands):
 
     admin = commands.add_parser("public-admin", help="Grant account management to an existing public account")
     admin.add_argument("username")
+
+    grant = commands.add_parser("public-grant", help="Grant or revoke public API datasets for public accounts")
+    grant.add_argument("usernames", nargs="*", metavar="USERNAME")
+    grant.add_argument("--all-users", action="store_true", help="Apply to every registered public account")
+    grant.add_argument("--dataset", action="append", default=[], dest="datasets")
+    grant.add_argument("--category", action="append", default=[], dest="categories")
+    grant.add_argument("--all-datasets", action="store_true")
+    grant.add_argument("--revoke", action="store_true")
+    grant.add_argument("--list", action="store_true", help="Only print current grants")
 
 
 def _serve(args):
@@ -59,11 +68,46 @@ def _serve(args):
     return 0
 
 
+def _grant(args, accounts):
+    from .accounts import AccountNotFound
+    from .catalog import load_profiles
+    from .web import grantable_datasets
+
+    usernames = [item["username"] for item in accounts.grant_summaries()] if args.all_users else args.usernames
+    if not usernames or args.all_users and args.usernames:
+        raise ValueError("请列出用户名，或单独使用 --all-users")
+    catalog = grantable_datasets(load_profiles())
+    known = {item["id"] for item in catalog}
+    categories = {item["category"] for item in catalog}
+    if unknown := set(args.datasets) - known:
+        raise ValueError("未登记或不可对外读取的数据集：" + "、".join(sorted(unknown)))
+    if unknown := set(args.categories) - categories:
+        raise ValueError("未知分类：" + "、".join(sorted(unknown)))
+    chosen = {item["id"] for item in catalog
+              if args.all_datasets or item["id"] in args.datasets or item["category"] in args.categories}
+    try:
+        if args.list:
+            if chosen or args.revoke:
+                raise ValueError("--list 不能与授权选项同时使用")
+            result = {username: accounts.dataset_grants(username) for username in usernames}
+        elif not chosen:
+            raise ValueError("请用 --dataset、--category 或 --all-datasets 选择数据集")
+        else:
+            result = accounts.change_dataset_grants(usernames, chosen, revoke=args.revoke)
+    except AccountNotFound:
+        raise ValueError("请先在官网注册该账户") from None
+    print(json.dumps({username: {"dataset_count": len(datasets), "datasets": datasets}
+                      for username, datasets in result.items()}, ensure_ascii=False))
+    return 0
+
+
 def run_public_command(args):
     if args.command == "serve-public":
         return _serve(args)
     from .accounts import AccountNotFound, Accounts, public_accounts_path
 
+    if args.command == "public-grant":
+        return _grant(args, Accounts(public_accounts_path()))
     try:
         user = Accounts(public_accounts_path()).promote_user(args.username)
     except AccountNotFound:

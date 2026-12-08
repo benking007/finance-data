@@ -30,6 +30,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .accounts import (
     SESSION_SECONDS, AccountConflict, AccountForbidden, AccountNotFound, Accounts, InvalidCredentials, QuotaExceeded,
+    public_accounts_path,
 )
 from .api_reference import (
     API_KEY_HEADER, API_TITLE, API_VERSION, MAX_QUERY_YEARS, dataset_entry, dataset_paths, reference_dataset, reference_index,
@@ -155,6 +156,10 @@ class InitializedCategoriesInput(BaseModel):
 
 class CategoryScheduleInput(ScheduleInput, CategoryJobInput):
     pass
+
+
+class DatasetGrantsInput(BaseModel):
+    datasets: list[str] = Field(max_length=2000)
 
 
 class MySQLTargetInput(BaseModel):
@@ -284,7 +289,13 @@ def csv_cell(value):
     return value
 
 
-def create_app(database_url: str | None = None, *, job_manager=None, accounts_path=None) -> FastAPI:
+def grantable_datasets(profiles: dict) -> list[dict]:
+    return [{"id": dataset_id, "title": profile.get("title") or dataset_id, "category": profile.get("category") or "其他"}
+            for dataset_id, profile in profiles.items() if dataset_id in business_tables]
+
+
+def create_app(database_url: str | None = None, *, job_manager=None, accounts_path=None,
+               public_accounts=None) -> FastAPI:
     profiles = load_profiles()
     mode = os.getenv("FINANCEDB_WEB_MODE", "local").strip().lower()
     if mode not in {"local", "published"}:
@@ -959,5 +970,49 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         def ops_data_audit_stop(audit_id: str, request: Request):
             run_operation(editable_operations(request).stop_data_audit, audit_id)
             return ops_state(request)
+
+        grant_catalog = grantable_datasets(profiles)
+        grantable = {item["id"] for item in grant_catalog}
+        public_store: list[Accounts] = []
+        public_store_lock = threading.Lock()
+
+        def public_account_store() -> Accounts:
+            with public_store_lock:
+                if not public_store:
+                    path = Path(public_accounts or public_accounts_path()).expanduser().resolve()
+                    if path == accounts.path:
+                        raise HTTPException(409, "公开网站账号库不能与运营账号库使用同一文件")
+                    public_store.append(Accounts(path))
+                return public_store[0]
+
+        def grant_operation(method, *args):
+            try:
+                return method(*args)
+            except AccountNotFound:
+                raise HTTPException(404, "公开网站中没有该用户名") from None
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from None
+
+        @app.get("/ops/public-grants", include_in_schema=False)
+        def ops_public_grants(request: Request):
+            require_user(request, admin=True)
+            return {"users": public_account_store().grant_summaries(), "datasets": grant_catalog}
+
+        @app.get("/ops/public-grants/{username}", include_in_schema=False)
+        def ops_public_user_grants(username: str, request: Request):
+            require_user(request, admin=True)
+            datasets = grant_operation(public_account_store().dataset_grants, username)
+            return {"username": username.strip().lower(), "datasets": datasets}
+
+        @app.put("/ops/public-grants/{username}", include_in_schema=False)
+        def ops_set_public_user_grants(username: str, input_data: DatasetGrantsInput, request: Request):
+            require_browser_origin(request)
+            require_user(request, admin=True)
+            unknown = set(input_data.datasets) - grantable
+            if unknown:
+                raise HTTPException(422, "包含未登记或不可对外读取的数据集：" + "、".join(sorted(unknown)[:5]))
+            datasets = grant_operation(public_account_store().set_dataset_grants, username, input_data.datasets)
+            AUDIT.info("Public dataset grants user=%s datasets=%d", username.strip().lower(), len(datasets))
+            return {"username": username.strip().lower(), "datasets": datasets}
 
     return app

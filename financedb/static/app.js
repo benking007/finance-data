@@ -39,6 +39,7 @@ const app = {
   tableRefreshErrors: new Map(),
   tableScheduleRows: new Map(),
   scheduleCards: new Map(),
+  grants: {catalog: null, users: [], username: null, saved: new Set(), saving: false},
 };
 
 const jobModes = {sample: "样本验证", history: "历史回补", incremental: "增量采集"};
@@ -702,6 +703,7 @@ function switchView() {
   if (requestedOps) {
     void pollOperations();
     void loadHistoryDatasets();
+    void loadGrantUsers();
   } else drawChart(app.rows);
   void connectCatalog();
 }
@@ -1900,6 +1902,152 @@ async function performOperation(path, method, body, success, target = "ops-statu
   }
 }
 
+async function loadGrantUsers() {
+  try {
+    const result = await request("/ops/public-grants");
+    app.grants.catalog = result.datasets;
+    app.grants.users = result.users;
+    element("grants-user-options").replaceChildren(...result.users.map((user) => {
+      const option = node("option");
+      option.value = user.username;
+      return option;
+    }));
+    element("grants-users-summary").textContent = `公开网站用户（${number.format(result.users.length)}）`;
+    asTable(element("grants-users"), ["用户名", "已授权数据集", "API Key", "操作"], result.users.map((user) => {
+      const edit = node("button", "编辑", "link-button");
+      edit.type = "button";
+      edit.addEventListener("click", () => openGrants(user.username));
+      return [user.username + (user.is_admin ? "（网站管理员）" : ""), number.format(user.dataset_count),
+        user.has_api_key ? "已生成" : "未生成", edit];
+    }), "公开网站还没有注册用户。");
+  } catch (error) {
+    feedback("grants-feedback", error.message, true);
+  }
+}
+
+function grantBoxes() {
+  return [...element("grants-categories").querySelectorAll("input[data-dataset]")];
+}
+
+function updateGrantControls() {
+  const boxes = grantBoxes();
+  const checked = new Set(boxes.filter((box) => box.checked).map((box) => box.dataset.dataset));
+  for (const group of element("grants-categories").querySelectorAll(".grants-category")) {
+    const items = [...group.querySelectorAll("input[data-dataset]")];
+    const selected = items.filter((box) => box.checked).length;
+    const all = group.querySelector("input[data-category]");
+    all.checked = selected === items.length;
+    all.indeterminate = selected > 0 && selected < items.length;
+    group.querySelector(".grants-category-count").textContent = `${selected}/${items.length}`;
+  }
+  const saved = app.grants.saved;
+  const dirty = checked.size !== saved.size || [...checked].some((id) => !saved.has(id));
+  element("grants-count").textContent = `已选 ${number.format(checked.size)} / ${number.format(boxes.length)}${dirty ? "，未保存" : ""}`;
+  element("grants-save").disabled = !dirty || app.grants.saving;
+}
+
+function filterGrants() {
+  const term = element("grants-search").value.trim().toLowerCase();
+  for (const group of element("grants-categories").querySelectorAll(".grants-category")) {
+    let visible = 0;
+    for (const label of group.querySelectorAll(".grants-items label")) {
+      const match = !term || label.dataset.search.includes(term);
+      label.hidden = !match;
+      visible += match;
+    }
+    group.hidden = visible === 0;
+  }
+}
+
+function renderGrants(username, datasets) {
+  app.grants.username = username;
+  app.grants.saved = new Set(datasets);
+  const groups = new Map();
+  for (const item of app.grants.catalog || []) {
+    if (!groups.has(item.category)) groups.set(item.category, []);
+    groups.get(item.category).push(item);
+  }
+  element("grants-categories").replaceChildren(...[...groups].map(([category, items]) => {
+    const group = node("fieldset", undefined, "grants-category");
+    const legend = node("legend");
+    const all = node("label", undefined, "checkbox");
+    const allBox = node("input");
+    allBox.type = "checkbox";
+    allBox.dataset.category = category;
+    allBox.addEventListener("change", () => {
+      for (const box of group.querySelectorAll("input[data-dataset]")) {
+        if (!box.closest("label").hidden) box.checked = allBox.checked;
+      }
+      updateGrantControls();
+    });
+    all.append(allBox, node("span", `全选 ${category}`), node("span", "", "muted fine grants-category-count"));
+    legend.append(all);
+    const list = node("div", undefined, "grants-items");
+    for (const item of items) {
+      const label = node("label", undefined, "checkbox");
+      label.dataset.search = `${item.id} ${item.title}`.toLowerCase();
+      const box = node("input");
+      box.type = "checkbox";
+      box.dataset.dataset = item.id;
+      box.checked = app.grants.saved.has(item.id);
+      box.addEventListener("change", updateGrantControls);
+      label.append(box, node("span", item.title), node("code", item.id));
+      list.append(label);
+    }
+    group.append(legend, list);
+    return group;
+  }));
+  element("grants-title").textContent = username;
+  element("grants-editor").hidden = false;
+  filterGrants();
+  updateGrantControls();
+}
+
+async function openGrants(username) {
+  feedback("grants-feedback", "正在读取…");
+  try {
+    if (!app.grants.catalog) await loadGrantUsers();
+    const result = await request(`/ops/public-grants/${encodeURIComponent(username)}`);
+    element("grants-username").value = result.username;
+    renderGrants(result.username, result.datasets);
+    feedback("grants-feedback", result.datasets.length ? "" : `${result.username} 目前没有任何数据集授权。`);
+  } catch (error) {
+    element("grants-editor").hidden = true;
+    feedback("grants-feedback", error.message, true);
+  }
+}
+
+element("grants-reload").addEventListener("click", loadGrantUsers);
+element("grants-search").addEventListener("input", filterGrants);
+element("grants-user-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const username = element("grants-username").value.trim();
+  if (username) void openGrants(username);
+});
+element("grants-clear").addEventListener("click", () => {
+  for (const box of grantBoxes()) box.checked = false;
+  updateGrantControls();
+});
+element("grants-editor").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (element("grants-save").disabled || !app.grants.username) return;
+  const datasets = grantBoxes().filter((box) => box.checked).map((box) => box.dataset.dataset);
+  app.grants.saving = true;
+  updateGrantControls();
+  feedback("grants-feedback", "正在保存…");
+  try {
+    const result = await request(`/ops/public-grants/${encodeURIComponent(app.grants.username)}`,
+      {method: "PUT", body: JSON.stringify({datasets})});
+    app.grants.saved = new Set(result.datasets);
+    feedback("grants-feedback", `已保存 ${result.username} 的授权，共 ${number.format(result.datasets.length)} 个数据集。`);
+    void loadGrantUsers();
+  } catch (error) {
+    feedback("grants-feedback", error.message, true);
+  } finally {
+    app.grants.saving = false;
+    updateGrantControls();
+  }
+});
 element("refresh").addEventListener("click", loadCatalog);
 element("ops-refresh").addEventListener("click", pollOperations);
 element("realtime-refresh").addEventListener("click", async (event) => {

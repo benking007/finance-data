@@ -121,6 +121,44 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(revoked["used_today"], 1)
         self.assertIsNone(self.accounts.api_user(key))
 
+    def test_existing_account_store_gains_empty_dataset_grants(self):
+        legacy = self.path.parent / "legacy-accounts.sqlite3"
+        with sqlite3.connect(legacy) as conn:
+            conn.execute("""
+                CREATE TABLE account_users (
+                    id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash BLOB NOT NULL,
+                    password_salt BLOB NOT NULL, is_admin INTEGER NOT NULL CHECK (is_admin IN (0, 1)),
+                    daily_limit INTEGER NOT NULL CHECK (daily_limit >= 0), quota_date TEXT NOT NULL DEFAULT '',
+                    daily_used INTEGER NOT NULL DEFAULT 0, api_key_hash BLOB UNIQUE, api_key_suffix TEXT
+                )
+            """)
+            conn.execute("CREATE TABLE account_sessions (token_hash BLOB PRIMARY KEY NOT NULL, "
+                         "user_id INTEGER NOT NULL REFERENCES account_users (id) ON DELETE CASCADE, "
+                         "expires_at INTEGER NOT NULL)")
+            conn.execute("INSERT INTO account_users (username, password_hash, password_salt, is_admin, daily_limit) "
+                         "VALUES ('veteran', x'00', x'00', 0, 3000)")
+        accounts = Accounts(legacy)
+        self.assertEqual(accounts.dataset_grants("veteran"), [])
+        self.assertEqual(accounts.granted_datasets(1), frozenset())
+        self.assertEqual(accounts.grant_summaries(),
+                         [{"username": "veteran", "is_admin": False, "has_api_key": False, "dataset_count": 0}])
+
+        self.assertEqual(accounts.set_dataset_grants(" Veteran ", ["income", "daily", "daily"]), ["daily", "income"])
+        accounts.register("second", PASSWORD, first_is_admin=False)
+        changed = accounts.change_dataset_grants(["veteran", "second"], ["fund_nav", "daily"])
+        self.assertEqual(changed, {"veteran": ["daily", "fund_nav", "income"], "second": ["daily", "fund_nav"]})
+        revoked = accounts.change_dataset_grants(["veteran"], ["daily", "unknown"], revoke=True)
+        self.assertEqual(revoked, {"veteran": ["fund_nav", "income"]})
+        self.assertEqual(Accounts(legacy).granted_datasets(1), frozenset({"fund_nav", "income"}))
+        with self.assertRaises(AccountNotFound):
+            accounts.set_dataset_grants("missing", ["daily"])
+        with self.assertRaises(ValueError):
+            accounts.set_dataset_grants("veteran", [""])
+        with sqlite3.connect(legacy) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("DELETE FROM account_users WHERE username = 'veteran'")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM account_dataset_grants").fetchone()[0], 2)
+
     def test_account_store_uses_wal_and_rejects_business_database_untouched(self):
         with sqlite3.connect(self.path) as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]

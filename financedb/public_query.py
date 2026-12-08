@@ -171,15 +171,19 @@ class PublicQuery:
         self._cache.close()
 
     def _columns(self, dataset_id, policy, *, required=True):
-        registered = self.business_fields.get(dataset_id)
+        registered = self.business_fields.get(dataset_id) if dataset_id in self.profiles else None
+        if not registered:
+            if required:
+                raise PublicQueryError("dataset_not_found", "数据集不存在或未开放", 404)
+            return ()
         scopes = policy.scopes
-        if not registered or scopes is not None and dataset_id not in scopes:
+        if scopes is not None and dataset_id not in scopes:
             visible = ()
         else:
             allowed = scopes[dataset_id] if scopes is not None else None
             visible = registered if allowed is None else tuple(name for name in registered if name in allowed)
         if not visible and required:
-            raise PublicQueryError("dataset_not_found", "数据集不存在或未开放", 404)
+            raise PublicQueryError("dataset_forbidden", "此账号未获授权读取该数据集", 403)
         return visible
 
     def _describe(self, dataset_id, columns, stats, csv_allowed):

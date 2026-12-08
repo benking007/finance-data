@@ -342,6 +342,37 @@
         </section>
       </section>
 
+      <section class="panel grants-panel" aria-labelledby="grants-heading">
+        <div class="ops-card-header">
+          <h2 id="grants-heading">公开 API 数据集授权</h2>
+          <button class="button" id="grants-reload" type="button">刷新用户</button>
+        </div>
+        <div class="ops-card-body">
+          <p class="muted fine">公开网站注册用户默认读不到任何数据集。按用户名勾选可读的表，保存后立即生效。实时行情仍按发布白名单开放。</p>
+          <form id="grants-user-form" class="inline-form">
+            <label>公开网站用户名<input id="grants-username" list="grants-user-options" maxlength="32" autocomplete="off" spellcheck="false" required></label>
+            <datalist id="grants-user-options"></datalist>
+            <button class="primary" type="submit">查看授权</button>
+          </form>
+          <p id="grants-feedback" class="feedback" role="status"></p>
+          <details class="freshness-details">
+            <summary id="grants-users-summary">公开网站用户</summary>
+            <div id="grants-users" class="table-scroller freshness-results" tabindex="0" aria-label="公开网站用户授权概况"></div>
+          </details>
+          <form id="grants-editor" class="grants-editor" hidden>
+            <div class="grants-toolbar">
+              <strong id="grants-title"></strong>
+              <span id="grants-count" class="muted fine" role="status"></span>
+              <label class="visually-hidden" for="grants-search">筛选数据集</label>
+              <input id="grants-search" type="search" placeholder="筛选表名或编号">
+              <button class="link-button" id="grants-clear" type="button">全部取消</button>
+              <button class="primary" id="grants-save" type="submit" disabled>保存授权</button>
+            </div>
+            <div id="grants-categories" class="grants-categories"></div>
+          </form>
+        </div>
+      </section>
+
       <div class="ops-audit">
         <section class="panel ops-panel" aria-labelledby="history-heading">
           <div class="section-header"><h2 id="history-heading">运行记录</h2></div>

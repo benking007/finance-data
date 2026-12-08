@@ -248,6 +248,18 @@ tr:nth-child(even) td { background: #f9fbff; }
 .schedule-result { min-height: 1.45rem; overflow-wrap: anywhere; color: var(--muted); font-size: .875rem; }
 .schedule-card-feedback { margin-bottom: 0; }
 .ops-audit { display: grid; gap: 1rem; margin-top: 1.7rem; }
+.grants-panel { margin-top: 1.7rem; }
+.grants-editor { margin-top: 1rem; }
+.grants-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem 1rem; padding-bottom: .7rem; border-bottom: 1px solid var(--faint); }
+.grants-toolbar input[type=search] { flex: 1 1 12rem; }
+.grants-toolbar .primary { margin-left: auto; }
+.grants-categories { display: grid; gap: .3rem; max-height: 36rem; overflow: auto; padding-top: .4rem; }
+.grants-category { border: 0; border-bottom: 1px solid var(--faint); margin: 0; padding: .35rem 0 .55rem; }
+.grants-category legend { padding: 0; }
+.grants-category legend .checkbox { color: var(--ink); font-size: .94rem; }
+.grants-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 0 1rem; padding-left: 1.45rem; }
+.grants-items .checkbox { font-weight: 500; }
+.grants-items code { color: var(--muted); font-size: .8rem; }
 .checkbox { display: flex; align-items: center; gap: .4rem; padding: .3rem 0; }
 .checkbox input { width: 1.05rem; min-height: auto; height: 1.05rem; accent-color: var(--accent); }
 .state-pill { display: inline-flex; align-items: center; border: 1px solid #dedee1; padding: .13rem .48rem; border-radius: .35rem; color: #555961; background: #f8f8f9; font-size: .875rem; white-space: nowrap; font-weight: 620; }

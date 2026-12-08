@@ -224,7 +224,8 @@ def _docs_index(entries, website, api):
 </section>
 <section><h2>响应状态</h2><div class="table-scroll"><table><thead><tr><th scope="col">状态</th><th scope="col">处理方式</th></tr></thead><tbody>
 <tr><td>401</td><td>检查 X-API-Key 请求头，在账户中确认密钥仍有效。</td></tr>
-<tr><td>403 / 404</td><td>检查操作权限或数据集 ID。</td></tr>
+<tr><td>403</td><td>账户未获授权读取该数据集，请联系管理员开通。<code>GET /v1/datasets</code> 只列出已授权的数据集。</td></tr>
+<tr><td>404</td><td>检查数据集 ID。</td></tr>
 <tr><td>409</td><td>游标已失效，从第一页重新开始。</td></tr>
 <tr><td>422</td><td>检查查询参数、字段和分页条件。</td></tr>
 <tr><td>429</td><td>请求达到额度，按 <code>Retry-After</code> 等待后重试。</td></tr>

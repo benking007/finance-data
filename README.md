@@ -205,6 +205,26 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite
 
 公开注册创建普通账户。运营人员可先注册账户，再在服务器上使用相同的账号库运行 `.venv/bin/python -m financedb public-admin USERNAME`。该账户重新进入官网后可打开「管理用户」，查看各用户的今日用量并调整每日额度。普通账户默认每天 3,000 次，额度在北京时间 00:00 重置。API 默认每账户每分钟最多 120 次，可用 `FINANCEDB_ACCOUNT_REQUESTS_PER_MINUTE` 调整。
 
+### 数据集授权
+
+公开 API 按用户名白名单开放离线业务表，默认拒绝。没有授权的账户在 `GET /v1/datasets` 看到空目录；读取 `GET /v1/datasets/{id}`、`/rows` 或 `?format=csv` 时返回 HTTP 403，`error_code` 为 `dataset_forbidden`。未登记的数据集仍返回 404。授权保存在公开网站账号库（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）的 `account_dataset_grants` 表，和业务库是 SQLite 还是 MySQL 无关，修改后下一次请求即生效，不需要重启。`GET /v1/realtime` 不看这份白名单，仍只按 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 开放。
+
+升级后，账号库在服务首次打开时自动补建 `account_dataset_grants`，已有账户没有任何授权，原来能读的 API Key 会收到 403，直到管理员授权。官网管理员也一样需要授权。旧版程序无法打开已补表的账号库，回退前请先备份。
+
+运营站（`financedb serve`）的「数据运营」页底部有「公开 API 数据集授权」。运营站管理员输入官网用户名或在用户列表点「编辑」，按分类勾选或全选数据集，点「保存授权」。运营站从 `FINANCEDB_PUBLIC_ACCOUNTS_PATH` 打开公开账号库，需与官网、API 指向同一文件。只有运营站管理员能查看或修改授权。
+
+批量授权在服务器上用同一账号库运行 `public-grant`。`--dataset` 和 `--category` 可重复，`--all-datasets` 选择全部可读表，`--all-users` 作用于所有已注册账户，`--revoke` 撤销，`--list` 只查看：
+
+```sh
+.venv/bin/python -m financedb public-grant --all-users --category 官方公开数据
+.venv/bin/python -m financedb public-grant alice bob --dataset daily --dataset fund_nav
+.venv/bin/python -m financedb public-grant alice --all-datasets
+.venv/bin/python -m financedb public-grant bob --dataset fund_nav --revoke
+.venv/bin/python -m financedb public-grant alice --list
+```
+
+要让升级前的全部账户保持原来的读取范围，可运行一次 `public-grant --all-users --all-datasets`。此后新注册的账户仍默认无授权。
+
 在公开 API 服务的环境配置中设置 `FINANCEDB_UNLIMITED_MINUTE_USERS`，可为指定账号取消分钟上限。多个用户名用逗号分隔，匹配时忽略大小写和首尾空格。留空时所有账号均使用默认分钟上限。名单内账号仍按原有每日额度计数，每个账号同时最多处理 8 个请求。修改后重启公开 API 服务即可生效。
 
 ### 本地启动与生产接入
@@ -235,7 +255,7 @@ printf 'X-API-Key: %s\n' "$FINANCEDB_API_KEY" | curl --fail-with-body -H @- 'htt
 
 实时采集沿用历史采集的目标数据库和 Tushare Token，在同一个 SQLite 或 MySQL 目标库内创建实时表。开市的数据集每 120 秒尝试更新，休市时暂停自动行情请求。数据运营页的「刷新数据」可随时手动执行一轮，并显示各表状态和快照数。每张实时表以 `ts_code` 为唯一键，只保留最新行。分钟表使用 `1MIN` 最新闭合 K 线，按已同步的基础名录批量请求。交易日历缺失时，采集器在可能的交易时段先尝试补齐日历。服务器可用 `FINANCEDB_REALTIME_SYNC=0` 关闭实时同步。
 
-公开 API 的 `GET /v1/realtime` 返回已授权的表，`GET /v1/realtime/{dataset_id}?codes=600000.SH,000001.SZ` 一次最多查询 20 个代码。每个代码依次尝试已启用的互联网行情、Tushare 官网实时 API 和平台快照。响应包含 `source`、`source_layer`、`source_time`、`collected_at`、`age_seconds`、`stale` 和 `missing_codes`。平台兜底仍可能返回陈旧值，调用端可用 `stale` 判断。实时查询使用相同的 API Key 和账号额度。
+公开 API 的 `GET /v1/realtime` 返回 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 中已发布的表，不受按用户名的数据集授权影响。`GET /v1/realtime/{dataset_id}?codes=600000.SH,000001.SZ` 一次最多查询 20 个代码。每个代码依次尝试已启用的互联网行情、Tushare 官网实时 API 和平台快照。响应包含 `source`、`source_layer`、`source_time`、`collected_at`、`age_seconds`、`stale` 和 `missing_codes`。平台兜底仍可能返回陈旧值，调用端可用 `stale` 判断。实时查询使用相同的 API Key 和账号额度。
 
 可转债实时日线 `rt_cb_k` 按每小时 1 次上游额度在沪、深交易所之间轮换。运营页会显示等待额度的状态，手动刷新也共用该额度。公开 API 查询该表时依次使用已启用的互联网行情和平台快照。 [Tushare 可转债实时日线](https://tushare.pro/document/2?doc_id=538)
 

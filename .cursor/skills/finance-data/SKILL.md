@@ -29,13 +29,23 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 账号库和业务库分开。运营账号默认 `data/accounts.sqlite3`。公开网站账号默认 `data/public-accounts.sqlite3`（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）。
 
+## 公开 API 数据集授权
+
+公开 API 按用户名白名单开放离线业务表，默认拒绝，管理员账户也不例外。授权在公开账号库的 `account_dataset_grants`（`user_id`、`dataset_id`），由 `Accounts.__init__` 用 `CREATE TABLE IF NOT EXISTS` 补建，`_assert_isolated_schema` 的允许表名同步加了它。账号库只有 SQLite，业务库用 SQLite 或 MySQL 都不影响授权。不往业务库加授权表。
+
+- `public_api.authenticated` 每次请求读 `Accounts.granted_datasets(user_id)`，生成 `scopes={id: None}`。`PublicQuery._columns`：未登记的表 404 `dataset_not_found`，已登记但未授权 403 `dataset_forbidden`，错误信封仍走 `_problem`，不带行数和日期。目录只列已授权的表。CSV 和游标翻页同样受限，撤销后旧游标也是 403。
+- `/v1/realtime` 只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单。要并入先问用户。
+- 运营站入口是 `/operations` 的「公开 API 数据集授权」，接口 `GET /ops/public-grants`、`GET|PUT /ops/public-grants/{username}`（PUT 整体替换，校验同源和运营站管理员）。可授权的表是 `web.grantable_datasets(profiles)`，即有业务表的数据集。运营站用 `FINANCEDB_PUBLIC_ACCOUNTS_PATH` 打开公开账号库，不能和运营账号库同一文件。
+- 已有账户升级后没有任何授权。批量授权用 `python -m financedb public-grant`（`--all-users`、`--dataset`、`--category`、`--all-datasets`、`--revoke`、`--list`）。保持升级前读取范围：`public-grant --all-users --all-datasets`。
+- 新加的测试账户要先 `set_dataset_grants`，否则读表会 403。
+
 ## 接入
 
 新的官方数据只加进现有链路，不另起框架：
 
 - 数据集写在 `catalog/official_profiles.json`，`provider` 为 `official`，`category` 为「官方公开数据」。`load_profiles()` 会把它和 Tushare 的 `catalog/profiles.json` 合在一起。业务表名等于数据集 `id`。
 - HTTP 读取走 `OfficialClient`。历史和增量走 `plan_partitions` 和已有检查点。命令是 `python -m financedb ingest history --dataset <id>` 和 `python -m financedb ingest incremental --dataset <id>`。
-- 公开 API 是 `GET /v1/datasets/{id}` 和 `GET /v1/datasets/{id}/rows`。在线说明书是 `/datasets/{id}`，示例放在 `financedb/api_reference.py` 的合成行里，不拿真实上游响应当示例。
+- 公开 API 是 `GET /v1/datasets/{id}` 和 `GET /v1/datasets/{id}/rows`，新表要管理员授权后用户才能读。在线说明书是 `/datasets/{id}`，示例放在 `financedb/api_reference.py` 的合成行里，不拿真实上游响应当示例。
 - 给 C 端的响应不带 `tushare.pro` 直链。`GET /v1/realtime` 仍返回 `doc_url`，值为 `null`，不按 `doc_id` 拼链接。说明书 `/realtime` 的页面和示例 JSON 同样不放该直链。`GET /v1/source-catalog` 保留 `document_url` 和顶层 `source`，其中的直链改为 `null`。本地运营站对非管理员（普通注册用户和不带 `admin` 的 API 密钥）同样不给直链：`/v1/datasets` 和 `/v1/datasets/{id}` 保留 `source_url`，值是 tushare.pro 直链时改为 `null`；`/v1/api-reference*` 只对管理员带 `source_url`。管理员看到的不变。运营页和说明书页的「来源文档」链接只看 `source_doc_url`：服务端只在管理员且链接是 tushare.pro 时填值，其他情况为 `null`；前端有值就显示，不在 `financedb/static/` 的任何文件里写 tushare.pro 字样或主机名判断，静态资源不鉴权，普通用户也能下载。采集目录里的 `doc_url` 仍用来按 `doc_id` 对齐数据集。不改数据集 `id`、`doc_id` 和业务键。行情字段 `source` 的值 `tushare` 是来源名，不是链接。
 - 不改已经入库的 Tushare 表，也不改已经入库的官方表的列和业务键。
 - 测试用夹具，不请求真实上游。
