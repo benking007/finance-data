@@ -1159,6 +1159,17 @@ def _projected_row(table, row):
         raise IngestError(str(exc)) from exc
 
 
+def _collapse_ccass_escaped_apostrophe(row):
+    """CCASS names sometimes repeat with a backslash before the apostrophe.
+
+    INT'L and INT\\'L are the same name. Quantity fields are left untouched,
+    so a real second security on the same code still fails the shard.
+    """
+    name = row.get("name")
+    if isinstance(name, str) and "\\'" in name:
+        row["name"] = name.replace("\\'", "'")
+
+
 def _partition_id(profile: Mapping[str, Any], partition: Partition, scope: str) -> str:
     data = {
         "api_name": partition.api_name or profile["api_name"],
@@ -1240,6 +1251,8 @@ def _validated_rows(
                 if request.get("clip_out_of_window"):
                     continue
                 raise PartitionDateMismatch(f"来源返回了分片日期以外的记录（{date_field}）")
+        if (profile.get("id") or profile.get("api_name")) == "ccass_hold":
+            _collapse_ccass_escaped_apostrophe(row)
         if keys and (not versioned or retain_conflicts):
             identity = tuple(row[name] for name in keys)
             if any(isinstance(value, (dict, list)) for value in identity):
