@@ -25,6 +25,7 @@ from .ingest import (
     limit_history_days, profile_for_mode, recent_history_range, request_dependencies, run_ingestion,
 )
 from .realtime import REALTIME_INTERVAL, initialize_realtime, update_realtime
+from .realtime_precious import precious_enabled, precious_open, update_precious
 from .realtime_sessions import realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
@@ -1580,26 +1581,31 @@ class JobManager:
                         LOGGER.warning("Realtime calendar refresh failed (%s)", type(exc).__name__)
                     now = datetime.now(LOCAL_ZONE)
                     scopes, missing_calendars = realtime_schedule(store, now)
+                precious = precious_enabled() and precious_open(now)
                 with self._lock:
                     if cancelled():
                         continue
                     manual = self._realtime_state["status"] == "queued"
-                    if manual or scopes:
+                    if manual or scopes or precious:
                         self._realtime_state.update(status="running", started_at=timestamp(),
                                                     trigger="manual" if manual else "automatic", message=None)
                     elif missing_calendars:
                         self._realtime_state.update(status="calendar_unavailable", message="交易日历待同步，可手动刷新。")
                     else:
                         self._realtime_state.update(status="closed", message="当前为休市时段，可手动刷新。")
-                if not manual and not scopes:
+                if not manual and not scopes and not precious:
                     continue
                 if initialized_store is not store:
                     initialize_realtime(store)
                     initialized_store = store
-                if client is None:
-                    client = self._realtime_client_factory(token)
-                reports = update_realtime(store, client, cancelled=cancelled,
-                                          scopes=None if manual else scopes, market_time=None if manual else now)
+                reports = []
+                if manual or scopes:
+                    if client is None:
+                        client = self._realtime_client_factory(token)
+                    reports = update_realtime(store, client, cancelled=cancelled,
+                                              scopes=None if manual else scopes, market_time=None if manual else now)
+                if (precious or (manual and precious_enabled())) and not cancelled():
+                    reports += update_precious(store)
                 committed = any(item.get("rows", 0) for item in reports)
                 outcomes = {item["status"] for item in reports}
                 if outcomes == {"closed"}:

@@ -290,8 +290,12 @@ def csv_cell(value):
 
 
 def grantable_datasets(profiles: dict) -> list[dict]:
-    return [{"id": dataset_id, "title": profile.get("title") or dataset_id, "category": profile.get("category") or "其他"}
-            for dataset_id, profile in profiles.items() if dataset_id in business_tables]
+    from .realtime import RESTRICTED_REALTIME
+
+    offline = [{"id": dataset_id, "title": profile.get("title") or dataset_id, "category": profile.get("category") or "其他"}
+               for dataset_id, profile in profiles.items() if dataset_id in business_tables]
+    return offline + [{"id": dataset_id, "title": title, "category": "实时行情（按用户授权）", "restricted": True}
+                      for dataset_id, title in RESTRICTED_REALTIME.items()]
 
 
 def create_app(database_url: str | None = None, *, job_manager=None, accounts_path=None,

@@ -10,7 +10,7 @@ import logging
 import math
 import re
 
-from sqlalchemy import Column, Double, MetaData, String, Table, inspect, select
+from sqlalchemy import Boolean, Column, Double, MetaData, String, Table, inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from .ingest import HourlyQuotaError, IngestCancelled, IngestError, MissingSourceData, RequestError, SHANGHAI
@@ -88,12 +88,61 @@ realtime_tables = {
     ) for dataset_id, dataset in REALTIME_DATASETS.items()
 }
 
+# Snapshots from non-Tushare sources. They stay out of the public docs and the
+# FINANCEDB_REALTIME_PUBLISHED_DATASETS switch; /v1/realtime serves them only to
+# accounts holding a dataset grant. Collection lives in realtime_precious.
+PRECIOUS_FIELDS = ("current_price", "last_close", "change", "change_percent", "open", "high", "low")
+CROSS_SPREAD_FIELDS = ("spread_pct", "spread_usd_per_oz", "au9999_cny_per_g", "xau_usd_per_oz", "fx_rate",
+                       "fut_spread_usd_per_oz", "au_close_cny_per_g", "gc_usd_per_oz")
+RESTRICTED_REALTIME = {
+    "rt_precious": "贵金属实时价",
+    "gold_cross_spread": "沪伦金价差（实时）",
+}
+
+
+def _restricted_table(name, *columns):
+    return Table(
+        name, realtime_metadata,
+        Column("ts_code", String(32), primary_key=True),
+        *columns,
+        Column("source_time", String(27)),
+        Column("collected_at", String(27), nullable=False),
+        Column("_snapshot_version", String(54), nullable=False),
+        **mysql_options,
+    )
+
+
+realtime_tables["rt_precious"] = _restricted_table(
+    "rt_precious",
+    *(Column(field, Double) for field in PRECIOUS_FIELDS),
+    Column("date", String(10)),
+    Column("update_time", String(8)),
+    Column("source", String(64)),
+)
+realtime_tables["gold_cross_spread"] = _restricted_table(
+    "gold_cross_spread",
+    Column("as_of", String(27)),
+    *(Column(field, Double) for field in CROSS_SPREAD_FIELDS),
+    Column("available", Boolean),
+    Column("fut_available", Boolean),
+    Column("fx_source", String(32)),
+    Column("au_main_contract", String(32)),
+    Column("au_trade_date", String(8)),
+)
+
 
 def realtime_catalog():
     return [{"id": key, "title": item.title, "doc_url": None,
              "fields": [column.name for column in realtime_tables[key].c if column.name != "_snapshot_version"],
              "frequency": "1MIN" if item.minute else None}
             for key, item in REALTIME_DATASETS.items()]
+
+
+def restricted_realtime_catalog():
+    return [{"id": key, "title": title, "doc_url": None,
+             "fields": [column.name for column in realtime_tables[key].c if column.name != "_snapshot_version"],
+             "frequency": None}
+            for key, title in RESTRICTED_REALTIME.items()]
 
 
 def parse_realtime_codes(value: str) -> tuple[str, ...]:
