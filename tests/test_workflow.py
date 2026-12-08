@@ -17,6 +17,7 @@ from financedb.ingest import plan_partitions, run_ingestion
 from financedb.ops import JobManager, runnable
 from financedb.storage import Store, business_tables, revisions
 from financedb.transfer import build_release, migrate
+import financedb.web
 from financedb.web import create_app
 
 
@@ -675,9 +676,15 @@ class WorkflowTest(unittest.TestCase):
                 self.session(create_app(self.database_url, job_manager=self.manager)) as browser:
             admin_detail = browser.get("/v1/datasets/daily").json()
             self.assertEqual(admin_detail["source_url"], self.profile["doc_url"])
+            self.assertEqual(admin_detail["source_doc_url"], self.profile["doc_url"])
             self.assertIn("tushare.pro", self.profile["doc_url"])
-            self.assertEqual(browser.get("/v1/api-reference/datasets/daily").json()["source_url"],
-                             self.profile["doc_url"])
+            admin_reference = browser.get("/v1/api-reference/datasets/daily").json()
+            self.assertEqual(admin_reference["source_url"], self.profile["doc_url"])
+            self.assertEqual(admin_reference["source_doc_url"], self.profile["doc_url"])
+            official = next(item for item in browser.get("/v1/datasets").json()["datasets"]
+                            if item["category"] == "官方公开数据")
+            self.assertTrue(official["source_url"])
+            self.assertIsNone(official["source_doc_url"])
             self.assertIn("tushare.pro", browser.get("/v1/datasets").text)
 
             self.assertEqual(browser.post("/auth/register", json=member, headers=ORIGIN_HEADER).status_code, 200)
@@ -691,6 +698,7 @@ class WorkflowTest(unittest.TestCase):
             detail = browser.get("/v1/datasets/daily").json()
             self.assertIn("source_url", detail)
             self.assertIsNone(detail["source_url"])
+            self.assertIsNone(detail["source_doc_url"])
             self.assertEqual(detail["row_count"], 1)
             self.assertEqual(browser.get("/v1/source-catalog").status_code, 403)
 
@@ -700,6 +708,18 @@ class WorkflowTest(unittest.TestCase):
                 response = browser.get(path, headers=headers)
                 self.assertEqual(response.status_code, 200, f"{path} {response.text}")
                 self.assertNotIn("tushare.pro", response.text, path)
+
+    def test_static_assets_for_non_admins_do_not_name_tushare_pro(self):
+        static = Path(financedb.web.__file__).with_name("static")
+        assets = sorted(path.name for path in static.iterdir() if path.is_file())
+        self.assertIn("app.js", assets)
+        self.assertIn("api-docs.js", assets)
+        with self.session(create_app(self.database_url, job_manager=self.manager), authenticated=False) as browser:
+            for name in assets:
+                response = browser.get(f"/assets/{name}")
+                self.assertEqual(response.status_code, 200, name)
+                text = response.content.decode("utf-8", "ignore").lower()
+                self.assertNotRegex(text, r"tushare\W{0,2}pro", name)
 
     def test_reverse_proxy_same_site_auth_enforces_origin(self):
         origin = "https://finance.example.test"

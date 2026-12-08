@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
+from .catalog import is_tushare_link
+
 
 API_TITLE = "金融数据库 API"
 API_VERSION = "1.0"
@@ -39,6 +41,7 @@ def dataset_entry(profile: dict, path: list[str] | None, *, columns=None, csv_al
     source = profile.get("doc_url") or profile.get("source_url")
     if show_source and source:
         result["source_url"] = source
+        result["source_doc_url"] = source if is_tushare_link(source) else None
     return result
 
 
@@ -85,6 +88,7 @@ def _coverage_fields(*, local):
     ]
     if local:
         fields.append(_field("source_url", "string / null", "上游来源文档。"))
+        fields.append(_field("source_doc_url", "string / null", "管理员可见的上游文档链接，其他用户为 null。"))
         fields.append(_field("storage_table", "string / null", "管理员可见的业务物理表名。"))
     return fields
 

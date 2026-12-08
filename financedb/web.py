@@ -581,6 +581,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         if not published:
             source = profile.get("doc_url") or profile.get("source_url")
             result["source_url"] = None if not policy.admin and is_tushare_link(source) else source
+            result["source_doc_url"] = source if policy.admin and is_tushare_link(source) else None
             if dataset_id in business_tables:
                 result["storage_table"] = business_tables[dataset_id].name
         elif not result["date_field"]:

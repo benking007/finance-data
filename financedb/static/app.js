@@ -447,8 +447,8 @@ function renderDatasetDetails(dataset, entry = null) {
     ]);
   }
   const source = element("source-doc");
-  const link = entry?.document_url || dataset?.source_url;
-  source.hidden = !link || !/^https:\/\/tushare\.pro\//.test(link);
+  const link = dataset?.source_doc_url;
+  source.hidden = !link || !link.startsWith("https://");
   if (!source.hidden) source.href = link;
   else source.removeAttribute("href");
   element("query-code").value = "";
