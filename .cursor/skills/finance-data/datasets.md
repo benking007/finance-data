@@ -75,7 +75,7 @@ PR #2，合并提交 `06628736`。
 | `cn_gov_fund` | 政府性基金预算收支 |
 | `cn_house_sales` | 商品房销售面积 |
 | `cn_cb_assets` | 货币当局总资产 |
-| `cn_annual_release` | 全年财政、保险资产、年末外储、年度货物贸易顺差。每行有官方稿 URL |
+| `cn_annual_release` | 全年财政、保险资产、年末外储、年度货物贸易顺差。每行有官方稿 URL。索引不存在的来源跳过，不写没有稿 URL 的行 |
 | `hb_labor_ss` | 湖北就业与社保。不是全国城镇调查失业率 |
 
 `cftc_comex_gold` 仍只有黄金。`eia_weekly_petroleum` 仍只有原来的三条。`fred_us_macro` 和 `fred_us_series` 不收 H.6、H.10。

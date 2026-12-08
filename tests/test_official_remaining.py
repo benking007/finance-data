@@ -18,7 +18,7 @@ from financedb.fin_data_import import map_snapshot
 from financedb.ingest import run_ingestion
 from financedb.official_remaining import (
     BIS_POLICY_AREAS, HUBEI_PINNED, SF_FLOW_ITEMS, _today, parse_bis_policy, parse_cftc_other,
-    parse_ecb_fx, parse_ecb_key_rates, parse_etf_holdings, parse_fed_package, parse_fiscal_year,
+    parse_ecb_fx, parse_ecb_key_rates, parse_etf_holdings, parse_fed_package, parse_fiscal_year, parse_fx_year,
     parse_gas_storage, parse_gov_fund, parse_hubei_labor, parse_ishares_snapshot, parse_lme_stock,
     parse_sf_flow,
 )
@@ -170,6 +170,11 @@ class RemainingParserTest(unittest.TestCase):
             parse_hubei_labor(page("2024年1—6月湖北就业", "<p>全国城镇调查失业率 5.0</p>"), HUBEI_PINNED)
         with self.assertRaises(IngestError):
             parse_fiscal_year(page("2024年全年财政收支情况", "全国一般公共预算收入210000亿元。"), "")
+        fx_url = "https://www.safe.gov.cn/safe/2024/a.html"
+        self.assertEqual(parse_fx_year(page("官方储备资产（2024年）", "项目说明。"), fx_url), [])
+        fx = parse_fx_year(page("官方储备资产（2024年）", "年末外汇储备32322亿美元。"), fx_url)
+        self.assertEqual(fx[0]["source_url"], fx_url)
+        self.assertEqual(fx[0]["period_end"], "2024-12-31")
 
     def test_profiles_publish_every_new_table_without_touching_old_keys(self):
         profiles = load_profiles()
@@ -219,6 +224,75 @@ class RemainingParserTest(unittest.TestCase):
             "metal_code": "CA", "trade_date": "2024-01-02", "inventory_close": "100",
             "unit": "公吨", "source": "LME",
         }])
+
+    def test_missing_annual_index_completes_and_keeps_only_documented_rows(self):
+        article = "https://gks.mof.gov.cn/tongjishuju/2024/full.html"
+        fiscal = page(
+            "2024年全年财政收支情况",
+            "全国一般公共预算收入210000亿元。全国一般公共预算支出180000亿元。",
+        )
+        index = '<html><a href="2024/full.html">2024年全年财政收支情况</a></html>'
+
+        def respond(request):
+            url = str(request.url)
+            if url == "https://gks.mof.gov.cn/tongjishuju/":
+                return httpx.Response(200, text=index)
+            if url == article:
+                return httpx.Response(200, text=fiscal)
+            if url in {
+                "https://www.nfra.gov.cn/cn/view/pages/ItemList.html?itemId=927&itemPId=923",
+                "https://www.safe.gov.cn/safe/whfx/index.html",
+                "https://www.stats.gov.cn/sj/zxfb/",
+            }:
+                return httpx.Response(404, text="missing")
+            raise AssertionError(url)
+
+        store = Store(self._url())
+        self.addCleanup(store.close)
+        store.initialize()
+        profiles = load_profiles()
+        self.assertNotIn("public", profiles["cn_annual_release"])
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        report = run_ingestion(
+            store, profiles, ["cn_annual_release"], client=client, mode="history",
+            start="2024-01-01", end="2024-12-31", today="2025-01-15",
+        )
+        client.close()
+        self.assertEqual(report["datasets"][0]["status"], "complete", report)
+        self.assertEqual(report["datasets"][0]["failed"], 0)
+        rows = store.query_rows(profiles["cn_annual_release"])["rows"]
+        self.assertTrue(rows)
+        self.assertTrue(all(row["source_url"] == article for row in rows))
+
+        def unavailable(request):
+            raise AssertionError(request.url)
+
+        again = OfficialClient(transport=httpx.MockTransport(unavailable), min_interval=0)
+        resumed = run_ingestion(
+            store, profiles, ["cn_annual_release"], client=again, mode="history",
+            start="2024-01-01", end="2024-12-31", today="2025-01-15",
+        )
+        again.close()
+        self.assertEqual(resumed["attempted_partitions"], 0)
+
+        empty_store = Store(self._url())
+        self.addCleanup(empty_store.close)
+        empty_store.initialize()
+
+        def missing(_request):
+            return httpx.Response(404, text="missing")
+
+        empty_client = OfficialClient(transport=httpx.MockTransport(missing), min_interval=0)
+        empty = run_ingestion(
+            empty_store, profiles, ["cn_annual_release"], client=empty_client, mode="history",
+            start="2024-01-01", end="2024-12-31", today="2025-01-15",
+        )
+        empty_client.close()
+        self.assertEqual(empty["datasets"][0]["status"], "complete", empty)
+        self.assertEqual(empty["datasets"][0]["failed"], 0)
+        self.assertEqual(empty_store.row_count("cn_annual_release"), 0)
+        partitions = empty_store.list_partitions("cn_annual_release")
+        self.assertEqual({item["status"] for item in partitions}, {"empty"})
 
     def test_history_uses_fixtures_and_does_not_repeat_a_finished_partition(self):
         recent = (_today() - timedelta(days=10)).isoformat()

@@ -66,7 +66,7 @@ class CappedStockScopeTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.store.initialize()
         profiles = load_profiles()
-        self.profiles = {key: profiles[key] for key in ("stock_basic", "bse_mapping", "share_float", "moneyflow_dc")}
+        self.profiles = {key: profiles[key] for key in ("stock_basic", "bse_mapping", "share_float", "moneyflow_dc", "report_rc")}
         self.profiles["stock_basic"] |= {"request": {"strategy": "snapshot"}}
         for dataset in ("share_float", "moneyflow_dc"):
             self.profiles[dataset] |= {"row_limit": 3}
@@ -130,6 +130,22 @@ class CappedStockScopeTest(unittest.TestCase):
         self.assertEqual(parent["status"], "complete")
         self.assertNotIn("名录外", parent["message"])
         self.assertEqual(parent["message"], split_scope_message(self.profiles["moneyflow_dc"], parent["params"]))
+
+    def test_report_rc_day_completes_when_the_sample_has_an_outside_code(self):
+        self.profiles["report_rc"] = self.profiles["report_rc"] | {"row_limit": 3}
+        rows = [{"ts_code": code, "report_date": STAMP, "org_name": "甲", "quarter": "2026Q4"}
+                for code in ("000001.SZ", "900932.BJ", "600000.SH", "600001.SH")]
+        client = CappedStockClient(rows)
+        report = self.collect("report_rc", client)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertCountEqual(
+            [row["ts_code"] for row in self.store.query_rows(self.profiles["report_rc"])["rows"]],
+            ["000001.SZ", "900932.BJ", "600000.SH"],
+        )
+        self.assertIn(("report_rc", {"report_date": STAMP, "ts_code": "900932.BJ"}), client.calls)
+        parent = self.parent("report_rc")
+        self.assertEqual(parent["status"], "complete")
+        self.assertNotIn("名录外", parent["message"])
 
     def test_over_cap_day_completes_when_verified_pages_match_the_full_sample(self):
         self.profiles["moneyflow_dc"] = self.profiles["moneyflow_dc"] | {"row_limit": 4}
