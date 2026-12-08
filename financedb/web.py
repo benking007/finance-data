@@ -35,7 +35,7 @@ from .api_reference import (
     API_KEY_HEADER, API_TITLE, API_VERSION, MAX_QUERY_YEARS, dataset_entry, dataset_paths, reference_dataset, reference_index,
 )
 from .business_tables import business_tables
-from .catalog import catalog_api_view, catalog_snapshot, load_profiles
+from .catalog import catalog_api_view, catalog_snapshot, is_tushare_link, load_profiles
 from .storage import DEFAULT_DATABASE_URL, Store
 
 
@@ -579,7 +579,8 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             "pending_partitions": stats.get("pending_partitions", 0),
         }
         if not published:
-            result["source_url"] = profile.get("doc_url") or profile.get("source_url")
+            source = profile.get("doc_url") or profile.get("source_url")
+            result["source_url"] = None if not policy.admin and is_tushare_link(source) else source
             if dataset_id in business_tables:
                 result["storage_table"] = business_tables[dataset_id].name
         elif not result["date_field"]:
