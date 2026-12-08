@@ -1118,6 +1118,32 @@ class Store:
             token = _cursor([query_id, last_date, consumed + (offset if last_date == cursor_date else 0)])
         return {"rows": [business_row(table, row._mapping) for row in batch], "next_cursor": token}
 
+    def scan_rows(self, dataset_id, fields, *, start=None, end=None, codes=None):
+        """Yield stored rows ordered by code and normalized date, with the ISO date in ``_date``.
+
+        Derived datasets read their inputs through this without holding a whole table.
+        """
+        table = business_tables[dataset_id]
+        profile = table.info["profile"]
+        date_start, date_end = normalize_date(start), normalize_date(end)
+        event_date = event_date_column(table, profile, self.backend).label("_date")
+        code_field = profile.get("code_field")
+        query = select(*(table.c[name] for name in dict.fromkeys(fields)), event_date).select_from(table)
+        if codes is not None:
+            query = query.where(table.c[code_field].in_(tuple(codes)))
+        if date_start:
+            query = query.where(event_date >= date_start)
+            candidates = indexed_date_filter(table, profile, date_start, date_end or None)
+            if candidates is not None:
+                query = query.where(candidates)
+        if date_end:
+            query = query.where(event_date <= date_end)
+        ordering = [table.c[code_field]] if code_field and code_field in table.c else []
+        query = query.order_by(*ordering, event_date)
+        with self._read_connection() as conn:
+            for row in conn.execution_options(stream_results=True, yield_per=5000).execute(query).mappings():
+                yield dict(row)
+
     def instrument_codes(self, dataset_id):
         return self.instrument_values(dataset_id)
 

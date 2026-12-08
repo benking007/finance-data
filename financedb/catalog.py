@@ -76,10 +76,11 @@ def catalog_api_view(snapshot: dict) -> dict:
 def load_profiles() -> dict[str, dict]:
     """Return collection profiles. Public documentation hints are not runnable plans."""
     payload = json.loads((CATALOG_DIR / "profiles.json").read_text(encoding="utf-8"))
-    official = CATALOG_DIR / "official_profiles.json"
-    if official.exists():
-        extra = json.loads(official.read_text(encoding="utf-8"))
-        payload["profiles"].extend(extra.get("profiles", ()))
+    for name in ("official_profiles.json", "computed_profiles.json"):
+        path = CATALOG_DIR / name
+        if path.exists():
+            extra = json.loads(path.read_text(encoding="utf-8"))
+            payload["profiles"].extend(extra.get("profiles", ()))
     profiles = {}
     for profile in payload["profiles"]:
         if profile["id"] in profiles:
@@ -87,6 +88,11 @@ def load_profiles() -> dict[str, dict]:
         _expand_cap_preset(profile)
         profiles[profile["id"]] = profile
     return profiles
+
+
+def needs_tushare(profile: dict) -> bool:
+    """Official sources and datasets computed from local tables run without a Tushare token."""
+    return profile.get("provider") not in ("official", "computed")
 
 
 def retention_policy(profile: dict) -> str:

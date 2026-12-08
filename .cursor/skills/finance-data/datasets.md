@@ -80,6 +80,17 @@ PR #2，合并提交 `06628736`。
 
 `cftc_comex_gold` 仍只有黄金。`eia_weekly_petroleum` 仍只有原来的三条。`fred_us_macro` 和 `fred_us_series` 不收 H.6、H.10。
 
+## 派生指标
+
+只由本库业务表算出，`provider` 为 `computed`，见 SKILL.md「派生指标」。都进可授权目录和在线说明书。
+
+| id | 业务键 | 输入 | 口径 | 历史起点、调度 |
+| --- | --- | --- | --- | --- |
+| `equity_tech_indicator` | `ts_code`、`trade_date` | A 股 `daily`+`adj_factor`，场内基金 `fund_daily`+`fund_adj`，港股 `hk_daily`+`hk_adjfactor`，美股 `us_daily`+`us_adjfactor`（`cum_adjfactor`） | `tech_snapshot.py` 的 26 列，外加 `market`、未复权 `close`、`bar_count`。每天只用截至当天的最近 120 根日线、按当天因子前复权；窗口里缺因子的日子不写；美股同一天因子冲突也不写。港股、美股成交量除以 100。`price_vs_ma20`、`boll_pos`、`boll_break` 用当日收盘比，不是盘中现价 | 2026-01-01；按市场分片，31 天一窗；每天 22:30 增量回看 10 天 |
+| `metal_indicator_daily` | `trade_date` | `fx_daily` 的 `XAUUSD.FXCM`、`XAGUSD.FXCM` `bid_close` | 金银比；金价 250 日分位（含当天、小于等于、除以 250，不足 250 个为空）；金银比 250 日分位（不含当天、严格小于、至少 60 个）。日频口径，盘中不随现价动 | 2010-01-01；次日 08:00 |
+| `gold_factor_daily` | `date`、`factor_key` | `fund_daily`、`etf_share_size`、`fund_nav`（518880.SH，同一净值日取最新公告）、`sge_daily`（`Au99.99`）、`fx_daily`（XAU、XAG、USDCNH `bid_close`）、`us_trycr`（`y10`） | `factor_core.py` 六因子，状态词和说明照抄。按 518880.SH 交易日每天六行，每个分片都从头算全历史 | 2013-07-29；每天 22:00 增量回看 10 天 |
+| `bullion_holding_change` | `ticker`、`as_of` | `issuer_bullion_holding` | 同一 ticker 相邻两次有吨数的记录相减，`prev_as_of` 写明跟哪天比，不插值。不是份额和净值推算的流量 | 2004-11-18；每天 23:30。SLV、IAU 从 iShares 解析修好（PR #19）后第二次采集才有值 |
+
 ## 补进的 Tushare 表
 
 这六张原先不在目录里。列和业务键按 Tushare 文档，不改已有表。

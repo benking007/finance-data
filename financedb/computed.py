@@ -1,0 +1,842 @@
+"""Derived datasets computed only from tables already stored in this database.
+
+Profiles carry ``provider: computed``. Planning, checkpoints, schedules and the
+public API treat them like any other dataset; ``ComputedClient.query`` reads
+local business tables instead of an upstream and returns the rows of one
+partition window. Inputs that are missing for a date produce no row for it, so
+a later incremental run fills the date once the inputs arrive.
+
+The equity indicators follow invstbot ``tech_snapshot.py`` and the gold factors
+follow fin-data ``gold_factors/factor_core.py`` (ai-agent-platform ``58e9272c``).
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+from itertools import groupby, pairwise
+import math
+from statistics import fmean, pstdev
+
+from .ingest import IngestError, _check_cancelled
+
+
+COMPUTED_DATASET_IDS = frozenset({
+    "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
+})
+NAN = float("nan")
+
+# tech_snapshot reads the latest 120 daily bars and seeds EMA, RSI and KDJ from the first of them.
+TECH_DAYS = 120
+# Calendar span that holds 120 bars for instruments with ordinary suspensions.
+TECH_LOOKBACK_DAYS = 550
+EQUITY_MARKETS = {
+    # market: (daily table, factor table, factor field, volume in shares rather than hands)
+    "A": ("daily", "adj_factor", "adj_factor", False),
+    "FUND": ("fund_daily", "fund_adj", "adj_factor", False),
+    "HK": ("hk_daily", "hk_adjfactor", "cum_adjfactor", True),
+    "US": ("us_daily", "us_adjfactor", "cum_adjfactor", True),
+}
+PRICE_FIELDS = ("open", "high", "low", "close", "pre_close")
+
+XAU, XAG, USDCNH = "XAUUSD.FXCM", "XAGUSD.FXCM", "USDCNH.FXCM"
+AU9999 = "Au99.99"
+GOLD_ETF = "518880.SH"
+METAL_LOOKBACK_DAYS = 800
+PERCENTILE_WINDOW = 250
+
+TROY_G = 31.1034768
+A_MA = 20
+A_BAND = 60
+C_DRAWDOWN = -0.10
+C_RECOVER = 0.97
+C_MEDIAN = -1.49
+C_WEAK = 0.0
+BETA_W120 = 120
+REGIME_LOOKBACK = 250
+REGIME_MIN = 120
+REGIME_LO = 0.30
+REGIME_HI = 0.70
+PCT_LOOKBACK = 250
+PCT_MIN = 60
+CROWD_EXTREME_HI = 90.0
+CROWD_HI = 80.0
+CROWD_LO = 20.0
+CROWD_EXTREME_LO = 10.0
+BAND_HI = 80.0
+BAND_LO = 20.0
+FACTOR_META = {
+    "gold_etf_entry": "黄金ETF进场信号",
+    "gold_smart_money": "黄金聪明钱",
+    "gold_crowding": "黄金拥挤度",
+    "gold_anchoring": "黄金定价锚",
+    "gold_sge_premium": "黄金溢价率",
+    "gold_gsr": "金银比",
+}
+FACTOR_KEYS = tuple(FACTOR_META)
+
+
+def is_computed(profile) -> bool:
+    return profile.get("provider") == "computed"
+
+
+def _float(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _finite(value) -> bool:
+    return value is not None and math.isfinite(value)
+
+
+def _nan(value):
+    number = _float(value)
+    return NAN if number is None else number
+
+
+def _out(value, digits=10):
+    if value is None or not math.isfinite(value):
+        return None
+    return round(value, digits) + 0.0
+
+
+def _compact(day: str) -> str:
+    return day.replace("-", "")
+
+
+def _iso(value: date) -> str:
+    return value.isoformat()
+
+
+def _window(profile, params) -> tuple[date, date]:
+    from .official_sources import _window as official_window
+    return official_window(profile, params)
+
+
+def _grouped(rows, field):
+    for code, items in groupby(rows, key=lambda row: row[field]):
+        yield code, list(items)
+
+
+def _join(primary, secondary, field):
+    """Pair code groups of two streams that are both ordered by ``field``."""
+    other = _grouped(secondary, field)
+    pending = next(other, None)
+    for code, rows in _grouped(primary, field):
+        while pending is not None and pending[0] < code:
+            pending = next(other, None)
+        yield code, rows, pending[1] if pending is not None and pending[0] == code else []
+
+
+def _by_date(rows, field):
+    """Last stored value per date, skipping missing values."""
+    values = {}
+    for row in rows:
+        value = _float(row.get(field))
+        if value is not None:
+            values[row["_date"]] = value
+    return values
+
+
+# --- tech_snapshot.py -------------------------------------------------------
+
+def _mean(values, period):
+    return fmean(values[-period:]) if len(values) >= period else None
+
+
+def _ema(values, period):
+    result = []
+    for value in values:
+        result.append(value if not result else result[-1] + 2 / (period + 1) * (value - result[-1]))
+    return result
+
+
+def _cross(previous_left, previous_right, left, right):
+    if any(value is None for value in (previous_left, previous_right, left, right)):
+        return None
+    if previous_left <= previous_right and left > right:
+        return "golden"
+    if previous_left >= previous_right and left < right:
+        return "dead"
+    return "none"
+
+
+def _rsi(values, period):
+    if len(values) <= period:
+        return None
+    diffs = [b - a for a, b in pairwise(values)]
+    gain = fmean(max(v, 0) for v in diffs[:period])
+    loss = fmean(max(-v, 0) for v in diffs[:period])
+    for value in diffs[period:]:
+        gain = (gain * (period - 1) + max(value, 0)) / period
+        loss = (loss * (period - 1) + max(-value, 0)) / period
+    return 100 * gain / (gain + loss) if gain + loss else 50.0
+
+
+def _tail_values(daily, key):
+    values = []
+    for row in reversed(daily):
+        value = row.get(key)
+        if value is None:
+            break
+        values.append(value)
+    return values[::-1]
+
+
+def tech_indicators(daily, last):
+    """The 26 indicator columns of tech_snapshot.indicators for qfq bars ending at one day."""
+    data = {}
+    closes = _tail_values(daily, "close")
+    for period in (5, 10, 20, 60):
+        data[f"ma{period}"] = _mean(closes, period)
+    if data["ma20"] is not None:
+        a, b, c = (data[f"ma{n}"] for n in (5, 10, 20))
+        data["ma_align"] = "golden" if a > b > c else "bear" if a < b < c else "mixed"
+        if last is not None:
+            data["price_vs_ma20"] = "above" if last > c else "below"
+        data["ma5_cross_ma20"] = _cross(_mean(closes[:-1], 5), _mean(closes[:-1], 20), a, c)
+        width = 2 * pstdev(closes[-20:])
+        data.update(boll_mid=c, boll_upper=c + width, boll_lower=c - width)
+        if last is not None:
+            data["boll_pos"] = ("mid" if last == c else "upper" if last >= c + width
+                                else "lower" if last <= c - width else "inside")
+            data["boll_break"] = "up" if last > c + width else "down" if last < c - width else "none"
+
+    volumes = _tail_values(daily, "vol")
+    data["vol"] = volumes[-1] if volumes else None
+    data["vol_ma5"] = _mean(volumes, 5)
+    if data["vol_ma5"] and data["vol_ma5"] > 0:
+        ratio = data["vol"] / data["vol_ma5"]
+        data["vol_ratio_5d"] = ratio
+        data["vol_state"] = "heavy" if ratio >= 1.5 else "light" if ratio <= 0.7 else "normal"
+
+    if len(closes) >= 26:
+        dif = [fast - slow for fast, slow in zip(_ema(closes, 12), _ema(closes, 26))]
+        dea = _ema(dif, 9)
+        data["macd_dif"] = dif[-1]
+        if len(closes) >= 34:
+            data.update(macd_dea=dea[-1], macd_hist=2 * (dif[-1] - dea[-1]))
+        if len(closes) >= 35:
+            data["macd_cross"] = _cross(dif[-2], dea[-2], dif[-1], dea[-1])
+
+    ohlc = []
+    for row in reversed(daily):
+        h, low, c = (row.get(key) for key in ("high", "low", "close"))
+        if any(v is None for v in (h, low, c)) or not low <= c <= h:
+            break
+        ohlc.append((h, low, c))
+    ohlc.reverse()
+    k = d = 50.0
+    kd = []
+    for i in range(8, len(ohlc)):
+        high = max(row[0] for row in ohlc[i - 8: i + 1])
+        low = min(row[1] for row in ohlc[i - 8: i + 1])
+        rsv = 100 * (ohlc[i][2] - low) / (high - low) if high > low else 50.0
+        k = (2 * k + rsv) / 3
+        d = (2 * d + k) / 3
+        kd.append((k, d))
+    if kd:
+        data.update(kdj_k=k, kdj_d=d, kdj_j=3 * k - 2 * d)
+    if len(kd) >= 2:
+        data["kdj_cross"] = _cross(*kd[-2], *kd[-1])
+    for period in (6, 14):
+        data[f"rsi{period}"] = _rsi(closes, period)
+    return data
+
+
+TECH_NUMBER_FIELDS = (
+    "ma5", "ma10", "ma20", "ma60", "vol", "vol_ma5", "vol_ratio_5d", "macd_dif", "macd_dea", "macd_hist",
+    "kdj_k", "kdj_d", "kdj_j", "rsi6", "rsi14", "boll_upper", "boll_mid", "boll_lower",
+)
+TECH_STATE_FIELDS = (
+    "ma_align", "price_vs_ma20", "ma5_cross_ma20", "vol_state", "macd_cross", "kdj_cross", "boll_pos", "boll_break",
+)
+
+
+def equity_rows_for_code(code, market, bars, factors, factor_field, *, first, last):
+    """Rows for one instrument. Each day uses only the 120 bars that end on it.
+
+    Prices are forward-adjusted to that day's factor, the view tech_snapshot had
+    when that day was the latest bar, so a later ex-rights event leaves stored
+    rows unchanged. A missing factor inside the window skips the day.
+    """
+    _daily_table, _factor_table, _field, scale_volume = EQUITY_MARKETS[market]
+    by_date = {}
+    conflicts = set()
+    for row in factors:
+        value = _float(row.get(factor_field))
+        if value is None or value <= 0:
+            continue
+        day = row["_date"]
+        if day in by_date and by_date[day] != value:
+            conflicts.add(day)
+        by_date[day] = value
+    for day in conflicts:
+        del by_date[day]
+    unique = {}
+    for row in bars:
+        if row["_date"]:
+            unique[row["_date"]] = row
+    ordered = [unique[day] for day in sorted(unique)]
+    output = []
+    for index, bar in enumerate(ordered):
+        day = bar["_date"]
+        if day < first or day > last:
+            continue
+        window = ordered[max(0, index - TECH_DAYS + 1): index + 1]
+        if any(item["_date"] not in by_date for item in window):
+            continue
+        latest = by_date[day]
+        daily = []
+        for item in window:
+            scale = by_date[item["_date"]] / latest
+            adjusted = {}
+            for key in PRICE_FIELDS:
+                value = _float(item.get(key))
+                adjusted[key] = value * scale if value is not None else None
+            volume = _float(item.get("vol"))
+            adjusted["vol"] = volume / 100 if scale_volume and volume is not None else volume
+            daily.append(adjusted)
+        data = tech_indicators(daily, daily[-1]["close"])
+        row = {"ts_code": code, "trade_date": _compact(day), "market": market,
+               "close": _out(_float(bar.get("close"))), "bar_count": len(window)}
+        row.update({name: _out(data.get(name)) for name in TECH_NUMBER_FIELDS})
+        row.update({name: data.get(name) for name in TECH_STATE_FIELDS})
+        output.append(row)
+    return output
+
+
+def _equity_rows(store, profile, params, cancelled):
+    market = params.get("market")
+    if market not in EQUITY_MARKETS:
+        raise IngestError(f"未知的市场 {market}")
+    first, last = _window(profile, params)
+    daily_table, factor_table, factor_field, _ = EQUITY_MARKETS[market]
+    scan_start = first - timedelta(days=TECH_LOOKBACK_DAYS)
+    bars = store.scan_rows(daily_table, ("ts_code", "trade_date", *PRICE_FIELDS, "vol"),
+                           start=scan_start, end=last)
+    factors = store.scan_rows(factor_table, ("ts_code", "trade_date", factor_field), start=scan_start, end=last)
+    rows = []
+    for code, code_bars, code_factors in _join(bars, factors, "ts_code"):
+        _check_cancelled(cancelled)
+        rows.extend(equity_rows_for_code(code, market, code_bars, code_factors, factor_field,
+                                         first=_iso(first), last=_iso(last)))
+    return rows
+
+
+# --- factor_core.py --------------------------------------------------------
+
+def rolling_percentile(values, window=PCT_LOOKBACK, min_periods=PCT_MIN):
+    """Share of the previous ``window`` finite values strictly below the current one; current excluded."""
+    output = []
+    for index, current in enumerate(values):
+        if not _finite(current):
+            output.append(None)
+            continue
+        history = [value for value in values[max(0, index - window): index] if _finite(value)]
+        output.append(sum(value < current for value in history) / len(history)
+                      if len(history) >= min_periods else None)
+    return output
+
+
+def _rolling_full(values, window, reduce):
+    output = [None] * len(values)
+    for index in range(window - 1, len(values)):
+        chunk = values[index - window + 1: index + 1]
+        if all(_finite(value) for value in chunk):
+            output[index] = reduce(chunk)
+    return output
+
+
+def _shift(values, fill=None):
+    return [fill, *values[:-1]] if values else []
+
+
+def rolling_beta(y, x, window):
+    xp, yp = _shift(x), _shift(y)
+    output = [None] * len(y)
+    for index in range(window - 1, len(y)):
+        xs, ys = xp[index - window + 1: index + 1], yp[index - window + 1: index + 1]
+        if not all(_finite(value) for value in xs) or not all(_finite(value) for value in ys):
+            continue
+        mx, my = fmean(xs), fmean(ys)
+        variance = fmean((value - mx) ** 2 for value in xs)
+        covariance = fmean((a - mx) * (b - my) for a, b in zip(xs, ys))
+        output[index] = covariance / variance if variance > 0 else None
+    return output
+
+
+def asof(target_dates, source_dates, values):
+    """Latest finite source value on or before each target date."""
+    pairs = {}
+    for day, value in zip(source_dates, values):
+        if _finite(value):
+            pairs[day] = value
+    days = sorted(pairs)
+    output = []
+    for day in target_dates:
+        position = bisect_right(days, day)
+        output.append(pairs[days[position - 1]] if position else None)
+    return output
+
+
+def _r4(value):
+    return round(value, 4) if _finite(value) else None
+
+
+def _factor_row(day, key, value, percentile, state, note):
+    return {"date": day, "factor_key": key, "name": FACTOR_META[key], "value": _r4(value),
+            "percentile": _r4(percentile), "state": state, "note": note}
+
+
+def compute_etf_entry(dates, known):
+    ma = _rolling_full(known, A_MA, fmean)
+    shifted = _shift(ma)
+    upper = _rolling_full(shifted, A_BAND, max)
+    lower = _rolling_full(shifted, A_BAND, min)
+    high = [m is not None and u is not None and m > u for m, u in zip(ma, upper)]
+    low = [m is not None and lo is not None and m < lo for m, lo in zip(ma, lower)]
+    rows = []
+    holding = False
+    last_up = last_down = None
+    for i, day in enumerate(dates):
+        up = high[i] and not (high[i - 1] if i else False)
+        down = low[i] and not (low[i - 1] if i else False)
+        value = None
+        if ma[i] is not None and upper[i] is not None and lower[i] is not None and upper[i] - lower[i] > 0:
+            value = min(1.0, max(-1.0, 2.0 * (ma[i] - lower[i]) / (upper[i] - lower[i]) - 1.0))
+        if up:
+            if not holding:
+                last_up = day
+            holding = True
+        elif down:
+            holding = False
+            last_down = day
+        state = "进场" if holding else "观望"
+        if value is None:
+            note = "MA20 与此前60日区间尚未形成，观望。"
+        elif holding:
+            note = f"处于进场状态（上穿于 {last_up}），当前读数 {value:.4f}（-1=下沿，1=上沿）。"
+        elif last_up is not None:
+            note = f"空仓观望（最近下穿于 {last_down}），当前读数 {value:.4f}（-1=下沿，1=上沿）。"
+        else:
+            note = f"尚无进场信号，当前读数 {value:.4f}（-1=下沿，1=上沿）。"
+        rows.append(_factor_row(day, "gold_etf_entry", value, None, state, note))
+    return rows
+
+
+def _smart_state(ratio):
+    if ratio < C_MEDIAN:
+        return "承接强"
+    if ratio > C_WEAK:
+        return "承接偏弱"
+    return "承接一般"
+
+
+def _div(a, b):
+    return a / b if math.isfinite(a) and math.isfinite(b) and b != 0 else NAN
+
+
+def compute_smart_money(dates, price, share):
+    peak = 0
+    active = False
+    trough = 0
+    last_done = None
+    rows = []
+    for i, day in enumerate(dates):
+        if i > 0 and math.isfinite(price[i]):
+            if not active:
+                if math.isfinite(price[peak]) and price[i] > price[peak]:
+                    peak = i
+                if math.isfinite(price[peak]) and _div(price[i], price[peak]) - 1 <= C_DRAWDOWN:
+                    active = True
+                    trough = i
+            if active:
+                if price[i] < price[trough]:
+                    trough = i
+                recovered = price[i] >= C_RECOVER * price[peak]
+                window = [value for value in price[max(0, i - 20): i] if math.isfinite(value)]
+                new_high = bool(window) and price[i] > max(window)
+                if i > trough and (recovered or new_high):
+                    pr = _div(price[trough], price[peak]) - 1
+                    hr = (share[trough] / share[peak] - 1
+                          if math.isfinite(share[trough]) and math.isfinite(share[peak]) and share[peak] > 0 else NAN)
+                    done_ratio = hr / pr if math.isfinite(hr) and math.isfinite(pr) and pr != 0 else NAN
+                    last_done = {"peak": dates[peak], "trough": dates[trough], "end": day, "ratio": _r4(done_ratio)}
+                    peak, trough, active = i, i, False
+        if active:
+            pr = _div(price[i], price[peak]) - 1 if math.isfinite(price[i]) else NAN
+            hr = (share[i] / share[peak] - 1
+                  if math.isfinite(share[i]) and math.isfinite(share[peak]) and share[peak] > 0 else NAN)
+            ratio = hr / pr if math.isfinite(hr) and math.isfinite(pr) and pr != 0 else NAN
+            if math.isfinite(ratio):
+                state = _smart_state(ratio)
+                note = (f"活跃下跌段内实时留存率{ratio:.4f}（份额变化%/价格变化%，前高{dates[peak]}），"
+                        f"{state}（境内完成段中位{C_MEDIAN}）。")
+                rows.append(_factor_row(day, "gold_smart_money", ratio, None, state, note))
+            else:
+                rows.append(_factor_row(day, "gold_smart_money", None, None, "承接一般",
+                                        f"活跃下跌段中留存率不可算（价格变化为0或份额缺失），前高{dates[peak]}。"))
+        else:
+            if last_done and last_done["ratio"] is not None:
+                note = (f"当前无活跃下跌段；最近完成段留存率{last_done['ratio']:.4f}"
+                        f"（前高{last_done['peak']}至谷底{last_done['trough']}，确认{last_done['end']}）。")
+            elif last_done:
+                note = f"当前无活跃下跌段；最近完成段前高{last_done['peak']}至谷底{last_done['trough']}，留存率缺失。"
+            else:
+                note = "当前无活跃下跌段，尚无已完成下跌段可作参考。"
+            rows.append(_factor_row(day, "gold_smart_money", None, None, "当前无活跃下跌段", note))
+    return rows
+
+
+def _crowd_state(percentile):
+    if percentile is None:
+        return "未就绪"
+    if percentile > CROWD_EXTREME_HI:
+        return "极端拥挤"
+    if percentile > CROWD_HI:
+        return "偏拥挤"
+    if percentile < CROWD_EXTREME_LO:
+        return "极端折价"
+    if percentile < CROWD_LO:
+        return "偏折价"
+    return "正常"
+
+
+def compute_crowding(dates, price, unit_nav):
+    previous_nav = _shift(unit_nav, NAN)
+    tradeable = [_div(p, n) - 1 for p, n in zip(price, previous_nav)]
+    pct = rolling_percentile(tradeable)
+    rows = []
+    for i, day in enumerate(dates):
+        value = tradeable[i] * 100.0 if math.isfinite(tradeable[i]) else None
+        percentile = pct[i] * 100.0 if pct[i] is not None else None
+        state = _crowd_state(percentile)
+        if value is None:
+            note = "可交易溢价（close/unit_nav.shift(1)−1）缺失。"
+        elif percentile is None:
+            note = f"可交易溢价{value:.4f}%，250日分位未就绪。"
+        else:
+            note = f"可交易溢价{value:.4f}%，250日分位{percentile:.1f}，{state}。"
+        rows.append(_factor_row(day, "gold_crowding", value, percentile, state, note))
+    return rows
+
+
+def _band_state(percentile):
+    if percentile is None:
+        return "未就绪"
+    if percentile > BAND_HI:
+        return "偏高"
+    if percentile < BAND_LO:
+        return "偏低"
+    return "正常"
+
+
+def _anchor_state(percentile):
+    if percentile is None:
+        return "未就绪"
+    if percentile < REGIME_LO * 100.0:
+        return "利率模式"
+    if percentile > REGIME_HI * 100.0:
+        return "央行模式"
+    return "混合"
+
+
+def compute_anchoring(dates, xau_dates, xau_price, tips_dates, tips_y10):
+    tips = asof(xau_dates, tips_dates, tips_y10)
+    g_ret = [NAN] + [_div(b, a) - 1 for a, b in pairwise(xau_price)]
+    d_tips = [NAN] + [b - a if _finite(a) and _finite(b) else NAN for a, b in pairwise(tips)]
+    beta = rolling_beta(g_ret, d_tips, BETA_W120)
+    pct = rolling_percentile(beta, REGIME_LOOKBACK, REGIME_MIN)
+    mapped_pct = asof(dates, xau_dates, pct)
+    mapped_beta = asof(dates, xau_dates, beta)
+    rows = []
+    for i, day in enumerate(dates):
+        percentile = mapped_pct[i] * 100.0 if mapped_pct[i] is not None else None
+        state = _anchor_state(percentile)
+        if percentile is None:
+            note = "金价对TIPS 10Y的120日beta及其250日分位尚未就绪。"
+        else:
+            beta_txt = "—" if mapped_beta[i] is None else f"{mapped_beta[i]:.4f}"
+            note = f"XAUUSD对TIPS 10Y的120日滚动beta={beta_txt}，250日分位{percentile:.1f}，{state}。"
+        rows.append(_factor_row(day, "gold_anchoring", percentile, percentile, state, note))
+    return rows
+
+
+def compute_sge_premium(dates, au, xau, usdcnh):
+    au_s = asof(dates, *au)
+    xau_s = asof(dates, *xau)
+    cnh_s = asof(dates, *usdcnh)
+    spread = []
+    for a, x, c in zip(au_s, xau_s, cnh_s):
+        london = x * c / TROY_G if x is not None and c is not None else None
+        spread.append(a / london - 1 if a is not None and london else NAN)
+    pct = rolling_percentile(spread)
+    rows = []
+    for i, day in enumerate(dates):
+        value = spread[i] * 100.0 if math.isfinite(spread[i]) else None
+        percentile = pct[i] * 100.0 if pct[i] is not None else None
+        state = _band_state(percentile)
+        if value is None:
+            note = "沪伦价差缺失（Au99.99 / XAUUSD / USDCNH 未齐）。"
+        elif percentile is None:
+            note = f"沪伦价差{value:.4f}%，250日分位未就绪。"
+        else:
+            note = (f"沪伦价差{value:.4f}%（Au99.99×{TROY_G}/(XAUUSD×USDCNH)−1），"
+                    f"250日分位{percentile:.1f}，{state}。")
+        rows.append(_factor_row(day, "gold_sge_premium", value, percentile, state, note))
+    return rows
+
+
+def gsr_series(xau, xag):
+    """Daily bid gold/silver ratio on gold dates and its 250-day strict percentile (0–1)."""
+    gold_dates = [day for day, value in zip(*xau) if _finite(value)]
+    gold = [value for value in xau[1] if _finite(value)]
+    silver = asof(gold_dates, *xag)
+    gsr = [g / s if s else NAN for g, s in zip(gold, silver)]
+    return gold_dates, gold, silver, gsr, rolling_percentile(gsr)
+
+
+def compute_gsr(dates, xau, xag):
+    gold_dates, _gold, _silver, gsr, pct = gsr_series(xau, xag)
+    mapped = asof(dates, gold_dates, gsr)
+    mapped_pct = asof(dates, gold_dates, pct)
+    rows = []
+    for i, day in enumerate(dates):
+        value = mapped[i]
+        percentile = mapped_pct[i] * 100.0 if mapped_pct[i] is not None else None
+        state = _band_state(percentile)
+        if value is None:
+            note = "金银比缺失（XAUUSD/XAGUSD 未齐）。"
+        elif percentile is None:
+            note = f"金银比{value:.4f}，250日分位未就绪。"
+        else:
+            note = f"金银比{value:.4f}（XAUUSD/XAGUSD），250日分位{percentile:.1f}，{state}。"
+        rows.append(_factor_row(day, "gold_gsr", value, percentile, state, note))
+    return rows
+
+
+def compute_factor_history(panel, xau, xag, au, usdcnh, tips):
+    """All panel dates × six factors. ``panel`` is (dates, share, price, unit_nav); others are (dates, values)."""
+    dates, share, price, unit_nav = panel
+    known = [NAN, *share[:-1]] if share else []
+    chunks = [
+        compute_etf_entry(dates, [value if math.isfinite(value) else None for value in known]),
+        compute_smart_money(dates, price, share),
+        compute_crowding(dates, price, unit_nav),
+        compute_anchoring(dates, xau[0], xau[1], *tips),
+        compute_sge_premium(dates, au, xau, usdcnh),
+        compute_gsr(dates, xau, xag),
+    ]
+    rows = [row for chunk in chunks for row in chunk]
+    rows.sort(key=lambda item: (item["date"], FACTOR_KEYS.index(item["factor_key"])))
+    return rows
+
+
+def _series(store, dataset_id, code, field, *, end, date_field="trade_date", latest_by=None):
+    """(dates, values) for one code, ISO dates ascending, NaN for missing values."""
+    fields = ["ts_code", date_field, field] + ([latest_by] if latest_by else [])
+    best = {}
+    for row in store.scan_rows(dataset_id, fields, end=end, codes=(code,)):
+        day = row["_date"]
+        if not day:
+            continue
+        if latest_by and day in best and str(best[day].get(latest_by) or "") > str(row.get(latest_by) or ""):
+            continue
+        best[day] = row
+    days = sorted(best)
+    return days, [_nan(best[day].get(field)) for day in days]
+
+
+def _gold_factor_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    end = _iso(last)
+    price_dates, prices = _series(store, "fund_daily", GOLD_ETF, "close", end=end)
+    share_dates, shares = _series(store, "etf_share_size", GOLD_ETF, "total_share", end=end)
+    nav_dates, navs = _series(store, "fund_nav", GOLD_ETF, "unit_nav", end=end, date_field="nav_date",
+                              latest_by="ann_date")
+    _check_cancelled(cancelled)
+    share_by = dict(zip(share_dates, shares))
+    nav_by = dict(zip(nav_dates, navs))
+    panel = (price_dates, [share_by.get(day, NAN) for day in price_dates], prices,
+             [nav_by.get(day, NAN) for day in price_dates])
+    xau = _series(store, "fx_daily", XAU, "bid_close", end=end)
+    xag = _series(store, "fx_daily", XAG, "bid_close", end=end)
+    usdcnh = _series(store, "fx_daily", USDCNH, "bid_close", end=end)
+    au = _series(store, "sge_daily", AU9999, "close", end=end)
+    tips_rows = list(store.scan_rows("us_trycr", ("date", "y10"), end=end))
+    tips = ([row["_date"] for row in tips_rows], [_nan(row.get("y10")) for row in tips_rows])
+    _check_cancelled(cancelled)
+    if not price_dates:
+        return []
+    lower, upper = _iso(first), end
+    return [row for row in compute_factor_history(panel, xau, xag, au, usdcnh, tips) if lower <= row["date"] <= upper]
+
+
+# --- metal_indicator_daily -------------------------------------------------
+
+def metal_indicator_rows(xau, xag, *, first, last):
+    """Gold and silver bid closes, their ratio and two 250-day percentiles on gold dates.
+
+    xau_percentile_250d: the latest 250 positive gold closes including the day,
+    share less than or equal to the day's close, times 100 (metals_snapshot).
+    gsr_percentile_250d: the previous 250 ratios, current excluded, share strictly
+    below, at least 60 values, times 100 (factor_core.rolling_percentile).
+    """
+    gold_dates, gold, silver, gsr, gsr_pct = gsr_series(xau, xag)
+    history = []
+    rows = []
+    for i, day in enumerate(gold_dates):
+        if gold[i] > 0:
+            history.append(gold[i])
+        if not first <= day <= last:
+            continue
+        window = history[-PERCENTILE_WINDOW:]
+        xau_pct = (100 * sum(value <= gold[i] for value in window) / PERCENTILE_WINDOW
+                   if gold[i] > 0 and len(window) == PERCENTILE_WINDOW else None)
+        rows.append({
+            "trade_date": _compact(day), "xau_usd": _out(gold[i]), "xag_usd": _out(silver[i]),
+            "gsr": _out(gsr[i]), "xau_percentile_250d": _out(xau_pct),
+            "gsr_percentile_250d": _out(gsr_pct[i] * 100.0 if gsr_pct[i] is not None else None),
+        })
+    return rows
+
+
+def _metal_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    scan_start = first - timedelta(days=METAL_LOOKBACK_DAYS)
+    xau = _series_between(store, XAU, scan_start, last)
+    xag = _series_between(store, XAG, scan_start, last)
+    _check_cancelled(cancelled)
+    return metal_indicator_rows(xau, xag, first=_iso(first), last=_iso(last))
+
+
+def _series_between(store, code, start, end):
+    values = {}
+    for row in store.scan_rows("fx_daily", ("ts_code", "trade_date", "bid_close"), start=start, end=end, codes=(code,)):
+        if row["_date"]:
+            values[row["_date"]] = _nan(row.get("bid_close"))
+    days = sorted(values)
+    return days, [values[day] for day in days]
+
+
+# --- bullion_holding_change ------------------------------------------------
+
+def _decimal(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def _decimal_text(number):
+    text = format(number, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def bullion_change_rows(rows, *, first, last):
+    """Difference between consecutive issuer-reported tonnages of each ticker.
+
+    Rows without tons are skipped; ``prev_as_of`` names the observation compared.
+    This is a reported-holding difference, not a flow inferred from shares and NAV.
+    """
+    output = []
+    for ticker, items in _grouped(rows, "ticker"):
+        previous = None
+        for row in items:
+            tons = _decimal(row.get("tons"))
+            if tons is None or not row["_date"]:
+                continue
+            if previous is not None and first <= row["_date"] <= last:
+                output.append({
+                    "ticker": ticker, "as_of": row["_date"], "tons": _decimal_text(tons),
+                    "prev_as_of": previous[0], "prev_tons": _decimal_text(previous[1]),
+                    "change_tons": _decimal_text(tons - previous[1]),
+                })
+            previous = (row["_date"], tons)
+    return output
+
+
+def _bullion_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    rows = store.scan_rows("issuer_bullion_holding", ("ticker", "as_of", "tons"), end=last)
+    return bullion_change_rows(rows, first=_iso(first), last=_iso(last))
+
+
+HANDLERS = {
+    "equity_tech_indicator": _equity_rows,
+    "metal_indicator_daily": _metal_rows,
+    "gold_factor_daily": _gold_factor_rows,
+    "bullion_holding_change": _bullion_rows,
+}
+
+
+class ComputedClient:
+    """Answer ``query()`` for computed profiles from the local business tables."""
+
+    workers = 1
+
+    def __init__(self, store) -> None:
+        self.store = store
+        self._metrics = {}
+
+    def dataset_metrics(self, dataset_id):
+        return self._metrics.setdefault(dataset_id, {"requests": 0, "response_rows": 0})
+
+    def query(self, profile, params, *, cancelled=None):
+        dataset_id = profile.get("id") or profile["api_name"]
+        handler = HANDLERS.get(profile["api_name"])
+        if handler is None:
+            raise IngestError(f"未注册的派生数据集 {dataset_id}")
+        rows = handler(self.store, profile, params, cancelled)
+        metrics = self.dataset_metrics(dataset_id)
+        metrics["requests"] += 1
+        metrics["response_rows"] += len(rows)
+        return rows
+
+    def close(self) -> None:
+        pass
+
+
+class WithComputed:
+    """Route computed profiles to ``ComputedClient`` and everything else to ``inner``."""
+
+    def __init__(self, inner, store) -> None:
+        self.inner = inner
+        self.computed = ComputedClient(store)
+        self.workers = getattr(inner, "workers", 1)
+
+    def query(self, profile, params, *, cancelled=None):
+        if is_computed(profile):
+            return self.computed.query(profile, params, cancelled=cancelled)
+        return self.inner.query(profile, params, cancelled=cancelled)
+
+    def dataset_metrics(self, dataset_id):
+        if dataset_id in COMPUTED_DATASET_IDS:
+            return self.computed.dataset_metrics(dataset_id)
+        inner = getattr(self.inner, "dataset_metrics", None)
+        if callable(inner):
+            return inner(dataset_id)
+        return getattr(self.inner, "metrics", {})
+
+    def __getattr__(self, name):
+        if name == "inner":
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
+
+def with_computed(client, store, profiles):
+    if isinstance(client, WithComputed) or not any(is_computed(profile) for profile in profiles.values()):
+        return client
+    return WithComputed(client, store)

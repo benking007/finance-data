@@ -54,6 +54,27 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - `sec_company_facts`、`sec_form4_trade`、`sec_13f_holding`（`STREAMED_SEC_DATASETS`）经 `OfficialClient.iter_sec_batches` 逐批读：companyfacts 一家公司一批（批号是 CIK），Form 4 和 13F 一份申报一批（批号是 accession）。采集时每批经 `apply_business_rows` 按业务键覆盖写入后就释放，检查点只在当天结束时写一次，行数用已写入的累计数，不按空列表记 0 行；当天没有行记成 `empty`。走查同样逐批比对，只留有差异的批的摘要，计划项带 `batch`；修复只重下该公司或该申报。没有 `batch` 的旧计划项要求重新走查。直接调用 `query()` 仍返回整天的行，只给夹具和临时查询用，采集、走查和修复都不走它。
 - `FRED_API_KEY` 可以空着。空着时读 `fredgraph.csv`；设了之后先试 FRED API，失败再改读 CSV。
 
+## 派生指标
+
+本库第一次存计算值，用户 2026-12-08 同意，只用于 invstbot 例行任务（方案在 Project 存储 `plans/routine-task-data.plan.md`）。
+
+- 数据集写在 `catalog/computed_profiles.json`，`provider` 为 `computed`，`category` 为「派生指标」，`mode` 用 `history`（`derived` 被 ingest 和运营页当作不采集）。`load_profiles()` 把它和另外两份 profile 合在一起。
+- 计算在 `financedb/computed.py`。`run_ingestion` 用 `with_computed` 把 computed profile 交给 `ComputedClient`，它只经 `Store.scan_rows` 读本库业务表，不连 fin-data，不请求外部上游，也不需要 Tushare Token（`catalog.needs_tushare`）。分片、检查点、调度、运营页、走查、公开 API 都走原链路；命令仍是 `python -m financedb ingest history|incremental --dataset <id>`。
+- 输入缺一天就不写那天，增量回看 10 天，迟到的输入在下次增量补上。不拿前值顶。
+- 四张表：`equity_tech_indicator`、`metal_indicator_daily`、`gold_factor_daily`、`bullion_holding_change`，口径见 [datasets.md](datasets.md)。指标照 ai-agent-platform `58e9272c` 的 `tech_snapshot.py` 和 `gold_factors/factor_core.py` 逐行移植成纯 Python，不加 pandas、numpy。改口径要先和 invstbot 对齐。
+- `equity_tech_indicator` 每天只用截至当天的 120 根日线，按当天复权因子前复权（即那天收盘后跑 `tech_snapshot.py` 得到的值）。以后除权不改已存的行，不用整段重算。
+- invstbot 在公开站点的账号是 `lingwu`。授权在部署后由用户在生产上执行（增量合并，不冲掉已有授权）：
+
+```bash
+python -m financedb public-grant lingwu \
+  --dataset daily --dataset adj_factor --dataset fund_daily --dataset fund_adj \
+  --dataset hk_daily --dataset hk_adjfactor --dataset us_daily --dataset us_adjfactor \
+  --dataset daily_basic --dataset issuer_bullion_holding \
+  --dataset equity_tech_indicator --dataset metal_indicator_daily \
+  --dataset gold_factor_daily --dataset bullion_holding_change
+python -m financedb public-grant lingwu --list
+```
+
 ## 已在 main 的官方表
 
 第一批随 PR #1 进入 main，合并提交 `9f533d7`，12 张。第二批随 PR #2 进入 main，合并提交 `06628736`，13 张。第三批 18 张都进公开 API。名称和范围见 [datasets.md](datasets.md)。

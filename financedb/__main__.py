@@ -125,6 +125,7 @@ def database_command(args, parser):
             from .fin_data_import import import_fin_data_history
             return import_fin_data_history(store, args.source, profiles)
         from .ingest import SHANGHAI, TushareClient, category_worker_count, recent_history_range, run_ingestion
+        from .catalog import needs_tushare as tushare_profile
         from .official_sources import RoutingClient
         from .ops import dataset_order, runnable
         token = os.getenv("TUSHARE_TOKEN")
@@ -136,7 +137,7 @@ def database_command(args, parser):
             parser.error(f"以下数据集已停止离线采集：{', '.join(excluded)}")
         if set(selected) - set(available):
             parser.error("存在尚未配置的自动采集数据集，请先查看 catalog")
-        needs_tushare = any(profiles[key].get("provider") != "official" for key in selected)
+        needs_tushare = any(tushare_profile(profiles[key]) for key in selected)
         if needs_tushare and not token:
             parser.error("请在本地安全环境变量或管理面板中设置 TUSHARE_TOKEN")
         date_options = {"start": args.start, "end": args.end}

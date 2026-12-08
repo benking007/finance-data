@@ -436,6 +436,34 @@ _OFFICIAL_SAMPLES = {
             "source_url": "https://rst.hubei.gov.cn/example.shtml", "source": "湖北省人力资源和社会保障厅",
         },
     },
+    "equity_tech_indicator": {
+        "query": {"code": "600000.SH", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "ts_code": "600000.SH", "trade_date": "20240102", "ma20": "7.05", "ma_align": "mixed",
+            "macd_cross": "none", "rsi14": "48.6",
+        },
+    },
+    "metal_indicator_daily": {
+        "query": {"start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "trade_date": "20240102", "xau_usd": "2060", "xag_usd": "23.5", "gsr": "87.66",
+            "xau_percentile_250d": "96.4", "gsr_percentile_250d": "71.2",
+        },
+    },
+    "gold_factor_daily": {
+        "query": {"code": "gold_crowding", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "date": "2024-01-02", "factor_key": "gold_crowding", "value": "0.12",
+            "percentile": "55", "state": "正常",
+        },
+    },
+    "bullion_holding_change": {
+        "query": {"code": "GLD", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "ticker": "GLD", "as_of": "2024-01-02", "tons": "900", "prev_as_of": "2023-12-29",
+            "prev_tons": "898.5", "change_tons": "1.5",
+        },
+    },
 }
 
 
