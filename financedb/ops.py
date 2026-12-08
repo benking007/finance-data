@@ -17,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
+from .catalog import needs_tushare as needs_tushare_profile
 from .freshness import DEFAULT_SNAPSHOT_CUTOFF, inspect_freshness, snapshot_observations, tracks_snapshot
 from .ingest import (
     SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, US_DAILY_RELEASE_TIME, CollectionRangeError,
@@ -97,13 +98,14 @@ def history_backfill_tree(profiles, inventory):
                     yield {"title": node["title"], "children": children}
 
     tree = list(available(inventory["tree"]))
-    official = [
-        {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
-        for dataset_id in dataset_order(profiles)
-        if profiles[dataset_id].get("provider") == "official" and historical_table(profiles[dataset_id])
-    ]
-    if official:
-        tree.append({"title": profiles[official[0]["dataset_id"]]["category"], "children": official})
+    for provider in ("official", "computed"):
+        group = [
+            {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
+            for dataset_id in dataset_order(profiles)
+            if profiles[dataset_id].get("provider") == provider and historical_table(profiles[dataset_id])
+        ]
+        if group:
+            tree.append({"title": profiles[group[0]["dataset_id"]]["category"], "children": group})
     return tree
 
 
@@ -569,7 +571,7 @@ class JobManager:
         work = [key for key in datasets if key not in initialized_datasets]
         if self._shutdown.is_set():
             raise RuntimeError("采集服务正在关闭")
-        needs_tushare = any(self.profiles[key].get("provider") != "official" for key in work)
+        needs_tushare = any(needs_tushare_profile(self.profiles[key]) for key in work)
         if work and needs_tushare and not self._token:
             raise ValueError("请先设置 Tushare Token")
         if self._repair_active():
@@ -709,9 +711,7 @@ class JobManager:
     def _launch_data_audit(self, report, plan, targets=(), visible=()):
         store = self.query_store()
         audited = list(targets) or [item.get("dataset_id") for item in plan if isinstance(item, dict)]
-        needs_tushare = not audited or any(
-            self.profiles.get(key, {}).get("provider") != "official" for key in audited
-        )
+        needs_tushare = not audited or any(needs_tushare_profile(self.profiles.get(key, {})) for key in audited)
         if needs_tushare and not self._token:
             raise ValueError("请先设置 Tushare Token")
         if self._shutdown.is_set():
@@ -775,11 +775,11 @@ class JobManager:
             from .official_sources import RoutingClient
 
             audited = list(targets) or [item.get("dataset_id") for item in plan if isinstance(item, dict)]
-            official_only = bool(audited) and all(
-                self.profiles.get(key, {}).get("provider") == "official" for key in audited
-            )
+            from .computed import with_computed
+
+            official_only = bool(audited) and not any(needs_tushare_profile(self.profiles.get(key, {})) for key in audited)
             inner = None if official_only else self._client_factory(token)
-            client = RoutingClient(inner)
+            client = with_computed(RoutingClient(inner), store, self.profiles)
             options = {"client": client, "cancelled": self._audit_stop.is_set, "notify": self._audit_progress}
             if repairing:
                 result = repair_category(store, self.profiles, plan, **options)
@@ -992,7 +992,7 @@ class JobManager:
                                                        for key, value in job["snapshot_times"].items()}
             from .official_sources import RoutingClient
 
-            official_only = all(self.profiles[key].get("provider") == "official" for key in datasets)
+            official_only = not any(needs_tushare_profile(self.profiles[key]) for key in datasets)
             inner = None if official_only else self._client_factory(token)
             client = RoutingClient(inner)
             if initialized_datasets:

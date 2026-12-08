@@ -2607,6 +2607,8 @@ def run_ingestion(
         end_date = end_date or recent_end
     if start_date and end_date and start_date > end_date:
         raise ValueError("开始日期必须早于或等于结束日期")
+    from .computed import with_computed
+    client = with_computed(client, store, profiles)
     if max_partitions is not None and max_partitions <= 0:
         raise ValueError("分片上限须大于零")
     workers = _worker_count(getattr(client, "workers", 1) if workers is None else workers)

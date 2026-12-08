@@ -1,0 +1,300 @@
+from datetime import date, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import math
+import unittest
+
+from financedb.catalog import load_profiles, needs_tushare
+from financedb.computed import (
+    TECH_DAYS, bullion_change_rows, compute_crowding, compute_etf_entry, compute_factor_history, compute_gsr,
+    compute_sge_premium, compute_smart_money, equity_rows_for_code, metal_indicator_rows, rolling_beta,
+    rolling_percentile, tech_indicators,
+)
+from financedb.ingest import run_ingestion
+from financedb.ops import history_backfill_tree
+from financedb.storage import Store
+
+
+NAN = float("nan")
+
+
+def trading_days(start, count):
+    days, cursor = [], start
+    while len(days) < count:
+        if cursor.weekday() < 5:
+            days.append(cursor)
+        cursor += timedelta(days=1)
+    return days
+
+
+def bar(day, close, vol=1000.0):
+    return {"ts_code": "000001.SZ", "trade_date": day.strftime("%Y%m%d"), "_date": day.isoformat(),
+            "open": close - 0.1, "high": close + 0.2, "low": close - 0.3, "close": close,
+            "pre_close": close - 0.05, "vol": vol}
+
+
+class TechIndicatorTest(unittest.TestCase):
+    def test_short_history_leaves_slow_indicators_empty(self):
+        daily = [{"open": 10, "high": 10.5, "low": 9.5, "close": 10 + i * 0.1, "vol": 100} for i in range(25)]
+        data = tech_indicators(daily, daily[-1]["close"])
+        self.assertIsNone(data["ma60"])
+        self.assertIsNone(data.get("macd_dif"))
+        self.assertEqual(data["ma_align"], "golden")
+        self.assertEqual(data["price_vs_ma20"], "above")
+        self.assertEqual(data["boll_pos"], "inside")
+        self.assertEqual(data["vol_state"], "normal")
+        self.assertAlmostEqual(data["ma5"], sum(10 + i * 0.1 for i in range(20, 25)) / 5)
+        self.assertEqual(data["rsi6"], 100.0)
+
+    def test_flat_series_uses_neutral_values(self):
+        daily = [{"open": 5, "high": 5, "low": 5, "close": 5, "vol": 100} for _ in range(40)]
+        data = tech_indicators(daily, 5)
+        self.assertEqual(data["rsi14"], 50.0)
+        self.assertEqual(data["boll_pos"], "mid")
+        self.assertEqual(data["boll_break"], "none")
+        self.assertEqual(data["macd_cross"], "none")
+        self.assertEqual((data["kdj_k"], data["kdj_d"]), (50.0, 50.0))
+        self.assertEqual(data["ma_align"], "mixed")
+
+    def test_rows_are_point_in_time_and_skip_missing_factors(self):
+        days = trading_days(date(2024, 1, 2), 40)
+        bars = [bar(day, 10 + (i % 7) * 0.3) for i, day in enumerate(days)]
+        factors = [{"_date": day.isoformat(), "adj_factor": 1.0 if i < 30 else 2.0} for i, day in enumerate(days)]
+        first, last = days[20].isoformat(), days[-1].isoformat()
+        rows = equity_rows_for_code("000001.SZ", "A", bars, factors, "adj_factor", first=first, last=last)
+        self.assertEqual(len(rows), 20)
+        before = rows[8]
+        self.assertEqual(before["trade_date"], days[28].strftime("%Y%m%d"))
+        # Rows before the ex-rights day see unscaled bars only.
+        expected = tech_indicators([{k: b[k] for k in ("open", "high", "low", "close", "pre_close", "vol")}
+                                    for b in bars[:29]], bars[28]["close"])
+        self.assertAlmostEqual(float(before["ma20"]), expected["ma20"], places=8)
+        after = rows[-1]
+        scaled = [{**{k: b[k] * (0.5 if i < 30 else 1.0) for k in ("open", "high", "low", "close", "pre_close")},
+                   "vol": b["vol"]} for i, b in enumerate(bars)]
+        expected = tech_indicators(scaled, bars[-1]["close"])
+        self.assertAlmostEqual(after["ma20"], round(expected["ma20"], 10))
+        self.assertEqual(after["close"], bars[-1]["close"])
+        self.assertEqual(after["bar_count"], 40)
+
+        gap = [row for row in factors if row["_date"] != days[25].isoformat()]
+        rows = equity_rows_for_code("000001.SZ", "A", bars, gap, "adj_factor", first=first, last=last)
+        self.assertEqual([row["trade_date"] for row in rows][:2], [days[20].strftime("%Y%m%d"), days[21].strftime("%Y%m%d")])
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(row["trade_date"] < days[25].strftime("%Y%m%d") for row in rows))
+
+    def test_window_caps_bar_count_and_hk_volume_is_scaled(self):
+        days = trading_days(date(2023, 1, 2), TECH_DAYS + 5)
+        bars = [bar(day, 20.0, vol=12345.0) for day in days]
+        factors = [{"_date": day.isoformat(), "cum_adjfactor": 1.0} for day in days]
+        rows = equity_rows_for_code("00700.HK", "HK", bars, factors, "cum_adjfactor",
+                                    first=days[-1].isoformat(), last=days[-1].isoformat())
+        self.assertEqual(rows[0]["bar_count"], TECH_DAYS)
+        self.assertAlmostEqual(rows[0]["vol"], 123.45)
+
+    def test_conflicting_us_factors_skip_the_day(self):
+        days = trading_days(date(2024, 1, 2), 3)
+        bars = [bar(day, 100.0) for day in days]
+        factors = [{"_date": d.isoformat(), "cum_adjfactor": 1.0} for d in days]
+        factors.append({"_date": days[1].isoformat(), "cum_adjfactor": 1.1})
+        rows = equity_rows_for_code("AAPL", "US", bars, factors, "cum_adjfactor",
+                                    first=days[0].isoformat(), last=days[-1].isoformat())
+        self.assertEqual([row["trade_date"] for row in rows], [days[0].strftime("%Y%m%d")])
+
+
+class PercentileTest(unittest.TestCase):
+    def test_rolling_percentile_excludes_current_and_needs_minimum(self):
+        values = [float(i) for i in range(70)]
+        result = rolling_percentile(values, window=250, min_periods=60)
+        self.assertIsNone(result[59])
+        self.assertEqual(result[60], 1.0)
+        values[65] = 3.0
+        self.assertAlmostEqual(rolling_percentile(values)[65], 3 / 65)
+        tied = [1.0] * 61
+        self.assertEqual(rolling_percentile(tied)[60], 0.0)
+
+    def test_rolling_beta_uses_previous_values(self):
+        x = [float(i % 5) for i in range(10)]
+        y = [2 * v + 1 for v in x]
+        beta = rolling_beta(y, x, 5)
+        self.assertIsNone(beta[4])
+        self.assertAlmostEqual(beta[5], 2.0)
+
+    def test_metal_percentiles(self):
+        days = [d.isoformat() for d in trading_days(date(2023, 1, 2), 260)]
+        gold = [1000.0 + i for i in range(260)]
+        gold[-1] = 1100.0
+        silver_days = days[::2]
+        silver = [20.0] * len(silver_days)
+        rows = metal_indicator_rows((days, gold), (silver_days, silver), first=days[248], last=days[-1])
+        self.assertIsNone(rows[0]["xau_percentile_250d"])
+        self.assertEqual(rows[1]["xau_percentile_250d"], 100.0)
+        last = rows[-1]
+        window = gold[-250:]
+        self.assertAlmostEqual(last["xau_percentile_250d"], 100 * sum(v <= 1100.0 for v in window) / 250)
+        self.assertEqual(last["xag_usd"], 20.0)
+        self.assertEqual(last["gsr"], 55.0)
+        self.assertIsNotNone(last["gsr_percentile_250d"])
+        self.assertEqual(last["trade_date"], days[-1].replace("-", ""))
+
+
+class GoldFactorTest(unittest.TestCase):
+    def test_crowding_uses_previous_nav(self):
+        dates = ["2024-01-02", "2024-01-03"]
+        rows = compute_crowding(dates, [5.0, 5.1], [5.0, 4.0])
+        self.assertIsNone(rows[0]["value"])
+        self.assertEqual(rows[1]["value"], 2.0)
+        self.assertEqual(rows[1]["state"], "未就绪")
+        self.assertIn("250日分位未就绪", rows[1]["note"])
+
+    def test_etf_entry_holds_from_up_cross(self):
+        dates = [f"d{i:03d}" for i in range(100)]
+        known = [None] + [100.0] * 85 + [100.0 + 10 * i for i in range(1, 15)]
+        rows = compute_etf_entry(dates, known)
+        self.assertEqual(rows[0]["state"], "观望")
+        self.assertIn("尚未形成", rows[0]["note"])
+        entered = [row for row in rows if row["state"] == "进场"]
+        self.assertTrue(entered)
+        self.assertEqual(rows[-1]["value"], 1.0)
+        self.assertIn(f"上穿于 {entered[0]['date']}", rows[-1]["note"])
+
+    def test_smart_money_segment(self):
+        dates = [f"d{i}" for i in range(8)]
+        price = [10.0, 10.0, 8.8, 8.5, 9.0, 9.8, 9.9, 9.9]
+        share = [100.0, 100.0, 104.0, 105.0, 103.0, 101.0, 101.0, 101.0]
+        rows = compute_smart_money(dates, price, share)
+        self.assertEqual(rows[1]["state"], "当前无活跃下跌段")
+        self.assertEqual(rows[2]["state"], "承接一般")
+        self.assertAlmostEqual(rows[2]["value"], round(0.04 / -0.12, 4))
+        self.assertEqual(rows[5]["state"], "当前无活跃下跌段")
+        self.assertIn("最近完成段留存率", rows[5]["note"])
+
+    def test_sge_premium_and_gsr(self):
+        dates = ["2024-01-02"]
+        au = (dates, [480.0])
+        xau = (dates, [2000.0])
+        cnh = (dates, [7.2])
+        rows = compute_sge_premium(dates, au, xau, cnh)
+        expected = (480.0 / (2000.0 * 7.2 / 31.1034768) - 1) * 100
+        self.assertAlmostEqual(rows[0]["value"], round(expected, 4))
+        gsr = compute_gsr(dates, xau, (["2024-01-01"], [25.0]))
+        self.assertEqual(gsr[0]["value"], 80.0)
+        self.assertEqual(gsr[0]["state"], "未就绪")
+
+    def test_history_has_six_rows_per_panel_date(self):
+        dates = ["2024-01-02", "2024-01-03"]
+        rows = compute_factor_history(
+            (dates, [1.0, 1.1], [5.0, 5.1], [5.0, 5.0]),
+            (dates, [2000.0, 2010.0]), (dates, [25.0, 25.0]), (dates, [480.0, 481.0]),
+            (dates, [7.2, 7.2]), (dates, [2.0, 2.1]))
+        self.assertEqual(len(rows), 12)
+        self.assertEqual([row["factor_key"] for row in rows[:6]],
+                         ["gold_etf_entry", "gold_smart_money", "gold_crowding", "gold_anchoring",
+                          "gold_sge_premium", "gold_gsr"])
+        self.assertTrue(all(row["name"] for row in rows))
+
+
+class BullionChangeTest(unittest.TestCase):
+    def test_consecutive_reported_tons(self):
+        rows = [
+            {"ticker": "GLD", "_date": "2024-01-02", "tons": "900"},
+            {"ticker": "GLD", "_date": "2024-01-03", "tons": None},
+            {"ticker": "GLD", "_date": "2024-01-04", "tons": "901.25"},
+            {"ticker": "SLV", "_date": "2024-01-04", "tons": "13000"},
+        ]
+        result = bullion_change_rows(rows, first="2024-01-01", last="2024-01-31")
+        self.assertEqual(result, [{"ticker": "GLD", "as_of": "2024-01-04", "tons": "901.25",
+                                   "prev_as_of": "2024-01-02", "prev_tons": "900", "change_tons": "1.25"}])
+
+
+class ComputedIngestTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(f"sqlite:///{Path(self.tmp.name) / 'db.sqlite'}")
+        self.addCleanup(self.store.close)
+        self.store.initialize()
+        self.profiles = load_profiles()
+
+    def seed(self, dataset_id, rows):
+        self.store.apply_business_rows(self.profiles[dataset_id], rows)
+
+    def test_profiles_are_computed_and_do_not_need_tushare(self):
+        for dataset_id in ("equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change"):
+            profile = self.profiles[dataset_id]
+            self.assertEqual(profile["category"], "派生指标")
+            self.assertFalse(needs_tushare(profile))
+        groups = {node["title"]: node for node in history_backfill_tree(self.profiles, {"entries": [], "tree": []})}
+        self.assertIn("bullion_holding_change", [child["dataset_id"] for child in groups["派生指标"]["children"]])
+
+    def test_history_run_reads_only_local_tables(self):
+        days = trading_days(date(2024, 1, 2), 30)
+        self.seed("daily", [{k: v for k, v in bar(day, 10 + i * 0.1).items() if k != "_date"} | {"amount": 1, "change": 0, "pct_chg": 0}
+                            for i, day in enumerate(days)])
+        self.seed("adj_factor", [{"ts_code": "000001.SZ", "trade_date": day.strftime("%Y%m%d"), "adj_factor": 1}
+                                 for day in days])
+        self.seed("issuer_bullion_holding", [
+            {"ticker": "SLV", "as_of": "2024-01-02", "tons": "15000", "source": "iShares"},
+            {"ticker": "SLV", "as_of": "2024-01-03", "tons": "14990.5", "source": "iShares"},
+        ])
+        self.seed("fx_daily", [
+            {"ts_code": code, "trade_date": day.strftime("%Y%m%d"), "bid_close": price}
+            for day in days for code, price in (("XAUUSD.FXCM", 2000.0), ("XAGUSD.FXCM", 25.0))
+        ])
+
+        class NoUpstream:
+            def query(self, *_args, **_kwargs):
+                raise AssertionError("computed datasets must not call an upstream")
+
+        ids = ["equity_tech_indicator", "bullion_holding_change", "metal_indicator_daily"]
+        profiles = {**self.profiles, "equity_tech_indicator": {**self.profiles["equity_tech_indicator"],
+                                                               "history_start": "2024-01-01"}}
+        result = run_ingestion(self.store, profiles, ids, client=NoUpstream(), mode="history",
+                               start="2024-01-02", end=days[-1].isoformat(), today="2024-03-01")
+        self.assertEqual({item["dataset_id"]: item["status"] for item in result["datasets"]},
+                         dict.fromkeys(ids, "complete"), result)
+        latest = self.store.query_rows(self.profiles["equity_tech_indicator"], code="000001.SZ", limit=1)["rows"][0]
+        self.assertEqual(latest["trade_date"], days[-1].strftime("%Y%m%d"))
+        self.assertEqual(latest["ma_align"], "golden")
+        self.assertEqual(latest["market"], "A")
+        self.assertEqual(self.store.row_count("equity_tech_indicator"), 30)
+        change = self.store.query_rows(self.profiles["bullion_holding_change"], code="SLV")["rows"]
+        self.assertEqual([(row["as_of"], row["change_tons"]) for row in change], [("2024-01-03", "-9.5")])
+        metal = self.store.query_rows(self.profiles["metal_indicator_daily"], limit=1)["rows"][0]
+        self.assertEqual(metal["gsr"], "80")
+        self.assertIsNone(metal.get("xau_percentile_250d"))
+
+    def test_gold_factors_read_local_inputs(self):
+        days = trading_days(date(2024, 1, 2), 3)
+        compact = [day.strftime("%Y%m%d") for day in days]
+        self.seed("fund_daily", [{"ts_code": "518880.SH", "trade_date": d, "close": 5.0 + i * 0.1}
+                                 for i, d in enumerate(compact)])
+        self.seed("etf_share_size", [{"ts_code": "518880.SH", "trade_date": d, "exchange": "SSE", "total_share": 100.0 + i}
+                                     for i, d in enumerate(compact)])
+        self.seed("fund_nav", [
+            {"ts_code": "518880.SH", "nav_date": compact[0], "ann_date": compact[0], "unit_nav": 4.0},
+            {"ts_code": "518880.SH", "nav_date": compact[0], "ann_date": compact[1], "unit_nav": 5.0},
+            {"ts_code": "518880.SH", "nav_date": compact[1], "ann_date": compact[1], "unit_nav": 5.0},
+        ])
+        self.seed("sge_daily", [{"ts_code": "Au99.99", "trade_date": d, "close": 480.0} for d in compact])
+        self.seed("fx_daily", [{"ts_code": code, "trade_date": d, "bid_close": price} for d in compact
+                               for code, price in (("XAUUSD.FXCM", 2000.0), ("XAGUSD.FXCM", 25.0), ("USDCNH.FXCM", 7.2))])
+        self.seed("us_trycr", [{"date": d.isoformat(), "y10": 2.0} for d in days])
+
+        class NoUpstream:
+            def query(self, *_args, **_kwargs):
+                raise AssertionError("computed datasets must not call an upstream")
+
+        result = run_ingestion(self.store, self.profiles, ["gold_factor_daily"], client=NoUpstream(), mode="history",
+                               start=days[0].isoformat(), end=days[-1].isoformat(), today="2024-03-01")
+        self.assertEqual(result["datasets"][0]["status"], "complete", result)
+        self.assertEqual(self.store.row_count("gold_factor_daily"), 18)
+        crowding = self.store.query_rows(self.profiles["gold_factor_daily"], code="gold_crowding", limit=2)["rows"]
+        self.assertEqual([row["date"] for row in crowding], [days[2].isoformat(), days[1].isoformat()])
+        self.assertEqual(crowding[1]["value"], "2")
+        premium = self.store.query_rows(self.profiles["gold_factor_daily"], code="gold_sge_premium", limit=1)["rows"][0]
+        self.assertAlmostEqual(float(premium["value"]), round((480 / (2000 * 7.2 / 31.1034768) - 1) * 100, 4))
+
+
+if __name__ == "__main__":
+    unittest.main()

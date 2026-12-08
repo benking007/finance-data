@@ -1,0 +1,433 @@
+{
+  "profiles": [
+    {
+      "id": "equity_tech_indicator",
+      "title": "股票技术指标（日频）",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "由本库日线和复权因子算出的前复权技术指标，口径同 invstbot tech_snapshot.py：每个交易日只用截至当日的最近 120 根日线，按当日复权因子前复权。A 股用 daily+adj_factor，场内基金用 fund_daily+fund_adj，港股用 hk_daily+hk_adjfactor，美股用 us_daily+us_adjfactor。窗口内缺复权因子的日期不写。",
+      "api_name": "equity_tech_indicator",
+      "key": [
+        "ts_code",
+        "trade_date"
+      ],
+      "fields": [
+        "ts_code",
+        "trade_date",
+        "market",
+        "close",
+        "ma5",
+        "ma10",
+        "ma20",
+        "ma60",
+        "ma_align",
+        "price_vs_ma20",
+        "ma5_cross_ma20",
+        "vol",
+        "vol_ma5",
+        "vol_ratio_5d",
+        "vol_state",
+        "macd_dif",
+        "macd_dea",
+        "macd_hist",
+        "macd_cross",
+        "kdj_k",
+        "kdj_d",
+        "kdj_j",
+        "kdj_cross",
+        "rsi6",
+        "rsi14",
+        "boll_upper",
+        "boll_mid",
+        "boll_lower",
+        "boll_pos",
+        "boll_break",
+        "bar_count"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "证券代码"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日"
+        },
+        "market": {
+          "type": "str",
+          "default": true,
+          "description": "A、FUND（场内基金）、HK 或 US"
+        },
+        "close": {
+          "type": "float",
+          "default": true,
+          "description": "当日未复权收盘价"
+        },
+        "ma5": {
+          "type": "float",
+          "default": true,
+          "description": "5 日前复权收盘均线"
+        },
+        "ma10": {
+          "type": "float",
+          "default": true,
+          "description": "10 日均线"
+        },
+        "ma20": {
+          "type": "float",
+          "default": true,
+          "description": "20 日均线"
+        },
+        "ma60": {
+          "type": "float",
+          "default": true,
+          "description": "60 日均线"
+        },
+        "ma_align": {
+          "type": "str",
+          "default": true,
+          "description": "均线排列：golden（MA5>MA10>MA20）、bear（反向）、mixed"
+        },
+        "price_vs_ma20": {
+          "type": "str",
+          "default": true,
+          "description": "当日收盘相对 MA20：above 或 below"
+        },
+        "ma5_cross_ma20": {
+          "type": "str",
+          "default": true,
+          "description": "MA5 穿 MA20：golden、dead、none"
+        },
+        "vol": {
+          "type": "float",
+          "default": true,
+          "description": "当日成交量（A 股、场内基金为手；港股、美股为原值除以 100）"
+        },
+        "vol_ma5": {
+          "type": "float",
+          "default": true,
+          "description": "5 日成交量均值"
+        },
+        "vol_ratio_5d": {
+          "type": "float",
+          "default": true,
+          "description": "当日量 / 5 日均量"
+        },
+        "vol_state": {
+          "type": "str",
+          "default": true,
+          "description": "量能：heavy（≥1.5 倍）、light（≤0.7 倍）、normal"
+        },
+        "macd_dif": {
+          "type": "float",
+          "default": true,
+          "description": "MACD DIF（EMA12−EMA26）"
+        },
+        "macd_dea": {
+          "type": "float",
+          "default": true,
+          "description": "MACD DEA（DIF 的 EMA9）"
+        },
+        "macd_hist": {
+          "type": "float",
+          "default": true,
+          "description": "MACD 柱，2×(DIF−DEA)"
+        },
+        "macd_cross": {
+          "type": "str",
+          "default": true,
+          "description": "DIF 穿 DEA：golden、dead、none"
+        },
+        "kdj_k": {
+          "type": "float",
+          "default": true,
+          "description": "KDJ K（9 日，K、D 从 50 起）"
+        },
+        "kdj_d": {
+          "type": "float",
+          "default": true,
+          "description": "KDJ D"
+        },
+        "kdj_j": {
+          "type": "float",
+          "default": true,
+          "description": "KDJ J，3K−2D"
+        },
+        "kdj_cross": {
+          "type": "str",
+          "default": true,
+          "description": "K 穿 D：golden、dead、none"
+        },
+        "rsi6": {
+          "type": "float",
+          "default": true,
+          "description": "RSI6（Wilder）"
+        },
+        "rsi14": {
+          "type": "float",
+          "default": true,
+          "description": "RSI14（Wilder）"
+        },
+        "boll_upper": {
+          "type": "float",
+          "default": true,
+          "description": "布林上轨，MA20+2σ（总体标准差）"
+        },
+        "boll_mid": {
+          "type": "float",
+          "default": true,
+          "description": "布林中轨，MA20"
+        },
+        "boll_lower": {
+          "type": "float",
+          "default": true,
+          "description": "布林下轨，MA20−2σ"
+        },
+        "boll_pos": {
+          "type": "str",
+          "default": true,
+          "description": "收盘在布林带的位置：upper、lower、mid、inside"
+        },
+        "boll_break": {
+          "type": "str",
+          "default": true,
+          "description": "收盘突破布林带：up、down、none"
+        },
+        "bar_count": {
+          "type": "int",
+          "default": true,
+          "description": "参与计算的日线根数，最多 120"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 31,
+        "date_format": "%Y%m%d",
+        "dimensions": {
+          "market": [
+            "A",
+            "FUND",
+            "HK",
+            "US"
+          ]
+        },
+        "incremental_days": 10,
+        "sample_days": 3,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "22:30"
+      },
+      "date_field": "trade_date",
+      "history_start": "2026-01-01",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "metal_indicator_daily",
+      "title": "贵金属日频指标",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "由 fx_daily 的 XAUUSD.FXCM、XAGUSD.FXCM 买价收盘（bid_close）算出金银比和两个 250 日分位。金价分位：最近 250 个金价收盘（含当日），小于等于当日的占比×100，不足 250 个为空。金银比分位：前 250 个金银比（不含当日），严格小于当日的占比×100，至少 60 个。银价取当日或之前最近一笔。",
+      "api_name": "metal_indicator_daily",
+      "key": [
+        "trade_date"
+      ],
+      "fields": [
+        "trade_date",
+        "xau_usd",
+        "xag_usd",
+        "gsr",
+        "xau_percentile_250d",
+        "gsr_percentile_250d"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日（金价日期）"
+        },
+        "xau_usd": {
+          "type": "float",
+          "default": true,
+          "description": "XAUUSD 买价收盘，美元/盎司"
+        },
+        "xag_usd": {
+          "type": "float",
+          "default": true,
+          "description": "XAGUSD 买价收盘，美元/盎司"
+        },
+        "gsr": {
+          "type": "float",
+          "default": true,
+          "description": "金银比，xau_usd/xag_usd"
+        },
+        "xau_percentile_250d": {
+          "type": "float",
+          "default": true,
+          "description": "金价 250 日分位，0–100"
+        },
+        "gsr_percentile_250d": {
+          "type": "float",
+          "default": true,
+          "description": "金银比 250 日分位，0–100"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 366,
+        "date_format": "%Y%m%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "clip_out_of_window": true,
+        "incremental_next_day_release_time": "08:00"
+      },
+      "date_field": "trade_date",
+      "history_start": "2010-01-01"
+    },
+    {
+      "id": "gold_factor_daily",
+      "title": "黄金六因子",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "按 fin-data gold_factors/factor_core.py 移植的六个黄金因子：ETF 进场信号、聪明钱、拥挤度、定价锚、沪伦溢价、金银比。输入只用本库 fund_daily、etf_share_size、fund_nav（518880.SH）、sge_daily（Au99.99）、fx_daily（XAUUSD、XAGUSD、USDCNH 买价收盘）和 us_trycr（10 年实际利率）。按 518880.SH 交易日每天六行。",
+      "api_name": "gold_factor_daily",
+      "key": [
+        "date",
+        "factor_key"
+      ],
+      "fields": [
+        "date",
+        "factor_key",
+        "name",
+        "value",
+        "percentile",
+        "state",
+        "note"
+      ],
+      "field_info": {
+        "date": {
+          "type": "str",
+          "default": true,
+          "description": "日期，YYYY-MM-DD"
+        },
+        "factor_key": {
+          "type": "str",
+          "default": true,
+          "description": "gold_etf_entry、gold_smart_money、gold_crowding、gold_anchoring、gold_sge_premium 或 gold_gsr"
+        },
+        "name": {
+          "type": "str",
+          "default": true,
+          "description": "因子中文名"
+        },
+        "value": {
+          "type": "float",
+          "default": true,
+          "description": "因子读数，四位小数；含义见 note"
+        },
+        "percentile": {
+          "type": "float",
+          "default": true,
+          "description": "分位，0–100；没有分位的因子为空"
+        },
+        "state": {
+          "type": "str",
+          "default": true,
+          "description": "状态词，与 fin-data 相同"
+        },
+        "note": {
+          "type": "str",
+          "default": true,
+          "description": "中文说明"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 366,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "22:00"
+      },
+      "date_field": "date",
+      "history_start": "2013-07-29",
+      "code_field": "factor_key"
+    },
+    {
+      "id": "bullion_holding_change",
+      "title": "金银 ETF 吨数变化",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "issuer_bullion_holding 同一 ticker 相邻两次有吨数的发行商记录相减。是发行商披露吨数之差，不是用份额和净值推算的流量。prev_as_of 写明跟哪天比；中间缺天不插值。SLV、IAU 从 2026-12-08 修好 iShares 解析后才开始累积。",
+      "api_name": "bullion_holding_change",
+      "key": [
+        "ticker",
+        "as_of"
+      ],
+      "fields": [
+        "ticker",
+        "as_of",
+        "tons",
+        "prev_as_of",
+        "prev_tons",
+        "change_tons"
+      ],
+      "field_info": {
+        "ticker": {
+          "type": "str",
+          "default": true,
+          "description": "GLD、GLDM、IAU 或 SLV"
+        },
+        "as_of": {
+          "type": "str",
+          "default": true,
+          "description": "发行商日期"
+        },
+        "tons": {
+          "type": "float",
+          "default": true,
+          "description": "当次吨数"
+        },
+        "prev_as_of": {
+          "type": "str",
+          "default": true,
+          "description": "上一次有吨数的发行商日期"
+        },
+        "prev_tons": {
+          "type": "float",
+          "default": true,
+          "description": "上一次吨数"
+        },
+        "change_tons": {
+          "type": "float",
+          "default": true,
+          "description": "tons−prev_tons"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 9000,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "23:30"
+      },
+      "date_field": "as_of",
+      "history_start": "2004-11-18",
+      "code_field": "ticker"
+    }
+  ]
+}
