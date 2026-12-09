@@ -4,8 +4,9 @@ Sources follow fin-data (ai-agent-platform ``58e9272c``), approved for this
 database on 2026-12-08 on the condition that the two tables are read only
 through per-user dataset grants:
 
-- ``jin.js`` from 黄金价格网 for ``hf_XAU``, ``hf_XAG`` and ``hf_GC``
-  (``realtime_precious_metals.py``);
+- ``jin.js`` from 黄金价格网 for ``hf_XAU``, ``hf_XAG``, ``hf_GC`` and SGE
+  Au(T+D) ``gds_AUTD`` (``realtime_precious_metals.py``; AUTD approved
+  2026-12-09);
 - Eastmoney push2 ``ulist.np`` for SGE Au99.99, falling back to the same
   ``jin.js`` ``SGE_AU9999`` entry (``realtime_sge_em.py``);
 - Tencent ``whUSDCNY`` for the exchange rate, falling back to the latest stored
@@ -37,7 +38,7 @@ EASTMONEY_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 TENCENT_FX_URL = "https://qt.gtimg.cn/q=whUSDCNY"
 TIMEOUT = 5.0
 TROY_OZ_PER_G = 31.1034768
-JIN_PRODUCTS = {"XAUUSD": "hf_XAU", "XAGUSD": "hf_XAG", "GC": "hf_GC"}
+JIN_PRODUCTS = {"XAUUSD": "hf_XAU", "XAGUSD": "hf_XAG", "GC": "hf_GC", "AUTD": "gds_AUTD"}
 AU9999 = "AU9999"
 CROSS_CODE = "AU9999-XAU"
 JIN_ENTRY = re.compile(r'var hq_str_([^=]+)="([^"]*)"')
@@ -75,18 +76,23 @@ def _range(current, high, low):
     return high, low
 
 
+def _positive(value):
+    return value if value is not None and value > 0 else None
+
+
 def _jin_row(code, values, collected_at):
-    """hf_ entries: 0 current, 1 open, 2 high, 3 low, 6 time, 7 previous close, 12 date."""
+    """hf_ and gds_ entries share one layout: 0 current, 1 unused (blank, 0 or a copy of the previous
+    close), 2 bid, 3 ask, 4 high, 5 low, 6 time, 7 previous close, 8 open, 12 date."""
     current = _at(values, 0)
     if len(values) < 9 or current is None or current <= 0:
         return None
-    last_close = _at(values, 7)
-    high, low = _range(current, _at(values, 2), _at(values, 3))
+    last_close = _positive(_at(values, 7))
+    high, low = _range(current, _positive(_at(values, 4)), _positive(_at(values, 5)))
     change, percent = _change(current, last_close)
     day = values[12] if len(values) > 12 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", values[12]) else None
     clock = values[6] if re.fullmatch(r"\d{2}:\d{2}:\d{2}", values[6] or "") else None
     return {"ts_code": code, "current_price": round(current, 4), "last_close": _round(last_close),
-            "change": change, "change_percent": percent, "open": _round(_at(values, 1)),
+            "change": change, "change_percent": percent, "open": _round(_positive(_at(values, 8))),
             "high": _round(high), "low": _round(low), "date": day, "update_time": clock,
             "source": "黄金价格网 jin.js",
             "source_time": _source_stamp(f"{day}T{clock}") if day and clock else None,
@@ -226,7 +232,7 @@ def cross_spread_row(precious, fx_live, daily, *, observed):
     if au_close and fx_rate and gc:
         row.update(fut_spread_usd_per_oz=round(round(au_close * TROY_OZ_PER_G / fx_rate, 2) - gc, 2),
                    fut_available=True)
-    times = [item.get("source_time") for item in precious.values() if item.get("source_time")]
+    times = [stamp for code in (AU9999, "XAUUSD", "GC") if (stamp := (precious.get(code) or {}).get("source_time"))]
     row["source_time"] = min(times) if times and row["available"] else None
     return row
 

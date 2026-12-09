@@ -108,11 +108,13 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 用户 2026-12-08 同意照 fin-data 接这几个来源，条件是两张表不进说明书、只按用户授权给 invstbot（公开站点账号 `lingwu`）。代码在 `financedb/realtime_precious.py`，表结构登记在 `financedb/realtime.py` 的 `RESTRICTED_REALTIME`（不在 `REALTIME_DATASETS`，所以不进 `realtime_catalog()` 和说明书 `/realtime`）。
 
-- `rt_precious`：代码 `XAUUSD`、`XAGUSD`、`GC` 来自黄金价格网 `jin.js` 的 `hf_XAU`、`hf_XAG`、`hf_GC`；`AU9999` 先读东方财富 push2 `ulist.np`（`secid=118.AU9999`，`ut` 可用 `FINANCEDB_EASTMONEY_UT` 覆盖），失败再读 `jin.js` 的 `SGE_AU9999`。列 `current_price`、`last_close`、`change`、`change_percent`（两位小数，采集时用现价和昨收算）、`open`、`high`、`low`、`date`、`update_time`、`source`。
+- `rt_precious`：代码 `XAUUSD`、`XAGUSD`、`GC` 来自黄金价格网 `jin.js` 的 `hf_XAU`、`hf_XAG`、`hf_GC`；`AUTD`（上金所 Au(T+D)，元/克，用户 2026-12-09 同意）来自同一文件的 `gds_AUTD`，不是 AU9999，不拿 AU9999 顶；`AU9999` 先读东方财富 push2 `ulist.np`（`secid=118.AU9999`，`ut` 可用 `FINANCEDB_EASTMONEY_UT` 覆盖），失败再读 `jin.js` 的 `SGE_AU9999`。列 `current_price`、`last_close`、`change`、`change_percent`（两位小数，采集时用现价和昨收算；fin-data 的 AUTD 涨跌幅是相对开盘价，切过来数值会变）、`open`、`high`、`low`、`date`、`update_time`、`source`。
+- `jin.js` 的 `hf_` 和 `gds_` 条目字段位置相同（2026-12-09 对线上 11 个条目核对）：0 现价，1 不用（空、0 或昨收的拷贝），2 买价，3 卖价，4 最高，5 最低，6 时间（北京时间），7 昨收，8 开盘，12 日期。2026-12-09 之前的版本把 1、2、3 当成开盘、最高、最低，那之前写进去的 `open`、`high`、`low` 不对；快照每轮覆盖，下一轮就更正。开盘为 0 时写空。最高、最低会按现价放宽。`gold_cross_spread` 的 `source_time` 只看 `AU9999`、`XAUUSD`、`GC` 三条腿。
 - `gold_cross_spread`：代码固定 `AU9999-XAU`，由同一轮 `rt_precious` 算：`spread_usd_per_oz = round(Au99.99×31.1034768/汇率, 2) − XAU`，`spread_pct` 三位小数；`fut_spread_usd_per_oz` 用本库 `fut_mapping`（`AU.SHF`）最新主力的 `fut_daily` 收盘对 `GC`。汇率先用腾讯 `whUSDCNY`，取不到用本库 `fx_daily` `USDCNH.FXCM` 最新 `bid_close`（`fx_source` 写明）。缺腿时 `available=false`、价差为空，不拿旧值顶。
 - 运营站实时循环在北京时间周一 06:00 至周六 06:00 每 120 秒刷新一次，手动刷新也会带上；必须设 `FINANCEDB_PRECIOUS_REALTIME=1` 才会请求这三个上游，默认不请求。不需要 Tushare Token，但运营站的实时循环仍要求已设 Token 才启动。
 - `/v1/realtime/{id}` 读这两张只走平台快照，不做逐请求的上游直连；`stale` 和 `age_seconds` 照原有规则算（超过 240 秒为 stale）。
-- 授权：部署后由开放站点管理员在 `/admin/users` 给 `lingwu` 勾选「实时行情（按用户授权）」下的 `rt_precious`、`gold_cross_spread`。
+- 授权：部署后由开放站点管理员在 `/admin/users` 给 `lingwu` 勾选「实时行情（按用户授权）」下的 `rt_precious`、`gold_cross_spread`。`AUTD` 是 `rt_precious` 的新代码，不用另勾。
+- 本地验证：`.venv/bin/python -m unittest tests.test_realtime_precious`，全用夹具、临时 SQLite。要连真实上游试跑，只在本地开发库上起运营站（`FINANCEDB_PRECIOUS_REALTIME=1 .venv/bin/python -m financedb --database-url sqlite:///data/dev.sqlite3 serve`，设好 Token 后在 `/operations` 点手动刷新）。
 
 `rt_k`、`rt_etf_k`、`rt_hk_k` 仍留在 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不走按用户授权。
 
