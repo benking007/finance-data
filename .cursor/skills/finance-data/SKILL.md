@@ -175,6 +175,8 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 
 `report_rc` 用同一预设：触顶后先用 `offset`/`limit` 核验续页。未分页响应已经多于 `row_limit`，且续页只复现这批记录时，整天直接完成。只复现恰好等于上限的样本时，仍按 `stock_basic` 逐代码补采。`report_rc` 没有业务键，子分片按整行核对样本记录都重现（`cap_verify_observed_rows`），缺一条就保留触顶样本、整日记为 partial。样本里不在名录中的代码（例如 `900932.BJ`）会一起补采，但不计入必须覆盖，不能让这一天一直失败。不为此改 `stock_basic` 的列或业务键，也不给 `report_rc` 加业务键。
 
+`dc_concept_cons` 每次最多 3000 行（`row_limit`），一天的成分常常超过这个数。先按 `trade_date` 整日请求一次，没触顶就整天完成；触顶时按当天 `dc_concept` 的 `theme_code` 逐题材各请求一次（`cap_split: ["theme_code"]`、`date_cap_code_source: "dc_concept"`，`code_param` 和 `partition_code_field` 都是 `theme_code`），每个子分片都核对回来的行都属于请求的题材，触顶样本里的记录必须在对应子分片里重现。不用 `offset`/`limit` 续页：这个接口的续页没有核验过。安全规则不放宽：当天 `dc_concept` 没有完整采集、为空，或触顶样本里有不在当天题材表里的 `theme_code`，整天失败（「触顶样本含名录外 theme_code …」）；单个题材也触顶时那个子分片失败（「达到单次行数上限 3000（trade_date=…, theme_code=…）」），整天不算完成，不保留触顶样本。工作台的按表任务和单表回刷会自动先跑 `dc_concept`。每天请求数约为 1 + 当天题材数（加 `dc_concept` 自己 1 次）。2026-12-09 之前没有拆分配置，触顶的日子都记了失败，分片 id 不变，回刷同一日期范围就会重试这些日子，已完成的日子跳过。
+
 `cn_annual_release` 的四个索引在 `ANNUAL_INDEXES`。外汇局 `https://www.safe.gov.cn/safe/whfx/index.html` 运行时返回 404，以前会让整表停止。某个索引不存在时跳过该来源：其余来源里带官方稿 URL 的行照常入库；这一窗没有这样的行，就记成空分区并完成。不把没有官方稿 URL 的行写入。表保持公开。
 
 `official_remaining` 里索引列出的单篇稿返回 404 时（`_articles` 管的 `cn_sf_flow`、`cn_budget_rev`、`cn_gov_fund`、`cn_house_sales`，以及 `cn_annual_release` 的年度稿、`cn_cb_assets` 的货币当局资产负债表），只跳过那一篇，其余稿照常入库，分区记成 complete（没有行就是 empty）。采集函数返回 `SourceRows`，`warnings` 里写「…不存在，已跳过：URL」，`_apply` 把它写进分区检查点的 `message` 和本次结果的 `message`，不计入 failed。已完成的分区不会因为这条警告重跑。索引页本身 404 的处理不变：`_index_pages` 首页 404 仍停表，`cn_annual_release` 缺索引仍跳过该来源。外汇局现栏目是 `https://www.safe.gov.cn/safe/whcb/index.html`，稿名是「官方储备资产」，年末数字在表格附件里，这次不从附件造行。

@@ -105,7 +105,7 @@ PR #2，合并提交 `06628736`。
 | `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日 | `hm_detail`、`stock_hsgt` |
 | `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日 | `ccass_hold` |
 | `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
-| `dc_concept_cons` | 东财概念题材成分 | `dc_member` |
+| `dc_concept_cons` | 东财概念题材成分。整日触顶 3000 行时按当日 `dc_concept` 的 `theme_code` 逐题材补采 | `dc_member` |
 
 自选和产品详情回复（Project 存储 `docs/watchlist-detail-reply.md` 第 6 项）又补了一张：
 

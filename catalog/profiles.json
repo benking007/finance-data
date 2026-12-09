@@ -32769,7 +32769,7 @@
       "category": "股票数据",
       "doc_id": 422,
       "doc_url": "https://tushare.pro/document/2?doc_id=422",
-      "description": "按官方接口采集东财概念题材成分，不是 dc_member。官网对题材接口写明只限个人学习和研究，未获得东方财富单独商业授权。历史从 2026-02-03 起。",
+      "description": "按官方接口采集东财概念题材成分，不是 dc_member。官网对题材接口写明只限个人学习和研究，未获得东方财富单独商业授权。历史从 2026-02-03 起。整日触顶时按当日 dc_concept 的题材代码逐个补采。",
       "api_name": "dc_concept_cons",
       "mode": "history",
       "key": [
@@ -32834,7 +32834,10 @@
         "trading_days": true,
         "exchange": "SSE",
         "date_param": "trade_date",
-        "code_param": "ts_code",
+        "code_param": "theme_code",
+        "cap_split": ["theme_code"],
+        "partition_code_field": "theme_code",
+        "date_cap_code_source": "dc_concept",
         "incremental_include_today": true,
         "incremental_release_time": "20:15"
       },
