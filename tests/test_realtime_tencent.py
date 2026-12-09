@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from financedb.accounts import Accounts
 from financedb.public_api import create_public_api
-from financedb.realtime import initialize_realtime, read_realtime, realtime_catalog, restricted_realtime_catalog
+from financedb.realtime import initialize_realtime, read_realtime, write_realtime, realtime_catalog, restricted_realtime_catalog
 from financedb.realtime_tencent import (
     GLOBAL_INDEX_ALIASES, GLOBAL_INDEXES, UsQuotes, global_index_open, parse_quotes, quote_time, tencent_enabled, update_global_index,
 )
@@ -257,6 +257,26 @@ class TencentRealtimeApiTest(unittest.TestCase):
         self.assertEqual(aapl["source_time"], "2026-12-08T21:00:01.000000Z")
         browser.get("/v1/realtime/rt_us_k", headers=self.header, params={"codes": "AAPL"})
         self.assertEqual(self.requests, ["https://qt.gtimg.cn/q=usAAPL,usBRK.B,usMSFT"])
+
+    def test_hong_kong_indices_allow_the_tencent_delay(self):
+        now = datetime.now(timezone.utc)
+
+        def row(code, minutes):
+            stamp = (now - timedelta(minutes=minutes)).isoformat()
+            return {"ts_code": code, "close": 1.0, "source_time": stamp, "collected_at": now.isoformat()}
+
+        ages = {"HSI": 15, "HSCEI": 19.5, "HSTECH": 21, "NDX": 5, "SPX": 3.5}
+        with closing(Store(self.database_url)) as store:
+            write_realtime(store, "rt_global_idx", {code: row(code, minutes) for code, minutes in ages.items()})
+        self.accounts.change_dataset_grants(["lingwu"], ["rt_global_idx"])
+        browser = self.client()
+        payload = browser.get("/v1/realtime/rt_global_idx", headers=self.header,
+                              params={"codes": "HSI,HSCEI,HSTECH,NDX,SPX,INX"}).json()
+        stale = {item["ts_code"]: item["stale"] for item in payload["rows"]}
+        # 20 minutes for the Hong Kong indices, the usual 240 seconds for US indices and their aliases.
+        self.assertEqual(stale, {"HSI": False, "HSCEI": False, "HSTECH": True, "NDX": True, "SPX": False,
+                                 "INX": False})
+        self.assertGreaterEqual(payload["rows"][0]["age_seconds"], 15 * 60)
 
     def test_us_quotes_need_the_switch(self):
         self.accounts.change_dataset_grants(["lingwu"], ["rt_us_k"])
