@@ -65,7 +65,7 @@ class PublicGrantsTest(unittest.TestCase):
         catalog = self.site.get("/auth/admin/datasets").json()["datasets"]
         self.assertEqual(catalog, grantable_datasets(load_profiles()))
         restricted = [item["id"] for item in catalog if item.get("restricted")]
-        self.assertEqual(restricted, ["rt_precious", "gold_cross_spread"])
+        self.assertEqual(restricted, ["rt_precious", "gold_cross_spread", "rt_global_idx", "rt_us_k"])
         official = [item["id"] for item in catalog if item["category"] == "官方公开数据"]
         self.assertTrue(official)
         self.assertEqual(self.site.get(self.grants_path(self.reader)).json(),
@@ -153,7 +153,7 @@ class PublicGrantsTest(unittest.TestCase):
         self.assertEqual(self.public.dataset_grants("analyst"), official)
 
         everything = set(run("analyst", "--all-datasets")["analyst"]["datasets"])
-        self.assertFalse({"rt_precious", "gold_cross_spread"} & everything)
+        self.assertFalse({"rt_precious", "gold_cross_spread", "rt_global_idx", "rt_us_k"} & everything)
         named = run("analyst", "--dataset", "rt_precious", "--dataset", "gold_cross_spread")["analyst"]["datasets"]
         self.assertTrue({"rt_precious", "gold_cross_spread"} <= set(named))
         cleared = run("analyst", "--all-datasets", "--revoke")["analyst"]["datasets"]

@@ -30,6 +30,7 @@ from .realtime import (
 )
 from .realtime_internet import InternetQuotes
 from .realtime_query import PLATFORM_REFRESH_SECONDS, RealtimeQuery, RealtimeUnavailable
+from .realtime_tencent import UsQuotes, tencent_enabled
 from .storage import Store
 from .web import parse_account_rate_limit
 
@@ -245,7 +246,8 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
                     limiter.endpoint_per_minute = min(limiter.endpoint_per_minute, DIRECT_REALTIME_REQUESTS_PER_MINUTE)
                     tushare = resources.enter_context(closing(TushareClient(tushare_token, attempts=1,
                                                                             timeout=2, workers=1, limiter=limiter)))
-            app.state.realtime_query = RealtimeQuery(cache_store, internet, tushare)
+            us_quotes = resources.enter_context(closing(UsQuotes())) if tencent_enabled() else None
+            app.state.realtime_query = RealtimeQuery(cache_store, internet, tushare, us_quotes)
             yield
 
     app = _new_app(origin, lifespan)

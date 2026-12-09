@@ -8,7 +8,9 @@ import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
 from .ingest import IngestError
-from .realtime import REALTIME_DATASETS, REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime
+from .realtime import (
+    REALTIME_DATASETS, REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime, realtime_tables,
+)
 
 
 STALE_SECONDS = 2 * PLATFORM_REFRESH_SECONDS
@@ -48,10 +50,11 @@ def _quote(row, code, layer, *, now):
 
 
 class RealtimeQuery:
-    def __init__(self, store, internet, tushare):
+    def __init__(self, store, internet, tushare, us_quotes=None):
         self.store = store
         self.internet = internet
         self.tushare = tushare
+        self.us_quotes = us_quotes
         self._live_slots = BoundedSemaphore(8)
 
     def quotes(self, dataset_id, codes):
@@ -60,14 +63,20 @@ class RealtimeQuery:
         def pending():
             return tuple(code for code in codes if code not in found)
 
-        def add(rows, layer):
+        def add(rows, layer, *, keep_stale=False):
             now = datetime.now(timezone.utc)
             for code in pending():
                 quote = _quote(rows.get(code), code, layer, now=now)
-                if quote is not None and (layer == "platform" or not quote["stale"]):
+                if quote is not None and (keep_stale or layer == "platform" or not quote["stale"]):
                     found[code] = quote
 
-        # Restricted snapshots have no per-request upstream; serve the stored snapshot.
+        # rt_us_k has no stored snapshot, so its only quote is the direct one, stale or not
+        # (outside US hours it is the last print). Other restricted tables serve the stored snapshot.
+        if dataset_id == "rt_us_k" and self.us_quotes is not None:
+            try:
+                add(self.us_quotes.fetch(codes), "internet", keep_stale=True)
+            except (httpx.HTTPError, OSError, ValueError):
+                pass
         live = dataset_id in REALTIME_DATASETS
         if live and self._live_slots.acquire(blocking=False):
             try:
@@ -87,7 +96,7 @@ class RealtimeQuery:
                         pass
             finally:
                 self._live_slots.release()
-        if self.store is not None and (codes_needed := pending()):
+        if self.store is not None and dataset_id in realtime_tables and (codes_needed := pending()):
             try:
                 add(read_realtime(self.store, dataset_id, codes_needed), "platform")
             except (SQLAlchemyError, OSError):
