@@ -187,6 +187,20 @@ class CcassHoldSameKeyTest(unittest.TestCase):
                 self.assertEqual(len(failed), 1)
                 self.assertEqual(failed[0]["status"], "failed")
                 self.assertEqual(failed[0]["params"], {"trade_date": stamp})
+                self.assertIn(f"trade_date={stamp}, ts_code=ETF67.HK", failed[0]["message"])
+                self.assertIn("不同字段：hold_nums, hold_ratio, name, shareholding", failed[0]["message"])
+                self.assertNotIn(ETF_OTHER_SHARES[stamp], failed[0]["message"])
+
+    def test_conflict_message_names_only_the_differing_columns(self):
+        rows = [
+            holding("00120.HK", "COSMOPOL INT'L", shares="1000"),
+            holding("00120.HK", "COSMOPOL INT'L", shares="1001"),
+        ]
+        report = self.collect(FixedClient(rows))
+        self.assertEqual(report["status"], "failed", report)
+        message = self.store.list_partitions("ccass_hold")[0]["message"]
+        self.assertIn(f"trade_date={STAMP}, ts_code=00120.HK", message)
+        self.assertTrue(message.endswith("不同字段：shareholding）"), message)
 
 
 if __name__ == "__main__":
