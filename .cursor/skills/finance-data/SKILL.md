@@ -104,10 +104,11 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 自选和产品详情（Project 存储 `docs/watchlist-detail-reply.md`，用户 2026-12-09 拍板）加的派生表，口径同样见 [datasets.md](datasets.md)：
   - `usd_index_daily`：ICE 六币种美元指数，输入 `fx_daily` 六个 `.FXCM` 的 `bid_close`，缺币种当天不写。`fx_daily` 按日期不带代码整天采，没有代码白名单，`USDSEK.FXCM` 跟着 Tushare 当天的返回一起进表，不用改采集；fin-data 的 DXY 也一直从 Tushare `fx_daily` 读这个代码。生产上有没有回补到 2010 年，看 `GET /v1/datasets/fx_daily` 的范围或工作台的已入库日期；缺了就在工作台对 `fx_daily` 做单表历史回刷，再回刷 `usd_index_daily`。
   - `eps_consensus`：由 `report_rc` 按预测年度汇总的卖方一致预期，180 天窗口、每家机构取最近一份、等权，对齐 fin-data `core/open_market_consensus.py`。只有有新研报的日子才有行，读「截至某天」的一致预期取 `calc_date` 不晚于那天的最近一行；那一行的窗口是从它的 `calc_date` 起算的，研报稀少的股票可能比今天早几个月，用 `calc_date` 判断新旧。`report_rc` 没回补到的区间，这张表也是空的，先在工作台回刷 `report_rc`。不做评级分布、预期修正动量（fin-data 产品 283、285），也不按最新年报定 FY1–FY3，由调用方按 `year` 选。
+  - `industry_peer_valuation`：申万一级、二级行业每天的 PE(TTM)、PB、年报 ROE 分布和总市值，统计口径对齐 fin-data `industry_valuation.py`。成分按 `index_member_all` 的纳入、剔除日期取当天在册的，所以要先在工作台更新 `index_member_all`，再回刷这张表；`daily_basic`、`fina_indicator` 没回补到的日期，这张表也没有或 ROE 为空。不存个股在行业里的分位和「最便宜、最贵前 5」名单，调用方用 `daily_basic` 和本表的分位自己比；只存 PE 最低、最高的成分股代码。不做申万三级。
 - 本地开发库试跑（只用于开发库，生产在工作台）：`python -m financedb --database-url sqlite:///data/dev.sqlite3 ingest history --dataset usd_index_daily --start 2024-01-01 --end 2024-12-31`。`ingest incremental --dataset <id>` 同理。
 - `equity_tech_indicator` 每天只用截至当天的 120 根日线，按当天复权因子前复权（即那天收盘后跑 `tech_snapshot.py` 得到的值）。以后除权不改已存的行，不用整段重算。
 - invstbot 在公开站点的账号是 `lingwu`。部署后由开放站点管理员在 `https://open-api.invstbot.com/admin/users` 找到 `lingwu`，在「数据集授权」里勾选这 14 张表后保存。保存是整体替换，要保留已勾的表：`daily`、`adj_factor`、`fund_daily`、`fund_adj`、`hk_daily`、`hk_adjfactor`、`us_daily`、`us_adjfactor`、`daily_basic`、`issuer_bullion_holding`、`equity_tech_indicator`、`metal_indicator_daily`、`gold_factor_daily`、`bullion_holding_change`。
-- 自选和产品详情新加的表（`usd_index_daily`、`ggt_top10` 等）上线后要另外勾给 `lingwu`，同样保留已勾的表。
+- 自选和产品详情新加的表（`usd_index_daily`、`ggt_top10`、`eps_consensus`、`industry_peer_valuation`）上线后要另外勾给 `lingwu`，同样保留已勾的表。
 
 ## 贵金属实时
 

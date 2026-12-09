@@ -18,7 +18,7 @@ from financedb.web import HistoryBackfillInput
 
 COMPUTED = [
     "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change", "usd_index_daily",
-    "eps_consensus",
+    "eps_consensus", "industry_peer_valuation",
 ]
 SAVED_MYSQL = {"kind": "mysql", "encrypted_password": None,
                "mysql": {"host": "db.internal", "port": 3306, "database": "finance", "username": "finance", "tls": False}}

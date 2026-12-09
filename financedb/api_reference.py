@@ -479,6 +479,14 @@ _OFFICIAL_SAMPLES = {
             "max_price": "12.5", "min_price": "9.8", "window_days": 180,
         },
     },
+    "industry_peer_valuation": {
+        "query": {"code": "801780.SI", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "trade_date": "20240102", "level": "L1", "ind_code": "801780.SI", "ind_name": "银行", "n_members": 42,
+            "pe_count": 42, "pe_p25": "4.6", "pe_median": "5.1", "pe_p75": "6.3", "pb_median": "0.55",
+            "roe_median": "10.2", "pe_min_code": "601169.SH", "total_mv_sum": "1050000000",
+        },
+    },
 }
 
 

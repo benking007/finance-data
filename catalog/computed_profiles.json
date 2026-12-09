@@ -613,6 +613,218 @@
       "date_field": "calc_date",
       "history_start": "2010-01-01",
       "code_field": "ts_code"
+    },
+    {
+      "id": "industry_peer_valuation",
+      "title": "申万行业估值分布",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "按申万一级、二级行业汇总 A 股成分股的 PE(TTM)、PB、ROE 分布和总市值，统计口径同 fin-data composite_routes/industry_valuation.py：PE、PB 只算大于 0 的值，分位按线性插值。成分按 index_member_all 的纳入、剔除日期取当天在册的（同一只股票当天落在两段时取纳入较晚的一段），估值取 daily_basic 当天的值，ROE 取 fina_indicator 截至当天已公告的最近一期年报（end_date 为 12-31）。daily_basic 当天没有数据就不写那天。",
+      "api_name": "industry_peer_valuation",
+      "key": [
+        "trade_date",
+        "level",
+        "ind_code"
+      ],
+      "fields": [
+        "trade_date",
+        "level",
+        "ind_code",
+        "ind_name",
+        "n_members",
+        "pe_count",
+        "pe_min",
+        "pe_p25",
+        "pe_median",
+        "pe_p75",
+        "pe_max",
+        "pe_mean",
+        "pb_count",
+        "pb_min",
+        "pb_p25",
+        "pb_median",
+        "pb_p75",
+        "pb_max",
+        "pb_mean",
+        "roe_count",
+        "roe_min",
+        "roe_p25",
+        "roe_median",
+        "roe_p75",
+        "roe_max",
+        "roe_mean",
+        "pe_min_code",
+        "pe_max_code",
+        "total_mv_sum",
+        "total_mv_median"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日（daily_basic 日期）"
+        },
+        "level": {
+          "type": "str",
+          "default": true,
+          "description": "申万层级：L1 或 L2"
+        },
+        "ind_code": {
+          "type": "str",
+          "default": true,
+          "description": "申万行业代码，如 801080.SI"
+        },
+        "ind_name": {
+          "type": "str",
+          "default": true,
+          "description": "申万行业名称"
+        },
+        "n_members": {
+          "type": "int",
+          "default": true,
+          "description": "当天在该行业、且当天有 daily_basic 的成分股数"
+        },
+        "pe_count": {
+          "type": "int",
+          "default": true,
+          "description": "PE(TTM)，只算大于 0 的：参与计算的股票数"
+        },
+        "pe_min": {
+          "type": "float",
+          "default": true,
+          "description": "PE(TTM)，只算大于 0 的：最小值"
+        },
+        "pe_p25": {
+          "type": "float",
+          "default": true,
+          "description": "PE(TTM)，只算大于 0 的：25 分位（线性插值）"
+        },
+        "pe_median": {
+          "type": "float",
+          "default": true,
+          "description": "PE(TTM)，只算大于 0 的：中位数"
+        },
+        "pe_p75": {
+          "type": "float",
+          "default": true,
+          "description": "PE(TTM)，只算大于 0 的：75 分位（线性插值）"
+        },
+        "pe_max": {
+          "type": "float",
+          "default": true,
+          "description": "PE(TTM)，只算大于 0 的：最大值"
+        },
+        "pe_mean": {
+          "type": "float",
+          "default": true,
+          "description": "PE(TTM)，只算大于 0 的：均值"
+        },
+        "pb_count": {
+          "type": "int",
+          "default": true,
+          "description": "PB，只算大于 0 的：参与计算的股票数"
+        },
+        "pb_min": {
+          "type": "float",
+          "default": true,
+          "description": "PB，只算大于 0 的：最小值"
+        },
+        "pb_p25": {
+          "type": "float",
+          "default": true,
+          "description": "PB，只算大于 0 的：25 分位（线性插值）"
+        },
+        "pb_median": {
+          "type": "float",
+          "default": true,
+          "description": "PB，只算大于 0 的：中位数"
+        },
+        "pb_p75": {
+          "type": "float",
+          "default": true,
+          "description": "PB，只算大于 0 的：75 分位（线性插值）"
+        },
+        "pb_max": {
+          "type": "float",
+          "default": true,
+          "description": "PB，只算大于 0 的：最大值"
+        },
+        "pb_mean": {
+          "type": "float",
+          "default": true,
+          "description": "PB，只算大于 0 的：均值"
+        },
+        "roe_count": {
+          "type": "int",
+          "default": true,
+          "description": "最近一期已披露年报的 ROE（%），含负值：参与计算的股票数"
+        },
+        "roe_min": {
+          "type": "float",
+          "default": true,
+          "description": "最近一期已披露年报的 ROE（%），含负值：最小值"
+        },
+        "roe_p25": {
+          "type": "float",
+          "default": true,
+          "description": "最近一期已披露年报的 ROE（%），含负值：25 分位（线性插值）"
+        },
+        "roe_median": {
+          "type": "float",
+          "default": true,
+          "description": "最近一期已披露年报的 ROE（%），含负值：中位数"
+        },
+        "roe_p75": {
+          "type": "float",
+          "default": true,
+          "description": "最近一期已披露年报的 ROE（%），含负值：75 分位（线性插值）"
+        },
+        "roe_max": {
+          "type": "float",
+          "default": true,
+          "description": "最近一期已披露年报的 ROE（%），含负值：最大值"
+        },
+        "roe_mean": {
+          "type": "float",
+          "default": true,
+          "description": "最近一期已披露年报的 ROE（%），含负值：均值"
+        },
+        "pe_min_code": {
+          "type": "str",
+          "default": true,
+          "description": "PE(TTM) 最低的成分股"
+        },
+        "pe_max_code": {
+          "type": "str",
+          "default": true,
+          "description": "PE(TTM) 最高的成分股"
+        },
+        "total_mv_sum": {
+          "type": "float",
+          "default": true,
+          "description": "成分股总市值合计（万元）"
+        },
+        "total_mv_median": {
+          "type": "float",
+          "default": true,
+          "description": "成分股总市值中位数（万元）"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 31,
+        "date_format": "%Y%m%d",
+        "incremental_days": 10,
+        "sample_days": 3,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "18:30"
+      },
+      "date_field": "trade_date",
+      "history_start": "2010-01-01",
+      "code_field": "ind_code"
     }
   ]
 }

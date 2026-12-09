@@ -21,11 +21,12 @@ import re
 from statistics import fmean, median, pstdev
 
 from .ingest import IngestError, _check_cancelled
+from .storage import normalize_date
 
 
 COMPUTED_DATASET_IDS = frozenset({
     "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
-    "usd_index_daily", "eps_consensus",
+    "usd_index_daily", "eps_consensus", "industry_peer_valuation",
 })
 NAN = float("nan")
 
@@ -875,6 +876,128 @@ def _eps_consensus_rows(store, profile, params, cancelled):
     return rows
 
 
+# --- industry_peer_valuation -----------------------------------------------
+
+# Stats follow fin-data composite_routes/industry_valuation.py: PE(TTM) and PB use positive values only,
+# quantiles interpolate linearly. ROE is the latest annual report disclosed by the trade date.
+PEER_LEVELS = ("L1", "L2")
+PEER_STATS = ("count", "min", "p25", "median", "p75", "max", "mean")
+ROE_LOOKBACK_DAYS = 800
+
+
+def _quantile(values, q):
+    position = (len(values) - 1) * q
+    low, high = math.floor(position), math.ceil(position)
+    return values[low] if low == high else values[low] * (high - position) + values[high] * (position - low)
+
+
+def _stats(prefix, values):
+    values = sorted(values)
+    if not values:
+        return {f"{prefix}_count": 0}
+    return {f"{prefix}_count": len(values), f"{prefix}_min": _out(values[0]), f"{prefix}_p25": _out(_quantile(values, 0.25)),
+            f"{prefix}_median": _out(_quantile(values, 0.5)), f"{prefix}_p75": _out(_quantile(values, 0.75)),
+            f"{prefix}_max": _out(values[-1]), f"{prefix}_mean": _out(fmean(values))}
+
+
+def _memberships(rows):
+    """{ts_code: [(in ISO, out ISO or "", {level: (code, name)})]} from index_member_all."""
+    members = {}
+    for row in rows:
+        code, start = row.get("ts_code"), row.get("_date")
+        if not code or not start:
+            continue
+        levels = {level: (row.get(f"{level.lower()}_code"), row.get(f"{level.lower()}_name")) for level in PEER_LEVELS}
+        members.setdefault(code, []).append((start, normalize_date(row.get("out_date")), levels))
+    for spans in members.values():
+        spans.sort(key=lambda span: span[0], reverse=True)
+    return members
+
+
+def _industry_on(spans, day):
+    """Industry levels of one stock on ``day``; a stock in two spans that day keeps the later entry."""
+    for start, end, levels in spans:
+        if start <= day and (not end or end >= day):
+            return levels
+    return None
+
+
+def _annual_roe(rows):
+    """{ts_code: (ann ISO dates ascending, latest-annual ROE known on each)} from fina_indicator."""
+    reports = {}
+    for row in rows:
+        roe, announced = _float(row.get("roe")), normalize_date(row.get("ann_date"))
+        if row["_date"].endswith("-12-31") and roe is not None and announced:
+            reports.setdefault(row["ts_code"], []).append((announced, row["_date"], roe))
+    output = {}
+    for code, items in reports.items():
+        items.sort()
+        days, values, best = [], [], None
+        for announced, period, roe in items:
+            if best is None or period >= best[0]:
+                best = (period, roe)
+            days.append(announced)
+            values.append(best[1])
+        output[code] = (days, values)
+    return output
+
+
+def industry_peer_rows(daily, members, roe, *, first, last):
+    """One row per trade date, level and Shenwan industry from ``daily`` = {ISO date: [daily_basic rows]}."""
+    output = []
+    for day in sorted(daily):
+        if not first <= day <= last:
+            continue
+        groups = {}
+        for row in daily[day]:
+            levels = _industry_on(members.get(row["ts_code"], ()), day)
+            if levels is None:
+                continue
+            for level, (code, name) in levels.items():
+                if code:
+                    groups.setdefault((level, code), {"name": name, "rows": []})["rows"].append(row)
+        for (level, code), group in sorted(groups.items()):
+            rows = group["rows"]
+            pe = [(value, row["ts_code"]) for row in rows if (value := _float(row.get("pe_ttm"))) is not None and value > 0]
+            pb = [value for row in rows if (value := _float(row.get("pb"))) is not None and value > 0]
+            mv = [value for row in rows if (value := _float(row.get("total_mv"))) is not None and value > 0]
+            roes = []
+            for row in rows:
+                days, values = roe.get(row["ts_code"], ((), ()))
+                position = bisect_right(days, day)
+                if position:
+                    roes.append(values[position - 1])
+            item = {"trade_date": _compact(day), "level": level, "ind_code": code, "ind_name": group["name"],
+                    "n_members": len(rows)}
+            item.update(_stats("pe", [value for value, _code in pe]))
+            item.update(_stats("pb", pb))
+            item.update(_stats("roe", roes))
+            if pe:
+                item["pe_min_code"] = min(pe)[1]
+                item["pe_max_code"] = max(pe)[1]
+            if mv:
+                item.update(total_mv_sum=_out(sum(mv)), total_mv_median=_out(_quantile(sorted(mv), 0.5)))
+            output.append(item)
+    return output
+
+
+def _industry_peer_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    members = _memberships(store.scan_rows(
+        "index_member_all", ("ts_code", "in_date", "out_date", *(f"{level.lower()}_{part}" for level in PEER_LEVELS
+                                                                  for part in ("code", "name")))))
+    _check_cancelled(cancelled)
+    roe = _annual_roe(store.scan_rows("fina_indicator", ("ts_code", "end_date", "ann_date", "roe"),
+                                      start=first - timedelta(days=ROE_LOOKBACK_DAYS), end=last))
+    _check_cancelled(cancelled)
+    daily = {}
+    for row in store.scan_rows("daily_basic", ("ts_code", "trade_date", "pe_ttm", "pb", "total_mv"), start=first, end=last):
+        if row["_date"]:
+            daily.setdefault(row["_date"], []).append(row)
+    _check_cancelled(cancelled)
+    return industry_peer_rows(daily, members, roe, first=_iso(first), last=_iso(last))
+
+
 # --- bullion_holding_change ------------------------------------------------
 
 def _decimal(value):
@@ -930,6 +1053,7 @@ HANDLERS = {
     "bullion_holding_change": _bullion_rows,
     "usd_index_daily": _usd_index_rows,
     "eps_consensus": _eps_consensus_rows,
+    "industry_peer_valuation": _industry_peer_rows,
 }
 
 
