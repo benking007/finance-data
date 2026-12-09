@@ -8,7 +8,7 @@ from financedb.catalog import load_profiles, needs_tushare
 from financedb.computed import (
     TECH_DAYS, bullion_change_rows, compute_crowding, compute_etf_entry, compute_factor_history, compute_gsr,
     compute_sge_premium, compute_smart_money, equity_rows_for_code, metal_indicator_rows, rolling_beta,
-    rolling_percentile, tech_indicators, usd_index_rows, eps_consensus_rows,
+    rolling_percentile, tech_indicators, usd_index_rows, eps_consensus_rows, industry_peer_rows,
 )
 from financedb.ingest import run_ingestion
 from financedb.ops import history_backfill_tree
@@ -293,6 +293,49 @@ class EpsConsensusTest(unittest.TestCase):
         self.assertEqual(eps_consensus_rows("600000.SH", rows, first="2024-01-01", last="2024-01-31"), [])
 
 
+BANK = {"L1": ("801780.SI", "银行"), "L2": ("801782.SI", "国有大型银行Ⅱ")}
+STEEL = {"L1": ("801040.SI", "钢铁"), "L2": ("801045.SI", "普钢")}
+
+
+class IndustryPeerTest(unittest.TestCase):
+    def test_point_in_time_members_and_positive_valuations(self):
+        members = {
+            "A": [("2020-01-01", "", BANK)],
+            "B": [("2020-01-01", "", BANK)],
+            "C": [("2024-01-03", "", BANK), ("2010-01-01", "2024-01-03", STEEL)],
+            "D": [("2024-01-03", "", BANK)],
+        }
+        roe = {"A": (["2023-04-01", "2024-03-30"], [10.0, 12.0]), "B": (["2023-04-20"], [-2.0])}
+        daily = {"2024-01-02": [
+            {"ts_code": "A", "pe_ttm": 5.0, "pb": 0.5, "total_mv": 100.0},
+            {"ts_code": "B", "pe_ttm": -3.0, "pb": 0.7, "total_mv": 300.0},
+            {"ts_code": "C", "pe_ttm": 8.0, "pb": None, "total_mv": 50.0},
+            {"ts_code": "D", "pe_ttm": 9.0, "pb": 1.0, "total_mv": 70.0},
+            {"ts_code": "E", "pe_ttm": 9.0, "pb": 1.0, "total_mv": 70.0},
+        ], "2024-01-03": [
+            {"ts_code": "C", "pe_ttm": 7.0, "pb": 0.9, "total_mv": 50.0},
+            {"ts_code": "A", "pe_ttm": 4.0, "pb": 0.5, "total_mv": 100.0},
+            {"ts_code": "B", "pe_ttm": 6.0, "pb": 0.6, "total_mv": 300.0},
+        ]}
+        rows = industry_peer_rows(daily, members, roe, first="2024-01-02", last="2024-01-31")
+        by_key = {(row["trade_date"], row["ind_code"]): row for row in rows}
+        self.assertEqual(sorted(by_key), [("20240102", "801040.SI"), ("20240102", "801045.SI"),
+                                          ("20240102", "801780.SI"), ("20240102", "801782.SI"),
+                                          ("20240103", "801780.SI"), ("20240103", "801782.SI")])
+        bank = by_key[("20240102", "801780.SI")]
+        self.assertEqual((bank["level"], bank["ind_name"], bank["n_members"]), ("L1", "银行", 2))
+        self.assertEqual((bank["pe_count"], bank["pe_median"], bank["pe_min_code"]), (1, 5.0, "A"))
+        self.assertEqual((bank["pb_count"], bank["pb_p25"], bank["pb_p75"]), (2, 0.55, 0.65))
+        self.assertEqual((bank["roe_count"], bank["roe_min"], bank["roe_max"]), (2, -2.0, 10.0))
+        self.assertEqual((bank["total_mv_sum"], bank["total_mv_median"]), (400.0, 200.0))
+        moved = by_key[("20240103", "801780.SI")]
+        self.assertEqual(moved["n_members"], 3)
+        self.assertEqual((moved["pe_min"], moved["pe_median"], moved["pe_max"], moved["pe_max_code"]),
+                         (4.0, 6.0, 7.0, "C"))
+        self.assertNotIn(("20240103", "801040.SI"), by_key)
+        self.assertEqual(by_key[("20240102", "801045.SI")]["pb_count"], 0)
+
+
 class ComputedIngestTest(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -307,7 +350,7 @@ class ComputedIngestTest(unittest.TestCase):
 
     def test_profiles_are_computed_and_do_not_need_tushare(self):
         for dataset_id in ("equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
-                           "usd_index_daily", "eps_consensus"):
+                           "usd_index_daily", "eps_consensus", "industry_peer_valuation"):
             profile = self.profiles[dataset_id]
             self.assertEqual(profile["category"], "派生指标")
             self.assertFalse(needs_tushare(profile))
@@ -422,6 +465,36 @@ class ComputedIngestTest(unittest.TestCase):
                          [("20240105", "2024", 2)])
         self.assertEqual(float(row[0]["eps_avg"]), 1.2)
         self.assertEqual(self.store.row_count("eps_consensus"), 2)
+
+    def test_industry_peer_valuation_reads_local_tables(self):
+        self.seed("index_member_all", [
+            {"l1_code": "801780.SI", "l1_name": "银行", "l2_code": "801782.SI", "l2_name": "国有大型银行Ⅱ",
+             "l3_code": "857821.SI", "l3_name": "国有大型银行Ⅲ", "ts_code": code, "name": code,
+             "in_date": "20100101", "out_date": None, "is_new": "Y"}
+            for code in ("601398.SH", "601939.SH")
+        ])
+        self.seed("fina_indicator", [
+            {"ts_code": "601398.SH", "ann_date": "20230330", "end_date": "20221231", "roe": 10.5},
+            {"ts_code": "601398.SH", "ann_date": "20231030", "end_date": "20230930", "roe": 7.0},
+            {"ts_code": "601939.SH", "ann_date": "20230330", "end_date": "20221231", "roe": 11.5},
+        ])
+        self.seed("daily_basic", [
+            {"ts_code": code, "trade_date": "20240102", "pe_ttm": pe, "pb": 0.5, "total_mv": 1000.0}
+            for code, pe in (("601398.SH", 5.0), ("601939.SH", 6.0))
+        ])
+
+        class NoUpstream:
+            def query(self, *_args, **_kwargs):
+                raise AssertionError("computed datasets must not call an upstream")
+
+        result = run_ingestion(self.store, self.profiles, ["industry_peer_valuation"], client=NoUpstream(),
+                               mode="history", start="2024-01-01", end="2024-01-31", today="2024-03-01")
+        self.assertEqual(result["datasets"][0]["status"], "complete", result)
+        (row,) = self.store.query_rows(self.profiles["industry_peer_valuation"], code="801782.SI", limit=10)["rows"]
+        self.assertEqual((row["level"], row["n_members"], row["pe_count"]), ("L2", 2, 2))
+        self.assertEqual(float(row["pe_median"]), 5.5)
+        self.assertEqual(float(row["roe_median"]), 11.0)
+        self.assertEqual(self.store.row_count("industry_peer_valuation"), 2)
 
 
 if __name__ == "__main__":
