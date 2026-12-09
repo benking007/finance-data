@@ -17,10 +17,10 @@ from financedb.catalog import load_profiles
 from financedb.fin_data_import import map_snapshot
 from financedb.ingest import run_ingestion
 from financedb.official_remaining import (
-    BIS_POLICY_AREAS, HUBEI_PINNED, SF_FLOW_ITEMS, _today, parse_bis_policy, parse_cftc_other,
+    BIS_POLICY_AREAS, HUBEI_PINNED, QQQ_URL, SF_FLOW_ITEMS, SPY_PAGE, _today, parse_bis_policy, parse_cftc_other,
     parse_ecb_fx, parse_ecb_key_rates, parse_etf_holdings, parse_fed_package, parse_fiscal_year, parse_fx_year,
-    parse_gas_storage, parse_gov_fund, parse_hubei_labor, parse_ishares_snapshot, parse_lme_stock,
-    parse_sf_flow,
+    parse_gas_storage, parse_gov_fund, parse_hubei_labor, parse_invesco_holdings, parse_ishares_snapshot,
+    parse_lme_stock, parse_sf_flow,
 )
 from financedb.official_sources import OFFICIAL_DATASET_IDS, OfficialClient
 from financedb.ingest import IngestError
@@ -103,6 +103,45 @@ def xlsx(sheets):
                          + strings + "</sst>")
     return payload.getvalue()
 
+
+# Layout of SSGA's holdings-daily-us-en-spy.xlsx as served on 2026-12-09:
+# three label rows, the date as "As of DD-Mon-YYYY", a blank row, then the
+# table. Issuers, identifiers and numbers are synthetic.
+SPY_SSGA_ROWS = [
+    ["Fund Name:", "Example S&P 500 ETF Trust"],
+    ["Ticker Symbol:", "SPY"],
+    ["Holdings:", "As of 07-Dec-2026"],
+    [],
+    ["Name", "Ticker", "Identifier", "SEDOL", "Weight", "Sector", "Shares Held", "Local Currency"],
+    ["ALPHA CORP", "AAA", "000000001", "0000001", 7.5, "-", 1000.0, "USD"],
+    ["BETA CORP CLASS B", "BBB.B", "000000002", "0000002", 0.25, "-", 200.0, "USD"],
+    ["DOLLAR STORES INC", "DLR", "000000003", "0000003", 0.05, "-", 30.0, "USD"],
+    ["US DOLLAR", "-", "999USDZ92", "-", 0.15, "-", 12345.67, "USD"],
+    ["CONTRA GAMMA INCORPO", "0000000D", "000000004", "-", 0.000003, "-", 40.0, "USD"],
+    [],
+    ["Past performance does not guarantee future results."],
+]
+
+# Shape of Invesco's dng-api holdings JSON for QQQ as served on 2026-12-09.
+QQQ_INVESCO_JSON = {
+    "cusip": "QQQ", "effectiveDate": "2026-12-07", "effectiveBusinessDate": "2026-12-07", "totalNumberOfHoldings": 7,
+    "holdings": [
+        {"ticker": "AAA", "issuerName": "Alpha Corp", "units": 500, "percentageOfTotalNetAssets": 8.5,
+         "securityTypeName": "Common Stock", "securityTypeCode": "COM"},
+        {"ticker": "DDD", "issuerName": "Delta &amp; Sons NV", "units": 60, "percentageOfTotalNetAssets": 0.6,
+         "securityTypeName": "American Depository Receipt - NY", "securityTypeCode": "DRNY"},
+        {"ticker": "NQZ6", "issuerName": "CME E-Mini NASDAQ 100 Index Future", "units": 10, "percentageOfTotalNetAssets": 0.15,
+         "securityTypeName": "Index Future", "securityTypeCode": "IFUT"},
+        {"ticker": "USD", "issuerName": "CASH &amp; EQUIVALENTS", "units": 1000.5, "percentageOfTotalNetAssets": 0.1,
+         "securityTypeName": "Currency", "securityTypeCode": "CURR"},
+        {"ticker": None, "issuerName": "CASH COLLATERAL", "units": 900.1, "percentageOfTotalNetAssets": 0.02,
+         "securityTypeName": "Currency Collateral", "securityTypeCode": "CURRCOL"},
+        {"ticker": None, "issuerName": "CONTRA FUTURE FUTURE DEC 18 26", "units": -10, "percentageOfTotalNetAssets": -0.15,
+         "securityTypeName": "Synthetic Cash", "securityTypeCode": "SYN"},
+        {"ticker": "USDPDV", "issuerName": "USD Pending Dividends", "units": 5, "percentageOfTotalNetAssets": 0.001,
+         "securityTypeName": "Currency", "securityTypeCode": "CURR"},
+    ],
+}
 
 SF_ROW = "".join(f"<tr><td>其中：{name}</td><td>{index + 1}</td></tr>" for index, name in enumerate(SF_FLOW_ITEMS))
 
@@ -491,6 +530,63 @@ class RemainingParserTest(unittest.TestCase):
         saved = store.query_rows(profiles["lme_closing_stock"], code="CA")["rows"]
         self.assertEqual(saved[0]["inventory_close"], "1")
         self.assertEqual(len(store.query_rows(profiles["lme_closing_stock"])["rows"]), 9)
+
+    def test_etf_holdings_parse_live_layouts(self):
+        spy = parse_etf_holdings(xlsx([("holdings", SPY_SSGA_ROWS)]), "SPY")
+        self.assertEqual([row["ticker"] for row in spy], ["AAA", "BBB.B", "DLR"])
+        self.assertEqual({row["holdings_date"] for row in spy}, {"2026-12-07"})
+        self.assertEqual(spy[0], {
+            "fund": "SPY", "holdings_date": "2026-12-07", "ticker": "AAA", "name": "ALPHA CORP",
+            "weight": "7.5", "shares": "1000", "source": "SSGA",
+        })
+        qqq = parse_invesco_holdings(json.dumps(QQQ_INVESCO_JSON).encode(), "QQQ")
+        self.assertEqual([row["ticker"] for row in qqq], ["AAA", "DDD"])
+        self.assertEqual(qqq[1], {
+            "fund": "QQQ", "holdings_date": "2026-12-07", "ticker": "DDD", "name": "Delta & Sons NV",
+            "weight": "0.6", "shares": "60", "source": "Invesco",
+        })
+        shell = b"<!--\n* This file is created specifically ...\n-->\n<!DOCTYPE html><html></html>"
+        with self.assertRaisesRegex(IngestError, "QQQ 持仓接口不是 JSON（上游返回了网页）"):
+            parse_invesco_holdings(shell, "QQQ")
+        with self.assertRaisesRegex(IngestError, "SPY 持仓文件不是 xlsx（上游返回了网页）"):
+            parse_etf_holdings(shell, "SPY")
+        undated = [row for row in SPY_SSGA_ROWS if row[:1] != ["Holdings:"]]
+        with self.assertRaisesRegex(IngestError, "SPY 持仓文件前 12 行找不到持仓日"):
+            parse_etf_holdings(xlsx([("holdings", undated)]), "SPY")
+        with self.assertRaisesRegex(IngestError, "QQQ 持仓接口没有 effectiveDate"):
+            parse_invesco_holdings(json.dumps({**QQQ_INVESCO_JSON, "effectiveDate": None}).encode(), "QQQ")
+
+    def test_etf_constituent_ingests_both_funds_and_rejects_bad_shard_without_rows(self):
+        qqq_body = {"value": json.dumps(QQQ_INVESCO_JSON)}
+
+        def respond(request):
+            url = str(request.url)
+            if url == SPY_PAGE:
+                return httpx.Response(200, text='<html><a href="/library-content/x/holdings-daily-us-en-spy.xlsx">Daily</a></html>')
+            if url.endswith("holdings-daily-us-en-spy.xlsx"):
+                return httpx.Response(200, content=xlsx([("holdings", SPY_SSGA_ROWS)]))
+            if url == QQQ_URL:
+                return httpx.Response(200, text=qqq_body["value"])
+            raise AssertionError(url)
+
+        store = Store(self._url())
+        self.addCleanup(store.close)
+        store.initialize()
+        profiles = load_profiles()
+        window = {"mode": "history", "start": "2026-12-07", "end": "2026-12-07", "today": "2026-12-09"}
+        qqq_body["value"] = "<!DOCTYPE html><html></html>"
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        failed = run_ingestion(store, profiles, ["us_etf_constituent"], client=client, **window)
+        self.assertEqual(failed["datasets"][0]["status"], "failed", failed)
+        self.assertIn("QQQ 持仓接口不是 JSON", failed["datasets"][0]["message"])
+        self.assertEqual(store.query_rows(profiles["us_etf_constituent"])["rows"], [])
+        qqq_body["value"] = json.dumps(QQQ_INVESCO_JSON)
+        done = run_ingestion(store, profiles, ["us_etf_constituent"], client=client, **window)
+        client.close()
+        self.assertEqual(done["datasets"][0]["status"], "complete", done)
+        saved = store.query_rows(profiles["us_etf_constituent"], limit=50)["rows"]
+        self.assertEqual(sorted((row["fund"], row["ticker"]) for row in saved),
+                         [("QQQ", "AAA"), ("QQQ", "DDD"), ("SPY", "AAA"), ("SPY", "BBB.B"), ("SPY", "DLR")])
 
     def _url(self):
         temp = TemporaryDirectory()

@@ -179,6 +179,8 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 `issuer_bullion_holding` 的 IAU、SLV 来自 iShares 产品页。页面把标签、数值和「as of」日期放在不同的标签里，中间夹着 React 注释，`parse_ishares_snapshot` 先去掉注释、脚本和标签再匹配「Tonnes in Trust / Ounces in Trust / Net Assets of Fund … as of …」。2026-12-08 之前的版本匹配不上，所以表里没有 IAU、SLV 行。iShares 没有历史档案，这两只只从修复后第一次采集起累积，不从 fin-data 导入。列和业务键不变。
 
+`us_etf_constituent` 两个来源（2026-12-09 对线上核对）：SPY 读 SSGA `holdings-daily-us-en-spy.xlsx`，持仓日写在第 3 行，形如「As of 07-Dec-2026」，`parse_etf_holdings` 去掉「As of」再解析；2026-12-09 之前的版本不认这个前缀，整表一直报「SPY 持仓文件没有代码、权重或持仓日」，表里没有行。QQQ 原来的 `invesco.com/...holdings/0?action=download` 现在返回网站 HTML 外壳，改读 Invesco 产品页自己用的 JSON 接口 `dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/QQQ/holdings/fund?idType=ticker&productType=ETF`（`parse_invesco_holdings`，`effectiveDate` 是持仓日，`percentageOfTotalNetAssets` 是权重，`units` 是持股数）；`securityTypeCode` 为 `CURR`、`CURRCOL`、`SYN`、`IFUT`、`FUT` 的现金、抵押品和期货不入库，SPY 的「US DOLLAR」和「CONTRA <公司>」残留行也不入库。两只基金在同一分片里，任何一只解析失败整片记失败、不写行；上游给了网页时报错写「持仓文件不是 xlsx（上游返回了网页）」或「持仓接口不是 JSON」。上游只有当天快照，每个历史窗口都会重下同一份文件，只有包含持仓日的窗口落行。列和业务键不变。
+
 `fred_us_series` 的同比 `value` 在 `_fred_rows` 入库前量化到 18 位小数。`raw_value`、业务键和其他列不变。
 
 ## 习惯

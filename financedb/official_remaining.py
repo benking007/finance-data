@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import csv
 import html
 import io
+import json
 import re
 
 from .ingest import IngestError, RequestError, SourceRows
@@ -97,7 +98,11 @@ ISHARES = {
 }
 SPY_URL = "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spy.xlsx"
 SPY_PAGE = "https://www.ssga.com/us/en/intermediary/etfs/spdr-sp-500-etf-trust-spy"
-QQQ_URL = "https://www.invesco.com/us/financial-products/etfs/holdings/main/holdings/0?audienceType=Investor&action=download&ticker=QQQ"
+# Invesco's old ...holdings/0?action=download link now serves the site's HTML
+# shell; the fund page reads holdings from this JSON endpoint instead.
+QQQ_URL = "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/QQQ/holdings/fund?idType=ticker&productType=ETF"
+# Cash, collateral, synthetic cash and index futures are not constituents.
+INVESCO_NON_CONSTITUENT_TYPES = {"CURR", "CURRCOL", "SYN", "IFUT", "FUT"}
 FED_PACKAGES = {
     "H6": "798e2796917702a5f8423426ba7e6b42",
     "H10": "60f32914ab61dfab590e0e470153e3ae",
@@ -543,6 +548,10 @@ def parse_ishares_snapshot(raw: str, ticker: str) -> list[dict]:
 
 
 def parse_etf_holdings(raw: bytes, fund: str) -> list[dict]:
+    if not raw.startswith(b"PK"):
+        head = raw[:200].lstrip().lower()
+        kind = "网页" if head.startswith((b"<", b"<!")) else "非 xlsx 内容"
+        raise IngestError(f"{fund} 持仓文件不是 xlsx（上游返回了{kind}）")
     _blob, sheets = read_xlsx(raw)
     rows = next(iter(sheets.values()), [])
     header_index = None
@@ -552,13 +561,18 @@ def parse_etf_holdings(raw: bytes, fund: str) -> list[dict]:
         names = [re.sub(r"[^a-z0-9]+", "", str(cell or "").strip().lower()) for cell in row]
         if not holdings_date:
             for cell in row:
-                holdings_date = holdings_date or _obs_date(cell)
+                # SSGA writes the date as "As of 07-Dec-2026".
+                text = re.sub(r"^as\s+of[:\s]*", "", str(cell or "").strip(), flags=re.I)
+                holdings_date = holdings_date or _obs_date(text)
         if "ticker" in names and "weight" in names:
             header_index = index
             header = names
             break
     if header_index is None or not holdings_date:
-        raise IngestError(f"{fund} 持仓文件没有代码、权重或持仓日")
+        missing = "、".join(
+            label for label, absent in (("代码和权重表头", header_index is None), ("持仓日", not holdings_date)) if absent
+        )
+        raise IngestError(f"{fund} 持仓文件前 12 行找不到{missing}")
     def at(name):
         return header.index(name) if name in header else None
     ticker_at, weight_at, name_at, shares_at = at("ticker"), at("weight"), at("name"), at("sharesheld") or at("shares")
@@ -567,6 +581,9 @@ def parse_etf_holdings(raw: bytes, fund: str) -> list[dict]:
         ticker = str(row[ticker_at] or "").strip().upper() if ticker_at is not None and ticker_at < len(row) else ""
         name = str(row[name_at] or "").strip() if name_at is not None and name_at < len(row) else ""
         if not ticker or ticker in {"-", "USD", "CASH", "CASH_USD"} or "CASH" in name.upper() or "US DOLLAR" in name.upper():
+            continue
+        # SSGA keeps residual "CONTRA <issuer>" lines after an acquisition.
+        if name.upper().startswith("CONTRA "):
             continue
         weight = _decimal(row[weight_at] if weight_at is not None and weight_at < len(row) else None)
         if weight is None:
@@ -586,6 +603,48 @@ def parse_etf_holdings(raw: bytes, fund: str) -> list[dict]:
         output.append(item)
     if not output:
         raise IngestError(f"{fund} 持仓文件没有成分")
+    return _unique(output, ("fund", "holdings_date", "ticker"))
+
+
+def parse_invesco_holdings(raw: bytes, fund: str) -> list[dict]:
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        head = raw[:200].lstrip().lower()
+        kind = "网页" if head.startswith((b"<", b"<!")) else "非 JSON 内容"
+        raise IngestError(f"{fund} 持仓接口不是 JSON（上游返回了{kind}）") from None
+    if not isinstance(payload, dict):
+        raise IngestError(f"{fund} 持仓接口格式不对")
+    holdings_date = _obs_date(payload.get("effectiveDate"))
+    items = payload.get("holdings")
+    if not holdings_date or not isinstance(items, list):
+        raise IngestError(f"{fund} 持仓接口没有 effectiveDate 或 holdings")
+    output = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        ticker = str(entry.get("ticker") or "").strip().upper()
+        name = html.unescape(str(entry.get("issuerName") or "").strip())
+        kind = str(entry.get("securityTypeCode") or "").strip().upper()
+        if not ticker or kind in INVESCO_NON_CONSTITUENT_TYPES or ticker in {"-", "USD", "CASH", "CASH_USD"}:
+            continue
+        weight = _decimal(entry.get("percentageOfTotalNetAssets"))
+        if weight is None:
+            continue
+        item = {
+            "fund": fund,
+            "holdings_date": holdings_date,
+            "ticker": ticker,
+            "name": name,
+            "weight": _num(weight),
+            "source": "Invesco",
+        }
+        shares = _decimal(entry.get("units"))
+        if shares is not None:
+            item["shares"] = _num(shares)
+        output.append(item)
+    if not output:
+        raise IngestError(f"{fund} 持仓接口没有成分")
     return _unique(output, ("fund", "holdings_date", "ticker"))
 
 
@@ -1148,11 +1207,11 @@ def query_remaining(client, dataset_id, api_name, profile, params, cancelled):
                 if "holdings-daily-us-en-spy.xlsx" in href.lower():
                     spy_url = urljoin(SPY_PAGE, href)
                     break
-        for fund, url in (("SPY", spy_url), ("QQQ", QQQ_URL)):
+        for fund, url, parse in (("SPY", spy_url, parse_etf_holdings), ("QQQ", QQQ_URL, parse_invesco_holdings)):
             response = _get(client, dataset_id, url, cancelled, fund)
             if response is None:
                 raise RequestError(f"{fund} 持仓文件不存在", stop_dataset=True)
-            rows.extend(parse_etf_holdings(response.content, fund))
+            rows.extend(parse(response.content, fund))
         return _clip(rows, "holdings_date", start, end)
     if api_name == "cn_sf_flow":
         return _articles(
