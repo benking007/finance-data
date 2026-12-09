@@ -89,6 +89,21 @@ class OpsLogStoreTest(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(ops_log.classify(error)[0], code)
 
+    def test_classify_separates_a_retired_tushare_interface_from_permission(self):
+        replies = {"ggt_monthly": (40101, "请指定正确的接口名"),
+                   "us_ppi": (40203, "抱歉，您没有接口(us_ppi)访问权限")}
+
+        def respond(request):
+            code, msg = replies[json.loads(request.content)["api_name"]]
+            return httpx.Response(200, json={"request_id": "", "code": code, "data": None, "msg": msg})
+
+        profiles = load_profiles()
+        with TushareClient("fixture", attempts=1, workers=1, transport=httpx.MockTransport(respond)) as client:
+            for api_name, code in (("ggt_monthly", "api_unavailable"), ("us_ppi", "permission")):
+                with self.subTest(api_name=api_name), self.assertRaises(Exception) as caught:
+                    client.query(profiles["ggt_monthly"] | {"api_name": api_name}, {"month": "202611"})
+                self.assertEqual(ops_log.classify(caught.exception), (code, False))
+
     def test_exception_keeps_a_trimmed_traceback_without_locals(self):
         def explode(secret):
             raise RuntimeError(f"写入失败 {secret}")
