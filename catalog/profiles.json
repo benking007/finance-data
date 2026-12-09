@@ -32362,6 +32362,150 @@
       ]
     },
     {
+      "id": "ggt_top10",
+      "title": "港股通十大成交股",
+      "category": "股票数据",
+      "doc_id": 49,
+      "doc_url": "https://tushare.pro/document/2?doc_id=49",
+      "description": "按官方接口采集港股通十大成交股，港股通（沪）和港股通（深）分开存。同一只股票同一天可以在两个市场各有一行；不在某市场前十时该市场的排名为空。金额单位元。不是沪深股通十大成交股（hsgt_top10），也不是港股通每日成交统计（ggt_daily）。",
+      "api_name": "ggt_top10",
+      "mode": "history",
+      "key": [
+        "trade_date",
+        "market_type",
+        "ts_code"
+      ],
+      "fields": [
+        "trade_date",
+        "ts_code",
+        "name",
+        "close",
+        "p_change",
+        "rank",
+        "market_type",
+        "amount",
+        "net_amount",
+        "sh_amount",
+        "sh_net_amount",
+        "sh_buy",
+        "sh_sell",
+        "sz_amount",
+        "sz_net_amount",
+        "sz_buy",
+        "sz_sell"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日期"
+        },
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "股票代码"
+        },
+        "name": {
+          "type": "str",
+          "default": true,
+          "description": "股票名称"
+        },
+        "close": {
+          "type": "float",
+          "default": true,
+          "description": "收盘价"
+        },
+        "p_change": {
+          "type": "float",
+          "default": true,
+          "description": "涨跌幅"
+        },
+        "rank": {
+          "type": "str",
+          "default": true,
+          "description": "资金排名"
+        },
+        "market_type": {
+          "type": "str",
+          "default": true,
+          "description": "市场类型（2：港股通（沪） 4：港股通（深））"
+        },
+        "amount": {
+          "type": "float",
+          "default": true,
+          "description": "累计成交金额（元）"
+        },
+        "net_amount": {
+          "type": "float",
+          "default": true,
+          "description": "净买入金额（元）"
+        },
+        "sh_amount": {
+          "type": "float",
+          "default": true,
+          "description": "沪市成交金额（元）"
+        },
+        "sh_net_amount": {
+          "type": "float",
+          "default": true,
+          "description": "沪市净买入金额（元）"
+        },
+        "sh_buy": {
+          "type": "float",
+          "default": true,
+          "description": "沪市买入金额（元）"
+        },
+        "sh_sell": {
+          "type": "float",
+          "default": true,
+          "description": "沪市卖出金额（元）"
+        },
+        "sz_amount": {
+          "type": "float",
+          "default": true,
+          "description": "深市成交金额（元）"
+        },
+        "sz_net_amount": {
+          "type": "float",
+          "default": true,
+          "description": "深市净买入金额（元）"
+        },
+        "sz_buy": {
+          "type": "float",
+          "default": true,
+          "description": "深市买入金额（元）"
+        },
+        "sz_sell": {
+          "type": "float",
+          "default": true,
+          "description": "深市卖出金额（元）"
+        }
+      },
+      "request": {
+        "strategy": "date",
+        "dimensions": {
+          "market_type": [
+            "2",
+            "4"
+          ]
+        },
+        "trading_days": true,
+        "exchange": "SSE",
+        "date_param": "trade_date",
+        "code_param": "ts_code",
+        "incremental_include_today": true,
+        "incremental_release_time": "20:15"
+      },
+      "date_field": "trade_date",
+      "code_field": "ts_code",
+      "row_limit": 1000,
+      "history_probe_start": "2014-11-17",
+      "history_probe_basis": "港交所公布沪港通于 2014 年 11 月 17 日启动，港股通（深）随后开通。",
+      "history_bound_sources": [
+        "https://tushare.pro/document/2?doc_id=49"
+      ]
+    },
+    {
       "id": "ccass_hold",
       "title": "中央结算系统持股汇总",
       "category": "股票数据",

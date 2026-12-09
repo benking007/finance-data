@@ -24,6 +24,7 @@ from .ingest import IngestError, _check_cancelled
 
 COMPUTED_DATASET_IDS = frozenset({
     "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
+    "usd_index_daily",
 })
 NAN = float("nan")
 
@@ -726,6 +727,65 @@ def _series_between(store, code, start, end):
     return days, [values[day] for day in days]
 
 
+# --- usd_index_daily -------------------------------------------------------
+
+# ICE weights as in fin-data gold_market_extra.py; a day missing any pair gets no row.
+DXY_BASE = 50.14348112
+DXY_PAIRS = (
+    ("eurusd", "EURUSD.FXCM", -0.576),
+    ("usdjpy", "USDJPY.FXCM", 0.136),
+    ("gbpusd", "GBPUSD.FXCM", -0.119),
+    ("usdcad", "USDCAD.FXCM", 0.091),
+    ("usdsek", "USDSEK.FXCM", 0.042),
+    ("usdchf", "USDCHF.FXCM", 0.036),
+)
+# Calendar days searched before a window for the previous complete day of dxy_pct_chg.
+DXY_LOOKBACK_DAYS = 31
+
+
+def usd_index_rows(closes, *, first, last):
+    """DXY from six FXCM bid closes. ``closes`` maps ts_code to {ISO date: close}.
+
+    dxy_pct_chg compares with the previous day on which all six pairs exist.
+    """
+    columns = {code: column for column, code, _weight in DXY_PAIRS}
+    by_day = {}
+    for code, values in closes.items():
+        column = columns.get(code)
+        if column is None:
+            continue
+        for day, value in values.items():
+            if _finite(value) and value > 0:
+                by_day.setdefault(day, {})[column] = value
+    rows = []
+    previous = None
+    for day in sorted(by_day):
+        rates = by_day[day]
+        if len(rates) < len(DXY_PAIRS):
+            continue
+        dxy = DXY_BASE
+        for column, _code, weight in DXY_PAIRS:
+            dxy *= rates[column] ** weight
+        if first <= day <= last:
+            change = (dxy / previous - 1) * 100 if previous else None
+            rows.append({"trade_date": _compact(day), "dxy": _out(dxy), "dxy_pct_chg": _out(change),
+                         **{column: _out(rates[column]) for column, _code, _weight in DXY_PAIRS}})
+        previous = dxy
+    return rows
+
+
+def _usd_index_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    scan_start = first - timedelta(days=DXY_LOOKBACK_DAYS)
+    closes = {}
+    for row in store.scan_rows("fx_daily", ("ts_code", "trade_date", "bid_close"), start=scan_start, end=last,
+                               codes=tuple(code for _column, code, _weight in DXY_PAIRS)):
+        if row["_date"]:
+            closes.setdefault(row["ts_code"], {})[row["_date"]] = _float(row.get("bid_close"))
+    _check_cancelled(cancelled)
+    return usd_index_rows(closes, first=_iso(first), last=_iso(last))
+
+
 # --- bullion_holding_change ------------------------------------------------
 
 def _decimal(value):
@@ -779,6 +839,7 @@ HANDLERS = {
     "metal_indicator_daily": _metal_rows,
     "gold_factor_daily": _gold_factor_rows,
     "bullion_holding_change": _bullion_rows,
+    "usd_index_daily": _usd_index_rows,
 }
 
 

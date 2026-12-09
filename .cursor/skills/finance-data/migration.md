@@ -54,4 +54,6 @@ invstbot 例行任务（ai-agent-platform `58e9272c`）的日频计算已改由�
 
 fin-data 的 `/api/v1/realtime/precious-metals`（`hf_XAU`、`hf_XAG`、`hf_GC`）、`/api/v1/realtime/sge` 的 `AU9999` 和 `/gold-spread` 的现货、期货价差，已由受限实时表 `rt_precious`、`gold_cross_spread` 提供，只给 invstbot。fin-data 其余贵金属产品（铂、钯、T+D 等）、AU 持仓排名和价差解读文字没有迁。
 
+自选和产品详情（Project 存储 `docs/watchlist-detail-reply.md`）这一批：fin-data gold-snapshot 的 `dxy`（`gold_market_extra.py`）→ 派生表 `usd_index_daily`；`/api/v1/tushare/hk/ggt/top10`（港股 dossier 的 `southbound_top10_net`）→ Tushare 表 `ggt_top10`。fin-data 旧 DXY 快照（`gold_pm_daily_snapshot.dxy`）不导入，历史由工作台回刷 `usd_index_daily` 重算。gold-snapshot 的其余列早已有对应表，见回复第 8 项。`eps_consensus`、`industry_peer_valuation` 还没做，onepage 的前瞻 PE 和同业对比仍读 fin-data。
+
 升级稿第 6 节点名、并且这次已经加进 Tushare 目录的是 `ggt_daily`、`ggt_monthly`、`ccass_hold`、`ccass_hold_detail`、`dc_concept`、`dc_concept_cons`。基金销售保有上游仍是 503，没有加。北向分时、网页行情、五档盘口、F10 正文、研报 PDF、组合看板、模拟盘和筛选执行仍然没有采集器。

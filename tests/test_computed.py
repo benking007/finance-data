@@ -8,7 +8,7 @@ from financedb.catalog import load_profiles, needs_tushare
 from financedb.computed import (
     TECH_DAYS, bullion_change_rows, compute_crowding, compute_etf_entry, compute_factor_history, compute_gsr,
     compute_sge_premium, compute_smart_money, equity_rows_for_code, metal_indicator_rows, rolling_beta,
-    rolling_percentile, tech_indicators,
+    rolling_percentile, tech_indicators, usd_index_rows,
 )
 from financedb.ingest import run_ingestion
 from financedb.ops import history_backfill_tree
@@ -207,6 +207,44 @@ class BullionChangeTest(unittest.TestCase):
                                    "prev_as_of": "2024-01-02", "prev_tons": "900", "change_tons": "1.25"}])
 
 
+DXY_RATES = {"EURUSD.FXCM": 1.1, "USDJPY.FXCM": 150.0, "GBPUSD.FXCM": 1.27, "USDCAD.FXCM": 1.35,
+             "USDSEK.FXCM": 10.5, "USDCHF.FXCM": 0.88}
+
+
+def ice_dxy(rates):
+    return (50.14348112 * rates["EURUSD.FXCM"] ** -0.576 * rates["USDJPY.FXCM"] ** 0.136
+            * rates["GBPUSD.FXCM"] ** -0.119 * rates["USDCAD.FXCM"] ** 0.091
+            * rates["USDSEK.FXCM"] ** 0.042 * rates["USDCHF.FXCM"] ** 0.036)
+
+
+class UsdIndexTest(unittest.TestCase):
+    def test_ice_formula_skips_incomplete_days(self):
+        stronger = {**DXY_RATES, "EURUSD.FXCM": 1.08}
+        closes = {code: {"2024-01-02": rate, "2024-01-04": stronger[code]} for code, rate in DXY_RATES.items()}
+        closes["USDSEK.FXCM"].pop("2024-01-04")
+        closes["USDSEK.FXCM"]["2024-01-05"] = 10.5
+        for code, rate in stronger.items():
+            closes[code].setdefault("2024-01-05", rate)
+        closes["EURUSD.FXCM"]["2024-01-03"] = 1.09
+        rows = usd_index_rows(closes, first="2024-01-03", last="2024-01-31")
+        self.assertEqual([row["trade_date"] for row in rows], ["20240105"])
+        row = rows[0]
+        self.assertAlmostEqual(row["dxy"], round(ice_dxy(stronger), 10))
+        self.assertAlmostEqual(row["dxy_pct_chg"], round((ice_dxy(stronger) / ice_dxy(DXY_RATES) - 1) * 100, 10))
+        self.assertEqual((row["eurusd"], row["usdsek"]), (1.08, 10.5))
+
+    def test_first_complete_day_has_no_change(self):
+        closes = {code: {"2024-01-02": rate} for code, rate in DXY_RATES.items()}
+        rows = usd_index_rows(closes, first="2024-01-01", last="2024-01-02")
+        self.assertIsNone(rows[0]["dxy_pct_chg"])
+        self.assertAlmostEqual(rows[0]["dxy"], ice_dxy(DXY_RATES), places=8)
+
+    def test_non_positive_close_counts_as_missing(self):
+        closes = {code: {"2024-01-02": rate} for code, rate in DXY_RATES.items()}
+        closes["USDCHF.FXCM"]["2024-01-02"] = 0.0
+        self.assertEqual(usd_index_rows(closes, first="2024-01-01", last="2024-01-31"), [])
+
+
 class ComputedIngestTest(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -220,7 +258,8 @@ class ComputedIngestTest(unittest.TestCase):
         self.store.apply_business_rows(self.profiles[dataset_id], rows)
 
     def test_profiles_are_computed_and_do_not_need_tushare(self):
-        for dataset_id in ("equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change"):
+        for dataset_id in ("equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
+                           "usd_index_daily"):
             profile = self.profiles[dataset_id]
             self.assertEqual(profile["category"], "派生指标")
             self.assertFalse(needs_tushare(profile))
@@ -294,6 +333,25 @@ class ComputedIngestTest(unittest.TestCase):
         self.assertEqual(crowding[1]["value"], "2")
         premium = self.store.query_rows(self.profiles["gold_factor_daily"], code="gold_sge_premium", limit=1)["rows"][0]
         self.assertAlmostEqual(float(premium["value"]), round((480 / (2000 * 7.2 / 31.1034768) - 1) * 100, 4))
+
+    def test_usd_index_reads_fx_daily_and_skips_missing_pairs(self):
+        days = [day.strftime("%Y%m%d") for day in trading_days(date(2024, 1, 2), 3)]
+        self.seed("fx_daily", [{"ts_code": code, "trade_date": day, "bid_close": rate}
+                               for day in days for code, rate in DXY_RATES.items()
+                               if not (day == days[1] and code == "USDSEK.FXCM")])
+
+        class NoUpstream:
+            def query(self, *_args, **_kwargs):
+                raise AssertionError("computed datasets must not call an upstream")
+
+        result = run_ingestion(self.store, self.profiles, ["usd_index_daily"], client=NoUpstream(), mode="history",
+                               start="2024-01-02", end="2024-01-31", today="2024-03-01")
+        self.assertEqual(result["datasets"][0]["status"], "complete", result)
+        rows = self.store.query_rows(self.profiles["usd_index_daily"], limit=10)["rows"]
+        self.assertEqual([row["trade_date"] for row in rows], [days[2], days[0]])
+        self.assertAlmostEqual(float(rows[0]["dxy"]), ice_dxy(DXY_RATES), places=6)
+        self.assertEqual(float(rows[0]["dxy_pct_chg"]), 0.0)
+        self.assertEqual(rows[0]["usdsek"], "10.5")
 
 
 if __name__ == "__main__":

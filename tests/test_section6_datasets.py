@@ -92,3 +92,33 @@ class Section6DatasetTest(unittest.TestCase):
         concept = self.store.query_rows(self.profiles["dc_concept"], code="000053.DC", limit=10)["rows"][0]
         self.assertEqual(concept["pct_change"], "3.98")
         self.assertEqual(concept["main_change"], "167636450.76")
+
+    def test_ggt_top10_keeps_each_connect_market(self):
+        profile = self.profiles["ggt_top10"]
+        self.assertEqual(profile["key"], ["trade_date", "market_type", "ts_code"])
+        linked = {entry["doc_id"]: entry["profile_ids"] for entry in catalog_snapshot(self.profiles)["entries"]}
+        self.assertEqual(linked[49], ["ggt_top10"])
+        self.assertEqual(linked[48], ["hsgt_top10"])
+        row = {"trade_date": "20180727", "ts_code": "00700.HK", "name": "腾讯控股", "close": 373.0,
+               "p_change": -0.4803, "rank": "1.0", "amount": 519061900.0, "net_amount": -219372420.0,
+               "sh_amount": 383183900.0, "sh_net_amount": -189541460.0, "sh_buy": 96821220.0,
+               "sh_sell": 286362680.0, "sz_amount": None, "sz_net_amount": None, "sz_buy": None, "sz_sell": None}
+
+        class PerMarket:
+            def __init__(self):
+                self.calls = []
+
+            def query(self, _profile, params, *, cancelled=None):
+                self.calls.append(params.copy())
+                return [{**row, "market_type": int(params["market_type"]),
+                         "rank": row["rank"] if params["market_type"] == "2" else None}]
+
+        client = PerMarket()
+        result = run_ingestion(self.store, {"ggt_top10": profile}, ["ggt_top10"], client=client, mode="history",
+                               start="2018-07-27", end="2018-07-27", today="2026-12-08")
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(sorted(call["market_type"] for call in client.calls), ["2", "4"])
+        self.assertTrue(all(call["trade_date"] == "20180727" for call in client.calls))
+        stored = self.store.query_rows(profile, code="00700.HK", limit=10)["rows"]
+        self.assertEqual(sorted((item["market_type"], item.get("rank")) for item in stored), [("2", "1.0"), ("4", None)])
+        self.assertEqual(stored[0]["net_amount"], "-219372420")
