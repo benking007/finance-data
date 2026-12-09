@@ -1206,6 +1206,13 @@ def _collapse_ccass_escaped_apostrophe(row):
         row["name"] = name.replace("\\'", "'")
 
 
+def _same_key_conflict(keys, identity, previous, row):
+    """Only key values and column names: the message lands in checkpoints and the ops log."""
+    key_text = ", ".join(f"{name}={str(value)[:64]}" for name, value in zip(keys, identity))
+    differing = sorted(name for name in set(previous) | set(row) if previous.get(name) != row.get(name))
+    return f"同一分片内有内容不同且业务键相同的记录（{key_text}；不同字段：{', '.join(differing)}）"
+
+
 def _partition_id(profile: Mapping[str, Any], partition: Partition, scope: str) -> str:
     data = {
         "api_name": partition.api_name or profile["api_name"],
@@ -1296,7 +1303,7 @@ def _validated_rows(
             if not retain_conflicts and all(value not in (None, "") for value in identity):
                 previous = by_identity.setdefault(identity, row)
                 if previous != row:
-                    raise IngestError("同一分片内有内容不同且业务键相同的记录")
+                    raise IngestError(_same_key_conflict(keys, identity, previous, row))
         result.append(row)
     if not result and request.get("require_nonempty"):
         raise IngestError("来源返回空名录，无法核验标的范围，请重试")
