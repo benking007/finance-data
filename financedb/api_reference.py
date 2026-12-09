@@ -464,6 +464,13 @@ _OFFICIAL_SAMPLES = {
             "prev_tons": "898.5", "change_tons": "1.5",
         },
     },
+    "usd_index_daily": {
+        "query": {"start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "trade_date": "20240102", "dxy": "102.2", "dxy_pct_chg": "0.85", "eurusd": "1.094",
+            "usdjpy": "142.0", "gbpusd": "1.262", "usdcad": "1.334", "usdsek": "10.15", "usdchf": "0.851",
+        },
+    },
 }
 
 

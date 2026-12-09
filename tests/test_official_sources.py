@@ -134,8 +134,8 @@ class OfficialSourceTest(unittest.TestCase):
 
     def test_profiles_register_without_changing_the_tushare_inventory(self):
         snapshot = catalog_snapshot(self.profiles)
-        self.assertEqual(len(snapshot["entries"]), 280)
-        self.assertEqual(snapshot["configured_count"], 243)
+        self.assertEqual(len(snapshot["entries"]), 281)
+        self.assertEqual(snapshot["configured_count"], 244)
         self.assertEqual(snapshot["offline_excluded_count"], 18)
         self.assertEqual(len(snapshot["categories"]), 15)
         official = [self.profiles[name] for name in OFFICIAL_DATASET_IDS]

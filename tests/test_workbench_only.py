@@ -16,7 +16,9 @@ from financedb.targets import TARGET_OPERATION, WORKBENCH_JOB, WorkbenchOnly, wo
 from financedb.web import HistoryBackfillInput
 
 
-COMPUTED = ["equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change"]
+COMPUTED = [
+    "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change", "usd_index_daily",
+]
 SAVED_MYSQL = {"kind": "mysql", "encrypted_password": None,
                "mysql": {"host": "db.internal", "port": 3306, "database": "finance", "username": "finance", "tls": False}}
 

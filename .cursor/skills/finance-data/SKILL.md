@@ -97,12 +97,16 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 - 数据集写在 `catalog/computed_profiles.json`，`provider` 为 `computed`，`category` 为「派生指标」，`mode` 用 `history`（`derived` 被 ingest 和运营页当作不采集）。`load_profiles()` 把它和另外两份 profile 合在一起。
 - 计算在 `financedb/computed.py`。`run_ingestion` 用 `with_computed` 把 computed profile 交给 `ComputedClient`，它只经 `Store.scan_rows` 读本库业务表，不连 fin-data，不请求外部上游，也不需要 Tushare Token（`catalog.needs_tushare`）。分片、检查点、调度、运营页、走查、公开 API 都走原链路。
-- 生产上的历史回刷在工作台「单表历史回刷」里选「派生指标」→「整组回刷（4 张表）」，一次提交四张表（`JobManager.start_history_backfill(group="computed")`，走单表回刷通道，同一时间只跑一个回刷）；也可以单选一张表。增量在「按表定时增量」里按表启用。本地开发库才用 `ingest`。
+- 生产上的历史回刷在工作台「单表历史回刷」里选「派生指标」→「整组回刷（N 张表）」，一次提交 `provider: computed` 的全部表，N 随目录自动变（`JobManager.start_history_backfill(group="computed")`，走单表回刷通道，同一时间只跑一个回刷）；也可以单选一张表。增量在「按表定时增量」里按表启用。本地开发库才用 `ingest`。新加派生表只要写进 `computed_profiles.json`、在 `computed.py` 的 `HANDLERS` 和 `COMPUTED_DATASET_IDS` 登记，就自动进整组回刷。
 - 历史分片 id 由 `api_name`、`fields`、`params`（含 `market`、`start_date`、`end_date`）、`request.version` 和 scope `history` 算出。窗口从开始日期起每 `window_days` 天切一段，所以只要开始日期不变（`equity_tech_indicator` 填 2026-01-01），重跑就会跳过已完成的分片，只多出结束日期之后的新窗口。改开始日期会让窗口全部错位、整段重算（按业务键覆盖，不会写坏）。增量的 scope 是 `incremental:<日期>`，不复用历史分片。
 - 输入缺一天就不写那天，增量回看 10 天，迟到的输入在下次增量补上。不拿前值顶。
-- 四张表：`equity_tech_indicator`、`metal_indicator_daily`、`gold_factor_daily`、`bullion_holding_change`，口径见 [datasets.md](datasets.md)。指标照 ai-agent-platform `58e9272c` 的 `tech_snapshot.py` 和 `gold_factors/factor_core.py` 逐行移植成纯 Python，不加 pandas、numpy。改口径要先和 invstbot 对齐。
+- 例行任务的四张表：`equity_tech_indicator`、`metal_indicator_daily`、`gold_factor_daily`、`bullion_holding_change`，口径见 [datasets.md](datasets.md)。指标照 ai-agent-platform `58e9272c` 的 `tech_snapshot.py` 和 `gold_factors/factor_core.py` 逐行移植成纯 Python，不加 pandas、numpy。改口径要先和 invstbot 对齐。
+- 自选和产品详情（Project 存储 `docs/watchlist-detail-reply.md`，用户 2026-12-09 拍板）加的派生表，口径同样见 [datasets.md](datasets.md)：
+  - `usd_index_daily`：ICE 六币种美元指数，输入 `fx_daily` 六个 `.FXCM` 的 `bid_close`，缺币种当天不写。`fx_daily` 按日期不带代码整天采，没有代码白名单，`USDSEK.FXCM` 跟着 Tushare 当天的返回一起进表，不用改采集；fin-data 的 DXY 也一直从 Tushare `fx_daily` 读这个代码。生产上有没有回补到 2010 年，看 `GET /v1/datasets/fx_daily` 的范围或工作台的已入库日期；缺了就在工作台对 `fx_daily` 做单表历史回刷，再回刷 `usd_index_daily`。
+- 本地开发库试跑（只用于开发库，生产在工作台）：`python -m financedb --database-url sqlite:///data/dev.sqlite3 ingest history --dataset usd_index_daily --start 2024-01-01 --end 2024-12-31`。`ingest incremental --dataset <id>` 同理。
 - `equity_tech_indicator` 每天只用截至当天的 120 根日线，按当天复权因子前复权（即那天收盘后跑 `tech_snapshot.py` 得到的值）。以后除权不改已存的行，不用整段重算。
 - invstbot 在公开站点的账号是 `lingwu`。部署后由开放站点管理员在 `https://open-api.invstbot.com/admin/users` 找到 `lingwu`，在「数据集授权」里勾选这 14 张表后保存。保存是整体替换，要保留已勾的表：`daily`、`adj_factor`、`fund_daily`、`fund_adj`、`hk_daily`、`hk_adjfactor`、`us_daily`、`us_adjfactor`、`daily_basic`、`issuer_bullion_holding`、`equity_tech_indicator`、`metal_indicator_daily`、`gold_factor_daily`、`bullion_holding_change`。
+- 自选和产品详情新加的表（`usd_index_daily`、`ggt_top10` 等）上线后要另外勾给 `lingwu`，同样保留已勾的表。
 
 ## 贵金属实时
 

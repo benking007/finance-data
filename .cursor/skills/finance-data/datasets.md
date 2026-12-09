@@ -90,10 +90,11 @@ PR #2，合并提交 `06628736`。
 | `metal_indicator_daily` | `trade_date` | `fx_daily` 的 `XAUUSD.FXCM`、`XAGUSD.FXCM` `bid_close` | 金银比；金价 250 日分位（含当天、小于等于、除以 250，不足 250 个为空）；金银比 250 日分位（不含当天、严格小于、至少 60 个）。日频口径，盘中不随现价动 | 2010-01-01；次日 08:00 |
 | `gold_factor_daily` | `date`、`factor_key` | `fund_daily`、`etf_share_size`、`fund_nav`（518880.SH，同一净值日取最新公告）、`sge_daily`（`Au99.99`）、`fx_daily`（XAU、XAG、USDCNH `bid_close`）、`us_trycr`（`y10`） | `factor_core.py` 六因子，状态词和说明照抄。按 518880.SH 交易日每天六行，每个分片都从头算全历史 | 2013-07-29；每天 22:00 增量回看 10 天 |
 | `bullion_holding_change` | `ticker`、`as_of` | `issuer_bullion_holding` | 同一 ticker 相邻两次有吨数的记录相减，`prev_as_of` 写明跟哪天比，不插值。不是份额和净值推算的流量 | 2004-11-18；每天 23:30。SLV、IAU 从 iShares 解析修好（PR #19）后第二次采集才有值 |
+| `usd_index_daily` | `trade_date` | `fx_daily` 的 `EURUSD`、`USDJPY`、`GBPUSD`、`USDCAD`、`USDSEK`、`USDCHF`（都是 `.FXCM`）`bid_close` | ICE 公式 `50.14348112 × EURUSD^−0.576 × USDJPY^0.136 × GBPUSD^−0.119 × USDCAD^0.091 × USDSEK^0.042 × USDCHF^0.036`，同 fin-data `gold_market_extra.py`。六个币种缺一个（或收盘不大于 0）那天不写。`dxy_pct_chg` 比的是上一个六币种齐全的日子，往前最多找 31 天，找不到为空。`dxy` 不做 2 位取整（fin-data 页面显示 2 位）。是 FXCM 复算，不是 ICE 官方收盘，也不是 `fred_us_series` 的 `DTWEXBGS` | 2010-01-01；366 天一窗；次日 08:00 增量回看 10 天 |
 
 ## 补进的 Tushare 表
 
-这六张原先不在目录里。列和业务键按 Tushare 文档，不改已有表。
+下面这六张原先不在目录里。列和业务键按 Tushare 文档，不改已有表。
 
 | id | 标题 | 不并进 |
 | --- | --- | --- |
@@ -103,6 +104,14 @@ PR #2，合并提交 `06628736`。
 | `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日 | `ccass_hold` |
 | `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
 | `dc_concept_cons` | 东财概念题材成分 | `dc_member` |
+
+自选和产品详情回复（Project 存储 `docs/watchlist-detail-reply.md` 第 6 项）又补了一张：
+
+| id | 标题 | 不并进 |
+| --- | --- | --- |
+| `ggt_top10` | 港股通十大成交股。业务键 `trade_date`、`market_type`、`ts_code`，`market_type` 2 是港股通（沪）、4 是港股通（深），按市场各请求一次。同一只股票同一天可以两市各一行，`rank` 可以为空、按文档是文本。金额单位元。按上交所交易日分片，港股休市日上游返回空就记空分区 | `hsgt_top10`、`ggt_daily`、`ccass_hold` |
+
+`ggt_top10` 的文档 `doc_id=49` 已经不在 Tushare 目录侧栏，页面 2026-12-09 返回「文档不存在」，字段按 Web Archive 存的旧页。接口是否还返回近期数据没有用 Token 验证：上线后先在工作台对最近一周做「单表历史回刷」，空表或报权限错误就停用，回来改说明，不要拿 `hsgt_top10` 顶。`ts_code` 原样保存，旧页样例是 `00700` 这种不带 `.HK` 的写法，以实际返回为准。
 
 ## 受限实时表
 

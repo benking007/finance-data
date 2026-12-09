@@ -56,4 +56,6 @@ fin-data 的 `/api/v1/realtime/precious-metals`（`hf_XAU`、`hf_XAG`、`hf_GC`�
 
 fin-data 的 `/api/v1/realtime/quotes`（腾讯 `qt.gtimg.cn` 原样转发）里，港股、美股指数由受限实时表 `rt_global_idx`（固定 7 个：`HSI`、`HSTECH`、`HSCEI`、`NDX`、`SPX`、`DJI`、`IXIC`）提供，美股个股和 ETF 由 `rt_us_k`（逐请求直连、30 秒缓存）提供，只给 invstbot。A 股、ETF、交易所指数、港股个股本来就在 Tushare 实时表里。别名 `DJIA`、`INDU`、`COMP`、`GSPC`、`INX` 读名单里同一指数的行。没有迁的：腾讯取不到的美股指数 `RUT`、`SOX`、`NYA`、`OEX`、`MID`（腾讯 `usMID` 是 ETF）和不实时的 `VIX`（停在 2026-11-30），名单外的其他指数（例如日经、欧洲指数）、腾讯外汇短格式（`whUSDCNY` 只在 `gold_cross_spread` 里当汇率用）、腾讯返回的涨跌额和涨跌幅（调用方用 `close`、`pre_close` 算）、美股市值和市盈率等扩展字段、美股分钟线。
 
+自选和产品详情（Project 存储 `docs/watchlist-detail-reply.md`）这一批：fin-data gold-snapshot 的 `dxy`（`gold_market_extra.py`）→ 派生表 `usd_index_daily`；`/api/v1/tushare/hk/ggt/top10`（港股 dossier 的 `southbound_top10_net`）→ Tushare 表 `ggt_top10`。fin-data 旧 DXY 快照（`gold_pm_daily_snapshot.dxy`）不导入，历史由工作台回刷 `usd_index_daily` 重算。gold-snapshot 的其余列早已有对应表，见回复第 8 项。`eps_consensus`、`industry_peer_valuation` 还没做，onepage 的前瞻 PE 和同业对比仍读 fin-data。
+
 升级稿第 6 节点名、并且这次已经加进 Tushare 目录的是 `ggt_daily`、`ggt_monthly`、`ccass_hold`、`ccass_hold_detail`、`dc_concept`、`dc_concept_cons`。基金销售保有上游仍是 503，没有加。北向分时、网页行情、五档盘口、F10 正文、研报 PDF、组合看板、模拟盘和筛选执行仍然没有采集器。

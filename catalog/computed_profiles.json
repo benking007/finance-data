@@ -428,6 +428,88 @@
       "date_field": "as_of",
       "history_start": "2004-11-18",
       "code_field": "ticker"
+    },
+    {
+      "id": "usd_index_daily",
+      "title": "美元指数（FXCM 六币种）",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "按 ICE 美元指数公式，用 fx_daily 里 EURUSD、USDJPY、GBPUSD、USDCAD、USDSEK、USDCHF 六个 .FXCM 品种的买价收盘（bid_close）算出，口径同 fin-data gold_market_extra.py。任何一个币种当天缺价就不写那天，不拿前值顶。是 FXCM 报价复算，不是 ICE 官方收盘值，和 fred_us_series 的 DTWEXBGS（美联储广义美元指数）不是同一个指数。",
+      "api_name": "usd_index_daily",
+      "key": [
+        "trade_date"
+      ],
+      "fields": [
+        "trade_date",
+        "dxy",
+        "dxy_pct_chg",
+        "eurusd",
+        "usdjpy",
+        "gbpusd",
+        "usdcad",
+        "usdsek",
+        "usdchf"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日（fx_daily 日期）"
+        },
+        "dxy": {
+          "type": "float",
+          "default": true,
+          "description": "美元指数，50.14348112×EURUSD^−0.576×USDJPY^0.136×GBPUSD^−0.119×USDCAD^0.091×USDSEK^0.042×USDCHF^0.036"
+        },
+        "dxy_pct_chg": {
+          "type": "float",
+          "default": true,
+          "description": "相对上一个六个币种都齐的交易日的涨跌幅（%）；上一个齐全日在 31 天以外时为空"
+        },
+        "eurusd": {
+          "type": "float",
+          "default": true,
+          "description": "EURUSD.FXCM 买价收盘（欧元兑美元）"
+        },
+        "usdjpy": {
+          "type": "float",
+          "default": true,
+          "description": "USDJPY.FXCM 买价收盘（美元兑日元）"
+        },
+        "gbpusd": {
+          "type": "float",
+          "default": true,
+          "description": "GBPUSD.FXCM 买价收盘（英镑兑美元）"
+        },
+        "usdcad": {
+          "type": "float",
+          "default": true,
+          "description": "USDCAD.FXCM 买价收盘（美元兑加元）"
+        },
+        "usdsek": {
+          "type": "float",
+          "default": true,
+          "description": "USDSEK.FXCM 买价收盘（美元兑瑞典克朗）"
+        },
+        "usdchf": {
+          "type": "float",
+          "default": true,
+          "description": "USDCHF.FXCM 买价收盘（美元兑瑞郎）"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 366,
+        "date_format": "%Y%m%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "clip_out_of_window": true,
+        "incremental_next_day_release_time": "08:00"
+      },
+      "date_field": "trade_date",
+      "history_start": "2010-01-01"
     }
   ]
 }

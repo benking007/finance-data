@@ -1,8 +1,8 @@
 {
   "source": "https://tushare.pro/document/2",
-  "entry_count": 280,
+  "entry_count": 281,
   "categories": {
-    "股票数据": 108,
+    "股票数据": 109,
     "ETF专题": 17,
     "指数专题": 23,
     "公募基金": 9,
@@ -1048,6 +1048,48 @@
         "total_buy_vol",
         "total_sell_amt",
         "total_sell_vol"
+      ]
+    },
+    {
+      "doc_id": 49,
+      "title": "港股通十大成交股",
+      "category": "股票数据",
+      "path": [
+        "股票数据",
+        "行情数据",
+        "港股通十大成交股"
+      ],
+      "document_url": "https://tushare.pro/document/2?doc_id=49",
+      "api_names": [
+        "ggt_top10"
+      ],
+      "mode": "pending_review",
+      "profile_ids": [],
+      "input_fields": [
+        "ts_code",
+        "trade_date",
+        "start_date",
+        "end_date",
+        "market_type"
+      ],
+      "output_fields": [
+        "trade_date",
+        "ts_code",
+        "name",
+        "close",
+        "p_change",
+        "rank",
+        "market_type",
+        "amount",
+        "net_amount",
+        "sh_amount",
+        "sh_net_amount",
+        "sh_buy",
+        "sh_sell",
+        "sz_amount",
+        "sz_net_amount",
+        "sz_buy",
+        "sz_sell"
       ]
     },
     {
