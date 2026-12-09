@@ -17,14 +17,15 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import groupby, pairwise
 import math
-from statistics import fmean, pstdev
+import re
+from statistics import fmean, median, pstdev
 
 from .ingest import IngestError, _check_cancelled
 
 
 COMPUTED_DATASET_IDS = frozenset({
     "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
-    "usd_index_daily",
+    "usd_index_daily", "eps_consensus",
 })
 NAN = float("nan")
 
@@ -786,6 +787,94 @@ def _usd_index_rows(store, profile, params, cancelled):
     return usd_index_rows(closes, first=_iso(first), last=_iso(last))
 
 
+# --- eps_consensus ---------------------------------------------------------
+
+# fin-data core/open_market_consensus.py (platform-explicit-fy-institution-consensus-v1):
+# each institution's latest report within 180 calendar days, equal weights, YYYYQ4 forecasts only.
+CONSENSUS_WINDOW_DAYS = 180
+ANNUAL_QUARTER = re.compile(r"(20\d{2})Q4")
+CONSENSUS_VALUES = ("eps", "np", "max_price", "min_price")
+
+
+def consensus_reports(rows):
+    """One entry per (institution, report date, title, author) of one stock, annual forecasts by year.
+
+    A report that states two different forecasts for the same year is marked ambiguous.
+    Rows without an institution or title cannot be attributed and are skipped.
+    """
+    grouped = {}
+    for row in rows:
+        match = ANNUAL_QUARTER.fullmatch(str(row.get("quarter") or ""))
+        day = row.get("_date")
+        org = str(row.get("org_name") or "").strip()
+        title = str(row.get("report_title") or "").strip()
+        if not match or not day or not org or not title:
+            continue
+        key = (org, day, title, str(row.get("author_name") or "").strip())
+        item = grouped.setdefault(key, {"org": org, "day": day, "years": {}, "ambiguous": False})
+        year = int(match.group(1))
+        values = {field: number for field in CONSENSUS_VALUES if (number := _float(row.get(field))) is not None}
+        if year in item["years"] and item["years"][year] != values:
+            item["ambiguous"] = True
+        item["years"][year] = values
+    return sorted(grouped.values(), key=lambda item: (item["day"], item["org"]))
+
+
+def consensus_cohort(reports, day):
+    """Latest report per institution published in the 180 days ending on ``day``.
+
+    An institution whose latest day carries differing forecasts is left out of that day's cohort.
+    """
+    lower = (date.fromisoformat(day) - timedelta(days=CONSENSUS_WINDOW_DAYS)).isoformat()
+    latest = {}
+    for report in reports:
+        if not lower <= report["day"] <= day:
+            continue
+        previous = latest.get(report["org"])
+        if previous and previous["day"] == report["day"]:
+            if previous["years"] != report["years"] or report["ambiguous"]:
+                previous["ambiguous"] = True
+            continue
+        latest[report["org"]] = {"day": report["day"], "years": report["years"], "ambiguous": report["ambiguous"]}
+    return [item for item in latest.values() if not item["ambiguous"]]
+
+
+def eps_consensus_rows(code, rows, *, first, last):
+    """Per publication day of ``code`` inside [first, last], one row per forecast year with any EPS."""
+    reports = consensus_reports(rows)
+    output = []
+    for day in sorted({report["day"] for report in reports if first <= report["day"] <= last}):
+        cohort = consensus_cohort(reports, day)
+        for year in sorted({year for item in cohort for year in item["years"]}):
+            forecasts = [item["years"][year] for item in cohort if year in item["years"]]
+            eps = [values["eps"] for values in forecasts if "eps" in values]
+            if not eps:
+                continue
+            profit = [values["np"] for values in forecasts if "np" in values]
+            high = [values["max_price"] for values in forecasts if "max_price" in values]
+            low = [values["min_price"] for values in forecasts if "min_price" in values]
+            output.append({
+                "ts_code": code, "calc_date": _compact(day), "year": str(year), "n_institutions": len(eps),
+                "eps_avg": _out(fmean(eps)), "eps_median": _out(median(eps)), "eps_min": _out(min(eps)),
+                "eps_max": _out(max(eps)), "np_avg": _out(fmean(profit)) if profit else None,
+                "max_price": _out(max(high)) if high else None, "min_price": _out(min(low)) if low else None,
+                "window_days": CONSENSUS_WINDOW_DAYS,
+            })
+    return output
+
+
+def _eps_consensus_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    scan_start = first - timedelta(days=CONSENSUS_WINDOW_DAYS)
+    fields = ("ts_code", "report_date", "org_name", "report_title", "author_name", "quarter", *CONSENSUS_VALUES)
+    rows = []
+    for code, items in _grouped(store.scan_rows("report_rc", fields, start=scan_start, end=last), "ts_code"):
+        _check_cancelled(cancelled)
+        if code:
+            rows.extend(eps_consensus_rows(code, items, first=_iso(first), last=_iso(last)))
+    return rows
+
+
 # --- bullion_holding_change ------------------------------------------------
 
 def _decimal(value):
@@ -840,6 +929,7 @@ HANDLERS = {
     "gold_factor_daily": _gold_factor_rows,
     "bullion_holding_change": _bullion_rows,
     "usd_index_daily": _usd_index_rows,
+    "eps_consensus": _eps_consensus_rows,
 }
 
 

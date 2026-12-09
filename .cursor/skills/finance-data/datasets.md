@@ -91,6 +91,7 @@ PR #2，合并提交 `06628736`。
 | `gold_factor_daily` | `date`、`factor_key` | `fund_daily`、`etf_share_size`、`fund_nav`（518880.SH，同一净值日取最新公告）、`sge_daily`（`Au99.99`）、`fx_daily`（XAU、XAG、USDCNH `bid_close`）、`us_trycr`（`y10`） | `factor_core.py` 六因子，状态词和说明照抄。按 518880.SH 交易日每天六行，每个分片都从头算全历史 | 2013-07-29；每天 22:00 增量回看 10 天 |
 | `bullion_holding_change` | `ticker`、`as_of` | `issuer_bullion_holding` | 同一 ticker 相邻两次有吨数的记录相减，`prev_as_of` 写明跟哪天比，不插值。不是份额和净值推算的流量 | 2004-11-18；每天 23:30。SLV、IAU 从 iShares 解析修好（PR #19）后第二次采集才有值 |
 | `usd_index_daily` | `trade_date` | `fx_daily` 的 `EURUSD`、`USDJPY`、`GBPUSD`、`USDCAD`、`USDSEK`、`USDCHF`（都是 `.FXCM`）`bid_close` | ICE 公式 `50.14348112 × EURUSD^−0.576 × USDJPY^0.136 × GBPUSD^−0.119 × USDCAD^0.091 × USDSEK^0.042 × USDCHF^0.036`，同 fin-data `gold_market_extra.py`。六个币种缺一个（或收盘不大于 0）那天不写。`dxy_pct_chg` 比的是上一个六币种齐全的日子，往前最多找 31 天，找不到为空。`dxy` 不做 2 位取整（fin-data 页面显示 2 位）。是 FXCM 复算，不是 ICE 官方收盘，也不是 `fred_us_series` 的 `DTWEXBGS` | 2010-01-01；366 天一窗；次日 08:00 增量回看 10 天 |
+| `eps_consensus` | `ts_code`、`year`、`calc_date` | `report_rc` | 窗口同 fin-data `core/open_market_consensus.py`：每家机构（`org_name`）只取 `calc_date` 往前 180 个自然日内（含两端）最近的一份研报，机构等权，只用 `quarter` 为 `YYYYQ4` 的预测。某股票当天有新研报才写，每个预测年度一行，年度里没有任何 EPS 就不写。`n_institutions` 和 `eps_*` 是给了 EPS 的机构；`np_avg`（万元）只算给了净利润的机构；`max_price`、`min_price` 是这些机构最近研报里目标价的最大、最小值。研报按机构、日期、标题、作者归并；同一机构同一天几份研报对同一年度数字不一致，这家机构当天不计入（fin-data 是整只股票报错）；缺机构名或标题的行不计入。不是东方财富或同花顺的一致预期 | 2010-01-01；92 天一窗，每窗往前多读 180 天；次日 10:30 增量（`report_rc` 是 09:30）回看 10 天 |
 
 ## 补进的 Tushare 表
 

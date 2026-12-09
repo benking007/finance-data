@@ -471,6 +471,14 @@ _OFFICIAL_SAMPLES = {
             "usdjpy": "142.0", "gbpusd": "1.262", "usdcad": "1.334", "usdsek": "10.15", "usdchf": "0.851",
         },
     },
+    "eps_consensus": {
+        "query": {"code": "600000.SH", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "ts_code": "600000.SH", "calc_date": "20240102", "year": "2024", "n_institutions": 6,
+            "eps_avg": "1.52", "eps_median": "1.5", "eps_min": "1.41", "eps_max": "1.66", "np_avg": "4450000",
+            "max_price": "12.5", "min_price": "9.8", "window_days": 180,
+        },
+    },
 }
 
 

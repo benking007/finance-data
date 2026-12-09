@@ -8,7 +8,7 @@ from financedb.catalog import load_profiles, needs_tushare
 from financedb.computed import (
     TECH_DAYS, bullion_change_rows, compute_crowding, compute_etf_entry, compute_factor_history, compute_gsr,
     compute_sge_premium, compute_smart_money, equity_rows_for_code, metal_indicator_rows, rolling_beta,
-    rolling_percentile, tech_indicators, usd_index_rows,
+    rolling_percentile, tech_indicators, usd_index_rows, eps_consensus_rows,
 )
 from financedb.ingest import run_ingestion
 from financedb.ops import history_backfill_tree
@@ -245,6 +245,54 @@ class UsdIndexTest(unittest.TestCase):
         self.assertEqual(usd_index_rows(closes, first="2024-01-01", last="2024-01-31"), [])
 
 
+def forecast(day, org, year, eps, *, title="深度报告", np=None, high=None, low=None, quarter=None):
+    return {"ts_code": "600000.SH", "_date": day, "org_name": org, "report_title": title, "author_name": "张三",
+            "quarter": quarter or f"{year}Q4", "eps": eps, "np": np, "max_price": high, "min_price": low}
+
+
+class EpsConsensusTest(unittest.TestCase):
+    def test_latest_report_per_institution_within_180_days(self):
+        rows = [
+            forecast("2023-06-01", "甲证券", 2024, 9.0),
+            forecast("2024-01-02", "甲证券", 2024, 1.0, np=100.0, high=12.0, low=10.0),
+            forecast("2024-01-02", "甲证券", 2025, 1.2),
+            forecast("2024-02-01", "乙证券", 2024, 2.0, np=300.0, high=15.0, low=9.0),
+            forecast("2024-02-01", "乙证券", 2024, 2.0, quarter="2024Q2"),
+            forecast("2024-03-01", "甲证券", 2024, 1.5),
+            forecast("2024-08-15", "丙证券", 2024, 3.0),
+        ]
+        result = eps_consensus_rows("600000.SH", rows, first="2024-01-01", last="2024-12-31")
+        by_key = {(row["calc_date"], row["year"]): row for row in result}
+        self.assertEqual(sorted(by_key), [("20240102", "2024"), ("20240102", "2025"), ("20240201", "2024"),
+                                          ("20240201", "2025"), ("20240301", "2024"), ("20240815", "2024")])
+        first = by_key[("20240102", "2024")]
+        self.assertEqual((first["n_institutions"], first["eps_avg"]), (1, 1.0))
+        second = by_key[("20240201", "2024")]
+        self.assertEqual((second["n_institutions"], second["eps_avg"], second["eps_median"]), (2, 1.5, 1.5))
+        self.assertEqual((second["np_avg"], second["max_price"], second["min_price"]), (200.0, 15.0, 9.0))
+        self.assertEqual(second["window_days"], 180)
+        revised = by_key[("20240301", "2024")]
+        self.assertEqual((revised["eps_avg"], revised["eps_min"], revised["eps_max"]), (1.75, 1.5, 2.0))
+        self.assertEqual(revised["np_avg"], 300.0)
+        # On 2024-08-15 the window starts 2024-02-17: 乙 has aged out, 甲's March report and 丙 remain.
+        late = by_key[("20240815", "2024")]
+        self.assertEqual((late["n_institutions"], late["eps_avg"]), (2, 2.25))
+
+    def test_conflicting_same_day_institution_is_left_out(self):
+        rows = [
+            forecast("2024-01-02", "甲证券", 2024, 1.0, title="点评"),
+            forecast("2024-01-02", "甲证券", 2024, 1.1, title="深度"),
+            forecast("2024-01-02", "乙证券", 2024, 2.0),
+            forecast("2024-01-02", "乙证券", 2024, 2.0),
+        ]
+        (row,) = eps_consensus_rows("600000.SH", rows, first="2024-01-01", last="2024-01-31")
+        self.assertEqual((row["n_institutions"], row["eps_avg"]), (1, 2.0))
+
+    def test_rows_without_institution_or_eps_are_skipped(self):
+        rows = [forecast("2024-01-02", "", 2024, 1.0), forecast("2024-01-03", "甲证券", 2024, None, np=10.0)]
+        self.assertEqual(eps_consensus_rows("600000.SH", rows, first="2024-01-01", last="2024-01-31"), [])
+
+
 class ComputedIngestTest(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -259,7 +307,7 @@ class ComputedIngestTest(unittest.TestCase):
 
     def test_profiles_are_computed_and_do_not_need_tushare(self):
         for dataset_id in ("equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
-                           "usd_index_daily"):
+                           "usd_index_daily", "eps_consensus"):
             profile = self.profiles[dataset_id]
             self.assertEqual(profile["category"], "派生指标")
             self.assertFalse(needs_tushare(profile))
@@ -352,6 +400,28 @@ class ComputedIngestTest(unittest.TestCase):
         self.assertAlmostEqual(float(rows[0]["dxy"]), ice_dxy(DXY_RATES), places=6)
         self.assertEqual(float(rows[0]["dxy_pct_chg"]), 0.0)
         self.assertEqual(rows[0]["usdsek"], "10.5")
+
+    def test_eps_consensus_reads_report_rc(self):
+        def report(code, day, org, eps):
+            return {"ts_code": code, "name": "样例", "report_date": day, "report_title": "年报点评",
+                    "org_name": org, "author_name": "张三", "quarter": "2024Q4", "eps": eps, "np": 1000.0}
+
+        self.seed("report_rc", [report("600000.SH", "20231020", "甲证券", 1.0),
+                                report("600000.SH", "20240105", "乙证券", 1.4),
+                                report("000001.SZ", "20240105", "甲证券", 2.0)])
+
+        class NoUpstream:
+            def query(self, *_args, **_kwargs):
+                raise AssertionError("computed datasets must not call an upstream")
+
+        result = run_ingestion(self.store, self.profiles, ["eps_consensus"], client=NoUpstream(), mode="history",
+                               start="2024-01-01", end="2024-01-31", today="2024-03-01")
+        self.assertEqual(result["datasets"][0]["status"], "complete", result)
+        row = self.store.query_rows(self.profiles["eps_consensus"], code="600000.SH", limit=10)["rows"]
+        self.assertEqual([(item["calc_date"], item["year"], item["n_institutions"]) for item in row],
+                         [("20240105", "2024", 2)])
+        self.assertEqual(float(row[0]["eps_avg"]), 1.2)
+        self.assertEqual(self.store.row_count("eps_consensus"), 2)
 
 
 if __name__ == "__main__":

@@ -510,6 +510,109 @@
       },
       "date_field": "trade_date",
       "history_start": "2010-01-01"
+    },
+    {
+      "id": "eps_consensus",
+      "title": "券商一致预期（按年度）",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "由本库 report_rc 汇总的 A 股卖方一致预期，窗口和 fin-data core/open_market_consensus.py 一致：每家机构（org_name）只取 calc_date 往前 180 天内最近的一份研报，机构等权，只用 quarter 为 YYYYQ4 的年度预测。某股票当天有新研报才写一行，每个预测年度一行。同一机构同一天的几份研报对同一年度给了不同数字时，这家机构当天不计入。缺机构名或标题的研报无法归属，不计入。不是东方财富或同花顺的一致预期，数值会不同。",
+      "api_name": "eps_consensus",
+      "key": [
+        "ts_code",
+        "year",
+        "calc_date"
+      ],
+      "fields": [
+        "ts_code",
+        "calc_date",
+        "year",
+        "n_institutions",
+        "eps_avg",
+        "eps_median",
+        "eps_min",
+        "eps_max",
+        "np_avg",
+        "max_price",
+        "min_price",
+        "window_days"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "股票代码"
+        },
+        "calc_date": {
+          "type": "str",
+          "default": true,
+          "description": "计算日，即这只股票有新研报的那一天（report_rc 的 report_date）"
+        },
+        "year": {
+          "type": "str",
+          "default": true,
+          "description": "预测年度（report_rc 的 quarter 为 YYYYQ4）"
+        },
+        "n_institutions": {
+          "type": "int",
+          "default": true,
+          "description": "参与 EPS 均值的机构数"
+        },
+        "eps_avg": {
+          "type": "float",
+          "default": true,
+          "description": "每股收益预测均值（元），机构等权"
+        },
+        "eps_median": {
+          "type": "float",
+          "default": true,
+          "description": "每股收益预测中位数（元）"
+        },
+        "eps_min": {
+          "type": "float",
+          "default": true,
+          "description": "每股收益预测最小值（元）"
+        },
+        "eps_max": {
+          "type": "float",
+          "default": true,
+          "description": "每股收益预测最大值（元）"
+        },
+        "np_avg": {
+          "type": "float",
+          "default": true,
+          "description": "净利润预测均值（万元），只算给了净利润的机构"
+        },
+        "max_price": {
+          "type": "float",
+          "default": true,
+          "description": "这些机构最近一份研报里最高目标价的最大值"
+        },
+        "min_price": {
+          "type": "float",
+          "default": true,
+          "description": "这些机构最近一份研报里最低目标价的最小值"
+        },
+        "window_days": {
+          "type": "int",
+          "default": true,
+          "description": "回看天数，固定 180"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 92,
+        "date_format": "%Y%m%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "clip_out_of_window": true,
+        "incremental_next_day_release_time": "10:30"
+      },
+      "date_field": "calc_date",
+      "history_start": "2010-01-01",
+      "code_field": "ts_code"
     }
   ]
 }
