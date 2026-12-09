@@ -36,12 +36,12 @@ class IngestionMetricsTest(unittest.TestCase):
             limiter = RateLimiter.from_environment()
         monthly = self.profiles["monthly"]
         hk_cashflow = self.profiles["hk_cashflow"]
-        for _ in range(500):
+        for _ in range(450):
             limiter.acquire(monthly)
         self.assertEqual(self.clock.now, 0)
 
         self.clock.now = 10
-        for _ in range(500):
+        for _ in range(450):
             limiter.acquire(hk_cashflow)
         self.assertEqual(self.clock.now, 10)
 
@@ -51,13 +51,13 @@ class IngestionMetricsTest(unittest.TestCase):
         self.assertEqual(self.clock.now, 70)
 
     def test_high_tier_default_honors_special_endpoint_limits(self):
-        limits = {"stk_factor_pro": 500, "fund_factor_pro": 500, "idx_factor_pro": 500,
-                  "ths_member": 200, "stock_basic": 50, "idx_anns": 50, "top10_cb_holders": 30}
-        for dataset_id, limit in limits.items():
+        budgets = {"stk_factor_pro": 450, "fund_factor_pro": 450, "idx_factor_pro": 450,
+                   "ths_member": 180, "stock_basic": 45, "idx_anns": 45, "top10_cb_holders": 27}
+        for dataset_id, budget in budgets.items():
             with self.subTest(dataset_id=dataset_id):
                 limiter = RateLimiter()
                 before = self.clock.now
-                for _ in range(limit):
+                for _ in range(budget):
                     limiter.acquire(self.profiles[dataset_id])
                 self.assertEqual(self.clock.now, before)
                 limiter.acquire(self.profiles[dataset_id])
@@ -81,6 +81,38 @@ class IngestionMetricsTest(unittest.TestCase):
             self.assertEqual(client.query(profile, params), [])
             self.assertEqual(client.metrics["retries"], 1)
         self.assertEqual(requests, [(0, params), (60, params)])
+
+    def test_minute_quota_error_holds_every_caller_then_keeps_headroom(self):
+        limiter = RateLimiter()
+        profile = self.profiles["ccass_hold"]
+        for _ in range(450):
+            limiter.acquire(profile)
+        self.clock.now = 5
+        limiter.defer_endpoint(profile, 500)
+        # Another worker, or the failed request's own retry, waits out the minute.
+        limiter.acquire(profile)
+        self.assertEqual(self.clock.now, 65)
+        for _ in range(449):
+            limiter.acquire(profile)
+        self.assertEqual(self.clock.now, 65)
+        limiter.acquire(profile)
+        self.assertEqual(self.clock.now, 125)
+
+    def test_minute_quota_retry_reports_the_real_wait(self):
+        events = []
+
+        def respond(request):
+            if not events:
+                return httpx.Response(200, json={"code": 40203, "msg": "访问接口(ccass_hold)频率超限(500次/分钟)"})
+            return httpx.Response(200, json={"code": 0, "data": {"fields": [], "items": []}})
+
+        with (patch("financedb.ingest.ops_log.emit", side_effect=lambda *args, **fields: events.append(fields)),
+              patch("financedb.ingest.random.uniform", return_value=0.2),
+              TushareClient("fixture", transport=httpx.MockTransport(respond)) as client):
+            self.assertEqual(client.query(self.profiles["ccass_hold"], {}), [])
+            self.assertEqual(client.metrics["requests"], 2)
+        self.assertIn("60.0 秒后第 2 次尝试", events[0]["message"])
+        self.assertEqual(self.clock.now, 60)
 
     def test_exhausted_request_shares_lower_limit_without_deferring_unrelated_endpoints(self):
         limiter = RateLimiter()
@@ -124,14 +156,15 @@ class IngestionMetricsTest(unittest.TestCase):
     def test_endpoint_daily_budget_does_not_delay_other_apis(self):
         limiter = RateLimiter()
         limited = self.profiles["idx_anns"]
-        for minute in range(20):
+        # 1000 a day at 45 a minute: 22 full minutes and 10 more in the 23rd.
+        for minute in range(23):
             self.clock.now = minute * 60
-            for _ in range(50):
+            for _ in range(45 if minute < 22 else 10):
                 limiter.acquire(limited)
             self.assertEqual(self.clock.now, minute * 60)
 
         limiter.acquire(self.profiles["daily"])
-        self.assertEqual(self.clock.now, 19 * 60)
+        self.assertEqual(self.clock.now, 22 * 60)
         limiter.acquire(limited)
         self.assertEqual(self.clock.now, 86400)
 

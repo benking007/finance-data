@@ -13,6 +13,7 @@ import random
 import re
 import tempfile
 import time
+import unicodedata
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
@@ -57,6 +58,10 @@ US_DAILY_RELEASE_TIME = time_of_day(9, 30)
 CALENDAR_DATASETS = {"trade_cal", "fut_trade_cal", "hk_tradecal", "us_tradecal"}
 DEPENDENCY_FIELDS = ("code_source", "cap_code_source", "date_code_source", "date_cap_code_source", "calendar_dataset")
 HIGH_TIER_REQUESTS_PER_MINUTE = 500
+# Tushare counts a minute by arrival time on its side; requests released at
+# the exact limit still trip 40203 once latency shifts a few of them.
+MINUTE_HEADROOM_DIVISOR = 10
+ENDPOINT_QUOTA_COOLDOWN = 60
 NO_ROWS_BEYOND_PAGINATION_SAMPLE = "分页未返回触顶样本以外的记录，无法验证覆盖范围"
 PARTITION_LOG_LEVELS = {"split": "INFO", "partial": "WARN", "failed": "WARN", "blocked": "WARN"}
 # One day can carry thousands of SEC documents. These datasets are written,
@@ -159,7 +164,10 @@ class EndpointQuotaError(RequestError):
     """Tushare returned an explicit per-minute limit for the endpoint."""
 
     def __init__(self, message: str, per_minute: int) -> None:
-        super().__init__(message, status="blocked", retryable=True, stop_dataset=True)
+        # The limiter holds the endpoint for a full minute after this error,
+        # so the retry cannot start sooner than that.
+        super().__init__(message, status="blocked", retryable=True, stop_dataset=True,
+                         retry_after=ENDPOINT_QUOTA_COOLDOWN)
         self.per_minute = per_minute
 
 
@@ -235,7 +243,12 @@ class RateLimiter:
         endpoint = profile["api_name"]
         with self._lock:
             previous_limit, _ = self._reported_limits.get(endpoint, (per_minute, 0))
-            self._reported_limits[endpoint] = (min(previous_limit, per_minute), time.monotonic() + 60)
+            self._reported_limits[endpoint] = (min(previous_limit, per_minute),
+                                               time.monotonic() + ENDPOINT_QUOTA_COOLDOWN)
+
+    @staticmethod
+    def minute_budget(limit: int) -> int:
+        return limit - limit // MINUTE_HEADROOM_DIVISOR
 
     def acquire(self, profile: Mapping[str, Any], cancelled: Cancelled | None = None) -> None:
         quota = profile.get("quota", {})
@@ -247,7 +260,7 @@ class RateLimiter:
             with self._lock:
                 now = time.monotonic()
                 reported_limit, cooldown_until = self._reported_limits.get(endpoint, (configured_limit, now))
-                buckets = [(60, min(configured_limit, reported_limit))]
+                buckets = [(60, self.minute_budget(min(configured_limit, reported_limit)))]
                 if day_limit:
                     buckets.append((86400, day_limit))
                 wait = max(0.0, cooldown_until - now)
@@ -1206,6 +1219,33 @@ def _collapse_ccass_escaped_apostrophe(row):
         row["name"] = name.replace("\\'", "'")
 
 
+def _ccass_name(value):
+    return " ".join(unicodedata.normalize("NFKC", value).split())
+
+
+def _merge_ccass_names(kept, row):
+    """Keep one row when two rows for a code and day differ only in the name.
+
+    The chosen name does not depend on row order, so a capped sample and its
+    per-code child agree on it. Every other column must match exactly.
+    """
+    if set(kept) != set(row) or any(kept[name] != row[name] for name in kept if name != "name"):
+        return False
+    names = [value for value in (kept.get("name"), row.get("name")) if isinstance(value, str) and value.strip()]
+    if not names:
+        return False
+    chosen = min(_ccass_name(value) for value in names)
+    ops_log.emit(
+        "data.name_merged", "INFO", kind="data",
+        message=f"{kept.get('ts_code')} 在 {kept.get('trade_date')} 有两个名称，数量相同，合并为一行："
+                f"{kept.get('name')!r} / {row.get('name')!r}，保留 {chosen!r}",
+        detail={"ts_code": kept.get("ts_code"), "trade_date": kept.get("trade_date"),
+                "names": [kept.get("name"), row.get("name")], "kept": chosen},
+    )
+    kept["name"] = chosen
+    return True
+
+
 def _same_key_conflict(keys, identity, previous, row):
     """Only key values and column names: the message lands in checkpoints and the ops log."""
     key_text = ", ".join(f"{name}={str(value)[:64]}" for name, value in zip(keys, identity))
@@ -1248,6 +1288,7 @@ def _validated_rows(
     optional_keys = nullable_keys.intersection(request.get("optional_response_fields", ()))
     versioned = profile.get("versioned") or profile.get("revision_field")
     retain_conflicts = profile.get("retain_conflicting_rows", False)
+    ccass = (profile.get("id") or profile.get("api_name")) == "ccass_hold"
     dimension_names = [*request.get("cap_dimensions", {}), *request.get("cap_observed_dimensions", ())]
     selectors = {name: name for name in dimension_names} | request.get("validate_parameters", {})
     if request.get("cap_category_values"):
@@ -1294,7 +1335,7 @@ def _validated_rows(
                 if request.get("clip_out_of_window"):
                     continue
                 raise PartitionDateMismatch(f"来源返回了分片日期以外的记录（{date_field}）")
-        if (profile.get("id") or profile.get("api_name")) == "ccass_hold":
+        if ccass:
             _collapse_ccass_escaped_apostrophe(row)
         if keys and (not versioned or retain_conflicts):
             identity = tuple(row[name] for name in keys)
@@ -1303,6 +1344,8 @@ def _validated_rows(
             if not retain_conflicts and all(value not in (None, "") for value in identity):
                 previous = by_identity.setdefault(identity, row)
                 if previous != row:
+                    if ccass and _merge_ccass_names(previous, row):
+                        continue
                     raise IngestError(_same_key_conflict(keys, identity, previous, row))
         result.append(row)
     if not result and request.get("require_nonempty"):
