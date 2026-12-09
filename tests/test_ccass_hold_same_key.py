@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from financedb.catalog import load_profiles
 from financedb.ingest import run_ingestion
@@ -154,13 +155,59 @@ class CcassHoldSameKeyTest(unittest.TestCase):
         self.store = Store("sqlite://")
         self.addCleanup(self.store.close)
         self.store.initialize()
-        other_name = [
-            holding("00120.HK", "COSMOPOL INT'L", shares="1000"),
-            holding("00120.HK", "COSMOPOL INTL", shares="1000"),
+        other_count = [
+            holding("00511.HK", "TVB", shares="1000", nums="5", ratio="1.00"),
+            holding("00511.HK", "電視廣播", shares="1000", nums="6", ratio="1.00"),
         ]
-        report = self.collect(FixedClient(other_name))
+        report = self.collect(FixedClient(other_count))
         self.assertEqual(report["status"], "failed", report)
+        self.assertIn("不同字段：hold_nums, name", report["message"])
         self.assertEqual(self.store.row_count("ccass_hold"), 0)
+
+    def test_name_only_conflicts_keep_one_row_with_an_order_free_name(self):
+        cases = {
+            "case": ("TELEVISION BROADCASTS", "Television Broadcasts", "TELEVISION BROADCASTS"),
+            "spaces": ("TELEVISION  BROADCASTS ", "TELEVISION BROADCASTS", "TELEVISION BROADCASTS"),
+            "full width": ("ＴＶＢ（電視廣播）", "TVB(電視廣播)", "TVB(電視廣播)"),
+            "renamed": ("COSMOPOL INT'L", "COSMOPOL INTL", "COSMOPOL INT'L"),
+        }
+        for label, (first, second, kept) in cases.items():
+            for ordered in ((first, second), (second, first)):
+                with self.subTest(label=label, order=ordered):
+                    self.store.close()
+                    self.store = Store("sqlite://")
+                    self.addCleanup(self.store.close)
+                    self.store.initialize()
+                    events = []
+                    rows = [holding("00700.HK", "腾讯控股", shares="9", nums="1", ratio="3.00"),
+                            *(holding("00511.HK", name, shares="210000000", nums="40",
+                                      ratio="47.80") for name in ordered)]
+                    with patch("financedb.ingest.ops_log.emit",
+                               side_effect=lambda event, *args, **fields: events.append((event, fields))):
+                        report = self.collect(FixedClient(rows))
+                    self.assertEqual(report["status"], "complete", report)
+                    saved = self.stored("00511.HK")
+                    self.assertEqual(len(saved), 1)
+                    self.assertEqual(saved[0]["name"], kept)
+                    self.assertEqual(saved[0]["shareholding"], "210000000")
+                    merged = [fields for event, fields in events if event == "data.name_merged"]
+                    self.assertEqual(len(merged), 1)
+                    self.assertEqual(merged[0]["detail"]["names"], list(ordered))
+                    self.assertEqual(merged[0]["detail"]["kept"], kept)
+
+    def test_capped_day_and_code_child_agree_on_the_merged_name(self):
+        rows = [
+            holding("00120.HK", "COSMOPOL INT'L", shares="11", nums="2", ratio="1.10"),
+            holding("00345.HK", "VITASOY INT'L", shares="22", nums="3", ratio="2.20"),
+            holding("00001.HK", "长和", shares="33", nums="4", ratio="3.30"),
+            holding("00120.HK", "Cosmopol Int'l", shares="11", nums="2", ratio="1.10"),
+        ]
+        profile = self.profile | {"row_limit": 3}
+        profiles = {"hk_basic": self.profiles["hk_basic"], "ccass_hold": profile}
+        report = self.collect(CappedNameClient(rows), datasets=("hk_basic", "ccass_hold"), profiles=profiles)
+        self.assertEqual(report["status"], "complete", report)
+        saved = {row["ts_code"]: row for row in self.stored()}
+        self.assertEqual(saved["00120.HK"]["name"], "COSMOPOL INT'L")
 
     def test_etf67_quantity_conflict_keeps_those_seven_days_failed(self):
         self.assertEqual(len(ETF_DAYS), 7)
