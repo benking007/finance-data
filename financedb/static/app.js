@@ -1800,7 +1800,9 @@ function jobHistoryTitle(entry) {
   return isFullJob(entry) ? "全库离线" : jobModes[entry.mode] || entry.mode;
 }
 
-const opsLog = {events: [], latestSeq: null, nextBefore: null, loaded: false, request: null, timer: null, open: new Set()};
+const opsLog = {events: [], latestSeq: null, nextBefore: null, loaded: false, request: null, timer: null, open: new Set(),
+  extra: {}};
+const opsLogExtraFilters = {event: "事件", source: "来源", category: "分类"};
 const opsLogLevels = {ERROR: ["错误", "error"], WARN: ["警告", "warning"], INFO: ["信息", ""], DEBUG: ["逐分片", ""]};
 const opsLogInputs = [["kind", "ops-log-kind"], ["dataset_id", "ops-log-dataset"], ["run_id", "ops-log-run"],
   ["error_code", "ops-log-error"], ["q", "ops-log-query"], ["target", "ops-log-target"]];
@@ -1815,7 +1817,7 @@ function opsLogParams(extra = {}) {
     const value = element(id).value.trim();
     if (value) params.set(name, value);
   }
-  for (const [name, value] of Object.entries(extra)) {
+  for (const [name, value] of Object.entries({...opsLog.extra, ...extra})) {
     if (value !== undefined && value !== null) params.set(name, value);
   }
   return params;
@@ -1829,6 +1831,8 @@ function opsLogLink(filters, label = "日志") {
 }
 
 function showOpsLog(filters) {
+  opsLog.extra = Object.fromEntries(Object.keys(opsLogExtraFilters).filter((name) => filters[name])
+    .map((name) => [name, filters[name]]));
   for (const [name, id] of opsLogInputs) {
     if (name !== "target") element(id).value = filters[name] || "";
   }
@@ -1970,7 +1974,8 @@ async function loadOpsLog({append = false, follow = false} = {}) {
     }
     renderOpsLogStatus(result.status);
     renderOpsLog();
-    if (!follow) feedback("ops-log-feedback");
+    const pinned = Object.entries(opsLog.extra).map(([name, value]) => `${opsLogExtraFilters[name]}=${value}`);
+    if (!follow) feedback("ops-log-feedback", pinned.length ? `另按 ${pinned.join("、")} 筛选，点「清除筛选」取消。` : "");
   } catch (error) {
     if (!controller.signal.aborted) feedback("ops-log-feedback", error.message, true);
   } finally {
@@ -1993,6 +1998,84 @@ function exportOpsLog(format) {
   document.body.append(link);
   link.click();
   link.remove();
+}
+
+const opsAlerts = {signature: null, request: null};
+
+function alertSignature(summary) {
+  const latest = summary?.latest?.[0];
+  return summary?.open ? `${summary.open}:${latest?.alert_id}:${latest?.count}:${latest?.last_ts}` : "";
+}
+
+function renderAlertBanner(state) {
+  const summary = state.alerts;
+  const banner = element("ops-alert-banner");
+  banner.hidden = !summary?.open;
+  if (!summary?.open) {
+    element("ops-alerts").hidden = true;
+    opsAlerts.signature = "";
+    return;
+  }
+  const latest = summary.latest[0];
+  banner.dataset.level = summary.error ? "ERROR" : "WARN";
+  const levels = [summary.error && `错误 ${number.format(summary.error)}`, summary.warn && `警告 ${number.format(summary.warn)}`]
+    .filter(Boolean).join("，");
+  element("ops-alert-headline").textContent = `${number.format(summary.open)} 条告警待确认（${levels}）`;
+  element("ops-alert-latest").textContent = latest
+    ? `最近：${latest.title}${latest.subject && !["tushare", "target", "realtime"].includes(latest.subject) ? ` · ${latest.subject}` : ""}，${displayTime(latest.last_ts)}`
+    : "";
+  const signature = alertSignature(summary);
+  if (signature !== opsAlerts.signature) {
+    opsAlerts.signature = signature;
+    void loadAlerts();
+  }
+}
+
+async function loadAlerts() {
+  opsAlerts.request?.abort();
+  const controller = new AbortController();
+  opsAlerts.request = controller;
+  try {
+    const result = await request("/ops/alerts", {signal: controller.signal});
+    renderAlerts(result.alerts);
+  } catch (error) {
+    if (!controller.signal.aborted) feedback("ops-alerts-feedback", error.message, true);
+  } finally {
+    if (opsAlerts.request === controller) opsAlerts.request = null;
+  }
+}
+
+function renderAlerts(alerts) {
+  element("ops-alerts").hidden = !alerts.length;
+  element("ops-alerts-ack-all").disabled = Boolean(app.config?.demo);
+  asTable(element("ops-alerts-list"), ["最近发生", "级别", "告警", "对象", "次数", "说明", ""], alerts.map((alert) => {
+    const level = node("span", undefined, "state-pill");
+    const [label, tone] = opsLogLevels[alert.level] || [alert.level, ""];
+    pill(level, label, tone);
+    const actions = node("div", undefined, "ops-alert-actions");
+    const acknowledge = node("button", "确认", "link-button");
+    acknowledge.type = "button";
+    acknowledge.disabled = Boolean(app.config?.demo);
+    acknowledge.addEventListener("click", () => void acknowledgeAlerts(alert.alert_id));
+    actions.append(acknowledge, opsLogLink(alert.filters || {}, "查看日志"));
+    return [displayTime(alert.last_ts), level, alert.title, alert.subject, number.format(alert.count), alert.message, actions];
+  }), "没有待确认的告警。");
+}
+
+async function acknowledgeAlerts(alertId) {
+  feedback("ops-alerts-feedback");
+  const path = alertId ? `/ops/alerts/${encodeURIComponent(alertId)}/acknowledge` : "/ops/alerts/acknowledge";
+  try {
+    const result = await request(path, {method: "POST"});
+    if (app.ops) {
+      app.ops.alerts = result.summary;
+      renderAlertBanner(app.ops);
+    }
+    await loadAlerts();
+    feedback("ops-alerts-feedback", `已确认 ${number.format(result.acknowledged)} 条告警。`);
+  } catch (error) {
+    feedback("ops-alerts-feedback", error.message, true);
+  }
 }
 
 function renderRealtime(state) {
@@ -2067,8 +2150,10 @@ function renderOperations(state) {
     ]), "暂无运行记录。");
   if (!opsLog.loaded) {
     opsLog.loaded = true;
+    opsAlerts.signature = null;
     void loadOpsLog();
   }
+  renderAlertBanner(state);
   asTable(element("ops-coverage"), ["分类", "目录条目", "已配置", "停止离线", "待适配", "其他交付"],
     Object.entries(state.catalog_coverage || {}).map(([name, value]) => [
       name, number.format(value.total), number.format(value.configured),
@@ -2125,6 +2210,7 @@ element("ops-log-form").addEventListener("submit", (event) => {
   void loadOpsLog();
 });
 element("ops-log-reset").addEventListener("click", () => {
+  opsLog.extra = {};
   element("ops-log-form").reset();
   setOpsLogFollow(false);
   void loadOpsLog();
@@ -2134,6 +2220,11 @@ element("ops-log-follow").addEventListener("change", (event) => setOpsLogFollow(
 element("ops-log-more").addEventListener("click", () => void loadOpsLog({append: true}));
 element("ops-log-export-csv").addEventListener("click", () => exportOpsLog("csv"));
 element("ops-log-export-jsonl").addEventListener("click", () => exportOpsLog("jsonl"));
+element("ops-alerts-ack-all").addEventListener("click", () => void acknowledgeAlerts());
+element("ops-alert-view").addEventListener("click", () => {
+  element("ops-alerts").hidden = false;
+  element("ops-alerts").scrollIntoView({behavior: "smooth", block: "start"});
+});
 element("realtime-refresh").addEventListener("click", async (event) => {
   if (event.currentTarget.disabled || app.opsBusy) return;
   event.currentTarget.disabled = true;
