@@ -101,7 +101,7 @@ PR #2，合并提交 `06628736`。
 | id | 标题 | 不并进 |
 | --- | --- | --- |
 | `ggt_daily` | 港股通每日成交统计。金额亿元，笔数万笔 | `hsgt_top10` |
-| `ggt_monthly` | 港股通每月成交统计。空月不补零 | `ggt_daily` |
+| `ggt_monthly` | 港股通每月成交统计。空月不补零。Tushare 已下线接口，2026-12-09 起停用采集（`offline_enabled: false`），已入库历史可查 | `ggt_daily` |
 | `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日 | `hm_detail`、`stock_hsgt` |
 | `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日 | `ccass_hold` |
 | `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
@@ -114,6 +114,8 @@ PR #2，合并提交 `06628736`。
 | `ggt_top10` | 港股通十大成交股。业务键 `trade_date`、`market_type`、`ts_code`，`market_type` 2 是港股通（沪）、4 是港股通（深），按市场各请求一次。同一只股票同一天可以两市各一行，`rank` 可以为空、按文档是文本。金额单位元。按上交所交易日分片，港股休市日上游返回空就记空分区 | `hsgt_top10`、`ggt_daily`、`ccass_hold` |
 
 `ggt_top10` 的文档 `doc_id=49` 已经不在 Tushare 目录侧栏，页面 2026-12-09 返回「文档不存在」，字段按 Web Archive 存的旧页。接口是否还返回近期数据没有用 Token 验证：上线后先在工作台对最近一周做「单表历史回刷」，空表或报权限错误就停用，回来改说明，不要拿 `hsgt_top10` 顶。`ts_code` 原样保存，旧页样例是 `00700` 这种不带 `.HK` 的写法，以实际返回为准。
+
+`ggt_monthly` 的列、`month`（`YYYYMM`）参数和 Web Archive 存的 2026-05-03 文档页一致，配置没有写错。Tushare 服务端已经不认这个接口名：带 Token 返回 40101「请指定正确的接口名」（waditu/tushare#1963，2026-11-13 实测，同批还有 `bo_daily`、`fund_sales_ratio` 等 11 个），`doc_id=197` 页面 2026-12-09 也返回「文档不存在」。没有可替换的同名接口，所以 2026-12-09 起停用采集，已入库的月份照常可查、可授权。不要用 `ggt_daily` 汇总顶这张表；要月度数据先问用户。Tushare 恢复后把 `offline_enabled` 去掉，再在工作台补回刷。同一个侧栏里消失的还有 `ggt_daily`（196）、`ccass_hold`（295）、`ccass_hold_detail`（274），它们不在 #1963 的 40101 清单里，`ccass_hold` 2026-12-09 仍有数据入库，没有停用；哪天也报 40101「请指定正确的接口名」（运行日志错误分类「接口已下线」），照 `ggt_monthly` 处理。
 
 ## 受限实时表
 

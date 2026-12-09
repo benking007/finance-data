@@ -192,6 +192,9 @@ def classify(error):
     if getattr(error, "network_unavailable", False) or names & {"ConnectError", "TimeoutException", "ConnectionError",
                                                                 "TimeoutError", "socket.timeout"} or "连接失败" in message:
         return "network", True if retryable is None else retryable
+    # Tushare resolves the interface name before it checks points or permissions (those are 40203).
+    if re.search(r"业务状态 40101，.*接口名", message):
+        return "api_unavailable", False
     if re.search(r"无权|权限|permission|HTTP 40[13]", message, re.I):
         return "permission", retryable
     status = re.search(r"HTTP (\d{3})", message)

@@ -47,7 +47,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 写入：`OpsLog.emit` 只入队，从不抛错；后台线程每秒或每 500 条批量写。队列满时丢弃并补一条 `log.dropped`，WARN/ERROR 走单独的队列。每小时按 7 天和 2 GB 清理一次。
 - 上下文：`ops_log.bind(run_id=…, dataset_id=…)` 给代码块里的事件补字段；往线程池提交时用 `ops_log.carry(fn)`，否则上下文丢失。`ops_log.request_stats` 和 `note_retry`、`note_request_id` 汇总单个分片的重试次数、等待时长和 Tushare `request_id`。
 - 脱敏：`Redactor` 替换已登记的 Token 和环境变量密钥，把 `*.tushare.pro` 改成 `[tushare]`，去掉 URL 查询串，并屏蔽 `token=`、`password=` 这类键值。`upstream_host` 遇到 tushare 主机直接置空。新加的上游请求事件要用 `ops_log.upstream(url)` 取主机和路径，不要直接存完整 URL。
-- 错误：用 `log.exception(...)` 或 `ops_log.error_fields(exc)`，`classify` 给出 `error_code`（gateway、network、quota、token_invalid、storage_transient 等）。traceback 只保留 financedb 内的帧和异常行，不带局部变量；导出也带这份裁剪后的 traceback。
+- 错误：用 `log.exception(...)` 或 `ops_log.error_fields(exc)`，`classify` 给出 `error_code`（gateway、network、quota、token_invalid、storage_transient 等）。Tushare 40101「请指定正确的接口名」归 `api_unavailable`（面板「接口已下线」），不是积分或权限问题：Tushare 先认接口名再查权限，积分不够、没开权限报的是 40203。遇到它先核对 `api_name` 和文档，接口确实下线就在 profile 加 `offline_enabled: false`（先例 `stk_account_old`、`ggt_monthly`），不要反复重跑。traceback 只保留 financedb 内的帧和异常行，不带局部变量；导出也带这份裁剪后的 traceback。
 - `financedb` logger 的 WARNING 以上会同时进日志（`system.logger`），并照常输出到 stderr。已经发了专门事件的地方给 `LOGGER.warning` 加 `extra={"ops_log": False}`（`ops.QUIET`），避免记两条。
 - 级别约定：逐分片成功是 DEBUG，跳过的分片不记；部分失败和分片失败是 WARN；写库失败、任务崩溃、表失败是 ERROR。
 - 接口（仅管理员）：`GET /ops/logs`（`before_seq` 翻页、`after_seq` 跟踪、可重复的 `level`、`target=current|all|<id>`）、`/ops/logs/summary`、`/ops/logs/export?format=csv|jsonl`、`/ops/logs/{event_id}`。`target_id` 是目标库标识的 sha256 前 16 位，切库后默认只看当前库。

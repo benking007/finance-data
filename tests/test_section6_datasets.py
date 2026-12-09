@@ -2,6 +2,7 @@ import unittest
 
 from financedb.catalog import catalog_snapshot, load_profiles
 from financedb.ingest import run_ingestion
+from financedb.ops import runnable
 from financedb.storage import Store
 
 
@@ -47,8 +48,9 @@ class Section6DatasetTest(unittest.TestCase):
 
     def ingest(self, dataset_id, rows, **kwargs):
         client = FixedClient(rows)
+        profile = self.profiles[dataset_id] | {"offline_enabled": True}
         result = run_ingestion(
-            self.store, {dataset_id: self.profiles[dataset_id]}, [dataset_id],
+            self.store, {dataset_id: profile}, [dataset_id],
             client=client, mode="history", today="2026-12-08", **kwargs,
         )
         self.assertEqual(result["status"], "complete", result)
@@ -73,6 +75,22 @@ class Section6DatasetTest(unittest.TestCase):
         self.assertNotIn("trade_date", monthly.calls[0])
         stored = self.store.query_rows(self.profiles["ggt_monthly"], start="2019-08-01", end="2019-08-31", limit=10)["rows"][0]
         self.assertEqual(stored["total_sell_amt"], "450.97")
+
+    def test_retired_ggt_monthly_keeps_history_but_is_not_collected(self):
+        profile = self.profiles["ggt_monthly"]
+        self.assertFalse(profile["offline_enabled"])
+        self.assertFalse(runnable(profile, "history"))
+        self.assertFalse(runnable(profile, "incremental"))
+        self.assertTrue(runnable(self.profiles["ggt_daily"], "incremental"))
+        entry = next(item for item in catalog_snapshot(self.profiles)["entries"] if item["doc_id"] == 197)
+        self.assertEqual(entry["collection_status"], "offline_excluded")
+
+        client = FixedClient([])
+        result = run_ingestion(self.store, {"ggt_monthly": profile}, ["ggt_monthly"], client=client,
+                               mode="incremental", today="2026-12-09")
+        self.assertEqual(client.calls, [])
+        self.assertEqual(result["datasets"][0]["status"], "unsupported")
+        self.assertEqual(result["datasets"][0]["message"], "该数据集已停止离线采集")
 
     def test_ccass_and_concept_keep_source_text(self):
         self.ingest("ccass_hold", [{
