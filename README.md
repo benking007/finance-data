@@ -216,11 +216,11 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite
 
 ### 数据集授权
 
-公开 API 按用户名白名单开放离线业务表，默认拒绝。没有授权的账户在 `GET /v1/datasets` 看到空目录；读取 `GET /v1/datasets/{id}`、`/rows` 或 `?format=csv` 时返回 HTTP 403，`error_code` 为 `dataset_forbidden`。未登记的数据集仍返回 404。授权保存在公开网站账号库（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）的 `account_dataset_grants` 表，和业务库是 SQLite 还是 MySQL 无关，修改后下一次请求即生效，不需要重启。`GET /v1/realtime` 的 Tushare 实时表不看这份白名单，仍只按 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 开放；`rt_precious`、`gold_cross_spread` 只对已授权账户开放。
+公开 API 按用户名白名单开放离线业务表，默认拒绝。没有授权的账户在 `GET /v1/datasets` 看到空目录；读取 `GET /v1/datasets/{id}`、`/rows` 或 `?format=csv` 时返回 HTTP 403，`error_code` 为 `dataset_forbidden`。未登记的数据集仍返回 404。授权保存在公开网站账号库（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）的 `account_dataset_grants` 表，和业务库是 SQLite 还是 MySQL 无关，修改后下一次请求即生效，不需要重启。`GET /v1/realtime` 的 Tushare 实时表不看这份白名单，仍只按 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 开放；`rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k` 只对已授权账户开放。
 
 升级后，账号库在服务首次打开时自动补建 `account_dataset_grants`，已有账户没有任何授权，原来能读的 API Key 会收到 403，直到管理员授权。官网管理员也一样需要授权。旧版程序无法打开已补表的账号库，回退前请先备份。
 
-授权在官网的「管理用户」（`/admin/users`，生产为 `https://open-api.invstbot.com/admin/users`）里按用户管理。官网管理员在用户行的「数据集授权」列点「管理」，按分类勾选或全选数据集（包括按用户授权的实时表 `rt_precious`、`gold_cross_spread`），点「保存授权」。只有官网管理员能查看或修改授权。本地运营站（`financedb serve`）不管理官网用户，也不提供授权界面。
+授权在官网的「管理用户」（`/admin/users`，生产为 `https://open-api.invstbot.com/admin/users`）里按用户管理。官网管理员在用户行的「数据集授权」列点「管理」，按分类勾选或全选数据集（包括按用户授权的实时表 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`），点「保存授权」。只有官网管理员能查看或修改授权。本地运营站（`financedb serve`）不管理官网用户，也不提供授权界面。
 
 生产授权只在官网「管理用户」里做，不在服务器终端运行 `public-grant`。本地开发账号库可以用 `public-grant` 批量授权：`--dataset` 和 `--category` 可重复，`--all-datasets` 选择全部可读表，`--all-users` 作用于所有已注册账户，`--revoke` 撤销，`--list` 只查看。`public-admin USERNAME` 把开发账号库里的账户提升为官网管理员：
 
@@ -275,6 +275,7 @@ printf 'X-API-Key: %s\n' "$FINANCEDB_API_KEY" | curl --fail-with-body -H @- 'htt
 | `FINANCEDB_REALTIME_PUBLISHED_DATASETS` | 获准发布的实时表 ID，逗号分隔，例如 `rt_k,rt_etf_k`。 |
 | `FINANCEDB_REALTIME_INTERNET_SOURCES` | 按许可启用 `tencent`。适配器提供可映射的 A 股、ETF、交易所指数、港股及可转债价格字段。 |
 | `TUSHARE_TOKEN` | 服务端直取实时行情的 Tushare Token，由生产环境注入。 |
+| `FINANCEDB_TENCENT_REALTIME` | 设为 `1` 时，按用户授权的 `rt_us_k` 逐请求直连腾讯行情（每个代码缓存 30 秒）；运营站设同一变量后实时循环刷新 `rt_global_idx`。默认不请求。 |
 | `FINANCEDB_REALTIME_DATABASE_URL` | 可选的快照只读连接，留空时沿用公开 API 的业务库连接。账号需有已授权实时表的 `SELECT` 权限。 |
 
 腾讯报价适配器按代码批量请求并校验行情时间。AKShare 提供的腾讯适配器以市场榜单为输入，未纳入按代码查询。Yahoo Finance 的数据说明限制再分发。公开服务按各来源的分发许可启用适配器及数据集。[AKShare 腾讯行情实现](https://raw.githubusercontent.com/akfamily/akshare/main/akshare/stock/quote/stock_zh_a_tx.py) · [Yahoo Finance 数据说明](https://help.yahoo.com/kb/finance/article-exchanges-data-delays-sln2310.html) · [Tushare 数据服务协议](https://tushare.pro/document/1?doc_id=405)

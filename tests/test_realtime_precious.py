@@ -245,7 +245,7 @@ class RestrictedRealtimeApiTest(unittest.TestCase):
     def test_catalogs(self):
         self.assertNotIn("rt_precious", {item["id"] for item in realtime_catalog()})
         restricted = {item["id"]: item for item in grantable_datasets(load_profiles()) if item.get("restricted")}
-        self.assertEqual(sorted(restricted), ["gold_cross_spread", "rt_precious"])
+        self.assertEqual(sorted(restricted), ["gold_cross_spread", "rt_global_idx", "rt_precious", "rt_us_k"])
 
 
 if __name__ == "__main__":
