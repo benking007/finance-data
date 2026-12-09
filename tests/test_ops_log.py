@@ -136,6 +136,9 @@ class OpsLogStoreTest(unittest.TestCase):
         self.assertIsNone(ops_log.emit("nothing.installed"))
 
     def test_prune_applies_seven_days_then_the_size_cap(self):
+        # The writer prunes once monotonic() passes the interval, i.e. an hour
+        # after boot, and would delete these rows before the explicit prune.
+        self.log._last_prune = monotonic()
         old = (datetime.now(timezone.utc) - timedelta(days=8))
         with self.log._db_lock, self.log._db:
             for index in range(3):
