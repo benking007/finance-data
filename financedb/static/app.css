@@ -257,6 +257,19 @@ tr:nth-child(even) td { background: #f9fbff; }
 .state-pill[data-state=warning] { color: #855b1c; background: #fff8e8; border-color: #f1d7a3; }
 .ops-kv { display: flex; flex-wrap: wrap; gap: .6rem 1.1rem; margin: .8rem 0 .3rem; }
 .ops-kv dd { font-size: .875rem; }
+.ops-log-panel .section-header { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.ops-log-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .65rem; align-items: end; margin: .7rem 0; }
+.ops-log-levels { display: flex; flex-wrap: wrap; gap: 0 .7rem; margin: 0; padding: 0; border: 0; grid-column: span 2; }
+.ops-log-levels legend { padding: 0; color: var(--muted); font-size: .875rem; font-weight: 600; }
+.ops-log-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem .9rem; grid-column: 1 / -1; }
+.ops-log-results { max-height: 560px; }
+.ops-log-results td { vertical-align: top; }
+.ops-log-results td.ops-log-message { min-width: 18rem; overflow-wrap: anywhere; }
+.ops-log-results tr[data-level=ERROR] td:first-child { box-shadow: inset 3px 0 #c9483d; }
+.ops-log-results tr[data-level=WARN] td:first-child { box-shadow: inset 3px 0 #d9a23a; }
+.ops-log-detail td { background: #f8f8f9; }
+.ops-log-detail pre { margin: 0; max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }
+#ops-log-more { margin-top: .6rem; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 940px) {
   .workspace { grid-template-columns: 1fr; }

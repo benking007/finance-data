@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import ops_log
 from .business_tables import BusinessFieldError, business_tables, project_fields
 from .catalog import retention_policy
 from .announcement_scope import (
@@ -57,6 +58,7 @@ CALENDAR_DATASETS = {"trade_cal", "fut_trade_cal", "hk_tradecal", "us_tradecal"}
 DEPENDENCY_FIELDS = ("code_source", "cap_code_source", "date_code_source", "date_cap_code_source", "calendar_dataset")
 HIGH_TIER_REQUESTS_PER_MINUTE = 500
 NO_ROWS_BEYOND_PAGINATION_SAMPLE = "分页未返回触顶样本以外的记录，无法验证覆盖范围"
+PARTITION_LOG_LEVELS = {"split": "INFO", "partial": "WARN", "failed": "WARN", "blocked": "WARN"}
 # One day can carry thousands of SEC documents. These datasets are written,
 # audited and repaired one company or one filing at a time.
 STREAMED_SEC_DATASETS = frozenset({"sec_company_facts", "sec_form4_trade", "sec_13f_holding"})
@@ -385,16 +387,22 @@ class TushareClient:
                 if isinstance(exc, EndpointQuotaError):
                     self._limiter.defer_endpoint(profile, exc.per_minute)
                 if not exc.retryable or exc.retry_after > 120:
+                    if attempt:
+                        _log_request("request.failed", profile, attempt, exc)
                     raise
                 backoff = (2 ** attempt) + random.uniform(0, 0.5)
                 if attempt + 1 >= self._attempts:
                     if attempt + 1 != self._attempts or not gateway_cooldown or not isinstance(exc, GatewayError):
+                        _log_request("request.failed", profile, attempt, exc)
                         raise
                     backoff = max(backoff, gateway_cooldown)
                 self._add_metrics(dataset_id, retries=1)
+                delay = max(backoff, exc.retry_after)
+                ops_log.note_retry(delay)
+                _log_request("request.retry", profile, attempt, exc, delay=delay)
                 started = time.monotonic()
                 try:
-                    _wait(max(backoff, exc.retry_after), cancelled)
+                    _wait(delay, cancelled)
                 finally:
                     self._add_metrics(dataset_id, retry_wait_seconds=time.monotonic() - started)
         raise AssertionError("at least one request attempt")
@@ -442,6 +450,7 @@ class TushareClient:
             raise RequestError("Tushare 响应格式异常", retryable=True) from None
         if not isinstance(result, dict) or "code" not in result:
             raise RequestError("Tushare 响应缺少业务状态", retryable=True)
+        ops_log.note_request_id(result.get("request_id"))
         if str(result["code"]) != "0":
             raise self._business_error(result["code"], result.get("msg"))
 
@@ -496,6 +505,18 @@ class TushareClient:
         if any(word in lowered for word in ("系统内部", "系统繁忙", "temporar", "timeout")):
             return RequestError(detail, retryable=True, stop_dataset=True)
         return RequestError(detail, stop_dataset=True)
+
+
+def _log_request(event, profile, attempt, error, *, delay=None):
+    stats = ops_log.current_stats() or {}
+    ops_log.emit(
+        event, "WARN", kind="request", source="tushare", api_name=profile.get("api_name"),
+        dataset_id=profile.get("id") or profile.get("api_name"), attempt=attempt + 1, phase="fetch",
+        retry_wait_ms=int(delay * 1000) if delay is not None else None, upstream_request_id=stats.get("request_id"),
+        message=f"{'重试' if delay is not None else '请求失败'}：{error}"
+                + (f"，{delay:.1f} 秒后第 {attempt + 2} 次尝试" if delay is not None else f"（共 {attempt + 1} 次）"),
+        **ops_log.error_fields(error),
+    )
 
 
 def _retry_after(value: str | None) -> float:
@@ -1537,9 +1558,29 @@ class DatasetProgress:
     def __post_init__(self):
         self._baseline = dict(self.client_metrics)
 
-    def emit(self, event: str, **details: Any) -> None:
+    def emit(self, event: str, *, _error: BaseException | None = None, _trace: Mapping[str, Any] | None = None,
+             **details: Any) -> None:
         if self.callback:
             self.callback({"event": event, **self.summary(), **details})
+        if event == "partition_progress" and details.get("partition_status") != "skipped":
+            self._log_partition(details, _error, _trace or {})
+
+    def _log_partition(self, details, error, trace):
+        status = details.get("partition_status")
+        level = PARTITION_LOG_LEVELS.get(status, "DEBUG")
+        fields = {
+            "kind": "partition", "dataset_id": self.dataset_id, "partition_id": details.get("partition_id"),
+            "partition_params": details.get("params"), "status": status, "rows_written": details.get("row_count"),
+            "phase": "split" if status == "split" else "write" if status in {"complete", "empty", "partial"} else "fetch",
+            "message": details.get("message"),
+        }
+        fields.update({key: value for key, value in trace.items() if value is not None})
+        event = f"partition.{status}"
+        if error is not None:
+            fields.update(ops_log.error_fields(error))
+            if fields.get("error_code") in {"storage_transient", "storage_fatal"}:
+                event, level, fields["phase"] = "partition.write_failed", "ERROR", "write"
+        ops_log.emit(event, level, **fields)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -1935,6 +1976,21 @@ class _DatasetPull:
         self._range_lock = Lock()
         self._gateway_failures = 0
         self._exhausted_writes = 0
+        self._traces = {}
+
+    def _trace(self, partition_id, *, final=True):
+        entry = self._traces.pop(partition_id, None) if final else self._traces.get(partition_id)
+        if entry is None:
+            return None
+        stats = entry["stats"]
+        return {"duration_ms": int((time.monotonic() - entry["started"]) * 1000),
+                "retries": stats.get("retries") or None, "retry_wait_ms": stats.get("retry_wait_ms") or None,
+                "upstream_request_id": stats.get("request_id")}
+
+    def _tracked_fetch(self, partition_id, partition, probe_needs_daily):
+        entry = self._traces.get(partition_id)
+        with ops_log.request_stats(entry["stats"] if entry else {}):
+            return self._fetch(partition, probe_needs_daily)
 
     def _stored(self, operation, *args, **kwargs):
         started = time.monotonic()
@@ -2004,11 +2060,15 @@ class _DatasetPull:
                 prepared = self._prepare(partition)
                 if prepared is None:
                     continue
-                probe_needs_daily = prepared[2]
+                partition_id, _, probe_needs_daily = prepared
                 if self._executor is None:
-                    complete = self._apply(partition, prepared, lambda: self._fetch(partition, probe_needs_daily)) and complete
+                    complete = self._apply(
+                        partition, prepared, lambda: self._tracked_fetch(partition_id, partition, probe_needs_daily),
+                    ) and complete
                 else:
-                    pending.append((partition, prepared, self._executor.submit(self._fetch, partition, probe_needs_daily)))
+                    future = self._executor.submit(ops_log.carry(self._tracked_fetch), partition_id, partition,
+                                                   probe_needs_daily)
+                    pending.append((partition, prepared, future))
                     if len(pending) >= self._workers:
                         complete = apply_next() and complete
             while pending:
@@ -2057,6 +2117,7 @@ class _DatasetPull:
                             partition_id=partition_id, params=partition.params)
             return None
         self.limits.use_partition()
+        self._traces[partition_id] = {"started": time.monotonic(), "stats": {}}
         return partition_id, split_scope, known_data
 
     def _probe_empty_range(self, partition, request_profile):
@@ -2204,7 +2265,7 @@ class _DatasetPull:
                                  status=status, source_count=source_count, message=message, **checkpoint)
         except SQLAlchemyError as exc:
             detail, retryable = storage_error_details(exc, getattr(self.store, "backend", None))
-            self._mark_issue(partition_id, partition, "failed", detail, 0)
+            self._mark_issue(partition_id, partition, "failed", detail, 0, error=exc)
             self._exhausted_writes += 1
             if not retryable or self._exhausted_writes >= 3:
                 raise
@@ -2303,7 +2364,8 @@ class _DatasetPull:
             self.meter.completed += 1
             self.meter.empty_partitions += int(not row_count)
             self.meter.rows += count
-            self.meter.emit("partition_progress", partition_status=state, row_count=count, **details)
+            self.meter.emit("partition_progress", partition_status=state, row_count=count, **details,
+                            _trace=self._trace(partition_id))
             return True
 
         if result.capped or result.probe_needs_daily:
@@ -2349,7 +2411,8 @@ class _DatasetPull:
             if self.meter.planned is not None:
                 self.meter.planned += len(children) - 1
             self.meter.split_partitions += 1
-            self.meter.emit("partition_progress", partition_status="split", row_count=0, **details)
+            self.meter.emit("partition_progress", partition_status="split", row_count=0, **details,
+                            _trace=self._trace(partition_id, final=False))
             can_verify_code_scope = (
                 self.meter.dataset_id == "fina_mainbz"
                 and result.pagination_error == NO_ROWS_BEYOND_PAGINATION_SAMPLE
@@ -2389,7 +2452,8 @@ class _DatasetPull:
                 _check_cancelled(self.cancelled)
                 completion = f"复核范围内无其余待补记录。{coverage_gaps[0]}。"
                 if self._stored(self.store.complete_verified_code_scope, self.profile, saved_sample, completion):
-                    self.meter.emit("partition_progress", partition_status="complete", row_count=0, **details)
+                    self.meter.emit("partition_progress", partition_status="complete", row_count=0, **details,
+                                    _trace=self._trace(partition_id))
                     return True
                 self._mark_issue(partition_id, partition, "partial", "分片检查点已更新，报告期覆盖待复核", 0)
                 return False
@@ -2432,7 +2496,8 @@ class _DatasetPull:
         self.meter.rows += count
         if warning:
             self.meter.message = warning
-        self.meter.emit("partition_progress", partition_status=state, row_count=count, **details)
+        self.meter.emit("partition_progress", partition_status=state, row_count=count, **details,
+                            _trace=self._trace(partition_id))
         return True
 
     def _save_partial(self, partition_id, partition, raw, message, *, validated_rows=None, report=True):
@@ -2457,7 +2522,7 @@ class _DatasetPull:
         status = exc.status if isinstance(exc, RequestError) else "failed"
         if self.auditor is None and not self.membership_preview:
             self._stored(self.store.record_failure, self.profile, partition_id, partition.params, str(exc), status=status)
-        self._mark_issue(partition_id, partition, status, str(exc), 0)
+        self._mark_issue(partition_id, partition, status, str(exc), 0, error=exc)
 
     def _stop_after_error(self, error: IngestError) -> bool:
         if isinstance(error, GatewayError) and not error.retry_after:
@@ -2468,13 +2533,13 @@ class _DatasetPull:
         self._gateway_failures = 0
         return isinstance(error, RequestError) and error.stop_dataset
 
-    def _mark_issue(self, partition_id, partition, status, message, rows):
+    def _mark_issue(self, partition_id, partition, status, message, rows, *, error=None):
         self.meter.failed += 1
         self.meter.rows += rows
         self.meter.message = message
         self.meter.emit(
             "partition_progress", partition_status=status, row_count=rows, message=message,
-            partition_id=partition_id, params=partition.params,
+            partition_id=partition_id, params=partition.params, _error=error, _trace=self._trace(partition_id),
         )
 
 
@@ -2538,7 +2603,7 @@ def _pull_by_category(targets, profiles, workers, pull, abort, *, parallel_in_ca
                     if key is None:
                         break
                     category_load[categories[key]] += 1
-                    active[executor.submit(pull, key)] = key
+                    active[executor.submit(ops_log.carry(pull), key)] = key
                     del pending[key]
                 if not active:
                     raise IngestError("采集配置存在循环依赖，无法调度剩余数据集")

@@ -13,6 +13,7 @@ import re
 from sqlalchemy import Boolean, Column, Double, MetaData, String, Table, inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import ops_log
 from .ingest import HourlyQuotaError, IngestCancelled, IngestError, MissingSourceData, RequestError, SHANGHAI
 from .realtime_sessions import active_cash_dataset, active_futures_code
 from .storage import json_text, mysql_options, operations
@@ -491,7 +492,10 @@ def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=No
     except IngestError as exc:
         status, detail, rows = "failed", str(exc)[:360], {}
     except SQLAlchemyError as exc:
-        LOGGER.warning("Realtime database operation failed (%s, %s)", dataset_id, type(exc).__name__)
+        LOGGER.warning("Realtime database operation failed (%s, %s)", dataset_id, type(exc).__name__,
+                       extra={"ops_log": False})
+        ops_log.exception("realtime.storage_failed", exc, kind="realtime", dataset_id=dataset_id,
+                          message=f"{dataset_id} 实时快照写库失败：{type(exc).__name__}")
         status, detail, rows = "failed", "实时快照数据库操作失败", {}
     return result | {"status": status, "rows": len(rows), "message": detail}
 
@@ -502,6 +506,6 @@ def update_realtime(store, client, *, cancelled=None, scopes=None, market_time=N
     if not scopes:
         return []
     with ThreadPoolExecutor(max_workers=len(scopes), thread_name_prefix="realtime") as pool:
-        futures = [pool.submit(_refresh_dataset, store, client, key, REALTIME_DATASETS[key], cancelled, exchanges, market_time)
+        futures = [pool.submit(ops_log.carry(_refresh_dataset), store, client, key, REALTIME_DATASETS[key], cancelled, exchanges, market_time)
                    for key, exchanges in scopes.items()]
         return [future.result() for future in futures]

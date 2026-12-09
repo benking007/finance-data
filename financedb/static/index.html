@@ -306,6 +306,7 @@
             </div>
             <div id="history-backfill-result" class="muted fine"></div>
             <p id="history-backfill-message" class="muted fine"></p>
+            <button class="link-button" id="history-backfill-log" type="button" hidden>查看本次运行日志</button>
           </div>
         </div>
       </section>
@@ -346,6 +347,83 @@
         <section class="panel ops-panel" aria-labelledby="history-heading">
           <div class="section-header"><h2 id="history-heading">运行记录</h2></div>
           <div id="job-history" class="table-scroller" tabindex="0" aria-label="采集运行记录"></div>
+        </section>
+        <section class="panel ops-panel ops-log-panel" id="ops-log-panel" aria-labelledby="ops-log-heading">
+          <div class="section-header">
+            <h2 id="ops-log-heading">运行日志</h2>
+            <span id="ops-log-state" class="state-pill">待加载</span>
+          </div>
+          <p class="muted fine">采集、回刷、增量、实时、新鲜度和走查的每一步都记在这里，保留 7 天。时间为北京时间。</p>
+          <dl id="ops-log-summary" class="ops-kv" hidden></dl>
+          <form id="ops-log-form" class="ops-log-filters" autocomplete="off">
+            <label>时间范围
+              <select id="ops-log-range">
+                <option value="1">最近 1 小时</option>
+                <option value="24" selected>最近 24 小时</option>
+                <option value="168">最近 7 天</option>
+              </select>
+            </label>
+            <fieldset class="ops-log-levels">
+              <legend>级别</legend>
+              <label class="checkbox"><input type="checkbox" name="level" value="ERROR" checked>错误</label>
+              <label class="checkbox"><input type="checkbox" name="level" value="WARN" checked>警告</label>
+              <label class="checkbox"><input type="checkbox" name="level" value="INFO" checked>信息</label>
+              <label class="checkbox"><input type="checkbox" name="level" value="DEBUG">逐分片</label>
+            </fieldset>
+            <label>类别
+              <select id="ops-log-kind">
+                <option value="">全部</option>
+                <option value="job">任务</option>
+                <option value="dataset">数据表</option>
+                <option value="partition">分片</option>
+                <option value="request">上游请求</option>
+                <option value="realtime">实时</option>
+                <option value="schedule">定时计划</option>
+                <option value="freshness">新鲜度</option>
+                <option value="audit">走查补齐</option>
+                <option value="target">目标库</option>
+                <option value="system">系统</option>
+              </select>
+            </label>
+            <label>数据表<input id="ops-log-dataset" type="search" maxlength="80" spellcheck="false" placeholder="如 daily"></label>
+            <label>任务编号<input id="ops-log-run" type="search" maxlength="64" spellcheck="false"></label>
+            <label>错误分类
+              <select id="ops-log-error">
+                <option value="">全部</option>
+                <option value="network">网络</option>
+                <option value="gateway">网关</option>
+                <option value="http_4xx">HTTP 4xx</option>
+                <option value="http_5xx">HTTP 5xx</option>
+                <option value="quota">频次或积分</option>
+                <option value="token_invalid">Token 失效</option>
+                <option value="permission">权限</option>
+                <option value="upstream">上游业务错误</option>
+                <option value="parse">解析</option>
+                <option value="validation">数据校验</option>
+                <option value="cap_unverified">触顶未核验</option>
+                <option value="storage_transient">写库（可重试）</option>
+                <option value="storage_fatal">写库（不可重试）</option>
+                <option value="unknown">未分类</option>
+              </select>
+            </label>
+            <label>关键字<input id="ops-log-query" type="search" maxlength="200"></label>
+            <label>目标库
+              <select id="ops-log-target">
+                <option value="current">当前目标库</option>
+                <option value="all">全部</option>
+              </select>
+            </label>
+            <div class="ops-log-actions">
+              <button class="primary" type="submit">查询</button>
+              <button class="button" id="ops-log-reset" type="button">清除筛选</button>
+              <label class="checkbox"><input id="ops-log-follow" type="checkbox">实时跟踪</label>
+              <button class="link-button" id="ops-log-export-csv" type="button">导出 CSV</button>
+              <button class="link-button" id="ops-log-export-jsonl" type="button">导出 JSONL</button>
+            </div>
+          </form>
+          <p id="ops-log-feedback" class="feedback" role="status"></p>
+          <div id="ops-log-results" class="table-scroller ops-log-results" tabindex="0" aria-label="运行日志"></div>
+          <button class="button" id="ops-log-more" type="button" hidden>加载更早的日志</button>
         </section>
         <section class="panel ops-panel" aria-labelledby="coverage-heading">
           <div class="section-header"><h2 id="coverage-heading">官方目录覆盖</h2></div>

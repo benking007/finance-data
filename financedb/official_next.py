@@ -18,6 +18,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 import re
 
+from . import ops_log
 from .ingest import IngestError, RequestError
 from .official_sources import _decimal, _num, _unique, apply_fred_transform
 
@@ -160,7 +161,15 @@ def _text_response(response) -> str:
 def _require(response, label: str):
     if response.status_code != 200:
         retryable = response.status_code in {408, 429, 500, 502, 503, 504}
-        raise RequestError(f"{label} HTTP {response.status_code}", retryable=retryable, stop_dataset=True)
+        error = RequestError(f"{label} HTTP {response.status_code}", retryable=retryable, stop_dataset=True)
+        try:
+            host, path = ops_log.upstream(response.request.url)
+        except RuntimeError:
+            host = path = None
+        ops_log.emit("request.failed", "WARN", kind="request", source="official", upstream_host=host,
+                     upstream_path=path, http_status=response.status_code, phase="fetch", message=str(error),
+                     **ops_log.error_fields(error))
+        raise error
 
 
 class _Page(HTMLParser):

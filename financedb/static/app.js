@@ -1165,6 +1165,9 @@ function renderHistoryBackfill(state) {
     ...(group ? [resultDetails(group, datasets, group.current_dataset)] : []),
   );
   element("history-backfill-message").textContent = job.message || "";
+  const backfillLog = element("history-backfill-log");
+  backfillLog.hidden = !job.id;
+  backfillLog.onclick = () => showOpsLog({run_id: job.id});
 }
 
 function createScheduleCard(category) {
@@ -1613,6 +1616,7 @@ function renderFreshness(state) {
     const submissionError = !active && app.tableRefreshErrors.get(id);
     const message = submissionError || issue || job?.message;
     if (message) progress.append(node("span", message, submissionError || issue ? "stage-issue" : "muted fine"));
+    progress.append(opsLogLink({dataset_id: id}, "抓取日志"));
 
     const label = {current_entity: "同步名录", current_membership: "同步最新名单"}[row.retention] || "单表刷新";
     const refresh = node("button", label, "button");
@@ -1796,6 +1800,201 @@ function jobHistoryTitle(entry) {
   return isFullJob(entry) ? "全库离线" : jobModes[entry.mode] || entry.mode;
 }
 
+const opsLog = {events: [], latestSeq: null, nextBefore: null, loaded: false, request: null, timer: null, open: new Set()};
+const opsLogLevels = {ERROR: ["错误", "error"], WARN: ["警告", "warning"], INFO: ["信息", ""], DEBUG: ["逐分片", ""]};
+const opsLogInputs = [["kind", "ops-log-kind"], ["dataset_id", "ops-log-dataset"], ["run_id", "ops-log-run"],
+  ["error_code", "ops-log-error"], ["q", "ops-log-query"], ["target", "ops-log-target"]];
+const opsLogColumns = ["时间", "级别", "事件", "数据表", "分片", "状态", "错误分类", "行数", "耗时", "消息", ""];
+
+function opsLogParams(extra = {}) {
+  const params = new URLSearchParams();
+  const hours = Number(element("ops-log-range").value) || 24;
+  params.set("since", new Date(Date.now() - hours * 3600 * 1000).toISOString());
+  for (const box of document.querySelectorAll("#ops-log-form input[name=level]:checked")) params.append("level", box.value);
+  for (const [name, id] of opsLogInputs) {
+    const value = element(id).value.trim();
+    if (value) params.set(name, value);
+  }
+  for (const [name, value] of Object.entries(extra)) {
+    if (value !== undefined && value !== null) params.set(name, value);
+  }
+  return params;
+}
+
+function opsLogLink(filters, label = "日志") {
+  const button = node("button", label, "link-button");
+  button.type = "button";
+  button.addEventListener("click", () => showOpsLog(filters));
+  return button;
+}
+
+function showOpsLog(filters) {
+  for (const [name, id] of opsLogInputs) {
+    if (name !== "target") element(id).value = filters[name] || "";
+  }
+  element("ops-log-range").value = filters.run_id ? "168" : element("ops-log-range").value;
+  if (filters.run_id || filters.dataset_id) {
+    for (const box of document.querySelectorAll("#ops-log-form input[name=level]")) {
+      box.checked = box.value !== "DEBUG" || Boolean(filters.run_id);
+    }
+  }
+  element("ops-log-panel").scrollIntoView({behavior: "smooth", block: "start"});
+  void loadOpsLog();
+}
+
+function opsLogDuration(value) {
+  if (value === null || value === undefined) return "—";
+  return value >= 1000 ? `${(value / 1000).toFixed(value >= 10000 ? 0 : 1)} 秒` : `${value} 毫秒`;
+}
+
+function opsLogDetail(event) {
+  const shown = Object.fromEntries(Object.entries(event).filter(([, value]) => value !== null && value !== ""));
+  const pre = node("pre");
+  pre.textContent = JSON.stringify(shown, null, 2);
+  return pre;
+}
+
+function renderOpsLog() {
+  const target = element("ops-log-results");
+  if (!opsLog.events.length) {
+    target.replaceChildren(node("p", "当前筛选条件下没有日志。", "empty"));
+    element("ops-log-more").hidden = true;
+    return;
+  }
+  const table = node("table");
+  const head = node("thead");
+  const headings = node("tr");
+  for (const label of opsLogColumns) {
+    const cell = node("th", label);
+    cell.scope = "col";
+    headings.append(cell);
+  }
+  head.append(headings);
+  const body = node("tbody");
+  for (const event of opsLog.events) {
+    const line = node("tr");
+    line.dataset.level = event.level;
+    const level = node("span", undefined, "state-pill");
+    const [label, tone] = opsLogLevels[event.level] || [event.level, ""];
+    pill(level, label, tone);
+    const toggle = node("button", opsLog.open.has(event.event_id) ? "收起" : "详情", "link-button");
+    toggle.type = "button";
+    toggle.addEventListener("click", () => {
+      if (opsLog.open.has(event.event_id)) opsLog.open.delete(event.event_id);
+      else opsLog.open.add(event.event_id);
+      renderOpsLog();
+    });
+    const cells = [displayTime(event.ts, "medium"), level, event.event, event.dataset_id, event.partition_id,
+      event.status, event.error_code, event.rows_written ?? event.rows_source, opsLogDuration(event.duration_ms),
+      event.message, toggle];
+    cells.forEach((value, index) => {
+      const cell = node("td");
+      if (value instanceof Node) cell.append(value);
+      else cell.textContent = display(value);
+      if (index === 9) cell.className = "ops-log-message";
+      line.append(cell);
+    });
+    body.append(line);
+    if (opsLog.open.has(event.event_id)) {
+      const detail = node("tr", undefined, "ops-log-detail");
+      const cell = node("td");
+      cell.colSpan = opsLogColumns.length;
+      cell.append(opsLogDetail(event));
+      detail.append(cell);
+      body.append(detail);
+    }
+  }
+  table.append(head, body);
+  target.replaceChildren(table);
+  element("ops-log-more").hidden = !opsLog.nextBefore;
+}
+
+function renderOpsLogStatus(status) {
+  if (!status) {
+    pill("ops-log-state", "未启用", "");
+  } else if (status.error) {
+    pill("ops-log-state", "仅内存", "warning");
+    element("ops-log-state").title = status.error;
+  } else {
+    pill("ops-log-state", status.queued ? `待写入 ${number.format(status.queued)} 条` : "记录中", "ok");
+    element("ops-log-state").title = "";
+  }
+}
+
+async function loadOpsLogSummary() {
+  const params = new URLSearchParams({target: element("ops-log-target").value});
+  try {
+    const summary = await request(`/ops/logs/summary?${params}`);
+    const target = element("ops-log-summary");
+    if (!summary.day) {
+      target.hidden = true;
+      return;
+    }
+    const counts = (span) => `错误 ${number.format(span?.ERROR || 0)} · 警告 ${number.format(span?.WARN || 0)}`;
+    const top = (rows) => rows?.length ? rows.map((row) => `${row.value} ${number.format(row.count)}`).join("、") : "—";
+    kv(target, [["最近 1 小时", counts(summary.hour)], ["最近 24 小时", counts(summary.day)],
+      ["24 小时内问题最多的表", top(summary.top_dataset_id)], ["错误分类", top(summary.top_error_code)]]);
+    target.hidden = false;
+  } catch {
+    element("ops-log-summary").hidden = true;
+  }
+}
+
+async function loadOpsLog({append = false, follow = false} = {}) {
+  if (!app.config?.operations) return;
+  if (opsLog.request && !follow) opsLog.request.abort();
+  if (opsLog.request && follow) return;
+  const controller = new AbortController();
+  opsLog.request = controller;
+  const extra = {limit: 100};
+  if (append) extra.before_seq = opsLog.nextBefore;
+  if (follow) extra.after_seq = opsLog.latestSeq ?? 0;
+  if (!append && !follow) feedback("ops-log-feedback", "正在读取日志…");
+  try {
+    const result = await request(`/ops/logs?${opsLogParams(extra)}`, {signal: controller.signal});
+    if (append) {
+      opsLog.events = [...opsLog.events, ...result.events];
+      opsLog.nextBefore = result.next_before;
+    } else if (follow) {
+      opsLog.events = [...result.events, ...opsLog.events].slice(0, 1000);
+    } else {
+      opsLog.events = result.events;
+      opsLog.nextBefore = result.next_before;
+      opsLog.open.clear();
+      void loadOpsLogSummary();
+    }
+    if (result.latest_seq !== null && result.latest_seq !== undefined) {
+      opsLog.latestSeq = Math.max(opsLog.latestSeq ?? 0, result.latest_seq);
+    } else if (!append && !follow) {
+      opsLog.latestSeq = null;
+    }
+    renderOpsLogStatus(result.status);
+    renderOpsLog();
+    if (!follow) feedback("ops-log-feedback");
+  } catch (error) {
+    if (!controller.signal.aborted) feedback("ops-log-feedback", error.message, true);
+  } finally {
+    if (opsLog.request === controller) opsLog.request = null;
+  }
+}
+
+function setOpsLogFollow(enabled) {
+  window.clearInterval(opsLog.timer);
+  opsLog.timer = enabled ? window.setInterval(() => {
+    if (!element("operations-view").hidden && !document.hidden) void loadOpsLog({follow: true});
+  }, 5000) : null;
+}
+
+function exportOpsLog(format) {
+  const params = opsLogParams({format});
+  const link = node("a");
+  link.href = `/ops/logs/export?${params}`;
+  link.download = "";
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
 function renderRealtime(state) {
   const realtime = state.realtime || { status: "disabled", datasets: [] };
   const labels = { waiting: "待配置", disabled: "未启用", closed: "休市", queued: "待刷新", running: "更新中",
@@ -1817,8 +2016,9 @@ function renderRealtime(state) {
   const results = element("realtime-results");
   results.hidden = !realtime.datasets.length;
   if (!results.hidden) {
-    asTable(results, ["数据表", "状态", "快照数", "结果"], realtime.datasets.map((item) => [
+    asTable(results, ["数据表", "状态", "快照数", "结果", "日志"], realtime.datasets.map((item) => [
       `${item.title} (${item.id})`, labels[item.status] || item.status, number.format(item.rows || 0), item.message || "—",
+      opsLogLink({kind: "realtime", dataset_id: item.id}),
     ]));
   }
 }
@@ -1829,7 +2029,10 @@ function renderOperations(state) {
   const previousRefreshJobs = app.ops?.table_refresh_jobs || [];
   const previouslySavedToken = app.ops?.token_saved;
   const targetChanged = previousTarget && previousTarget !== targetIdentity(state.target);
-  if (targetChanged) resetForDatabaseTarget(state);
+  if (targetChanged) {
+    resetForDatabaseTarget(state);
+    opsLog.loaded = false;
+  }
   app.ops = state;
   const backfill = state.history_backfill;
   if (!targetChanged && backfill?.finished_at && backfill.dataset_id === app.historyTable?.dataset_id
@@ -1856,11 +2059,16 @@ function renderOperations(state) {
   renderHistoryBackfill(state);
   renderTableSchedules(state);
   renderScheduleCards(state);
-  asTable(element("job-history"), ["任务", "开始时间", "结束时间", "状态", "结果"],
+  asTable(element("job-history"), ["任务", "开始时间", "结束时间", "状态", "结果", "日志"],
     (state.history || []).map((entry) => [
       jobHistoryTitle(entry),
       displayTime(entry.started_at), displayTime(entry.finished_at), badge(entry.status, "—"), entry.message,
+      opsLogLink({run_id: entry.id}),
     ]), "暂无运行记录。");
+  if (!opsLog.loaded) {
+    opsLog.loaded = true;
+    void loadOpsLog();
+  }
   asTable(element("ops-coverage"), ["分类", "目录条目", "已配置", "停止离线", "待适配", "其他交付"],
     Object.entries(state.catalog_coverage || {}).map(([name, value]) => [
       name, number.format(value.total), number.format(value.configured),
@@ -1912,6 +2120,20 @@ async function performOperation(path, method, body, success, target = "ops-statu
 
 element("refresh").addEventListener("click", loadCatalog);
 element("ops-refresh").addEventListener("click", pollOperations);
+element("ops-log-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void loadOpsLog();
+});
+element("ops-log-reset").addEventListener("click", () => {
+  element("ops-log-form").reset();
+  setOpsLogFollow(false);
+  void loadOpsLog();
+});
+element("ops-log-target").addEventListener("change", () => void loadOpsLog());
+element("ops-log-follow").addEventListener("change", (event) => setOpsLogFollow(event.currentTarget.checked));
+element("ops-log-more").addEventListener("click", () => void loadOpsLog({append: true}));
+element("ops-log-export-csv").addEventListener("click", () => exportOpsLog("csv"));
+element("ops-log-export-jsonl").addEventListener("click", () => exportOpsLog("jsonl"));
 element("realtime-refresh").addEventListener("click", async (event) => {
   if (event.currentTarget.disabled || app.opsBusy) return;
   event.currentTarget.disabled = true;

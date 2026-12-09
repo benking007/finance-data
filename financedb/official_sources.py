@@ -27,6 +27,7 @@ from zipfile import ZipFile
 
 import httpx
 
+from . import ops_log
 from .ingest import (
     SHANGHAI, STREAMED_SEC_DATASETS, HourlyQuotaError, IngestError, RequestError, _check_cancelled, _wait,
 )
@@ -1329,12 +1330,15 @@ class OfficialClient:
             started = time.monotonic()
             host = urlsplit(url).hostname or ""
             http = self._cfets_client() if "chinamoney" in host else self._http
+            log_host, log_path = ops_log.upstream(url)
+            trace = {"kind": "request", "dataset_id": dataset_id, "source": "official", "upstream_host": log_host,
+                     "upstream_path": log_path, "attempt": attempt + 1, "phase": "fetch"}
             try:
                 response = http.request(method, url, headers=headers, **kwargs)
             except httpx.RequestError as exc:
                 self._add(dataset_id, http_seconds=time.monotonic() - started)
                 error = RequestError(
-                    "官方数据源连接失败",
+                    f"官方数据源连接失败（{host or '未知主机'}，{type(exc).__name__}）",
                     retryable=True,
                     stop_dataset=True,
                     network_unavailable=isinstance(exc, httpx.ConnectError),
@@ -1342,14 +1346,25 @@ class OfficialClient:
             else:
                 self._add(dataset_id, http_seconds=time.monotonic() - started)
                 status = response.status_code
+                trace["http_status"] = status
                 if status in {408, 429, 500, 502, 503, 504} and attempt < 2:
                     error = RequestError(f"上游 HTTP {status}", retryable=True, stop_dataset=True)
                 elif status == 403:
+                    ops_log.emit("request.failed", "WARN", **trace, error_code="permission", retryable=False,
+                                 message="上游拒绝访问（HTTP 403）")
                     raise RequestError("上游拒绝访问（HTTP 403）。SEC 与 BLS 需要真实联系人 User-Agent", stop_dataset=True)
                 else:
                     return response
+            delay = min(2 ** attempt, 4)
+            if attempt == 2:
+                ops_log.emit("request.failed", "WARN", **trace, **ops_log.error_fields(error),
+                             message=f"请求失败（共 3 次）：{error}")
+            else:
+                ops_log.note_retry(delay)
+                ops_log.emit("request.retry", "WARN", **trace, **ops_log.error_fields(error), retry_wait_ms=delay * 1000,
+                             message=f"重试：{error}，{delay} 秒后第 {attempt + 2} 次尝试")
             self._add(dataset_id, retries=1)
-            _wait(min(2 ** attempt, 4), cancelled)
+            _wait(delay, cancelled)
         raise error or RequestError("上游请求失败", retryable=True, stop_dataset=True)
 
     def _sec_headers(self):
