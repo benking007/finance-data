@@ -574,6 +574,17 @@ class OpsLog:
             names = [column[0] for column in cursor.description]
             return [_public_row(dict(zip(names, values))) for values in cursor.fetchall()]
 
+    def execute(self, sql, args=()):
+        """Run one write statement on the log database for companion tables such as alerts."""
+        with self._db_lock, self._db:
+            return self._db.execute(sql, args).rowcount
+
+    def select(self, sql, args=()):
+        with self._db_lock:
+            cursor = self._db.execute(sql, args)
+            names = [column[0] for column in cursor.description]
+            return [dict(zip(names, values)) for values in cursor.fetchall()]
+
     def query(self, filters=None, *, before_seq=None, after_seq=None, limit=PAGE_LIMIT):
         where, args = self._where(filters or {})
         limit = max(1, min(int(limit), PAGE_LIMIT))

@@ -123,6 +123,13 @@
       </header>
       <p class="notice" id="ops-demo" hidden>当前为演示库。请打开正式本地数据库以配置 Token 和运行采集。</p>
       <p id="ops-status" class="feedback" role="status"></p>
+      <div id="ops-alert-banner" class="ops-alert-banner" role="alert" hidden>
+        <div>
+          <strong id="ops-alert-headline"></strong>
+          <span id="ops-alert-latest"></span>
+        </div>
+        <button class="button" id="ops-alert-view" type="button">查看告警</button>
+      </div>
 
       <section class="panel database-panel" aria-labelledby="database-target-heading">
         <div class="ops-card-header">
@@ -354,6 +361,15 @@
             <span id="ops-log-state" class="state-pill">待加载</span>
           </div>
           <p class="muted fine">采集、回刷、增量、实时、新鲜度和走查的每一步都记在这里，保留 7 天。时间为北京时间。</p>
+          <div id="ops-alerts" class="ops-alerts" hidden>
+            <div class="ops-alerts-header">
+              <h3>待确认的告警</h3>
+              <button class="button" id="ops-alerts-ack-all" type="button">全部确认</button>
+            </div>
+            <p class="muted fine">同一规则、同一对象 1 小时内只提示一次；问题恢复后自动关闭。</p>
+            <div id="ops-alerts-list" class="table-scroller"></div>
+            <p id="ops-alerts-feedback" class="feedback" role="status"></p>
+          </div>
           <dl id="ops-log-summary" class="ops-kv" hidden></dl>
           <form id="ops-log-form" class="ops-log-filters" autocomplete="off">
             <label>时间范围

@@ -1035,6 +1035,33 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
                 headers={"Content-Disposition": f'attachment; filename="ops-log-{stamp}.{format}"'},
             )
 
+        @app.get("/ops/alerts", include_in_schema=False)
+        def ops_alerts(request: Request, include_closed: bool = False):
+            require_user(request, admin=True)
+            jobs = request.app.state.jobs
+            if jobs is None:
+                return {"alerts": [], "summary": {"open": 0, "error": 0, "warn": 0, "latest": []}}
+            target = request.query_params.get("target", "current")
+            target_id = jobs.target_id() if target == "current" else None if target == "all" else target[:32]
+            return {"alerts": jobs.alerts.list(target_id=target_id, include_closed=include_closed),
+                    "summary": jobs.alerts.summary(jobs.target_id())}
+
+        @app.post("/ops/alerts/acknowledge", include_in_schema=False)
+        def ops_alerts_acknowledge_all(request: Request):
+            jobs = editable_operations(request)
+            user = require_user(request, admin=True)
+            count = jobs.acknowledge_alerts(user=user["username"])
+            return {"acknowledged": count, "summary": jobs.alerts.summary(jobs.target_id())}
+
+        @app.post("/ops/alerts/{alert_id}/acknowledge", include_in_schema=False)
+        def ops_alert_acknowledge(alert_id: str, request: Request):
+            jobs = editable_operations(request)
+            user = require_user(request, admin=True)
+            count = jobs.acknowledge_alerts(alert_id[:32], user=user["username"])
+            if not count:
+                raise HTTPException(404, "没有这条未确认的告警")
+            return {"acknowledged": count, "summary": jobs.alerts.summary(jobs.target_id())}
+
         @app.get("/ops/logs/{event_id}", include_in_schema=False)
         def ops_log_event(event_id: str, request: Request):
             log = operations_log(request)

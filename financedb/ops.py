@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import ops_log
+from . import ops_alerts, ops_log
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
 from .catalog import needs_tushare as needs_tushare_profile
@@ -68,6 +68,7 @@ TABLE_RETRY_STATUSES = {"partial", "failed"}
 REALTIME_CALENDAR_RETRY = 1800
 FRESHNESS_LOG_INTERVAL = 1800
 FRESHNESS_LOG_DELAY = 600
+ALERT_CHECK_INTERVAL = 60
 QUIET = {"ops_log": False}
 SCHEDULED_TRIGGERS = {"schedule", "category_schedule", "table_schedule"}
 JOB_LEVELS = {"complete": "INFO", "partial": "WARN", "cancelled": "WARN", "interrupted": "WARN", "failed": "ERROR"}
@@ -209,7 +210,9 @@ class JobManager:
         self.ops_log = ops_log.OpsLog.beside(self._targets.local.engine.url.database, target_provider=self.target_id)
         self.ops_log.add_secret(self._token)
         ops_log.install(self.ops_log)
-        self._freshness_seen = None
+        self.alerts = ops_alerts.OpsAlerts(self.ops_log)
+        self._stale_since = {}
+        self._alerts_checked_at = 0.0
         self._freshness_logged_at = monotonic() - FRESHNESS_LOG_INTERVAL + FRESHNESS_LOG_DELAY
         try:
             self.__dict__.update(self._read_workspace(self._targets.store))
@@ -1714,6 +1717,9 @@ class JobManager:
                 if monotonic() - self._freshness_logged_at >= FRESHNESS_LOG_INTERVAL:
                     self._freshness_logged_at = monotonic()
                     self._scheduled_freshness_check()
+                if monotonic() - self._alerts_checked_at >= ALERT_CHECK_INTERVAL:
+                    self._alerts_checked_at = monotonic()
+                    self._check_alerts()
                 self._wake.wait(10)
                 self._wake.clear()
 
@@ -1732,9 +1738,11 @@ class JobManager:
         stale = {row["dataset_id"]: row for row in report["stale_tables"]}
         stale.update({row["dataset_id"]: row for row in report["snapshot_tables"] if row.get("status") == "stale"})
         unknown = {row["dataset_id"] for row in report["unknown_tables"]}
+        now = datetime.now(timezone.utc)
         with self._lock:
-            previous = set(self._freshness_seen or ())
-            self._freshness_seen = set(stale)
+            seen = self._stale_since.get(self.target_id(), {})
+            previous = set(seen)
+            self._stale_since[self.target_id()] = {dataset_id: seen.get(dataset_id, now) for dataset_id in stale}
         for dataset_id in sorted(set(stale) - previous):
             row = stale[dataset_id]
             self.ops_log.emit(
@@ -1746,6 +1754,53 @@ class JobManager:
         for dataset_id in sorted(previous - set(stale) - unknown):
             self.ops_log.emit("freshness.recovered", "INFO", kind="freshness", dataset_id=dataset_id, status="fresh",
                               message=f"{dataset_id} 已恢复为最新")
+
+    def _overdue_schedules(self, now):
+        """Return (subject, due, reason, filters) for plans that are due but have not started."""
+        with self._lock:
+            if self._shutdown.is_set() or self.store is None:
+                return []
+            reason = ("未设置 Tushare Token。" if not self._token
+                      else "补齐任务正在运行。" if self._repair_active() else "")
+            active = {key for run in self._active_runs() for key in run.datasets}
+            overdue = []
+            if self._table_schedule is not None:
+                weekly, _ = self._weekly_recheck(self._table_schedule)
+                session_open = self._table_calendar(now)
+                for key, config in self._table_schedule["plans"].items():
+                    if key in active or not config["enabled"] or not runnable(self.profiles.get(key, {}), "incremental"):
+                        continue
+                    due, _ = self._table_due(now, self._table_schedule_config(key),
+                                             self._table_schedule["runs"].get(key, {}), session_open)
+                    if due is not None and not (key in weekly and due.weekday() == 5):
+                        overdue.append((key, due, reason, {"dataset_id": key}))
+            elif self._category_plans["plans"] is not None:
+                for category, plan in self._plans_for_display().items():
+                    try:
+                        scope = self._category_scope(category, plan)
+                    except ValueError:
+                        continue
+                    if not scope or active & set(scope):
+                        continue
+                    due = self._due_category_target(now, self._effective_category_plan(category, plan, scope))
+                    if due is not None:
+                        overdue.append((category, due, reason, {"category": category}))
+            return overdue
+
+    def _check_alerts(self):
+        try:
+            target = self.target_id()
+            with self._lock:
+                stale = dict(self._stale_since.get(target, {}))
+            self.alerts.check(target_id=target, overdue=self._overdue_schedules(datetime.now(LOCAL_ZONE)),
+                              stale_since=stale)
+        except Exception as exc:
+            LOGGER.warning("Alert check failed (%s)", type(exc).__name__, extra=QUIET)
+            self.ops_log.exception("alert.check_failed", exc, level="WARN", kind="system",
+                                   message=f"告警检查失败：{type(exc).__name__}: {exc}")
+
+    def acknowledge_alerts(self, alert_id=None, *, user):
+        return self.alerts.acknowledge(alert_id, user=user, target_id=self.target_id())
 
     def _reset_realtime(self):
         if self._realtime_enabled:
@@ -2035,6 +2090,7 @@ class JobManager:
                     "history": deepcopy(self._history), "database": deepcopy(self._stats), "target": self.target_state(),
                     "realtime": deepcopy(self._realtime_state) | {"interval_seconds": REALTIME_INTERVAL},
                     "ops_log": self.ops_log.status() | {"target_id": self.target_id()},
+                    "alerts": self.alerts.summary(self.target_id()),
                     "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
                     "full_history_categories": list(categories), "initialized_categories": initialized,
                     "all_categories_initialized": bool(categories) and len(initialized) == len(categories),

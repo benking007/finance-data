@@ -52,6 +52,17 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 级别约定：逐分片成功是 DEBUG，跳过的分片不记；部分失败和分片失败是 WARN；写库失败、任务崩溃、表失败是 ERROR。
 - 接口（仅管理员）：`GET /ops/logs`（`before_seq` 翻页、`after_seq` 跟踪、可重复的 `level`、`target=current|all|<id>`）、`/ops/logs/summary`、`/ops/logs/export?format=csv|jsonl`、`/ops/logs/{event_id}`。`target_id` 是目标库标识的 sha256 前 16 位，切库后默认只看当前库。
 - 测试见 `tests/test_ops_log.py`，全部用 MockTransport 和临时目录。
+- 告警（`financedb/ops_alerts.py`）只在工作台提示，不推送钉钉、企业微信或邮件。告警存在同一个日志文件的 `ops_alerts` 表，规则挂在 `OpsLog.subscribe` 上，在写线程里跑。规则如下：
+  - 同一张表连续 3 个分片失败，或连续 2 次任务失败；
+  - `error_code` 为 `token_invalid` 或 `quota`；
+  - `target.unreachable`；
+  - 实时连续 3 轮失败，或同一实时来源连续 5 次失败；
+  - `log.dropped` 或 `log.write_failed`。
+- 另有两条规则由调度线程每分钟检查一次（`JobManager._check_alerts`）：
+  - 定时计划到点 30 分钟后仍没启动，覆盖逐表计划和分类计划；
+  - 表连续过期 2 小时以上，从定时新鲜度检测第一次发现过期时开始算。
+- 同一目标库、同一规则、同一对象：未关闭时只累加次数；确认或恢复后 1 小时内不再提示。恢复事件会自动关闭告警，例如 `target.connected`、`token.changed`、表跑完 complete、`freshness.recovered`。已关闭的告警保留 7 天。
+- 告警接口：`GET /ops/alerts`、`POST /ops/alerts/{id}/acknowledge`、`POST /ops/alerts/acknowledge`（全部确认）。`/ops/state` 的 `alerts` 字段供页面顶部横幅使用。
 
 ## 公开 API 数据集授权
 
