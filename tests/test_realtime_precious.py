@@ -23,10 +23,13 @@ from financedb.web import grantable_datasets
 
 ORIGIN = "https://api.example.test"
 OBSERVED = datetime(2026, 12, 8, 7, 30, tzinfo=timezone.utc)
+# jin.js layout (sampled 2026-12-09): 0 current, 1 unused, 2 bid, 3 ask, 4 high, 5 low, 6 time,
+# 7 previous close, 8 open, 12 date. hf_XAG keeps the reversed high/low seen on the live feed.
 JIN = "\n".join((
-    'var hq_str_hf_XAU="2650.50,2640.10,2655.00,2638.20,2650.40,2650.70,15:29:58,2640.00,2641.00,0,0,0,2026-12-08,伦敦金";',
-    'var hq_str_hf_XAG="30.125,30.000,29.900,30.300,30.12,30.13,15:29:58,30.000,30.010,0,0,0,2026-12-08,伦敦银";',
-    'var hq_str_hf_GC="2665.30,2655.00,2670.00,2650.00,2665.2,2665.4,15:29:57,2660.30,2661.00,0,0,0,2026-12-08,纽约金";',
+    'var hq_str_hf_XAU="2650.50,2640.000,2650.50,2650.80,2655.00,2638.20,15:29:58,2640.00,2641.00,0,0,0,2026-12-08,伦敦金（现货黄金）";',
+    'var hq_str_hf_XAG="30.125,,30.120,30.130,29.900,30.300,15:29:58,30.000,30.010,0,0,0,2026-12-08,伦敦银（现货白银）";',
+    'var hq_str_hf_GC="2665.300,,2665.200,2665.400,2670.000,2650.000,15:29:57,2660.300,2661.000,0,1,1,2026-12-08,纽约黄金,0";',
+    'var hq_str_gds_AUTD="618.90,0,618.80,618.95,620.50,614.10,15:29:59,616.00,616.50,30990,4.00,2.00,2026-12-08,黄金延期";',
     'var hq_str_SGE_AU9999="AU9999,黄金9999,0,618.20,0,615.00,616.00,619.00,615.50,0,0,0,0,0,0,0,'
     '2026-12-08 15:29:50,0.52%";',
 ))
@@ -39,10 +42,11 @@ TENCENT = ('v_whUSDCNY="310~美元人民币~USDCNY~7.2000~0~20261208152955~7.195
 class PreciousParsingTest(unittest.TestCase):
     def test_jin_and_eastmoney_rows(self):
         rows = precious_rows(JIN, EASTMONEY, observed=OBSERVED)
-        self.assertEqual(sorted(rows), ["AU9999", "GC", "XAGUSD", "XAUUSD"])
+        self.assertEqual(sorted(rows), ["AU9999", "AUTD", "GC", "XAGUSD", "XAUUSD"])
         xau = rows["XAUUSD"]
         self.assertEqual((xau["current_price"], xau["last_close"], xau["change"], xau["change_percent"]),
                          (2650.5, 2640.0, 10.5, 0.4))
+        self.assertEqual((xau["open"], xau["high"], xau["low"]), (2641.0, 2655.0, 2638.2))
         self.assertEqual((xau["date"], xau["update_time"]), ("2026-12-08", "15:29:58"))
         self.assertEqual(xau["source_time"], "2026-12-08T07:29:58.000000Z")
         silver = rows["XAGUSD"]
@@ -52,6 +56,20 @@ class PreciousParsingTest(unittest.TestCase):
                          (618.5, 615.0, 3.5, 0.57))
         self.assertEqual(au["source"], "东方财富 push2")
         self.assertEqual(au["update_time"], "15:30:00")
+
+    def test_autd_reuses_the_jin_layout_against_previous_close(self):
+        autd = precious_rows(JIN, EASTMONEY, observed=OBSERVED)["AUTD"]
+        self.assertEqual((autd["current_price"], autd["last_close"], autd["change"], autd["change_percent"]),
+                         (618.9, 616.0, 2.9, 0.47))
+        # Field 1 is 0 for gds_ entries; the open is field 8.
+        self.assertEqual((autd["open"], autd["high"], autd["low"]), (616.5, 620.5, 614.1))
+        self.assertEqual((autd["date"], autd["update_time"], autd["source"]),
+                         ("2026-12-08", "15:29:59", "黄金价格网 jin.js"))
+        self.assertEqual(autd["source_time"], "2026-12-08T07:29:59.000000Z")
+        # The current price widens a stale range instead of falling outside it.
+        live = 'var hq_str_gds_AUTD="621.00,0,620.90,621.10,620.50,614.10,15:30:01,616.00,0,0,0,0,2026-12-08,黄金延期";'
+        autd = precious_rows(live, None, observed=OBSERVED)["AUTD"]
+        self.assertEqual((autd["open"], autd["high"], autd["low"]), (None, 621.0, 614.1))
 
     def test_au9999_falls_back_to_jin_and_overlays_missing_previous_close(self):
         rows = precious_rows(JIN, None, observed=OBSERVED)
@@ -142,11 +160,12 @@ class PreciousStoreTest(unittest.TestCase):
 
         reports = update_precious(self.store, transport=httpx.MockTransport(respond), now=OBSERVED)
         self.assertEqual([(item["id"], item["status"], item["rows"]) for item in reports],
-                         [("rt_precious", "complete", 4), ("gold_cross_spread", "complete", 1)])
+                         [("rt_precious", "complete", 5), ("gold_cross_spread", "complete", 1)])
         self.assertEqual(sorted(requested), ["push2.eastmoney.com", "qt.gtimg.cn", "res.huangjinjiage.com.cn"])
-        stored = read_realtime(self.store, "rt_precious", ("XAUUSD", "AU9999"))
+        stored = read_realtime(self.store, "rt_precious", ("XAUUSD", "AU9999", "AUTD"))
         self.assertEqual(stored["XAUUSD"]["change_percent"], 0.4)
         self.assertEqual(stored["XAUUSD"]["source"], "黄金价格网 jin.js")
+        self.assertEqual((stored["AUTD"]["current_price"], stored["AUTD"]["change_percent"]), (618.9, 0.47))
         spread = read_realtime(self.store, "gold_cross_spread", ("AU9999-XAU",))["AU9999-XAU"]
         self.assertTrue(spread["available"])
         self.assertEqual(spread["au_main_contract"], "AU2702.SHF")
@@ -161,7 +180,7 @@ class PreciousStoreTest(unittest.TestCase):
         self.assertFalse(spread["available"])
         self.assertEqual(spread["fx_source"], "fx_daily:USDCNH.FXCM")
         self.assertEqual(reports[0]["message"],
-                         "缺少 AU9999, GC, XAGUSD, XAUUSD；jin.js HTTP 502；东方财富 HTTP 502；腾讯汇率 HTTP 502")
+                         "缺少 AU9999, AUTD, GC, XAGUSD, XAUUSD；jin.js HTTP 502；东方财富 HTTP 502；腾讯汇率 HTTP 502")
         self.assertNotIn("ut=", reports[1]["message"])
 
     def test_failure_reasons_reach_the_report(self):
@@ -176,8 +195,8 @@ class PreciousStoreTest(unittest.TestCase):
             reports = update_precious(self.store, transport=httpx.MockTransport(respond), now=OBSERVED)
         self.assertEqual([(item["status"], item["rows"]) for item in reports], [("partial", 1), ("partial", 1)])
         self.assertEqual(reports[0]["message"],
-                         "缺少 GC, XAGUSD, XAUUSD；腾讯汇率 ConnectError: [SSL: CERTIFICATE_VERIFY_FAILED]；"
-                         "jin.js 未解析到 hf_XAU、hf_XAG、hf_GC（22 字节）")
+                         "缺少 AUTD, GC, XAGUSD, XAUUSD；腾讯汇率 ConnectError: [SSL: CERTIFICATE_VERIFY_FAILED]；"
+                         "jin.js 未解析到 hf_XAU、hf_XAG、hf_GC、gds_AUTD（22 字节）")
         self.assertTrue(reports[1]["message"].startswith("现货价差的输入不全，available=false；腾讯汇率"))
 
 

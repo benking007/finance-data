@@ -103,3 +103,12 @@ PR #2，合并提交 `06628736`。
 | `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日 | `ccass_hold` |
 | `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
 | `dc_concept_cons` | 东财概念题材成分 | `dc_member` |
+
+## 受限实时表
+
+不在 `REALTIME_DATASETS`，不进说明书 `/realtime`，也不看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`；`/v1/realtime/{id}` 只对在 `/admin/users` 勾选过的账户开放（目前只给 `lingwu`）。只有最新快照，没有历史。见 SKILL.md「贵金属实时」。
+
+| id | 代码 | 来源 | 刷新 |
+| --- | --- | --- | --- |
+| `rt_precious` | `XAUUSD`、`XAGUSD`、`GC`、`AUTD`（元/克）、`AU9999` | `jin.js` 的 `hf_XAU`、`hf_XAG`、`hf_GC`、`gds_AUTD`；AU9999 东方财富 push2，回退 `jin.js` `SGE_AU9999` | 运营站实时循环，北京时间周一 06:00 至周六 06:00 每 120 秒；`FINANCEDB_PRECIOUS_REALTIME=1` |
+| `gold_cross_spread` | `AU9999-XAU` | 同一轮 `rt_precious`，汇率腾讯 `whUSDCNY`，回退 `fx_daily` | 同上 |
