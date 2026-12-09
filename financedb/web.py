@@ -14,20 +14,22 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import ops_log
 from .accounts import (
     SESSION_SECONDS, AccountConflict, AccountForbidden, AccountNotFound, Accounts, InvalidCredentials, QuotaExceeded,
 )
@@ -45,6 +47,9 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 SESSION_COOKIE = "financedb_session"
 DEFAULT_ACCOUNT_REQUESTS_PER_MINUTE = 120
 AUDIT = logging.getLogger("uvicorn.error.financedb_api")
+SHANGHAI_ZONE = ZoneInfo("Asia/Shanghai")
+OPS_LOG_FILTERS = ("kind", "event", "run_id", "dataset_id", "category", "status", "error_code", "source",
+                   "upstream_host", "partition_id", "q", "since", "until")
 
 
 @dataclass(frozen=True)
@@ -969,5 +974,73 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         def ops_data_audit_stop(audit_id: str, request: Request):
             run_operation(editable_operations(request).stop_data_audit, audit_id)
             return ops_state(request)
+
+        def operations_log(request: Request):
+            require_user(request, admin=True)
+            jobs = request.app.state.jobs
+            return None if jobs is None else jobs.ops_log
+
+        def log_filters(request: Request):
+            params = request.query_params
+            filters = {}
+            for name in OPS_LOG_FILTERS:
+                value = params.get(name, "").strip()
+                if len(value) > 200:
+                    raise HTTPException(422, f"筛选条件 {name} 过长")
+                if value:
+                    filters[name] = value
+            filters["level"] = [value for value in params.getlist("level") if value] or None
+            target = params.get("target", "current")
+            if target == "current":
+                filters["target_id"] = request.app.state.jobs.target_id()
+            elif target != "all":
+                filters["target_id"] = target[:32]
+            return filters
+
+        def read_log(method, *args, **kwargs):
+            try:
+                return method(*args, **kwargs)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from None
+
+        @app.get("/ops/logs", include_in_schema=False)
+        def ops_logs(request: Request, before_seq: int | None = Query(default=None, ge=0),
+                     after_seq: int | None = Query(default=None, ge=0),
+                     limit: int = Query(default=100, ge=1, le=ops_log.PAGE_LIMIT)):
+            log = operations_log(request)
+            if log is None:
+                return {"events": [], "has_more": False, "next_before": None, "latest_seq": None, "status": None}
+            result = read_log(log.query, log_filters(request), before_seq=before_seq, after_seq=after_seq, limit=limit)
+            return result | {"status": log.status()}
+
+        @app.get("/ops/logs/summary", include_in_schema=False)
+        def ops_logs_summary(request: Request):
+            log = operations_log(request)
+            if log is None:
+                return {}
+            target = request.query_params.get("target", "current")
+            return log.summary(request.app.state.jobs.target_id() if target == "current" else None)
+
+        @app.get("/ops/logs/export", include_in_schema=False)
+        def ops_logs_export(request: Request, format: Literal["csv", "jsonl"] = "csv"):
+            log = operations_log(request)
+            if log is None:
+                raise HTTPException(404, "当前没有运营日志")
+            filters = log_filters(request)
+            read_log(log.query, filters, limit=1)
+            stamp = datetime.now(SHANGHAI_ZONE).strftime("%Y%m%d-%H%M")
+            media = "text/csv; charset=utf-8" if format == "csv" else "application/x-ndjson; charset=utf-8"
+            return StreamingResponse(
+                log.export(filters, format), media_type=media,
+                headers={"Content-Disposition": f'attachment; filename="ops-log-{stamp}.{format}"'},
+            )
+
+        @app.get("/ops/logs/{event_id}", include_in_schema=False)
+        def ops_log_event(event_id: str, request: Request):
+            log = operations_log(request)
+            event = log.get(event_id[:64]) if log is not None else None
+            if event is None:
+                raise HTTPException(404, "没有这条日志，可能已超过保留期")
+            return event
 
     return app

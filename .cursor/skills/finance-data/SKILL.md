@@ -39,6 +39,20 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 本地开发：用 `--database-url` 指向一个单独的开发库，例如 `sqlite:///data/dev.sqlite3`。和本地 `serve` 共用的库一旦有工作台记录，命令行也会拒绝写入。
 - 库结构升级（`init`）、跨库复制（`migrate`）、发布库（`build-release`）、fin-data 历史导入（`import-fin-data-history`）在工作台里还没有入口，生产上要做时先问用户，不要在终端绕过。
 
+## 运营日志
+
+工作台的统一日志在 `financedb/ops_log.py`，用户 2026-12-09 定的规则：存私有侧本地 SQLite，所有级别统一保留 7 天、总量上限 2 GB，告警只在工作台提示，日志里完全不存 tushare.pro 地址。排查同步和抓取问题时看工作台「运行日志」面板或 `GET /ops/logs`，不登录服务器翻终端日志。
+
+- 文件：私有库旁的 `<库名>.ops-log.sqlite3`（生产即 `/var/lib/finance-data/private-v2.ops-log.sqlite3`），权限 0600，表 `ops_events`。不进业务库：`create_schema` 拒绝外来表。打不开时退回内存，只留最近 2000 条，面板显示「仅内存」。
+- 写入：`OpsLog.emit` 只入队，从不抛错；后台线程每秒或每 500 条批量写。队列满时丢弃并补一条 `log.dropped`，WARN/ERROR 走单独的队列。每小时按 7 天和 2 GB 清理一次。
+- 上下文：`ops_log.bind(run_id=…, dataset_id=…)` 给代码块里的事件补字段；往线程池提交时用 `ops_log.carry(fn)`，否则上下文丢失。`ops_log.request_stats` 和 `note_retry`、`note_request_id` 汇总单个分片的重试次数、等待时长和 Tushare `request_id`。
+- 脱敏：`Redactor` 替换已登记的 Token 和环境变量密钥，把 `*.tushare.pro` 改成 `[tushare]`，去掉 URL 查询串，并屏蔽 `token=`、`password=` 这类键值。`upstream_host` 遇到 tushare 主机直接置空。新加的上游请求事件要用 `ops_log.upstream(url)` 取主机和路径，不要直接存完整 URL。
+- 错误：用 `log.exception(...)` 或 `ops_log.error_fields(exc)`，`classify` 给出 `error_code`（gateway、network、quota、token_invalid、storage_transient 等）。traceback 只保留 financedb 内的帧和异常行，不带局部变量；导出也带这份裁剪后的 traceback。
+- `financedb` logger 的 WARNING 以上会同时进日志（`system.logger`），并照常输出到 stderr。已经发了专门事件的地方给 `LOGGER.warning` 加 `extra={"ops_log": False}`（`ops.QUIET`），避免记两条。
+- 级别约定：逐分片成功是 DEBUG，跳过的分片不记；部分失败和分片失败是 WARN；写库失败、任务崩溃、表失败是 ERROR。
+- 接口（仅管理员）：`GET /ops/logs`（`before_seq` 翻页、`after_seq` 跟踪、可重复的 `level`、`target=current|all|<id>`）、`/ops/logs/summary`、`/ops/logs/export?format=csv|jsonl`、`/ops/logs/{event_id}`。`target_id` 是目标库标识的 sha256 前 16 位，切库后默认只看当前库。
+- 测试见 `tests/test_ops_log.py`，全部用 MockTransport 和临时目录。
+
 ## 公开 API 数据集授权
 
 公开 API 按用户名白名单开放离线业务表，默认拒绝，管理员账户也不例外。授权在公开账号库的 `account_dataset_grants`（`user_id`、`dataset_id`），由 `Accounts.__init__` 用 `CREATE TABLE IF NOT EXISTS` 补建，`_assert_isolated_schema` 的允许表名同步加了它。账号库只有 SQLite，业务库用 SQLite 或 MySQL 都不影响授权。不往业务库加授权表。

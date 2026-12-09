@@ -23,6 +23,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import ops_log
 from .business_tables import business_tables
 from .ingest import SHANGHAI
 from .realtime import RESTRICTED_REALTIME, _number, _source_stamp, _utc_stamp, write_realtime
@@ -193,8 +194,9 @@ def daily_fallbacks(store):
             if daily:
                 result["au_close"] = _number(daily.get("close"))
                 result["au_trade_date"] = daily.get("trade_date")
-    except (SQLAlchemyError, KeyError):
-        pass
+    except (SQLAlchemyError, KeyError) as exc:
+        ops_log.exception("realtime.fallback_failed", exc, level="WARN", kind="realtime", dataset_id="gold_cross_spread",
+                          message=f"读取本库汇率和沪金主力兜底数据失败：{type(exc).__name__}")
     return result
 
 
@@ -255,7 +257,12 @@ def _get(client, label, url, errors, **kwargs):
         return response
     except (httpx.HTTPError, OSError) as exc:
         errors.append(f"{label} {_failure(exc)}")
-        LOGGER.warning("Precious realtime source %s failed: %s", label, _failure(exc))
+        LOGGER.warning("Precious realtime source %s failed: %s", label, _failure(exc), extra={"ops_log": False})
+        host, path = ops_log.upstream(url)
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        ops_log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id="rt_precious", source=label,
+                     upstream_host=host, upstream_path=path, http_status=status, phase="fetch",
+                     message=f"贵金属实时来源 {label} 请求失败：{_failure(exc)}", **ops_log.error_fields(exc))
         return None
 
 
@@ -279,7 +286,12 @@ def update_precious(store, *, transport=None, now=None):
     precious = precious_rows(jin_text, eastmoney_body, observed=observed)
     if jin is not None and not precious.keys() & JIN_PRODUCTS.keys():
         errors.append(f"jin.js 未解析到 {'、'.join(JIN_PRODUCTS.values())}（{len(jin.content)} 字节）")
-        LOGGER.warning("Precious realtime jin.js returned no hf_ entries (%d bytes)", len(jin.content))
+        LOGGER.warning("Precious realtime jin.js returned no hf_ entries (%d bytes)", len(jin.content),
+                       extra={"ops_log": False})
+        host, path = ops_log.upstream(JIN_URL)
+        ops_log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id="rt_precious", source="jin.js",
+                     upstream_host=host, upstream_path=path, phase="validate", error_code="parse",
+                     message=f"jin.js 未解析到伦敦金、伦敦银和 COMEX 金（{len(jin.content)} 字节）")
     cross = cross_spread_row(precious, fx_live, daily_fallbacks(store), observed=observed)
     reasons = f"；{'；'.join(errors)}" if errors else ""
     reports = []

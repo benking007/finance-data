@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as clock_time, timedelta, timezone
+from hashlib import sha256
 import logging
 import os
 import re
@@ -15,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import ops_log
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
 from .catalog import needs_tushare as needs_tushare_profile
@@ -64,6 +66,13 @@ US_PLAN_TIMES = {
 TABLE_RETRY_DELAY = timedelta(minutes=30)
 TABLE_RETRY_STATUSES = {"partial", "failed"}
 REALTIME_CALENDAR_RETRY = 1800
+FRESHNESS_LOG_INTERVAL = 1800
+FRESHNESS_LOG_DELAY = 600
+QUIET = {"ops_log": False}
+SCHEDULED_TRIGGERS = {"schedule", "category_schedule", "table_schedule"}
+JOB_LEVELS = {"complete": "INFO", "partial": "WARN", "cancelled": "WARN", "interrupted": "WARN", "failed": "ERROR"}
+DATASET_LEVELS = {"partial": "WARN", "blocked": "WARN", "failed": "ERROR", "cancelled": "WARN", "interrupted": "WARN"}
+REALTIME_LEVELS = {"partial": "WARN", "failed": "ERROR", "unavailable": "WARN"}
 
 
 def runnable(profile, mode=None):
@@ -197,13 +206,20 @@ class JobManager:
             raise
         self._token_saved = saved_token is not None
         self._token = os.environ.get("TUSHARE_TOKEN", "").strip() or saved_token or ""
+        self.ops_log = ops_log.OpsLog.beside(self._targets.local.engine.url.database, target_provider=self.target_id)
+        self.ops_log.add_secret(self._token)
+        ops_log.install(self.ops_log)
+        self._freshness_seen = None
+        self._freshness_logged_at = monotonic() - FRESHNESS_LOG_INTERVAL + FRESHNESS_LOG_DELAY
         try:
             self.__dict__.update(self._read_workspace(self._targets.store))
             self._recover_latest_run()
-        except SQLAlchemyError:
+        except SQLAlchemyError as error:
             if self._targets.kind != "mysql":
                 self._targets.close()
+                self._close_log()
                 raise
+            self.ops_log.exception("target.unreachable", error, message="启动时无法读取 MySQL 目标库")
             self._targets.store.close()
             self._targets.store = None
             self._targets.status = "unavailable"
@@ -312,9 +328,13 @@ class JobManager:
                     self.__dict__.update(previous)
                 if store is not None and store is not self.store and store is not self._targets.local:
                     store.close()
+                self.ops_log.exception("target.connect_failed", error, kind="target",
+                                       message=f"目标数据库（{kind}）初始化或连接失败：{error}")
                 if isinstance(error, (SQLAlchemyError, OSError)):
                     raise RuntimeError("无法完成目标数据库初始化或保存，请检查数据库连接和权限") from None
                 raise
+            self.ops_log.emit("target.switched" if previous is not None else "target.connected", "INFO",
+                              message=f"已连接目标数据库（{kind}）", detail={"kind": kind})
             self._target_reachable = True
             self._stats_at = float("-inf")
             self._wake.set()
@@ -349,6 +369,23 @@ class JobManager:
                 worker.join(timeout=3)
         if not any(worker.is_alive() for worker in workers):
             self._targets.close()
+        self._close_log()
+
+    def _close_log(self):
+        ops_log.uninstall(self.ops_log)
+        self.ops_log.close()
+
+    def target_id(self):
+        targets = self._targets
+        settings = targets.settings
+        if targets.kind == "mysql" and settings is not None:
+            identity = f"mysql:{settings.host}:{settings.port}/{settings.database}/{settings.username}"
+        else:
+            identity = f"sqlite:{targets.local.engine.url.database}"
+        return sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+    def _log_bind(self, **fields):
+        return ops_log.bind(log=self.ops_log, **fields)
 
     def set_token(self, token, *, remember=False):
         token = token.strip()
@@ -361,9 +398,11 @@ class JobManager:
                 raise RuntimeError("请先停止当前采集任务")
             self._remember_token(token if remember else None)
             token_changed = token != self._token
+            self.ops_log.add_secret(token)
             self._token = token
             self._wake.set()
             if token_changed:
+                self.ops_log.emit("token.changed", "INFO", kind="system", message="Tushare Token 已更换")
                 self._reset_realtime()
         return {"has_token": True}
 
@@ -375,6 +414,7 @@ class JobManager:
                 raise RuntimeError("请先停止当前采集任务")
             self._remember_token(None)
             self._token = ""
+            self.ops_log.emit("token.cleared", "INFO", kind="system", message="Tushare Token 已清除")
             self._reset_realtime()
         return {"has_token": False}
 
@@ -466,7 +506,12 @@ class JobManager:
                 profiles = {key: profile for key, profile in self.profiles.items()
                             if self._table_refresh_eligible(profile)}
                 snapshot_plans = self._snapshot_plans(profiles)
-            return inspect_freshness(store, profiles, datetime.now(LOCAL_ZONE), snapshot_plans=snapshot_plans)
+            report = inspect_freshness(store, profiles, datetime.now(LOCAL_ZONE), snapshot_plans=snapshot_plans)
+        try:
+            self._log_freshness(report)
+        except Exception as exc:
+            self.ops_log.exception("freshness.log_failed", exc, level="WARN", kind="freshness")
+        return report
 
     def start_table_refresh(self, *, dataset_id):
         with self._lock:
@@ -680,16 +725,83 @@ class JobManager:
         self._history = history
         run.worker = Thread(target=self._run, args=(run, work, first, last, self._token, initialized_datasets),
                             name=f"finance-ingestion-{kind}", daemon=True)
+        log_fields = self._job_log_fields(job)
+        if trigger in SCHEDULED_TRIGGERS:
+            self.ops_log.emit("schedule.triggered", "INFO", **log_fields,
+                              message=f"定时计划已触发：{self._job_label(job)}",
+                              detail={"scheduled_target": scheduled_target, "scheduled_categories": scheduled_categories,
+                                      "table_targets": table_targets})
+        self.ops_log.emit("job.started", "INFO", **log_fields, message=f"任务已启动：{self._job_label(job)}",
+                          detail={"start": job["start"], "end": job["end"], "datasets": dataset_order(visible)[:200],
+                                  "dependencies": [key for key in datasets if key not in visible][:50]})
         try:
             run.worker.start()
-        except RuntimeError:
+        except RuntimeError as error:
             job.update(status="failed", finished_at=timestamp(), message="无法启动采集进程。")
+            self.ops_log.exception("job.crashed", error, **log_fields, message="无法启动采集线程")
             self._history[0] = job.copy()
             self.store.write_operation("job_history", self._history)
             if kind == TABLE_REFRESH:
                 self._runs.pop(key)
             raise
         return deepcopy(job)
+
+    @staticmethod
+    def _job_log_fields(job):
+        return {"kind": "job", "run_id": job.get("id"), "trigger": job.get("trigger"), "lane": job.get("lane"),
+                "mode": job.get("mode"), "category": job.get("category"), "dataset_id": job.get("dataset_id")}
+
+    def _log_job_finished(self, state):
+        status = state["status"]
+        problems = [{key: entry.get(key) for key in ("dataset_id", "status", "planned", "completed", "skipped",
+                                                     "failed", "rows", "message")}
+                    for entry in state["datasets"] if entry["status"] not in COMPLETE_DATASET | {"initialized"}]
+        categories = [{key: group.get(key) for key in ("name", "status", "datasets_total", "datasets_finished",
+                                                       "partitions_done", "partitions_failed", "rows")}
+                      for group in state["categories"]]
+        try:
+            started = datetime.fromisoformat(state["started_at"].replace("Z", "+00:00"))
+            finished = datetime.fromisoformat(state["finished_at"].replace("Z", "+00:00"))
+            duration = int((finished - started).total_seconds() * 1000)
+        except (AttributeError, TypeError, ValueError):
+            duration = None
+        self.ops_log.emit(
+            "job.finished", JOB_LEVELS.get(status, "INFO"), **self._job_log_fields(state), status=status,
+            rows_written=sum(entry.get("rows") or 0 for entry in state["datasets"]), duration_ms=duration,
+            message=f"{self._job_label(state)}：{state.get('message') or status}",
+            detail={"start": state.get("start"), "end": state.get("end"), "datasets_total": len(state["datasets"]),
+                    "categories": categories[:40], "problem_datasets": problems[:40]},
+        )
+
+    def _log_progress(self, run, progress, entry):
+        kind = progress.get("event")
+        fields = self._job_log_fields(run.job) | {
+            "kind": "dataset", "dataset_id": entry["dataset_id"], "category": entry["category"]}
+        if kind == "dataset_started":
+            self.ops_log.emit("dataset.started", "INFO", **fields, phase="plan",
+                              message=f"开始采集 {entry['dataset_id']}" + ("（依赖表）" if entry["dependency"] else ""))
+        elif kind == "plan_ready":
+            self.ops_log.emit("dataset.plan_ready", "INFO", **fields, phase="plan",
+                              message=f"{entry['dataset_id']} 计划 {progress.get('planned')} 个分片",
+                              detail={"planned": progress.get("planned")})
+        elif kind == "dataset_finished":
+            status = entry["status"]
+            metrics = progress.get("metrics") or {}
+            elapsed = metrics.get("elapsed_seconds")
+            self.ops_log.emit(
+                "dataset.finished", DATASET_LEVELS.get(status, "INFO"), **fields, phase="finish", status=status,
+                rows_written=entry.get("rows"), retries=metrics.get("retries"),
+                retry_wait_ms=int(metrics["retry_wait_seconds"] * 1000) if metrics.get("retry_wait_seconds") else None,
+                duration_ms=int(elapsed * 1000) if elapsed is not None else None,
+                message=f"{entry['dataset_id']} 结束：{status}" + (f"，{entry['message']}" if entry.get("message") else ""),
+                detail={key: entry.get(key) for key in ("planned", "completed", "skipped", "failed")} | {"metrics": metrics},
+            )
+
+    def _job_label(self, job):
+        title = job.get("title") or job.get("category") or job.get("dataset_id")
+        lane = {HISTORY_BACKFILL: "单表历史回刷", TABLE_REFRESH: "新鲜度刷新", FAST_INCREMENTAL: "快速增量",
+                SLOW_INCREMENTAL: "增量"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
+        return f"{lane} · {title}" if title else lane
 
     def stop_job(self, *, expected_job_id=None):
         with self._lock:
@@ -703,6 +815,7 @@ class JobManager:
                 raise RuntimeError("该任务已结束，请查看当前任务")
             run.stop.set()
             run.job["status"] = "stopping"
+            self.ops_log.emit("job.stop_requested", "INFO", **self._job_log_fields(run.job), message="已请求停止任务")
             return deepcopy(run.job)
 
     def _audit_active(self):
@@ -805,6 +918,25 @@ class JobManager:
                                                        item["status"] not in {"queued", "running"} for item in results)
 
     def _run_data_audit(self, store, token, targets, visible, plan):
+        report = self._data_audit
+        fields = {"kind": "audit", "run_id": report["id"], "category": report.get("category"),
+                  "trigger": "repair" if plan else "audit"}
+        label = "数据补齐" if plan else "数据走查"
+        self.ops_log.emit("audit.started", "INFO", **fields, message=f"{label}已启动：{report.get('category') or ''}")
+        with self._log_bind(run_id=report["id"], trigger=fields["trigger"]):
+            self._run_data_audit_worker(store, token, targets, visible, plan)
+        finished = self._data_audit or {}
+        status = finished.get("status")
+        self.ops_log.emit(
+            "audit.finished", {"failed": "ERROR", "partial": "WARN", "cancelled": "WARN", "interrupted": "WARN"}.get(status, "INFO"),
+            **fields, status=status, message=f"{label}结束：{finished.get('message') or status}",
+            detail={key: finished.get(key) for key in ("datasets_total", "datasets_checked", "source_rows", "missing",
+                                                       "changed", "repair")}
+            | {"problems": [item for item in finished.get("results", ())
+                            if item.get("status") not in {"complete", "unstarted"}][:40]},
+        )
+
+    def _run_data_audit_worker(self, store, token, targets, visible, plan):
         repairing = bool(plan)
         status, message = "failed", "数据补齐失败。" if repairing else "数据走查失败。"
         approved = []
@@ -835,7 +967,8 @@ class JobManager:
                            "partial": "部分分片无法核验，可查看明细并补齐已核对的差异。",
                            "failed": "未能核验数据，请查看各表的走查结果。"}.get(status, message)
         except Exception as error:
-            LOGGER.warning("Data audit worker failed (%s)", type(error).__name__)
+            LOGGER.warning("Data audit worker failed (%s)", type(error).__name__, extra=QUIET)
+            self.ops_log.exception("audit.crashed", error, kind="audit", message=f"走查或补齐异常结束：{type(error).__name__}: {error}")
         finally:
             try:
                 if client is not None and hasattr(client, "close"):
@@ -890,6 +1023,8 @@ class JobManager:
                         LOGGER.warning("Could not save category initialization during collection")
             elif kind == "partition_progress" and progress.get("partition_status") == "blocked":
                 entry["status"] = "blocked"
+            if kind in {"dataset_started", "plan_ready", "dataset_finished"}:
+                self._log_progress(run, progress, entry)
 
     @staticmethod
     def _initialization_day(job):
@@ -939,6 +1074,8 @@ class JobManager:
             finished_at = timestamp()
             for job in interrupted:
                 job.update(status="interrupted", finished_at=finished_at, message="服务中断。重新启动同一范围可续跑。")
+                self.ops_log.emit("job.interrupted", "WARN", **self._job_log_fields(job), status="interrupted",
+                                  message=f"服务重启前任务未结束：{self._job_label(job)}，重新提交同一范围可续跑")
             self.store.write_operation("job_history", self._history)
             if any(job.get("trigger") == "schedule" for job in interrupted):
                 self._schedule.update(last_status="interrupted", last_message="服务中断，已提交的分片保留。", last_target=None)
@@ -1010,6 +1147,11 @@ class JobManager:
         self._save_category_plans(data)
 
     def _run(self, run, datasets, first, last, token, initialized_datasets):
+        job = run.job
+        with self._log_bind(run_id=job["id"], trigger=job["trigger"], lane=job["lane"], mode=job["mode"]):
+            self._run_job(run, datasets, first, last, token, initialized_datasets)
+
+    def _run_job(self, run, datasets, first, last, token, initialized_datasets):
         WORKBENCH_JOB.set(True)
         job = run.job
         final_status, message = "failed", "采集任务未完成"
@@ -1085,6 +1227,10 @@ class JobManager:
                         final_status, message = "partial", "刷新请求已结束，目标日期的数据仍未入库。"
         except Exception as exc:
             final_status, message = "failed", f"任务发生错误（{type(exc).__name__}）。"
+            fields = self._job_log_fields(job)
+            fields["dataset_id"] = job.get("current_dataset") or fields["dataset_id"]
+            self.ops_log.exception("job.crashed", exc, **fields,
+                                   message=f"任务异常结束：{type(exc).__name__}: {exc}")
         finally:
             try:
                 if client is not None and hasattr(client, "close"):
@@ -1109,6 +1255,7 @@ class JobManager:
                         record["categories"] = job_state["categories"]
                     if job.get("dataset_id") or job.get("group") or job.get("table_targets"):
                         record["datasets"] = job_state["datasets"]
+                    self._log_job_finished(job_state)
                     self.store.write_operation("job_history", self._history)
                     self._persist_job_views(job_state)
                     if job.get("is_full"):
@@ -1556,13 +1703,49 @@ class JobManager:
                 self._launch_table_jobs(targets, lane)
 
     def _watch_schedule(self):
-        while not self._shutdown.is_set():
-            try:
-                self._check_schedule()
-            except Exception as exc:
-                LOGGER.warning("Incremental schedule check failed (%s)", type(exc).__name__)
-            self._wake.wait(10)
-            self._wake.clear()
+        with self._log_bind(kind="schedule"):
+            while not self._shutdown.is_set():
+                try:
+                    self._check_schedule()
+                except Exception as exc:
+                    LOGGER.warning("Incremental schedule check failed (%s)", type(exc).__name__, extra=QUIET)
+                    self.ops_log.exception("schedule.check_failed", exc, kind="schedule",
+                                           message=f"定时计划检查失败，本轮没有触发任务：{type(exc).__name__}: {exc}")
+                if monotonic() - self._freshness_logged_at >= FRESHNESS_LOG_INTERVAL:
+                    self._freshness_logged_at = monotonic()
+                    self._scheduled_freshness_check()
+                self._wake.wait(10)
+                self._wake.clear()
+
+    def _scheduled_freshness_check(self):
+        with self._lock:
+            if self._shutdown.is_set() or self.store is None or self._active_runs():
+                return
+        try:
+            self.freshness_report()
+        except Exception as exc:
+            self.ops_log.exception("freshness.check_failed", exc, level="WARN", kind="freshness",
+                                   message=f"定时新鲜度检测失败：{type(exc).__name__}: {exc}")
+
+    def _log_freshness(self, report):
+        """Record tables whose freshness changed since the last full report."""
+        stale = {row["dataset_id"]: row for row in report["stale_tables"]}
+        stale.update({row["dataset_id"]: row for row in report["snapshot_tables"] if row.get("status") == "stale"})
+        unknown = {row["dataset_id"] for row in report["unknown_tables"]}
+        with self._lock:
+            previous = set(self._freshness_seen or ())
+            self._freshness_seen = set(stale)
+        for dataset_id in sorted(set(stale) - previous):
+            row = stale[dataset_id]
+            self.ops_log.emit(
+                "freshness.stale", "WARN", kind="freshness", dataset_id=dataset_id, category=row.get("category"),
+                status="stale", message=f"{row.get('title') or dataset_id} 数据已过期：{row.get('reason') or ''}",
+                detail={key: row.get(key) for key in ("max_date", "expected_date", "last_snapshot_date",
+                                                      "last_snapshot_at", "expected_at", "basis")},
+            )
+        for dataset_id in sorted(previous - set(stale) - unknown):
+            self.ops_log.emit("freshness.recovered", "INFO", kind="freshness", dataset_id=dataset_id, status="fresh",
+                              message=f"{dataset_id} 已恢复为最新")
 
     def _reset_realtime(self):
         if self._realtime_enabled:
@@ -1599,6 +1782,8 @@ class JobManager:
                 continue
 
             start = monotonic()
+            cycle = uuid4().hex
+            ops_log.enter(log=self.ops_log, run_id=cycle, trigger="manual" if manual else "automatic", source=None)
 
             def cancelled():
                 return self._shutdown.is_set() or self._realtime_generation != generation
@@ -1621,7 +1806,10 @@ class JobManager:
                                       start=now.date() - timedelta(days=1), end=now.date() + timedelta(days=4),
                                       today=now.date(), cancelled=cancelled, category_workers=3)
                     except (SQLAlchemyError, OSError, RuntimeError) as exc:
-                        LOGGER.warning("Realtime calendar refresh failed (%s)", type(exc).__name__)
+                        LOGGER.warning("Realtime calendar refresh failed (%s)", type(exc).__name__, extra=QUIET)
+                        self.ops_log.exception("realtime.calendar_failed", exc, level="WARN", kind="realtime",
+                                               message=f"实时循环同步交易日历失败（{', '.join(calendars)}）："
+                                                       f"{type(exc).__name__}: {exc}")
                     now = datetime.now(LOCAL_ZONE)
                     scopes, missing_calendars = realtime_schedule(store, now)
                 precious = precious_enabled() and precious_open(now)
@@ -1661,13 +1849,18 @@ class JobManager:
                     status = "partial" if committed else "failed"
                 with self._lock:
                     if not cancelled():
-                        self._realtime_state.update(status=status, datasets=reports, finished_at=timestamp())
+                        self._realtime_state.update(status=status, datasets=reports, finished_at=timestamp(),
+                                                    run_id=cycle)
+                self._log_realtime_cycle(cycle, "manual" if manual else "automatic", status, reports,
+                                         int((monotonic() - start) * 1000))
             except Exception as exc:
                 initialized_store = None
                 with self._lock:
                     if not cancelled() and self._realtime_state["status"] != "queued":
-                        LOGGER.warning("Realtime snapshot cycle failed (%s)", type(exc).__name__)
-                        self._realtime_state.update(status="failed", finished_at=timestamp(),
+                        LOGGER.warning("Realtime snapshot cycle failed (%s)", type(exc).__name__, extra=QUIET)
+                        self.ops_log.exception("realtime.cycle_crashed", exc, kind="realtime", run_id=cycle,
+                                               message=f"实时快照本轮异常结束：{type(exc).__name__}: {exc}")
+                        self._realtime_state.update(status="failed", finished_at=timestamp(), run_id=cycle,
                                                     message="实时快照更新失败，请检查目标库连接和上游权限。")
             finally:
                 try:
@@ -1680,6 +1873,19 @@ class JobManager:
                     store._release_ref(suppress_errors=True)
                 if not self._shutdown.is_set():
                     self._realtime_wake.wait(max(0, start + REALTIME_INTERVAL - monotonic()))
+
+    def _log_realtime_cycle(self, cycle, trigger, status, reports, duration):
+        summary = [{key: item.get(key) for key in ("id", "status", "rows", "message")} for item in reports]
+        self.ops_log.emit("realtime.cycle_finished", REALTIME_LEVELS.get(status, "INFO"), kind="realtime", run_id=cycle,
+                          trigger=trigger, status=status, duration_ms=duration,
+                          rows_written=sum(item.get("rows") or 0 for item in reports),
+                          message=f"实时快照本轮结束：{status}，{len(reports)} 张表", detail={"reports": summary})
+        for item in reports:
+            if item.get("status") in REALTIME_LEVELS:
+                self.ops_log.emit(f"realtime.dataset_{item['status']}", "WARN", kind="realtime", run_id=cycle,
+                                  trigger=trigger, dataset_id=item.get("id"), status=item["status"],
+                                  rows_written=item.get("rows"),
+                                  message=f"{item.get('title') or item.get('id')}：{item.get('message') or item['status']}")
 
     def _check_schedule(self):
         with self._lock:
@@ -1786,12 +1992,18 @@ class JobManager:
     def state(self):
         with self._lock:
             if self.store is not None and monotonic() - self._stats_at >= 10:
+                reachable = self._target_reachable
                 try:
                     self._stats = self.store.list_stats()
                     self._target_reachable = True
-                except SQLAlchemyError:
+                except SQLAlchemyError as error:
                     self._stats = []
                     self._target_reachable = False
+                    if reachable:
+                        self.ops_log.exception("target.unreachable", error, kind="target",
+                                               message="目标数据库连接中断，读取运营统计失败")
+                if self._target_reachable and not reachable:
+                    self.ops_log.emit("target.connected", "INFO", kind="target", message="目标数据库已恢复连接")
                 self._stats_at = monotonic()
             now = datetime.now(LOCAL_ZONE)
             jobs = {kind: self._job_state(run) for kind, run in reversed(self._runs.items())}
@@ -1822,6 +2034,7 @@ class JobManager:
                     "table_schedules": self._table_schedule_rows(now, jobs.values()),
                     "history": deepcopy(self._history), "database": deepcopy(self._stats), "target": self.target_state(),
                     "realtime": deepcopy(self._realtime_state) | {"interval_seconds": REALTIME_INTERVAL},
+                    "ops_log": self.ops_log.status() | {"target_id": self.target_id()},
                     "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
                     "full_history_categories": list(categories), "initialized_categories": initialized,
                     "all_categories_initialized": bool(categories) and len(initialized) == len(categories),
