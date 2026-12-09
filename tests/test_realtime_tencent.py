@@ -13,7 +13,7 @@ from financedb.accounts import Accounts
 from financedb.public_api import create_public_api
 from financedb.realtime import initialize_realtime, read_realtime, realtime_catalog, restricted_realtime_catalog
 from financedb.realtime_tencent import (
-    GLOBAL_INDEXES, UsQuotes, global_index_open, parse_quotes, quote_time, tencent_enabled, update_global_index,
+    GLOBAL_INDEX_ALIASES, GLOBAL_INDEXES, UsQuotes, global_index_open, parse_quotes, quote_time, tencent_enabled, update_global_index,
 )
 from financedb.storage import Store
 
@@ -137,6 +137,7 @@ class GlobalIndexStoreTest(unittest.TestCase):
         self.assertEqual((report["id"], report["status"], report["rows"], report["message"]),
                          ("rt_global_idx", "complete", 7, None))
         self.assertEqual(requested, ["https://qt.gtimg.cn/q=hkHSI,hkHSTECH,hkHSCEI,usNDX,usINX,usDJI,usIXIC"])
+        self.assertFalse(set(GLOBAL_INDEX_ALIASES) & set(GLOBAL_INDEXES))
         stored = read_realtime(self.store, "rt_global_idx", ("HSI", "SPX"))
         self.assertEqual((stored["SPX"]["close"], stored["SPX"]["source_time"]), (7257.08, "2026-12-08T21:27:48.000000Z"))
         self.assertEqual(stored["HSI"]["name"], "恒生指数")
@@ -200,7 +201,7 @@ class TencentRealtimeApiTest(unittest.TestCase):
             store.initialize()
             initialize_realtime(store)
             update_global_index(store, now=datetime.now(timezone.utc), transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, content=HK_INDEXES.encode("gbk"))))
+                lambda request: httpx.Response(200, content=(HK_INDEXES + "\n" + US_INDEXES).encode("gbk"))))
         self.requests = []
 
         def respond(request):
@@ -233,9 +234,17 @@ class TencentRealtimeApiTest(unittest.TestCase):
         self.assertIn("name", catalog["rt_global_idx"]["fields"])
 
         indexes = browser.get("/v1/realtime/rt_global_idx", headers=self.header, params={"codes": "HSI,SPX"}).json()
-        self.assertEqual(indexes["missing_codes"], ["SPX"])
-        row, = indexes["rows"]
-        self.assertEqual((row["close"], row["source_layer"], row["name"]), (22406.06, "platform", "恒生指数"))
+        self.assertEqual(indexes["missing_codes"], [])
+        self.assertEqual([(row["ts_code"], row["close"], row["source_layer"], row["name"]) for row in indexes["rows"]],
+                         [("HSI", 22406.06, "platform", "恒生指数"), ("SPX", 7257.08, "platform", "标普500")])
+
+        # Aliases answer from the stored row under the requested code; codes Tencent lacks stay missing.
+        aliased = browser.get("/v1/realtime/rt_global_idx", headers=self.header,
+                              params={"codes": "DJIA,INDU,COMP,GSPC,INX,DJI,RUT,VIX"}).json()
+        self.assertEqual([(row["ts_code"], row["close"]) for row in aliased["rows"]],
+                         [("DJIA", 50738.8), ("INDU", 50738.8), ("COMP", 24026.1), ("GSPC", 7257.08),
+                          ("INX", 7257.08), ("DJI", 50738.8)])
+        self.assertEqual(aliased["missing_codes"], ["RUT", "VIX"])
 
         stocks = browser.get("/v1/realtime/rt_us_k", headers=self.header, params={"codes": "AAPL,BRK.B,MSFT"})
         self.assertEqual(stocks.status_code, 200, stocks.text)

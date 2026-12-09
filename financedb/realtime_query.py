@@ -11,6 +11,7 @@ from .ingest import IngestError
 from .realtime import (
     REALTIME_DATASETS, REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime, realtime_tables,
 )
+from .realtime_tencent import GLOBAL_INDEX_ALIASES
 
 
 STALE_SECONDS = 2 * PLATFORM_REFRESH_SECONDS
@@ -97,8 +98,12 @@ class RealtimeQuery:
             finally:
                 self._live_slots.release()
         if self.store is not None and dataset_id in realtime_tables and (codes_needed := pending()):
+            aliases = GLOBAL_INDEX_ALIASES if dataset_id == "rt_global_idx" else {}
+            stored_as = {code: aliases.get(code, code) for code in codes_needed}
             try:
-                add(read_realtime(self.store, dataset_id, codes_needed), "platform")
+                rows = read_realtime(self.store, dataset_id, tuple(dict.fromkeys(stored_as.values())))
+                add({code: {**rows[stored], "ts_code": code} for code, stored in stored_as.items() if stored in rows},
+                    "platform")
             except (SQLAlchemyError, OSError):
                 pass
         if not found:

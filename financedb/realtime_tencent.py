@@ -44,6 +44,9 @@ US_CONCURRENT_REQUESTS = 4
 # Tencent serves the S&P 500 as usINX; usSPX returns nothing.
 GLOBAL_INDEXES = {"HSI": "hkHSI", "HSTECH": "hkHSTECH", "HSCEI": "hkHSCEI",
                   "NDX": "usNDX", "SPX": "usINX", "DJI": "usDJI", "IXIC": "usIXIC"}
+# Other names for indices already on the list. They are answered from the same stored row and never
+# sent to Tencent, where usDJIA, usINDU and usCOMP are an ETF and two stocks (checked 2026-12-09).
+GLOBAL_INDEX_ALIASES = {"DJIA": "DJI", "INDU": "DJI", "COMP": "IXIC", "GSPC": "SPX", "INX": "SPX"}
 MARKET_ZONES = {"hk": ZoneInfo("Asia/Hong_Kong"), "us": ZoneInfo("America/New_York")}
 US_CODE = re.compile(r"[A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,4})?", re.ASCII)
 ASSIGNMENT = re.compile(r'^[ \t]*v_([A-Za-z0-9._-]+)="([^"\r\n]*)";?[ \t]*\r?$', re.MULTILINE)
