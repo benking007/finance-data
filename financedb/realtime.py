@@ -91,13 +91,21 @@ realtime_tables = {
 
 # Snapshots from non-Tushare sources. They stay out of the public docs and the
 # FINANCEDB_REALTIME_PUBLISHED_DATASETS switch; /v1/realtime serves them only to
-# accounts holding a dataset grant. Collection lives in realtime_precious.
+# accounts holding a dataset grant. Collection lives in realtime_precious and
+# realtime_tencent.
 PRECIOUS_FIELDS = ("current_price", "last_close", "change", "change_percent", "open", "high", "low")
 CROSS_SPREAD_FIELDS = ("spread_pct", "spread_usd_per_oz", "au9999_cny_per_g", "xau_usd_per_oz", "fx_rate",
                        "fut_spread_usd_per_oz", "au_close_cny_per_g", "gc_usd_per_oz")
+GLOBAL_INDEX_FIELDS = ("close", "pre_close", "open", "high", "low")
 RESTRICTED_REALTIME = {
     "rt_precious": "贵金属实时价",
     "gold_cross_spread": "沪伦金价差（实时）",
+    "rt_global_idx": "港股、美股指数实时",
+    "rt_us_k": "美股实时日线",
+}
+# rt_us_k is read from the upstream per request and never stored.
+DIRECT_RESTRICTED_FIELDS = {
+    "rt_us_k": ("ts_code", "close", "pre_close", "open", "high", "low", "vol", "amount", "source_time", "collected_at"),
 }
 
 
@@ -130,6 +138,12 @@ realtime_tables["gold_cross_spread"] = _restricted_table(
     Column("au_main_contract", String(32)),
     Column("au_trade_date", String(8)),
 )
+realtime_tables["rt_global_idx"] = _restricted_table(
+    "rt_global_idx",
+    Column("name", String(128)),
+    *(Column(field, Double) for field in GLOBAL_INDEX_FIELDS),
+    Column("source", String(64)),
+)
 
 
 def realtime_catalog():
@@ -140,9 +154,12 @@ def realtime_catalog():
 
 
 def restricted_realtime_catalog():
-    return [{"id": key, "title": title, "doc_url": None,
-             "fields": [column.name for column in realtime_tables[key].c if column.name != "_snapshot_version"],
-             "frequency": None}
+    def fields(key):
+        if key in DIRECT_RESTRICTED_FIELDS:
+            return list(DIRECT_RESTRICTED_FIELDS[key])
+        return [column.name for column in realtime_tables[key].c if column.name != "_snapshot_version"]
+
+    return [{"id": key, "title": title, "doc_url": None, "fields": fields(key), "frequency": None}
             for key, title in RESTRICTED_REALTIME.items()]
 
 

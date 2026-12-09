@@ -54,4 +54,6 @@ invstbot 例行任务（ai-agent-platform `58e9272c`）的日频计算已改由�
 
 fin-data 的 `/api/v1/realtime/precious-metals`（`hf_XAU`、`hf_XAG`、`hf_GC`、`gds_AUTD`）、`/api/v1/realtime/sge` 的 `AU9999` 和 `/gold-spread` 的现货、期货价差，已由受限实时表 `rt_precious`（代码 `XAUUSD`、`XAGUSD`、`GC`、`AUTD`、`AU9999`）、`gold_cross_spread` 提供，只给 invstbot。`AUTD` 的 `change_percent` 相对昨收，fin-data 相对开盘价。fin-data 其余贵金属产品（铂 `hf_XPT`、钯 `hf_XPD`、纽约银 `hf_SI`、白银 T+D `gds_AGTD`）、买卖价、`change_from_open`、AU 持仓排名和价差解读文字没有迁。
 
+fin-data 的 `/api/v1/realtime/quotes`（腾讯 `qt.gtimg.cn` 原样转发）里，港股、美股指数由受限实时表 `rt_global_idx`（固定 7 个：`HSI`、`HSTECH`、`HSCEI`、`NDX`、`SPX`、`DJI`、`IXIC`）提供，美股个股和 ETF 由 `rt_us_k`（逐请求直连、30 秒缓存）提供，只给 invstbot。A 股、ETF、交易所指数、港股个股本来就在 Tushare 实时表里。别名 `DJIA`、`INDU`、`COMP`、`GSPC`、`INX` 读名单里同一指数的行。没有迁的：腾讯取不到的美股指数 `RUT`、`SOX`、`NYA`、`OEX`、`MID`（腾讯 `usMID` 是 ETF）和不实时的 `VIX`（停在 2026-11-30），名单外的其他指数（例如日经、欧洲指数）、腾讯外汇短格式（`whUSDCNY` 只在 `gold_cross_spread` 里当汇率用）、腾讯返回的涨跌额和涨跌幅（调用方用 `close`、`pre_close` 算）、美股市值和市盈率等扩展字段、美股分钟线。
+
 升级稿第 6 节点名、并且这次已经加进 Tushare 目录的是 `ggt_daily`、`ggt_monthly`、`ccass_hold`、`ccass_hold_detail`、`dc_concept`、`dc_concept_cons`。基金销售保有上游仍是 503，没有加。北向分时、网页行情、五档盘口、F10 正文、研报 PDF、组合看板、模拟盘和筛选执行仍然没有采集器。

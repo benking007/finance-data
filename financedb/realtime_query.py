@@ -8,7 +8,10 @@ import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
 from .ingest import IngestError
-from .realtime import REALTIME_DATASETS, REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime
+from .realtime import (
+    REALTIME_DATASETS, REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime, realtime_tables,
+)
+from .realtime_tencent import DELAYED_INDEX_STALE_SECONDS, DELAYED_INDEXES, GLOBAL_INDEX_ALIASES
 
 
 STALE_SECONDS = 2 * PLATFORM_REFRESH_SECONDS
@@ -29,7 +32,7 @@ def _instant(value):
     return stamp if stamp.tzinfo is not None else None
 
 
-def _quote(row, code, layer, *, now):
+def _quote(row, code, layer, *, now, stale_seconds=STALE_SECONDS):
     if not row or row.get("ts_code") != code:
         return None
     source_time = _instant(row.get("source_time"))
@@ -43,15 +46,16 @@ def _quote(row, code, layer, *, now):
         "source_layer": layer,
         "source_time": row.get("source_time") if source_time is not None else None,
         "age_seconds": max(0, int(age)),
-        "stale": age > STALE_SECONDS or age < -30,
+        "stale": age > stale_seconds or age < -30,
     }
 
 
 class RealtimeQuery:
-    def __init__(self, store, internet, tushare):
+    def __init__(self, store, internet, tushare, us_quotes=None):
         self.store = store
         self.internet = internet
         self.tushare = tushare
+        self.us_quotes = us_quotes
         self._live_slots = BoundedSemaphore(8)
 
     def quotes(self, dataset_id, codes):
@@ -60,14 +64,25 @@ class RealtimeQuery:
         def pending():
             return tuple(code for code in codes if code not in found)
 
-        def add(rows, layer):
+        def stale_after(code):
+            if dataset_id == "rt_global_idx" and GLOBAL_INDEX_ALIASES.get(code, code) in DELAYED_INDEXES:
+                return DELAYED_INDEX_STALE_SECONDS
+            return STALE_SECONDS
+
+        def add(rows, layer, *, keep_stale=False):
             now = datetime.now(timezone.utc)
             for code in pending():
-                quote = _quote(rows.get(code), code, layer, now=now)
-                if quote is not None and (layer == "platform" or not quote["stale"]):
+                quote = _quote(rows.get(code), code, layer, now=now, stale_seconds=stale_after(code))
+                if quote is not None and (keep_stale or layer == "platform" or not quote["stale"]):
                     found[code] = quote
 
-        # Restricted snapshots have no per-request upstream; serve the stored snapshot.
+        # rt_us_k has no stored snapshot, so its only quote is the direct one, stale or not
+        # (outside US hours it is the last print). Other restricted tables serve the stored snapshot.
+        if dataset_id == "rt_us_k" and self.us_quotes is not None:
+            try:
+                add(self.us_quotes.fetch(codes), "internet", keep_stale=True)
+            except (httpx.HTTPError, OSError, ValueError):
+                pass
         live = dataset_id in REALTIME_DATASETS
         if live and self._live_slots.acquire(blocking=False):
             try:
@@ -87,9 +102,13 @@ class RealtimeQuery:
                         pass
             finally:
                 self._live_slots.release()
-        if self.store is not None and (codes_needed := pending()):
+        if self.store is not None and dataset_id in realtime_tables and (codes_needed := pending()):
+            aliases = GLOBAL_INDEX_ALIASES if dataset_id == "rt_global_idx" else {}
+            stored_as = {code: aliases.get(code, code) for code in codes_needed}
             try:
-                add(read_realtime(self.store, dataset_id, codes_needed), "platform")
+                rows = read_realtime(self.store, dataset_id, tuple(dict.fromkeys(stored_as.values())))
+                add({code: {**rows[stored], "ts_code": code} for code, stored in stored_as.items() if stored in rows},
+                    "platform")
             except (SQLAlchemyError, OSError):
                 pass
         if not found:

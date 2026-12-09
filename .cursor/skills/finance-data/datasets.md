@@ -106,9 +106,11 @@ PR #2，合并提交 `06628736`。
 
 ## 受限实时表
 
-不在 `REALTIME_DATASETS`，不进说明书 `/realtime`，也不看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`；`/v1/realtime/{id}` 只对在 `/admin/users` 勾选过的账户开放（目前只给 `lingwu`）。只有最新快照，没有历史。见 SKILL.md「贵金属实时」。
+不在 `REALTIME_DATASETS`，不进说明书 `/realtime`，也不看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`；`/v1/realtime/{id}` 只对在 `/admin/users` 勾选过的账户开放（目前只给 `lingwu`）。只有最新快照，没有历史。见 SKILL.md「贵金属实时」和「港美股指数和美股实时（腾讯）」。
 
 | id | 代码 | 来源 | 刷新 |
 | --- | --- | --- | --- |
 | `rt_precious` | `XAUUSD`、`XAGUSD`、`GC`、`AUTD`（元/克）、`AU9999` | `jin.js` 的 `hf_XAU`、`hf_XAG`、`hf_GC`、`gds_AUTD`；AU9999 东方财富 push2，回退 `jin.js` `SGE_AU9999` | 运营站实时循环，北京时间周一 06:00 至周六 06:00 每 120 秒；`FINANCEDB_PRECIOUS_REALTIME=1` |
 | `gold_cross_spread` | `AU9999-XAU` | 同一轮 `rt_precious`，汇率腾讯 `whUSDCNY`，回退 `fx_daily` | 同上 |
+| `rt_global_idx` | `HSI`、`HSTECH`、`HSCEI`、`NDX`、`SPX`、`DJI`、`IXIC`（固定名单）；别名 `DJIA`、`INDU`→`DJI`，`COMP`→`IXIC`，`GSPC`、`INX`→`SPX`，读同一行 | 腾讯 `qt.gtimg.cn`，`hkHSI` 等，`SPX` 读 `usINX`；时间按香港、纽约本地时间换成 UTC；港股指数晚约 15 分钟，`source_time` 超过 20 分钟才算 stale，美股指数仍是 240 秒 | 运营站实时循环，北京时间周一 06:00 至周六 08:00 每 120 秒；`FINANCEDB_TENCENT_REALTIME=1` |
+| `rt_us_k` | 同 `us_daily`，例如 `AAPL`、`BRK.B`，按请求 | 腾讯 `us{代码}`；不落库 | 公开 API 收到请求时直连，每个代码缓存 30 秒；`FINANCEDB_TENCENT_REALTIME=1` |

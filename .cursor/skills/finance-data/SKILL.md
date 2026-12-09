@@ -69,9 +69,9 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 公开 API 按用户名白名单开放离线业务表，默认拒绝，管理员账户也不例外。授权在公开账号库的 `account_dataset_grants`（`user_id`、`dataset_id`），由 `Accounts.__init__` 用 `CREATE TABLE IF NOT EXISTS` 补建，`_assert_isolated_schema` 的允许表名同步加了它。账号库只有 SQLite，业务库用 SQLite 或 MySQL 都不影响授权。不往业务库加授权表。
 
 - `public_api.authenticated` 每次请求读 `Accounts.granted_datasets(user_id)`，生成 `scopes={id: None}`。`PublicQuery._columns`：未登记的表 404 `dataset_not_found`，已登记但未授权 403 `dataset_forbidden`，错误信封仍走 `_problem`，不带行数和日期。目录只列已授权的表。CSV 和游标翻页同样受限，撤销后旧游标也是 403。
-- `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」。
-- 命令行 `public-grant --all-datasets` 不含这两张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
-- 授权在开放站点（官网 website 进程，生产 `https://open-api.invstbot.com/admin/users`）的「用户管理」里按用户管理，只有开放站点管理员（`public-admin` 提升的账户）能看能改。每行有「数据集授权」列（已授权个数和「管理」），点开后按分类勾选、全选、筛选，「保存授权」整体替换。接口在 `public_accounts.mount_public_accounts`：`GET /auth/admin/datasets`（可授权目录）、`GET|PUT /auth/admin/users/{user_id}/datasets`（PUT 整体替换，走 `Accounts.set_user_dataset_grants`，校验同源 `Origin`；请求体上限 64 KiB），`GET /auth/admin/users` 多带 `dataset_count`。可授权的表是 `web.grantable_datasets(profiles)`：有业务表的数据集，加上两张受限实时表（分类「实时行情（按用户授权）」）。
+- `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」和「港美股指数和美股实时（腾讯）」。
+- 命令行 `public-grant --all-datasets` 不含这四张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
+- 授权在开放站点（官网 website 进程，生产 `https://open-api.invstbot.com/admin/users`）的「用户管理」里按用户管理，只有开放站点管理员（`public-admin` 提升的账户）能看能改。每行有「数据集授权」列（已授权个数和「管理」），点开后按分类勾选、全选、筛选，「保存授权」整体替换。接口在 `public_accounts.mount_public_accounts`：`GET /auth/admin/datasets`（可授权目录）、`GET|PUT /auth/admin/users/{user_id}/datasets`（PUT 整体替换，走 `Accounts.set_user_dataset_grants`，校验同源 `Origin`；请求体上限 64 KiB），`GET /auth/admin/users` 多带 `dataset_count`。可授权的表是 `web.grantable_datasets(profiles)`：有业务表的数据集，加上 `RESTRICTED_REALTIME` 里的四张受限实时表（分类「实时行情（按用户授权）」）。
 - 运营工作台（`financedb serve`、`/operations`）不管公开站点的用户，也没有授权界面和 `/ops/public-grants` 接口，不要加回去。`account.html`、`account.js` 两边共用，授权部分只在 `/auth/session` 带 `dataset_grants: true`（仅开放站点）时显示。
 - 已有账户升级后没有任何授权。生产上一律由开放站点管理员在 `/admin/users` 勾选，不在生产终端跑 `public-grant`。命令行 `public-grant`（`--all-users`、`--dataset`、`--category`、`--all-datasets`、`--revoke`、`--list`）和 `public-admin` 只用于本地开发账号库。
 - 新加的测试账户要先 `set_dataset_grants`，否则读表会 403。
@@ -115,6 +115,21 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - `/v1/realtime/{id}` 读这两张只走平台快照，不做逐请求的上游直连；`stale` 和 `age_seconds` 照原有规则算（超过 240 秒为 stale）。
 - 授权：部署后由开放站点管理员在 `/admin/users` 给 `lingwu` 勾选「实时行情（按用户授权）」下的 `rt_precious`、`gold_cross_spread`。`AUTD` 是 `rt_precious` 的新代码，不用另勾。
 - 本地验证：`.venv/bin/python -m unittest tests.test_realtime_precious`，全用夹具、临时 SQLite。要连真实上游试跑，只在本地开发库上起运营站（`FINANCEDB_PRECIOUS_REALTIME=1 .venv/bin/python -m financedb --database-url sqlite:///data/dev.sqlite3 serve`，设好 Token 后在 `/operations` 点手动刷新）。
+
+## 港美股指数和美股实时（腾讯）
+
+用户 2026-12-09 同意用腾讯 `qt.gtimg.cn`（fin-data `/api/v1/realtime/quotes` 的同一来源）建两张受限实时表，条件和 `rt_precious` 一样：不进说明书，只按用户授权（给 `lingwu`）。代码在 `financedb/realtime_tencent.py`，两张都登记在 `RESTRICTED_REALTIME`，不在 `REALTIME_DATASETS`，所以不进 `realtime_catalog()`、说明书 `/realtime` 和 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`。开关是 `FINANCEDB_TENCENT_REALTIME=1`，默认不请求腾讯；运营站和公开 API 进程各自要设。
+
+- `rt_global_idx`：固定名单 `GLOBAL_INDEXES`，代码 `HSI`、`HSTECH`、`HSCEI`、`NDX`、`SPX`、`DJI`、`IXIC`，对应腾讯 `hkHSI`、`hkHSTECH`、`hkHSCEI`、`usNDX`、`usINX`、`usDJI`、`usIXIC`。标普 500 在腾讯是 `usINX`，`usSPX` 不返回数据。列 `name`、`close`、`pre_close`、`open`、`high`、`low`、`source`、`source_time`、`collected_at`。运营站实时循环在北京时间周一 06:00 至周六 08:00 每 120 秒请求一次（7 个代码一个请求），手动刷新也带上；失败的一轮不覆盖上一轮的快照。`/v1/realtime/rt_global_idx` 只读平台快照。改名单要先问用户和 invstbot。
+- 别名（`GLOBAL_INDEX_ALIASES`，2026-12-09 按 invstbot 的指数分类核对）：`DJIA`、`INDU` → `DJI`；`COMP` → `IXIC`；`GSPC`、`INX` → `SPX`。别名不采集、不入库，`/v1/realtime/rt_global_idx?codes=DJIA` 读 `DJI` 那一行，返回时 `ts_code` 写请求的代码。别名决不能拼成腾讯代码去请求：腾讯的 `usDJIA` 是 Global X 道指 ETF，`usINDU` 是 Concrete Pumping 个股，`usCOMP` 是 Compass 个股，`usGSPC` 无数据。
+- 腾讯取不到、没有进名单的（2026-12-09 核对 `us{代码}`、`us.{代码}` 和腾讯搜索）：`RUT`（罗素 2000）、`SOX`（费城半导体）、`NYA`（纽交所综合）、`OEX`（标普 100）都没有数据；`MID`（标普 400 中盘）在腾讯是一只同名 ETF，不是指数；`VIX` 有指数条目 `.VIX`，但停在 2026-11-30 09:30，开盘、最高、最低都是 0，不是实时，也不加。请求这些代码会出现在 `missing_codes` 里。
+- `rt_us_k`：代码同 `us_daily`（`AAPL`、`BRK.B`），腾讯 `us{代码}`。不轮询、不落库，没有表：公开 API 收到请求时直连腾讯，每个代码缓存 30 秒（`US_CACHE_SECONDS`，最多 4096 个代码，腾讯不认识的代码也缓存成空），同时最多 4 个上游请求。列 `close`、`pre_close`、`open`、`high`、`low`、`vol`（股）、`amount`（美元）、`source_time`、`collected_at`（字段表在 `DIRECT_RESTRICTED_FIELDS`）。美股休市时照样返回上一交易日最后一笔，`stale=true`；没有平台快照兜底，开关没开或腾讯不通时返回 503 `realtime_unavailable`。
+- 时间和时区（2026-12-09 对线上核对）：腾讯第 30 位是行情所在市场的本地时间。港股是 `2026/12/09 13:50:58` 这样的香港时间，美股是 `2026-12-08 16:00:01` 这样的纽约时间（随夏令时变，`America/New_York`）。fin-data 一律当北京时间，美股会早 12 或 13 小时，不要照抄。入库的 `source_time` 都是 UTC。腾讯的港股指数比实际行情晚约 15 分钟，用户 2026-12-09 定为仍算有效行情。
+- `stale` 规则（`realtime_query`）：`rt_global_idx` 的 `HSI`、`HSTECH`、`HSCEI`（`DELAYED_INDEXES`）按 `source_time` 超过 20 分钟（`DELAYED_INDEX_STALE_SECONDS`）才算 stale，所以港股交易时段的正常延迟不会被标 stale。美股指数和它们的别名，以及其他实时表，仍按 240 秒规则。`age_seconds` 照实写，港股指数盘中一般在 900 秒左右。`source_time` 只说明行情是几点的；平台是否还在刷新，看 `collected_at`（每轮约 120 秒更新一次）。美股指数收盘后到美东 17:15 左右还会更新一次。
+- 校验：腾讯回显的代码（`AAPL.OQ`、`BRK.B.N`、`.NDX`）要和请求的对得上，现价必须为正，行情时间晚于采集时间 30 秒以上的整行丢弃。
+- 本地验证：`.venv/bin/python -m unittest tests.test_realtime_tencent`，全用夹具和临时 SQLite。
+- 授权：部署后由开放站点管理员在 `/admin/users` 给 `lingwu` 勾选「实时行情（按用户授权）」下的 `rt_global_idx`、`rt_us_k`，保留已勾的表。`public-grant --all-datasets` 同样不含这两张。
+- 生产启用：两个进程的环境变量加 `FINANCEDB_TENCENT_REALTIME=1` 后重启。`rt_global_idx` 表由运营站实时循环自己建（`initialize_realtime`），不用跑 `init`。
 
 `rt_k`、`rt_etf_k`、`rt_hk_k` 仍留在 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不走按用户授权。
 
