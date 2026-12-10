@@ -3325,10 +3325,14 @@
       "provider": "official",
       "source_url": "https://rst.hubei.gov.cn/zfxxgk/fdzdgknr/tjxx/2026_tjxx/202608/t20260805_5989346.shtml",
       "doc_url": "https://rst.hubei.gov.cn/zfxxgk/fdzdgknr/tjxx/2026_tjxx/202608/t20260805_5989346.shtml",
-      "description": "湖北省人力资源和社会保障厅公开统计中的就业与社保指标，生产配置指向 https://rst.hubei.gov.cn/zfxxgk/fdzdgknr/tjxx/2026_tjxx/202608/t20260805_5989346.shtml 所在栏目。这不是全国城镇调查失业率，不能与 us_unemployment 对照。稿件若出现全国城镇调查失业率则整份拒绝。",
+      "description": "湖北省人力资源和社会保障厅公开统计中的就业与社保指标。2026-12-10 起停用采集：上游已没有湖北月度表格，已入库的历史照常可查。这不是全国城镇调查失业率，不能与 us_unemployment 对照。",
       "api_name": "hb_labor_ss",
       "mode": "history",
-      "offline_enabled": true,
+      "offline_enabled": false,
+      "retired": {
+        "since": "2026-12-10",
+        "reason": "上游已没有湖北月度表格：配置的稿是转载的全国人社部公报，月度「主要统计数据」是全国口径，湖北自己的数字只在年度公报正文里。用户 2026-12-10 决定停用，历史数据保留可查。"
+      },
       "key": [
         "item_code",
         "period_end"

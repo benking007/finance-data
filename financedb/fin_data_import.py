@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 
 from .business_tables import business_tables
 from .catalog import load_profiles
+from .code_migrations import load_migrations
 from .official_next import (
     DEV_ROWS, EIA_WEEKLY, FAI_CODES, FRED_NEXT, RETAIL_CODES, SAFE_LABELS, TRADE_ROWS,
 )
@@ -78,6 +79,7 @@ TIC_CODE = "150011007"
 SKIPPED_PRODUCTS = {216, 220}
 IMPORT_PRODUCTS = {192, 194, 195, 197, 198, 199, 201, 211, 215, 218, 219, 289, 298}
 LME_PUBLIC_SOURCE = "LME:official-public-closing-stock"
+CREDIT_CODES = load_migrations()["cn_rmb_credit_fin_data_codes"]["by_legacy"]
 LME_METALS = {"AA", "AH", "CA", "CO", "NA", "NI", "PB", "SN", "ZS"}
 
 RETAIL_NAME = {code: name for name, codes in RETAIL_CODES.items() for code in codes}
@@ -353,9 +355,11 @@ def _map_credit(payload, fact, rows, skipped, rank):
     if not name or name.isdigit() or len(name) > 80 or not observed or value is None:
         skipped["其他"] += 1
         return
-    _keep(rows["cn_rmb_credit"], (name, observed), {
-        "item_code": name,
-        "item_name": name,
+    # A name outside the mapping keeps the fin-data name; the workbench migration preview lists it.
+    code, label = CREDIT_CODES.get(name, (name, name))
+    _keep(rows["cn_rmb_credit"], (code, observed), {
+        "item_code": code,
+        "item_name": label,
         "period_end": observed,
         "value": _num(value),
         "unit": "亿元",

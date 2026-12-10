@@ -427,8 +427,9 @@ function renderDatasetDetails(dataset, entry = null) {
   element("dataset-id").hidden = !identifier;
   element("dataset-description").textContent = dataset?.description || (entry ? unconfiguredDescription(entry) : "");
   const availability = element("dataset-availability");
-  availability.hidden = !entry;
+  availability.hidden = !entry && !dataset?.retired;
   if (entry) pill(availability, ...collectionStatus(entry));
+  else if (dataset?.retired) pill(availability, "已停用");
   const profileOptions = sourceProfileOptions(entry);
   const picker = element("profile-picker");
   element("profile-picker-label").hidden = profileOptions.length < 2;
@@ -444,6 +445,7 @@ function renderDatasetDetails(dataset, entry = null) {
       ["已入库记录", number.format(dataset.row_count || 0)],
       ["已入库日期范围", ranges],
       ["最近同步", displayTime(dataset.last_sync)],
+      ...(dataset.retired ? [["停用", `${displayDate(dataset.retired.since)} 起停止采集，历史照常可查`]] : []),
     ]);
   }
   const source = element("source-doc");
@@ -1778,6 +1780,108 @@ function renderDataAudit(state) {
     || (audit.can_repair ? `确认后补齐${audit.category}已核对出的差异。` : "");
 }
 
+function codeMigrationActive(migration) {
+  return ["starting", "running", "stopping"].includes(migration?.run?.status);
+}
+
+function selectedCodeMigration(state) {
+  const list = state.code_migrations || [];
+  const select = element("code-migration-select");
+  const ids = list.map((item) => item.id);
+  if (JSON.stringify(Array.from(select.options, (option) => option.value)) !== JSON.stringify(ids)) {
+    const previous = select.value;
+    select.replaceChildren(...list.map((item) => {
+      const option = node("option", item.title);
+      option.value = item.id;
+      return option;
+    }));
+    if (ids.includes(previous)) select.value = previous;
+  }
+  return list.find((item) => item.id === select.value) || list[0];
+}
+
+function codeSpan(first, last) {
+  return first || last ? `${displayDate(first)} 至 ${displayDate(last)}` : "—";
+}
+
+function renderCodeMigration(state) {
+  const list = state.code_migrations || [];
+  element("code-migration-panel").hidden = !list.length;
+  if (!list.length) return;
+  const migration = selectedCodeMigration(state);
+  const {preview, run} = migration;
+  const active = codeMigrationActive(migration);
+  const busy = list.some(codeMigrationActive);
+  const blocked = app.config.demo ? "演示环境仅供查看。"
+    : !databaseReady(state) ? state.target?.error || "请先初始化或重新连接目标数据库。" : "";
+  const pending = preview?.mapped?.length || 0;
+  element("code-migration-select").disabled = Boolean(blocked || busy);
+  element("code-migration-preview").disabled = Boolean(blocked || busy);
+  const start = element("code-migration-start");
+  start.disabled = Boolean(blocked || busy || !pending);
+  start.title = blocked || (!preview ? "请先预览" : !pending ? "没有待迁移的旧代码" : "");
+  const stop = element("code-migration-stop");
+  stop.hidden = !active || app.config.demo;
+  stop.disabled = !["starting", "running"].includes(run?.status);
+  element("code-migration-description").textContent =
+    `${migration.description}（数据表 ${migration.dataset_id}，映射 ${number.format(migration.mapping_size)} 条）`;
+  element("code-migration-blocked").textContent = active ? "" : blocked;
+  const label = active ? (run.status === "stopping" ? "正在停止" : "迁移中")
+    : !preview ? "待预览" : pending ? "待迁移" : "已是新代码";
+  pill("code-migration-state", label, active ? "busy" : preview && !pending ? "ok" : pending ? "warning" : "");
+
+  element("code-migration-report").hidden = !preview && !run;
+  if (!preview && !run) return;
+  const unmapped = preview?.unmapped || [];
+  kv(element("code-migration-metrics"), [
+    ["预览时间", displayTime(preview?.created_at)],
+    ["表内行数", preview ? number.format(preview.rows) : "—"],
+    ["映射", preview ? `${number.format(preview.mapping_size)} 条，表里有 ${number.format(preview.legacy_codes)} 个待迁移的旧代码` : "—"],
+    ["待迁移行", preview ? number.format(preview.pending_rows) : "—"],
+    ["已是新代码的行", preview ? number.format(preview.current_rows) : "—"],
+    ["新旧代码同日并存", preview ? `${number.format(preview.conflicts)} 行（值不同 ${number.format(preview.conflicts_differing)} 行）` : "—"],
+    ["未映射的代码", preview ? `${number.format(unmapped.length)} 个，${number.format(preview.unmapped_rows)} 行` : "—"],
+    ["上次迁移", run ? `${jobLabel(run.status)} · ${displayTime(run.finished_at || run.started_at)}` : "—"],
+  ]);
+  const progress = run?.progress;
+  element("code-migration-progress-line").hidden = !active && !progress?.processed;
+  drawProgress(element("code-migration-progress"), element("code-migration-percent"),
+    progress?.total > 0 ? {done: progress.processed, total: progress.total, unit: "个代码"} : null, run?.status);
+  const current = active && progress?.current_code ? `正在迁移：${progress.current_code}。` : "";
+  element("code-migration-message").textContent = current + (run?.message || "");
+
+  asTable(element("code-migration-mapped"), ["旧代码", "新代码", "行数", "日期范围", "同日并存", "其中值不同"],
+    (preview?.mapped || []).map((item) => [
+      node("code", item.legacy), node("code", item.code), number.format(item.rows), codeSpan(item.min_date, item.max_date),
+      number.format(item.conflicts), number.format(item.conflicts_differing),
+    ]), "没有待迁移的旧代码。");
+  asTable(element("code-migration-unmapped"), ["代码", "行数", "日期范围", "行名"],
+    unmapped.map((item) => [node("code", item.code), number.format(item.rows), codeSpan(item.min_date, item.max_date),
+      (item.names || []).join("、")]), "没有未映射的代码。");
+  asTable(element("code-migration-conflicts"), ["旧代码", "新代码", "日期", "不同的字段", "旧值", "保留的值"],
+    (preview?.conflict_samples || []).map((item) => [
+      node("code", item.old_code), node("code", item.new_code), displayDate(item.date), item.fields.join("、"),
+      display(item.old), display(item.kept),
+    ]), "没有值不同的同日冲突。");
+  asTable(element("code-migration-mapping"), ["旧代码", "新代码", "新行名"],
+    migration.mapping.map((item) => [node("code", item.legacy), node("code", item.code), item.name]), "");
+}
+
+function renderRetiredDatasets(state) {
+  const rows = state.retired_datasets || [];
+  element("retired-panel").hidden = !rows.length;
+  if (!rows.length) return;
+  const stats = new Map((state.database || []).map((item) => [item.dataset_id, item]));
+  asTable(element("retired-datasets"), ["数据表", "状态", "停用日期", "已入库记录", "已入库日期范围", "原因"],
+    rows.map((row) => {
+      const stat = stats.get(row.dataset_id) || {};
+      const tag = node("span", undefined, "state-pill");
+      pill(tag, "已停用");
+      return [freshnessTableName(row), tag, displayDate(row.since), number.format(stat.row_count || 0),
+        codeSpan(stat.min_date, stat.max_date), row.reason];
+    }), "");
+}
+
 function jobHistoryTitle(entry) {
   if (entry.trigger === "table_refresh") return `单表刷新 · ${entry.title || entry.dataset_id}`;
   if (entry.trigger === "table_schedule" || entry.trigger === "table_manual") {
@@ -2141,6 +2245,7 @@ function renderOperations(state) {
   }
   renderRealtime(state);
   renderDataAudit(state);
+  renderCodeMigration(state);
   renderFreshness(state);
   if (!targetChanged && app.freshness && state.table_refresh_jobs?.some((job) => job.finished_at
     && !previousRefreshJobs.some((prior) => prior.id === job.id && prior.finished_at === job.finished_at))) {
@@ -2149,6 +2254,7 @@ function renderOperations(state) {
   renderFullJob(state);
   renderHistoryBackfill(state);
   renderTableSchedules(state);
+  renderRetiredDatasets(state);
   renderScheduleCards(state);
   asTable(element("job-history"), ["任务", "开始时间", "结束时间", "状态", "结果", "日志"],
     (state.history || []).map((entry) => [
@@ -2415,6 +2521,36 @@ element("data-audit-stop").addEventListener("click", async () => {
   if (!audit?.id || element("data-audit-stop").disabled) return;
   await performOperation(`/ops/data-audits/${encodeURIComponent(audit.id)}/stop`, "POST", undefined,
     audit.status === "repairing" ? "已请求停止补齐。" : "已请求停止走查。", "data-audit-feedback");
+});
+function chosenCodeMigration() {
+  return (app.ops?.code_migrations || []).find((item) => item.id === element("code-migration-select").value);
+}
+element("code-migration-select").addEventListener("change", () => {
+  if (app.ops) renderCodeMigration(app.ops);
+});
+element("code-migration-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const migration = chosenCodeMigration();
+  if (!migration || element("code-migration-preview").disabled) return;
+  await performOperation(`/ops/code-migrations/${encodeURIComponent(migration.id)}/preview`, "POST", undefined,
+    "预览已更新，核对后再开始迁移。", "code-migration-feedback");
+});
+element("code-migration-start").addEventListener("click", async () => {
+  const migration = chosenCodeMigration();
+  const preview = migration?.preview;
+  if (!preview?.fingerprint || element("code-migration-start").disabled) return;
+  const prompt = `按 ${displayTime(preview.created_at)} 的预览迁移 ${number.format(preview.legacy_codes)} 个旧代码、`
+    + `${number.format(preview.pending_rows)} 行。其中 ${number.format(preview.conflicts)} 行与新代码同日并存，`
+    + "这些旧行会删除、保留新代码的值。确定开始吗？";
+  if (!window.confirm(prompt)) return;
+  await performOperation(`/ops/code-migrations/${encodeURIComponent(migration.id)}/start`, "POST",
+    {preview_id: preview.fingerprint}, "代码迁移已启动。", "code-migration-feedback");
+});
+element("code-migration-stop").addEventListener("click", async () => {
+  const migration = chosenCodeMigration();
+  if (!migration || element("code-migration-stop").disabled) return;
+  await performOperation(`/ops/code-migrations/${encodeURIComponent(migration.id)}/stop`, "POST", undefined,
+    "已请求停止迁移。", "code-migration-feedback");
 });
 element("job-stop").addEventListener("click", () => {
   const job = collectionJob(app.ops, "offline");
