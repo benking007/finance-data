@@ -23,7 +23,7 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Event, Lock
-from typing import Any
+from typing import Any, ContextManager
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -207,9 +207,13 @@ def _worker_count(value, label="采集并发数"):
     raise ValueError(f"{label}必须为 1 至 16 的整数")
 
 
+DEFAULT_CATEGORY_WORKERS = 3
+DEFAULT_FETCH_WORKERS = 2
+
+
 def category_worker_count():
     name = "FINANCEDB_INGEST_CATEGORY_WORKERS"
-    return _worker_count(os.getenv(name, "16"), name)
+    return _worker_count(os.getenv(name, str(DEFAULT_CATEGORY_WORKERS)), name)
 
 
 class RateLimiter:
@@ -295,7 +299,7 @@ class TushareClient:
             raise ValueError("attempts must be positive")
         self._attempts = attempts
         self._limiter = limiter or RateLimiter.from_environment()
-        self.workers = _worker_count(os.getenv("FINANCEDB_INGEST_WORKERS", "4") if workers is None else workers)
+        self.workers = _worker_count(os.getenv("FINANCEDB_INGEST_WORKERS", str(DEFAULT_FETCH_WORKERS)) if workers is None else workers)
         self._metrics_lock = Lock()
         self.metrics = {"requests": 0, "response_rows": 0, "retries": 0,
                         "http_seconds": 0.0, "rate_wait_seconds": 0.0, "retry_wait_seconds": 0.0,
@@ -2705,8 +2709,13 @@ def run_ingestion(
     initialized_datasets: Mapping[str, str | None] | None = None,
     refresh_dataset: str | None = None,
     scheduled_snapshot_after: Mapping[str, datetime] | None = None,
+    dataset_gate: Callable[[str, Cancelled], ContextManager[tuple[str, str] | None]] | None = None,
 ) -> dict[str, Any]:
-    """Run ready datasets by category and commit each dataset in plan order."""
+    """Run ready datasets by category and commit each dataset in plan order.
+
+    ``dataset_gate`` wraps each table; it yields ``None`` to run it, or a ``(status, message)``
+    pair to record that table without collecting it.
+    """
     if mode not in ("sample", "history", "incremental"):
         raise ValueError(f"未知采集模式 {mode}")
     if auditor is not None and mode != "incremental":
@@ -2921,6 +2930,18 @@ def run_ingestion(
         return {board: next(iter(values)) for board, values in counts.items() if len(values) == 1}
 
     def pull(dataset_id):
+        if dataset_gate is None:
+            return pull_dataset(dataset_id)
+        with dataset_gate(dataset_id, should_stop) as decision:
+            if decision is None:
+                return pull_dataset(dataset_id)
+        meter = DatasetProgress(dataset_id, emit if progress is not None else None)
+        meter.emit("dataset_started")
+        meter.status, meter.message = decision
+        meter.emit("dataset_finished")
+        return meter.summary()
+
+    def pull_dataset(dataset_id):
         profile = profiles.get(dataset_id)
         if callable(getattr(client, "dataset_metrics", None)):
             metrics = client.dataset_metrics((profile or {}).get("id") or (profile or {}).get("api_name") or dataset_id)

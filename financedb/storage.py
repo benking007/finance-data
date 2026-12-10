@@ -37,21 +37,24 @@ DEFAULT_DATABASE_URL = "sqlite:///data/finance-v2.sqlite3"
 DEFAULT_MYSQL_CONNECT_TIMEOUT = 10
 DEFAULT_MYSQL_READ_TIMEOUT = 120
 DEFAULT_MYSQL_WRITE_TIMEOUT = 120
+DEFAULT_MYSQL_POOL_SIZE = 5
+DEFAULT_MYSQL_MAX_OVERFLOW = 5
+DEFAULT_MYSQL_CONTROL_POOL_SIZE = 2
 SCHEMA_VERSION = 3
 LOGGER = logging.getLogger(__name__)
 
 
-def _positive_timeout(name, default, *, maximum):
+def _positive_timeout(name, default, *, maximum, minimum=1):
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
     try:
         value = int(raw)
-        if 1 <= value <= maximum:
+        if minimum <= value <= maximum:
             return value
     except ValueError:
         pass
-    raise ValueError(f"{name} 必须为 1 至 {maximum} 的整数")
+    raise ValueError(f"{name} 必须为 {minimum} 至 {maximum} 的整数")
 
 
 def mysql_timeouts():
@@ -59,6 +62,17 @@ def mysql_timeouts():
         "connect_timeout": _positive_timeout("FINANCEDB_MYSQL_CONNECT_TIMEOUT", DEFAULT_MYSQL_CONNECT_TIMEOUT, maximum=300),
         "read_timeout": _positive_timeout("FINANCEDB_MYSQL_READ_TIMEOUT", DEFAULT_MYSQL_READ_TIMEOUT, maximum=86400),
         "write_timeout": _positive_timeout("FINANCEDB_MYSQL_WRITE_TIMEOUT", DEFAULT_MYSQL_WRITE_TIMEOUT, maximum=86400),
+    }
+
+
+def mysql_pool_options():
+    """Size the shared ingestion pool and the separate workbench-state pool."""
+    return {
+        "pool_size": _positive_timeout("FINANCEDB_MYSQL_POOL_SIZE", DEFAULT_MYSQL_POOL_SIZE, maximum=100),
+        "max_overflow": _positive_timeout("FINANCEDB_MYSQL_MAX_OVERFLOW", DEFAULT_MYSQL_MAX_OVERFLOW,
+                                          maximum=100, minimum=0),
+        "control_pool_size": _positive_timeout("FINANCEDB_MYSQL_CONTROL_POOL_SIZE", DEFAULT_MYSQL_CONTROL_POOL_SIZE,
+                                               maximum=20),
     }
 PAGINATION_VERIFIED_MESSAGE = "分页完整性已核验"
 CODE_SCOPE_VERIFIED_PREFIX = "已按 ts_code 复核样本代码及名录。"
@@ -468,6 +482,7 @@ class Store:
         self._closed = False
         self._read_lock = nullcontext()
         self._write_lock = nullcontext()
+        self._control_engine = None
         if backend == "sqlite":
             self._write_lock = RLock()
             engine_options = {"connect_args": {"timeout": 15, "check_same_thread": False}}
@@ -488,9 +503,19 @@ class Store:
         else:
             defaults = mysql_timeouts()
             connect_args = {name: value for name, value in defaults.items() if name not in url.query}
+            pools = mysql_pool_options()
+            options = {"pool_pre_ping": True, "pool_recycle": 1800, "connect_args": connect_args}
             self.engine = create_engine(
-                url, pool_pre_ping=True, pool_recycle=1800, connect_args=connect_args,
+                url, pool_size=pools["pool_size"], max_overflow=pools["max_overflow"], **options,
             )
+            # Job history and schedules must not wait behind ingestion writers for a connection.
+            self._control_engine = create_engine(
+                url, pool_size=pools["control_pool_size"], max_overflow=0, **options,
+            )
+
+    @property
+    def engines(self):
+        return (self.engine,) if self._control_engine is None else (self.engine, self._control_engine)
 
     def _configure_sqlite(self, connection, _):
         cursor = connection.cursor()
@@ -523,6 +548,8 @@ class Store:
             try:
                 with self._write_lock:
                     self.engine.dispose()
+                    if self._control_engine is not None:
+                        self._control_engine.dispose()
             except SQLAlchemyError:
                 if not suppress_errors:
                     raise
@@ -546,11 +573,25 @@ class Store:
             self._release_ref(suppress_errors=True)
 
     @contextmanager
-    def _write_transaction(self):
+    def _write_transaction(self, *, control=False):
         # SQLite permits one writer. Queue writes before checking out a connection.
+        engine = self._control_engine if control and self._control_engine is not None else self.engine
         self._enter_operation()
         try:
-            with self._write_lock, self.engine.begin() as conn:
+            with self._write_lock, engine.begin() as conn:
+                yield conn
+        finally:
+            self._release_ref(suppress_errors=True)
+
+    @contextmanager
+    def _control_read_connection(self):
+        if self._control_engine is None:
+            with self._read_connection() as conn:
+                yield conn
+            return
+        self._enter_operation()
+        try:
+            with self._control_engine.connect() as conn:
                 yield conn
         finally:
             self._release_ref(suppress_errors=True)
@@ -583,6 +624,8 @@ class Store:
         if dispose:
             with self._write_lock:
                 self.engine.dispose()
+                if self._control_engine is not None:
+                    self._control_engine.dispose()
 
     def _upsert(self, conn, table, values, update_columns, *, guard=None):
         if self.read_only:
@@ -1246,10 +1289,10 @@ class Store:
             return conn.scalar(query) == count
 
     def read_operation(self, name, default=None):
-        with self._read_connection() as conn:
+        with self._control_read_connection() as conn:
             payload = conn.scalar(select(operations.c.payload).where(operations.c.name == name))
         return default if payload is None else json.loads(payload)
 
     def write_operation(self, name, payload):
-        with self._write_transaction() as conn:
+        with self._write_transaction(control=True) as conn:
             self._upsert(conn, operations, [{"name": name, "payload": json_text(payload)}], ["payload"])

@@ -9,7 +9,7 @@ from hashlib import sha256
 import logging
 import os
 import re
-from threading import Event, RLock, Thread
+from threading import Condition, Event, Lock, RLock, Thread, local
 from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -36,7 +36,7 @@ from .storage import timestamp
 from .targets import WORKBENCH_JOB, DatabaseTargets
 
 LOCAL_ZONE = ZoneInfo("Asia/Shanghai")
-ACTIVE = {"starting", "running", "stopping"}
+ACTIVE = {"starting", "queued", "running", "stopping"}
 COMPLETE_DATASET = {"complete", "done", "empty", "skipped"}
 INACTIVE_MODES = {"derived", "account", "account_read", "account_write", "write", "private", "file", "file_delivery", "realtime", "live", "pending", "unsupported"}
 PREFERRED_ORDER = ("trade_cal", "stock_basic", "stock_basic_history", "index_basic", "fund_basic", "fut_basic", "opt_basic", "hk_basic", "us_basic", "factor_list")
@@ -65,12 +65,18 @@ US_PLAN_TIMES = {
     US_DAILY: US_DAILY_RELEASE_TIME.strftime("%H:%M"), US_FINANCIAL: "07:00", US_FINANCIAL_WEEKLY: "07:00",
 }
 TABLE_RETRY_DELAY = timedelta(minutes=30)
-TABLE_RETRY_STATUSES = {"partial", "failed"}
+TABLE_RETRY_STATUSES = {"partial", "failed", "blocked"}
 REALTIME_CALENDAR_RETRY = 1800
 FRESHNESS_LOG_INTERVAL = 1800
 FRESHNESS_LOG_DELAY = 600
 ALERT_CHECK_INTERVAL = 60
 QUIET = {"ops_log": False}
+MAX_JOBS_ENV = "FINANCEDB_MAX_CONCURRENT_JOBS"
+DEFAULT_MAX_JOBS = 2
+DEPENDENCY_REUSE_SECONDS = 600
+PERSIST_ATTEMPTS = 3
+PERSIST_RETRY_SECONDS = 1.0
+SYNC_WRITE_WAIT_SECONDS = 10
 SCHEDULED_TRIGGERS = {"schedule", "category_schedule", "table_schedule"}
 JOB_LEVELS = {"complete": "INFO", "partial": "WARN", "cancelled": "WARN", "interrupted": "WARN", "failed": "ERROR"}
 DATASET_LEVELS = {"partial": "WARN", "blocked": "WARN", "failed": "ERROR", "cancelled": "WARN", "interrupted": "WARN"}
@@ -148,6 +154,19 @@ def _date_input(value):
         raise ValueError("日期需使用 YYYY-MM-DD 格式") from exc
 
 
+def max_concurrent_jobs():
+    raw = os.getenv(MAX_JOBS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_JOBS
+    try:
+        value = int(raw)
+        if 1 <= value <= 16:
+            return value
+    except ValueError:
+        pass
+    raise ValueError(f"{MAX_JOBS_ENV} 必须为 1 至 16 的整数")
+
+
 def _job_kind(mode):
     return "incremental" if mode == "incremental" else "offline"
 
@@ -186,6 +205,18 @@ class JobManager:
         self._runner = runner or run_ingestion
         self._runner_options = {"category_workers": category_worker_count()} if runner is None else {}
         self._lock = RLock()
+        # Admission and per-table ownership share the manager lock so job state stays consistent.
+        self._slots = Condition(self._lock)
+        self._job_limit = max_concurrent_jobs()
+        self._admitted = set()
+        self._waiting = []
+        self._dataset_owners = {}
+        self._dataset_fresh = {}
+        self._ops_lock = Lock()
+        self._flush_lock = Lock()
+        self._pending_ops = {}
+        self._persist_failing = set()
+        self._write_mode = local()
         self._wake = Event()
         self._shutdown = Event()
         self._realtime_wake = Event()
@@ -371,6 +402,10 @@ class JobManager:
         for worker in workers:
             if worker.is_alive():
                 worker.join(timeout=3)
+        try:
+            self._flush_operations(attempts=1)
+        except Exception:
+            LOGGER.warning("Pending workbench state could not be saved before shutdown", extra=QUIET)
         if not any(worker.is_alive() for worker in workers):
             self._targets.close()
         self._close_log()
@@ -459,7 +494,7 @@ class JobManager:
         updated = previous | {name: day for name, day in categories.items()
                               if name not in previous or (previous[name] is None and day is not None)}
         if updated != previous:
-            self.store.write_operation(INITIALIZED_CATEGORIES_OPERATION, updated)
+            self._write_op(INITIALIZED_CATEGORIES_OPERATION, updated)
             self._initialized_categories = updated
 
     def mark_initialized_categories(self, *, categories):
@@ -713,7 +748,7 @@ class JobManager:
                                     if history[i]["status"] not in ACTIVE), None)
             if oldest_finished is not None:
                 history.pop(oldest_finished)
-        self.store.write_operation("job_history", history)
+        self._write_op("job_history", history)
         run = _CollectionRun(job, entries)
         if kind == SLOW_INCREMENTAL:
             for key, prior in list(self._runs.items()):
@@ -727,6 +762,9 @@ class JobManager:
         self._runs.pop(key, None)
         self._runs[key] = run
         self._history = history
+        self._waiting.append(job["id"])
+        if len(self._waiting) + len(self._admitted) > self._job_limit:
+            self._mark_queued(job)
         run.worker = Thread(target=self._run, args=(run, work, first, last, self._token, initialized_datasets),
                             name=f"finance-ingestion-{kind}", daemon=True)
         log_fields = self._job_log_fields(job)
@@ -741,10 +779,11 @@ class JobManager:
         try:
             run.worker.start()
         except RuntimeError as error:
+            self._waiting.remove(job["id"])
             job.update(status="failed", finished_at=timestamp(), message="无法启动采集进程。")
             self.ops_log.exception("job.crashed", error, **log_fields, message="无法启动采集线程")
             self._history[0] = job.copy()
-            self.store.write_operation("job_history", self._history)
+            self._write_op("job_history", self._history)
             if kind == TABLE_REFRESH:
                 self._runs.pop(key)
             raise
@@ -835,7 +874,7 @@ class JobManager:
         return deepcopy(self._data_audit | {"can_repair": eligible})
 
     def _save_data_audit(self, report, plan):
-        self.store.write_operation(DATA_AUDIT_OPERATION, {"report": report, "plan": plan})
+        self._write_op(DATA_AUDIT_OPERATION, {"report": report, "plan": plan})
         self._data_audit, self._audit_plan = report, plan
 
     def start_data_audit(self, *, category):
@@ -1021,10 +1060,8 @@ class JobManager:
                         and (self._initialized_categories or {}).get(category) is None
                         and all(item["status"] in COMPLETE_DATASET and not item["failed"]
                                 for item in run.datasets.values() if item["category"] == category)):
-                    try:
+                    with self._deferred_writes():
                         self._remember_initialized_categories({category: self._initialization_day(run.job)})
-                    except SQLAlchemyError:
-                        LOGGER.warning("Could not save category initialization during collection")
             elif kind == "partition_progress" and progress.get("partition_status") == "blocked":
                 entry["status"] = "blocked"
             if kind in {"dataset_started", "plan_ready", "dataset_finished"}:
@@ -1062,7 +1099,7 @@ class JobManager:
             eligible = [key for key in scheduled_datasets if runnable(self.profiles.get(key, {}), "incremental")]
             if eligible != scheduled_datasets:
                 self._schedule.update(datasets=eligible, enabled=self._schedule["enabled"] and bool(eligible))
-                self.store.write_operation("schedule", self._schedule)
+                self._write_op("schedule", self._schedule)
         if self._audit_active():
             report = self._data_audit | {"status": "interrupted", "finished_at": timestamp(),
                                         "message": "服务已中断，请重新走查。"}
@@ -1080,10 +1117,10 @@ class JobManager:
                 job.update(status="interrupted", finished_at=finished_at, message="服务中断。重新启动同一范围可续跑。")
                 self.ops_log.emit("job.interrupted", "WARN", **self._job_log_fields(job), status="interrupted",
                                   message=f"服务重启前任务未结束：{self._job_label(job)}，重新提交同一范围可续跑")
-            self.store.write_operation("job_history", self._history)
+            self._write_op("job_history", self._history)
             if any(job.get("trigger") == "schedule" for job in interrupted):
                 self._schedule.update(last_status="interrupted", last_message="服务中断，已提交的分片保留。", last_target=None)
-                self.store.write_operation("schedule", self._schedule)
+                self._write_op("schedule", self._schedule)
         latest_full = next((job for job in self._history if job.get("is_full")), None)
         latest_backfill = next((job for job in self._history if job.get("trigger") == "history_backfill"), None)
         for job in (latest_full, latest_backfill):
@@ -1109,8 +1146,88 @@ class JobManager:
                     self._persist_table_runs(job, tables=tables)
                     recovered_tables.update(tables)
 
+    @contextmanager
+    def _deferred_writes(self):
+        """Queue state writes made in this block; the caller flushes after releasing the lock."""
+        previous = getattr(self._write_mode, "defer", False)
+        self._write_mode.defer = True
+        try:
+            yield
+        finally:
+            self._write_mode.defer = previous
+
+    def _write_op(self, name, payload):
+        store = self.store
+        if store is None:
+            if getattr(self._write_mode, "defer", False):
+                return
+            raise RuntimeError("请先连接并初始化目标数据库")
+        item = (store, deepcopy(payload))
+        with self._ops_lock:
+            previous = self._pending_ops.pop(name, None)
+            self._pending_ops[name] = item
+        if getattr(self._write_mode, "defer", False):
+            return
+        try:
+            self._flush_operations(attempts=1, raise_for=item)
+        except BaseException:
+            with self._ops_lock:
+                if self._pending_ops.get(name) is item:
+                    del self._pending_ops[name]
+                    if previous is not None:
+                        self._pending_ops[name] = previous
+            raise
+
+    def _flush_operations(self, *, attempts=PERSIST_ATTEMPTS, raise_for=None):
+        """Write queued state in order; a failed item stays queued for the next flush."""
+        # A request holding the manager lock must not wait out another thread's retries.
+        if not self._flush_lock.acquire(timeout=SYNC_WRITE_WAIT_SECONDS if raise_for is not None else -1):
+            raise RuntimeError("目标数据库正在补写工作台状态，请稍后重试")
+        try:
+            return self._flush_pending(attempts, raise_for)
+        finally:
+            self._flush_lock.release()
+
+    def _flush_pending(self, attempts, raise_for):
+        failed = set()
+        while True:
+            with self._ops_lock:
+                name = next((key for key in self._pending_ops if key not in failed), None)
+                if name is None:
+                    return not failed
+                item = self._pending_ops.pop(name)
+            store, payload = item
+            error = None
+            for attempt in range(attempts):
+                if attempt:
+                    self._shutdown.wait(PERSIST_RETRY_SECONDS * 2 ** (attempt - 1))
+                try:
+                    store.write_operation(name, payload)
+                    error = None
+                    break
+                except Exception as exc:
+                    error = exc
+            if error is None:
+                if name in self._persist_failing:
+                    self._persist_failing.discard(name)
+                    self.ops_log.emit("job.persist_recovered", "INFO", kind="job", detail={"operation": name},
+                                      message=f"工作台状态 {name} 已补写到目标库")
+                continue
+            failed.add(name)
+            with self._ops_lock:
+                if store is self.store:
+                    self._pending_ops.setdefault(name, item)
+            if item is raise_for:
+                raise error
+            if name not in self._persist_failing:
+                self._persist_failing.add(name)
+                self.ops_log.exception("job.persist_failed", error, kind="job", detail={"operation": name},
+                                       message=f"工作台状态 {name} 写入目标库失败，已保留在内存，稍后自动重试")
+            if raise_for is None:
+                return False
+
     def _save_category_plans(self, data):
-        self.store.write_operation(CATEGORY_OPERATION, data)
+        self._write_op(CATEGORY_OPERATION, data)
         self._category_plans = data
 
     def _persist_job_views(self, job, *, categories=None):
@@ -1118,11 +1235,11 @@ class JobManager:
             self._persist_table_runs(job)
         if job.get("is_full") and (self._full_job or {}).get("id") != job["id"]:
             state = job | {"categories": job.get("categories", []), "datasets": job.get("datasets", [])}
-            self.store.write_operation(FULL_JOB_OPERATION, state)
+            self._write_op(FULL_JOB_OPERATION, state)
             self._full_job = state
         if job.get("trigger") == "history_backfill" and (self._backfill_job or {}).get("id") != job["id"]:
             state = job | {"categories": job.get("categories", []), "datasets": job.get("datasets", [])}
-            self.store.write_operation(BACKFILL_OPERATION, state)
+            self._write_op(BACKFILL_OPERATION, state)
             self._backfill_job = state
         scheduled = job.get("scheduled_categories") or {}
         pending = {name: target for name, target in _category_targets(job).items()
@@ -1159,11 +1276,11 @@ class JobManager:
         WORKBENCH_JOB.set(True)
         job = run.job
         final_status, message = "failed", "采集任务未完成"
-        with self._lock:
-            if not run.stop.is_set():
-                job["status"] = "running"
         client = None
         try:
+            if not self._admit(run):
+                return
+            self._flush_operations(attempts=1)
             if not datasets:
                 final_status, message = "complete", "所有分类均已初始化，本次跳过全库离线。"
                 return
@@ -1196,6 +1313,8 @@ class JobManager:
                 if today != scope_today:
                     options["history_policy_today"] = today
                 today = scope_today
+            if self._runner is run_ingestion:
+                options["dataset_gate"] = lambda dataset_id, should_stop: self._hold_dataset(run, dataset_id, should_stop)
             result = self._runner(self.store, self.profiles, datasets, client=client, mode=job["mode"], start=first, end=last,
                                   progress=lambda event: self._progress(run, event), cancelled=run.stop.is_set,
                                   today=today, **options)
@@ -1240,40 +1359,127 @@ class JobManager:
                 if client is not None and hasattr(client, "close"):
                     client.close()
             finally:
-                with self._lock:
+                try:
+                    with self._lock:
+                        self._admitted.discard(job["id"])
+                        if job["id"] in self._waiting:
+                            self._waiting.remove(job["id"])
+                        self._slots.notify_all()
+                        with self._deferred_writes():
+                            self._finish_job(run, final_status, message)
+                finally:
+                    try:
+                        self._flush_operations()
+                    finally:
+                        self._wake.set()
+
+    def _admit(self, run):
+        """Wait for a global job slot in launch order; False if the job was stopped while queued."""
+        job = run.job
+        with self._slots:
+            try:
+                while True:
                     if run.stop.is_set():
-                        if self._shutdown.is_set():
-                            final_status, message = "interrupted", "服务中断，已提交的分片保留。"
-                        else:
-                            final_status, message = "cancelled", "任务已暂停，可使用同一范围续跑。"
-                    for entry in run.datasets.values():
-                        if entry["status"] in {"queued", "running"}:
-                            entry["status"] = "unstarted" if entry["status"] == "queued" else final_status
-                    job.update(status=final_status, message=message, finished_at=timestamp(), current_dataset=None)
-                    self._stats_at = float("-inf")
-                    job_state = self._job_state(run)
-                    record = next(item for item in self._history if item["id"] == job["id"])
-                    record.update(job)
-                    if (job.get("is_full") or job.get("category") or job.get("scheduled_categories")
-                            or job.get("dataset_id") or job.get("group")):
-                        record["categories"] = job_state["categories"]
-                    if job.get("dataset_id") or job.get("group") or job.get("table_targets"):
-                        record["datasets"] = job_state["datasets"]
-                    self._log_job_finished(job_state)
-                    self.store.write_operation("job_history", self._history)
-                    self._persist_job_views(job_state)
-                    if job.get("is_full"):
-                        self._remember_initialized_categories(
-                            self._completed_initializations(job_state, self._full_history_categories())
-                        )
-                    if job["trigger"] == "schedule":
-                        self._schedule.update(last_status=final_status, last_message=message)
-                        if final_status == "interrupted":
-                            self._schedule["last_target"] = None
-                        self.store.write_operation("schedule", self._schedule)
-                    if job["lane"] == TABLE_REFRESH:
-                        self._runs.pop((TABLE_REFRESH, job["dataset_id"]))
-                    self._wake.set()
+                        return False
+                    if self._waiting[0] == job["id"] and len(self._admitted) < self._job_limit:
+                        self._admitted.add(job["id"])
+                        job["status"] = "running"
+                        if job.get("queued_at"):
+                            job["admitted_at"] = timestamp()
+                        return True
+                    if job["status"] != "queued":
+                        self._mark_queued(job)
+                    self._slots.wait(0.5)
+            finally:
+                if job["id"] in self._waiting:
+                    self._waiting.remove(job["id"])
+                self._slots.notify_all()
+
+    def _mark_queued(self, job):
+        job.update(status="queued", queued_at=timestamp())
+        self.ops_log.emit("job.queued", "INFO", **self._job_log_fields(job),
+                          message=f"同时运行的任务已达上限 {self._job_limit} 个，排队等待：{self._job_label(job)}")
+
+    @contextmanager
+    def _hold_dataset(self, run, dataset_id, should_stop):
+        """Run one table in one job at a time; reuse a dependency another job just refreshed."""
+        entry = run.datasets.get(dataset_id)
+        dependency = entry is None or entry["dependency"]
+        decision = None
+        with self._slots:
+            while True:
+                if should_stop():
+                    decision = "cancelled", "任务已停止"
+                    break
+                owner = self._dataset_owners.get(dataset_id)
+                if owner is None or owner is run:
+                    fresh = self._dataset_fresh.get(dataset_id)
+                    if (dependency and run.job["mode"] == "incremental" and fresh is not None
+                            and fresh[1] != run.job["id"] and fresh[2] == datetime.now(LOCAL_ZONE).date()
+                            and monotonic() - fresh[0] <= DEPENDENCY_REUSE_SECONDS):
+                        decision = "complete", "依赖表刚由其他任务更新，本次沿用"
+                    break
+                owner_entry = owner.datasets.get(dataset_id)
+                if owner.job["mode"] != "incremental" and owner_entry is not None and not owner_entry["dependency"]:
+                    label = self._job_label(owner.job)
+                    decision = (("complete", f"依赖表正在「{label}」中采集，本次沿用库里已有数据") if dependency else
+                                ("blocked", f"该表正在「{label}」中采集，本次跳过，结束后再采"))
+                    break
+                self._slots.wait(0.5)
+            if decision is None:
+                self._dataset_owners[dataset_id] = run
+        try:
+            yield decision
+        finally:
+            if decision is None:
+                with self._slots:
+                    if self._dataset_owners.get(dataset_id) is run:
+                        del self._dataset_owners[dataset_id]
+                    if entry is not None and run.job["mode"] == "incremental" and entry["status"] in COMPLETE_DATASET:
+                        self._dataset_fresh[dataset_id] = monotonic(), run.job["id"], datetime.now(LOCAL_ZONE).date()
+                    self._slots.notify_all()
+
+    def _finish_job(self, run, final_status, message):
+        job = run.job
+        try:
+            if run.stop.is_set():
+                if self._shutdown.is_set():
+                    final_status, message = "interrupted", "服务中断，已提交的分片保留。"
+                else:
+                    final_status, message = "cancelled", "任务已暂停，可使用同一范围续跑。"
+            for entry in run.datasets.values():
+                if entry["status"] in {"queued", "running"}:
+                    entry["status"] = "unstarted" if entry["status"] == "queued" else final_status
+            job.update(status=final_status, message=message, finished_at=timestamp(), current_dataset=None)
+            self._stats_at = float("-inf")
+            job_state = self._job_state(run)
+            record = next(item for item in self._history if item["id"] == job["id"])
+            record.update(job)
+            if (job.get("is_full") or job.get("category") or job.get("scheduled_categories")
+                    or job.get("dataset_id") or job.get("group")):
+                record["categories"] = job_state["categories"]
+            if job.get("dataset_id") or job.get("group") or job.get("table_targets"):
+                record["datasets"] = job_state["datasets"]
+            self._log_job_finished(job_state)
+            self._write_op("job_history", self._history)
+            self._persist_job_views(job_state)
+            if job.get("is_full"):
+                self._remember_initialized_categories(
+                    self._completed_initializations(job_state, self._full_history_categories())
+                )
+            if job["trigger"] == "schedule":
+                self._schedule.update(last_status=final_status, last_message=message)
+                if final_status == "interrupted":
+                    self._schedule["last_target"] = None
+                self._write_op("schedule", self._schedule)
+        except Exception as exc:
+            self.ops_log.exception("job.persist_failed", exc, **self._job_log_fields(job),
+                                   message=f"任务收尾更新状态失败：{type(exc).__name__}: {exc}")
+        finally:
+            if job["status"] in ACTIVE:
+                job.update(status=final_status, message=message, finished_at=job.get("finished_at") or timestamp())
+            if job["lane"] == TABLE_REFRESH:
+                self._runs.pop((TABLE_REFRESH, job["dataset_id"]), None)
 
     def _incremental_profiles(self):
         return {key: profile for key, profile in self.profiles.items() if runnable(profile, "incremental")}
@@ -1292,7 +1498,7 @@ class JobManager:
         return inherit_table_plans(self._incremental_profiles(), self._legacy_table_rows(categories))
 
     def _save_table_schedules(self, state):
-        self.store.write_operation(TABLE_SCHEDULE_OPERATION, state)
+        self._write_op(TABLE_SCHEDULE_OPERATION, state)
         self._table_schedule = state
 
     def _sync_legacy_table_settings(self, categories=None):
@@ -1394,7 +1600,7 @@ class JobManager:
             if enabled and selected == []:
                 raise ValueError("请重新选择计划要采集的数据集")
             plan = self._configured_plan(self._schedule, enabled, time) | {"datasets": selected}
-            self.store.write_operation("schedule", plan)
+            self._write_op("schedule", plan)
             self._schedule = plan
             if self._category_plans["plans"] is not None:
                 self._save_category_plans(self._category_plans | {"plans": self._inherited_category_plans()})
@@ -1710,7 +1916,9 @@ class JobManager:
         with self._log_bind(kind="schedule"):
             while not self._shutdown.is_set():
                 try:
-                    self._check_schedule()
+                    with self._deferred_writes():
+                        self._check_schedule()
+                    self._flush_operations(attempts=1)
                 except Exception as exc:
                     LOGGER.warning("Incremental schedule check failed (%s)", type(exc).__name__, extra=QUIET)
                     self.ops_log.exception("schedule.check_failed", exc, kind="schedule",
@@ -1996,7 +2204,7 @@ class JobManager:
                 return
             self._launch("incremental", datasets, None, None, "schedule")
             self._schedule.update(last_target=target.date().isoformat(), last_started_at=timestamp(), last_status="running", last_message=None)
-            self.store.write_operation("schedule", self._schedule)
+            self._write_op("schedule", self._schedule)
 
     def _job_state(self, run):
         if run is None:
@@ -2087,6 +2295,8 @@ class JobManager:
             initialized = [name for name in categories if name in (self._initialized_categories or {})]
             return {"has_token": bool(self._token), "token_saved": self._token_saved, "job": job, "full_job": full_job,
                     "history_backfill": backfill_job, "active_jobs": active_jobs,
+                    "job_slots": {"limit": self._job_limit, "running": len(self._admitted), "queued": len(self._waiting)},
+                    "pending_writes": sorted(self._pending_ops),
                     "table_refresh_jobs": list(table_refresh_jobs.values()),
                     "offline_job": offline, "incremental_job": incremental, "incremental_jobs": incremental_jobs,
                     "schedule": self._schedule_state(now, self._schedule), "category_schedules": category_schedules,

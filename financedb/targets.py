@@ -197,7 +197,8 @@ def open_mysql_store(url, *, verify_tls=False, create_missing=False):
                     elif not isinstance(existing_ssl, ssl.SSLContext):
                         params["ssl"] = default_ssl
 
-                event.listen(store.engine, "do_connect", verified_connect)
+                for engine in store.engines:
+                    event.listen(engine, "do_connect", verified_connect)
             try:
                 _initialize_private(store)
             except Exception as error:
