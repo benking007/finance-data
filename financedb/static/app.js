@@ -2099,8 +2099,16 @@ function renderRealtime(state) {
   const results = element("realtime-results");
   results.hidden = !realtime.datasets.length;
   if (!results.hidden) {
-    asTable(results, ["数据表", "状态", "快照数", "结果", "日志"], realtime.datasets.map((item) => [
-      `${item.title} (${item.id})`, labels[item.status] || item.status, number.format(item.rows || 0), item.message || "—",
+    const staleAfter = 2 * (realtime.interval_seconds || 120) * 1000;
+    const lastComplete = (item) => {
+      const shown = displayTime(item.last_complete_at, "medium");
+      if (!["partial", "failed"].includes(item.status)) return shown;
+      const age = item.last_complete_at ? Date.now() - new Date(item.last_complete_at).getTime() : Infinity;
+      return age > staleAfter ? `${shown}（快照可能已过期）` : shown;
+    };
+    asTable(results, ["数据表", "状态", "快照数", "上次完整更新", "结果", "日志"], realtime.datasets.map((item) => [
+      `${item.title} (${item.id})`, labels[item.status] || item.status, number.format(item.rows || 0),
+      lastComplete(item), item.message || "—",
       opsLogLink({kind: "realtime", dataset_id: item.id}),
     ]));
   }
