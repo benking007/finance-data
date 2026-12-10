@@ -141,6 +141,10 @@ class TableRefreshInput(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=128)
 
 
+class CodeMigrationInput(BaseModel):
+    preview_id: str = Field(min_length=1, max_length=64)
+
+
 class TableScheduleInput(TableRefreshInput):
     enabled: bool
     time: str | None = Field(default=None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -593,6 +597,8 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             "complete_partitions": stats.get("complete_partitions", 0),
             "pending_partitions": stats.get("pending_partitions", 0),
         }
+        if profile.get("retired"):
+            result["retired"] = profile["retired"]
         if not published:
             source = profile.get("doc_url") or profile.get("source_url")
             result["source_url"] = None if not policy.admin and is_tushare_link(source) else source
@@ -847,7 +853,8 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
                 state = {"has_token": False, "job": None, "active_jobs": [], "offline_job": None,
                          "incremental_job": None, "schedule": {}, "history": [],
                          "database": fixed_store.list_stats(), "target": target, "data_audit": None,
-                         "data_audit_categories": [], "table_refresh_jobs": [], "table_schedules": []}
+                         "data_audit_categories": [], "table_refresh_jobs": [], "table_schedules": [],
+                         "code_migrations": [], "retired_datasets": []}
             else:
                 state = request.app.state.jobs.state()
             return {**state, "catalog_coverage": coverage}
@@ -973,6 +980,22 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         @app.post("/ops/data-audits/{audit_id}/stop", include_in_schema=False)
         def ops_data_audit_stop(audit_id: str, request: Request):
             run_operation(editable_operations(request).stop_data_audit, audit_id)
+            return ops_state(request)
+
+        @app.post("/ops/code-migrations/{migration_id}/preview", include_in_schema=False)
+        def ops_code_migration_preview(migration_id: str, request: Request):
+            run_operation(editable_operations(request).preview_code_migration, migration=migration_id)
+            return ops_state(request)
+
+        @app.post("/ops/code-migrations/{migration_id}/start", status_code=202, include_in_schema=False)
+        def ops_code_migration_start(migration_id: str, input_data: CodeMigrationInput, request: Request):
+            run_operation(editable_operations(request).start_code_migration, migration=migration_id,
+                          preview_id=input_data.preview_id)
+            return ops_state(request)
+
+        @app.post("/ops/code-migrations/{migration_id}/stop", include_in_schema=False)
+        def ops_code_migration_stop(migration_id: str, request: Request):
+            run_operation(editable_operations(request).stop_code_migration, migration=migration_id)
             return ops_state(request)
 
         def operations_log(request: Request):

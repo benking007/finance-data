@@ -34,7 +34,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 用户 2026-12-08 定的硬规则：生产上的采集、历史回刷、派生指标计算都只在数据运营工作台（`/operations`）做，工作台里看得到、停得了、能从检查点续跑。任何 agent 或终端都不处理生产数据。回复和文档里不写在生产终端跑 `ingest`、`init`、`import-*`、`migrate`、`build-release`、`public-grant`、`public-admin` 的步骤，也不在终端直接调用 `run_ingestion`。命令行只用于本地开发库。
 
 - 生产部署：`FINANCEDB_DATABASE_URL` 指向本机私有库 `sqlite:////var/lib/finance-data/private-v2.sqlite3`，里面只有运营账号、加密凭据和已保存的目标库设置。业务库是工作台保存的 MySQL（`targets.DatabaseTargets`），密码用私有库旁的 `<库文件>.credentials.key` 解密，只有 finance-data 用户读得到。命令行默认就连这个私有库，从来不会代入工作台保存的 MySQL。
-- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
+- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`；代码迁移 `POST /ops/code-migrations/{id}/preview|start|stop`（见下文「代码迁移」）。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
 - 防护（不要拆）：`targets.workbench_owner(url)` 判断一个库归不归工作台管。判断依据有三条：SQLite 文件旁有 `.credentials.key`；`operation_state` 里存了 `database_target`；或者有 `tushare_token`、`job_history`、`schedule` 记录。`__main__.WRITE_COMMANDS`（`init`、`demo`、`ingest`、`import-tick`、`import-fin-data-history`、`migrate`、`build-release`）碰到这种库，或 `--target-url` 指向这种库，都报 `WorkbenchOnly` 并退出 1。`status` 对这种库只读，不建表。`run_ingestion` 入口也会检查：只有 `JobManager` 的任务线程和实时线程设置了 `targets.WORKBENCH_JOB`，其他调用者写这种库都会被拒。测试要往工作台库里预置数据时，先写数据再保存 Token，或者在 `WORKBENCH_JOB` 上下文里写。
 - 本地开发：用 `--database-url` 指向一个单独的开发库，例如 `sqlite:///data/dev.sqlite3`。和本地 `serve` 共用的库一旦有工作台记录，命令行也会拒绝写入。
 - 库结构升级（`init`）、跨库复制（`migrate`）、发布库（`build-release`）、fin-data 历史导入（`import-fin-data-history`）在工作台里还没有入口，生产上要做时先问用户，不要在终端绕过。
@@ -238,10 +238,30 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 - LME（`lme_closing_stock`）：Stocks Summary 页面和站内 API 都在 Cloudflare JS 验证后面，程序过不去，这是以前 403 的原因。月度工作簿在 `/-/media/` 下不验证，按名字直接取 `Stocks-{月份英文}-{年}.xlsx`（`LME_WORKBOOK`）。没发布的月份返回 302 跳到 404 页，按「不存在」处理：从今天往前找 3 个月内最新的一份，找不到才报错；最新营业日超过 90 天仍报错。历史窗口里缺的月份跳过并写警告「LME … 库存工作簿不存在，已跳过」，2025 年 12 月就缺（2026-12-10 核对）。工作簿的关系文件用以 `/` 开头的绝对路径，日期是 Excel 序列号，`read_xlsx` 和 `_excel_day` 都已兼容。
 - 中国货币网（`cn_cfets_valuation`）421：开发机经两个境内 IPv4 节点（180.168.81.211、27.115.79.93）直连都是 200，复现不了。421 说明复用的连接所属的主机或证书和请求不符，常见于代理或 HTTP/2 连接合并。现在这个客户端不复用连接（`max_keepalive_connections=0`），421 按可重试错误在新连接上重试（最多 3 次）。仍然 421 时检查运营站进程有没有设 `HTTPS_PROXY`/`HTTP_PROXY`，以及是否走 IPv6（`240e:e5:8f06::7`）。
 - `dol_ui_claims`：`ar539.csv` 现在是 ETA 539 的编码列，一个州一周一行（`st`、`rptdate`、`c1`…`c23`），不再有「Week Ending,Initial Claims」表头。`parse_claims_csv` 按 `rptdate` 把 `c3`（州 IC）加 `c7`（WSEIC）作初次申请，按 `c2`（所反映的周）把 `c8`（CW）加 `c12`（WSECW）作持续领取，和 FRED `ICNSA`、`CCNSA` 对得上。报告单位不足 53 个（`CLAIMS_REPORTING_UNITS`，50 州 + DC + PR + VI）的周不写，等下次补齐；同一州同一周出现两行直接报错。列和业务键不变。
-- `cn_rmb_credit`：2026 年起表里中英双语（「一、各项存款 Total Deposits」），同名子项（活期存款、定期存款、消费贷款等）在不同上级下重复，旧版按整行文字作代码，就报业务键冲突。现在 `item_name` 只留中文名，`item_code` 是从顶层起的路径（`各项存款/境内存款/住户存款/活期存款`）；顶层和「资金来源总计」「资金运用总计」的代码不变。fin-data 导入的历史行（`fin_data_import._map_credit`）仍用 fin-data 的行名作代码，子项和新采的代码对不上，按代码查子项时注意。
+- `cn_rmb_credit`：2026 年起表里中英双语（「一、各项存款 Total Deposits」），同名子项（活期存款、定期存款、消费贷款等）在不同上级下重复，旧版按整行文字作代码，就报业务键冲突。现在 `item_name` 只留中文名，`item_code` 是从顶层起的路径（`各项存款/境内存款/住户存款/活期存款`）；顶层和「资金来源总计」「资金运用总计」的代码不变。2026-12-10 之前从 fin-data 导入的历史行用 fin-data 的行名作代码（「住户活期存款」），在工作台「代码迁移」里改成路径代码，见下文「代码迁移」；之后再导入（`fin_data_import._map_credit`）直接写路径代码。
 - `cn_goods_trade`：统计局月度稿从 2026 年起只在标题写月份（「10月份国民经济运行…」），表里的行是「六、进出口总额（亿元）」。`parse_trade` 先按原来的正文匹配，匹配不上就按标题取月份（也认「一季度」「上半年」「前三季度」「全年」），年份取发布年，月份不早于发布月时算上一年。行名去掉中文序号再对 `TRADE_ROWS`。表里没有进出口行的稿（新动能等专题）返回空，不报错。
 - `eia_weekly_stocks` 天然气：`ir.eia.gov/ngs/ngshistory.xls` 现在是 BIFF 格式的 `.xls`，还要经签名的 CloudFront 302，读不了。改读 dnav 页 `nw2_epg0_swo_r48_bcfw.htm`（`EIA_GAS_URL`，`parse_gas_storage_page`），和原油、馏分油用同一种表格解析。
-- `hb_labor_ss` 修不了，代码没改：配置指向的稿是转载的全国人社部统计公报，没有表格；`tjxx/` 索引是跳到 `./2026_tjxx/` 的 JS 重定向；月度「主要统计数据」是人社部规划财务司的全国数字 PDF（含全国城镇调查失业率，按规则要整份拒绝）。湖北自己的数字只在年度「湖北省人力资源和社会保障事业统计公报」里，是正文不是表格。改用年度公报、改成全国口径还是停用，要用户定；定之前在工作台「按表定时增量」里停掉这张表，免得每次都失败。
+- `hb_labor_ss` 2026-12-10 起停用（用户决定），见下文「停用的表」：配置指向的稿是转载的全国人社部统计公报，没有表格；`tjxx/` 索引是跳到 `./2026_tjxx/` 的 JS 重定向；月度「主要统计数据」是人社部规划财务司的全国数字 PDF（含全国城镇调查失业率，按规则要整份拒绝）。湖北自己的数字只在年度「湖北省人力资源和社会保障事业统计公报」里，是正文不是表格。解析器（`official_remaining`）留着，没有删。
+
+## 停用的表
+
+上游没了、又不换来源的表，在 profile 里写 `offline_enabled: false` 和 `retired: {since, reason}`，业务表和已入库的行都不动。目前只有 `hb_labor_ss`（2026-12-10）。
+
+- 下线范围：`runnable()` 为假，所以不进 `JobManager._category_datasets`（分类任务）、`_table_schedule_rows`（按表定时增量）、`_check_table_schedules` 和逾期告警、`history_backfill_tree`（单表回刷）、新鲜度检测（`_table_refresh_eligible`），也不再产生失败。库里旧的按表计划即使还是 enabled，也会被跳过。`run_ingestion` 碰到它记 `unsupported`「该数据集已停止离线采集」，命令行 `ingest` 也排除它。
+- 仍然可查：`/v1/datasets/{id}` 和 `/rows` 照常返回已入库的行，详情多带 `retired`；公开 API 的授权不变。
+- 工作台：`/ops/state` 的 `retired_datasets` 列出这类表，「数据表定时增量」下面的「已停用的数据表」显示停用日期、原因、已入库行数和日期范围；数据集详情显示「已停用」。
+- `retired` 只给真正停用的表。`ggt_monthly`、`stk_account_old` 等只写了 `offline_enabled: false` 的表不显示在这个列表里；要显示先问用户。恢复采集时删掉这两个字段，再在工作台补回刷。
+
+## 代码迁移
+
+解析器改了代码规则之后，库里旧代码的行在工作台「代码迁移」卡片里改成新代码。用户 2026-12-10 定的规则：要能在工作台发起、查看、停止，先预览，幂等，处理新旧代码同日并存，映射表进代码库并有测试，映射不了的列出来，不猜。
+
+- 映射表：`catalog/code_migrations.json`，由 `code_migrations.load_migrations()` 读，要求一对一（旧代码、新代码都不重复，旧代码不能和别的行的新代码重名）。目前一项 `cn_rmb_credit_fin_data_codes`：fin-data 产品 199 的 40 个行名（ai-agent-platform `open_products/reference.json` 里 `api-199` 的 `indCodes` 说明，按 PDF 行序排）对到 #46 的 40 个路径代码。28 个改名，12 个顶层和总计不变。唯一名字不同的是「其他资金来源」→「其他」（PDF 行名是「五、其他 Other Items」）。2026-12-10 用央行 2026 年 1–9 月 PDF 核对：新解析器给出的 40 个代码和 fin-data 行序一一对应，2026-09-30 资金运用总计两边都是 4205820.57。测试 `tests/test_code_migrations.py` 用 40 行合成版式校验映射目标就是解析器的输出、顺序一致。
+- 预览（`code_migrations.preview`，只读）：表内行数、映射条数、表里出现的旧代码数和行数、已是新代码的行数、新旧代码同日并存的行数（其中值不同的行数和最多 20 条样本），以及「未映射的代码」（既不是映射里的旧代码，也不是映射目标；比如 #46 之前本库旧解析器按整行文字记的代码，或 fin-data 以后新加的行名）。预览带 `fingerprint`。
+- 迁移（`code_migrations.apply` 经 `Store.relabel_code`）：每个旧代码一个事务，原地把代码和行名改成新的（行名取路径最后一段，和新解析器一致）。新代码同一 `period_end` 已有行时，保留新代码的行、删除旧行（新代码的行是 #46 之后按官方 PDF 采的），值不同的记进结果样本。删行后按表重算 `dataset_counts`。不写采集检查点，不写 `revisions`。未映射的代码原样保留。
+- 工作台流程（`JobManager.preview_code_migration`、`start_code_migration`、`stop_code_migration`）：先「预览」，「开始迁移」必须带最新一次预览的 `fingerprint`；任务线程里再算一次，表里数据变了（例如这期间新采了行）就不动数据、记 failed，提示重新预览。迁移时占住这张表（`_dataset_owners`），同表的采集任务按「该表正在『代码迁移 · …』中采集」跳过，30 分钟后重试；这张表正在采集时不能启动迁移。补齐、切换目标库和迁移互斥。「停止迁移」在两个代码之间生效，已迁完的代码保留；重新预览再启动就从剩下的代码继续。迁完再跑一遍，预览里待迁移为 0，「开始迁移」不可点。服务重启时正在运行的迁移记为 interrupted。状态存在 `operations` 表的 `latest_code_migrations`，`/ops/state` 的 `code_migrations` 给出映射表、最新预览和上次运行；运行日志事件是 `migration.previewed`、`migration.started`、`migration.stop_requested`、`migration.finished`、`migration.crashed`。
+- 没有命令行入口。`apply` 遇到工作台管理的库且不在工作台任务线程里（`WORKBENCH_JOB`）时报 `WorkbenchOnly`。
+- 新加一项迁移：在 `code_migrations.json` 加一项（`dataset_id`、`code_field`、`name_field`、`mapping`），业务表的 `date_field` 要存在；页面的下拉框会自动列出。
 
 ## 习惯
 

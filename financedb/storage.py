@@ -984,6 +984,52 @@ class Store:
         self._update_totals(conn, table, totals, len(added), changes)
         return len(added), len(changes) - len(added)
 
+    def _exact(self, column, value):
+        filters = [column == value]
+        if self.backend == "mysql" and isinstance(column.type, String):
+            filters.append(cast(column, mysql.BINARY) == cast(literal(value), mysql.BINARY))
+        return filters
+
+    def relabel_code(self, dataset_id, *, code_field, name_field, old_code, new_code, new_name, sample_limit=20):
+        """Move every row of one code to another code in one transaction.
+
+        A date the new code already holds keeps the new row and drops the old one.
+        Ingest checkpoints and revisions are left alone.
+        """
+        table = business_tables[dataset_id]
+        date_field = table.info["profile"]["date_field"]
+        code, day = table.c[code_field], table.c[date_field]
+        compared = [column.name for column in business_columns(table) if column.name not in {code_field, name_field}]
+        result = {"moved": 0, "dropped": 0, "dropped_differing": 0, "samples": []}
+        with self._write_transaction() as conn:
+            totals = self._lock_totals(conn, table.name)
+            dates = sorted({row[date_field] for row in conn.execute(select(table).where(*self._exact(code, old_code))).mappings()})
+            if not dates:
+                return result
+            held = {row[date_field]: dict(row)
+                    for row in conn.execute(select(table).where(*self._exact(code, new_code))).mappings()}
+            for value in dates:
+                current = held.get(value)
+                where = [*self._exact(code, old_code), day == value]
+                if current is None:
+                    result["moved"] += conn.execute(
+                        table.update().where(*where).values({code_field: new_code, name_field: new_name})).rowcount
+                    continue
+                for old in conn.execute(select(table).where(*where)).mappings():
+                    differing = [name for name in compared if old[name] != current[name]]
+                    if differing:
+                        result["dropped_differing"] += 1
+                        if len(result["samples"]) < sample_limit:
+                            result["samples"].append({"old_code": old_code, "new_code": new_code, "date": value,
+                                                      "fields": differing,
+                                                      "old": {name: old[name] for name in differing},
+                                                      "kept": {name: current[name] for name in differing}})
+                result["dropped"] += conn.execute(table.delete().where(*where)).rowcount
+            if result["dropped"]:
+                totals.update(conn.execute(self.business_summary(table)).mappings().one())
+                self._upsert(conn, dataset_counts, [totals], ["row_count", "min_date", "max_date"])
+        return result
+
     def commit_tick_batch(self, profile, partition_id, params, rows):
         table = business_tables[_profile_id(profile)]
         first, last = params["first_row"], params["last_row"]

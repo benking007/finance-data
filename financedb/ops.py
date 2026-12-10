@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import ops_alerts, ops_log
+from . import code_migrations
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
 from .catalog import needs_tushare as needs_tushare_profile
@@ -51,6 +52,9 @@ INITIALIZED_CATEGORIES_OPERATION = "full_history_initialized_categories"
 INITIALIZATION_BATCH = ("期权数据", "港股数据", "量化因子库", "债券专题", "宏观经济", "外汇数据", "现货数据")
 BACKFILL_OPERATION = "latest_history_backfill"
 DATA_AUDIT_OPERATION = "latest_data_audit"
+CODE_MIGRATION_OPERATION = "latest_code_migrations"
+CODE_MIGRATION = "code_migration"
+MIGRATION_ACTIVE = {"starting", "running", "stopping"}
 HISTORY_BACKFILL = "backfill"
 HISTORY_BACKFILL_GROUPS = {"computed"}
 TABLE_REFRESH = "table_refresh"
@@ -227,6 +231,9 @@ class JobManager:
         self._realtime_worker = None
         self._audit_stop = Event()
         self._audit_worker = None
+        self.code_migrations = code_migrations.load_migrations()
+        self._migration_stop = Event()
+        self._migration_worker = None
         self._category_datasets = {category: [] for category in catalog_snapshot(self.profiles)["categories"]}
         for dataset_id in dataset_order(self.profiles):
             profile = self.profiles[dataset_id]
@@ -275,9 +282,17 @@ class JobManager:
         backfill_job = None
         history = []
         audit = {}
+        migrations = {}
         initialized = None
         table_schedule = None
         if store is not None:
+            migrations = store.read_operation(CODE_MIGRATION_OPERATION, {}) or {}
+            for item in migrations.values():
+                # A migration does not survive a restart; its finished codes stay moved.
+                run = item.get("run") or {}
+                if run.get("status") in MIGRATION_ACTIVE:
+                    run.update(status="interrupted", finished_at=timestamp(),
+                               message="服务重启，迁移已中断。已迁完的代码保留，重新预览后可继续。")
             schedule = store.read_operation("schedule", schedule)
             category_plans = store.read_operation(CATEGORY_OPERATION, category_plans)
             full_job = store.read_operation(FULL_JOB_OPERATION)
@@ -291,7 +306,8 @@ class JobManager:
                 "_initialized_categories": initialized,
                 "_table_schedule": table_schedule,
                 "_history": history, "_target_reachable": store is not None,
-                "_data_audit": audit.get("report"), "_audit_plan": audit.get("plan", [])}
+                "_data_audit": audit.get("report"), "_audit_plan": audit.get("plan", []),
+                "_code_migrations": migrations}
 
     def query_store(self):
         with self._lock:
@@ -348,6 +364,8 @@ class JobManager:
         with self._lock:
             if self._audit_active():
                 raise RuntimeError("请先停止当前走查或补齐再切换数据库")
+            if self._migration_active():
+                raise RuntimeError("请先停止当前代码迁移再切换数据库")
             if self._active_runs():
                 raise RuntimeError("请先停止当前采集任务再切换数据库")
             store = None
@@ -393,11 +411,14 @@ class JobManager:
             for run in self._active_runs():
                 run.stop.set()
             self._audit_stop.set()
+            self._migration_stop.set()
             self._wake.set()
             self._realtime_wake.set()
             workers = [run.worker for run in self._runs.values() if run.worker is not None]
             if self._audit_worker is not None:
                 workers.append(self._audit_worker)
+            if self._migration_worker is not None:
+                workers.append(self._migration_worker)
             if self._realtime_worker is not None:
                 workers.append(self._realtime_worker)
         self._scheduler.join(timeout=2)
@@ -845,7 +866,7 @@ class JobManager:
     def _job_label(self, job):
         title = job.get("title") or job.get("category") or job.get("dataset_id")
         lane = {HISTORY_BACKFILL: "单表历史回刷", TABLE_REFRESH: "新鲜度刷新", FAST_INCREMENTAL: "快速增量",
-                SLOW_INCREMENTAL: "增量"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
+                SLOW_INCREMENTAL: "增量", CODE_MIGRATION: "代码迁移"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
         return f"{lane} · {title}" if title else lane
 
     def stop_job(self, *, expected_job_id=None):
@@ -900,6 +921,8 @@ class JobManager:
                 raise RuntimeError("当前目标数据库中没有该次走查，请重新走查")
             if self._active_runs():
                 raise RuntimeError("请等待当前采集任务结束再启动补齐")
+            if self._migration_active():
+                raise RuntimeError("请等待当前代码迁移结束再启动补齐")
             if not self._audit_state()["can_repair"]:
                 raise RuntimeError("当前走查没有待补齐的已核对差异")
             report = self._data_audit | {"status": "repairing", "message": None, "finished_at": None,
@@ -944,6 +967,182 @@ class JobManager:
             self._audit_stop.set()
             self._data_audit["status"] = "stopping"
             return self._audit_state()
+
+    def _migration_active(self):
+        return any((item.get("run") or {}).get("status") in MIGRATION_ACTIVE for item in self._code_migrations.values())
+
+    def _migration_definition(self, migration_id):
+        definition = self.code_migrations.get(migration_id)
+        if definition is None:
+            raise ValueError("未知的代码迁移")
+        return definition
+
+    def _migration_views(self):
+        return [{"id": key, "title": definition["title"], "dataset_id": definition["dataset_id"],
+                 "description": definition["description"], "mapping_size": len(definition["mapping"]),
+                 "mapping": [{name: entry[name] for name in ("legacy", "code", "name")} for entry in definition["mapping"]],
+                 **deepcopy(self._code_migrations.get(key) or {"preview": None, "run": None})}
+                for key, definition in self.code_migrations.items()]
+
+    def _save_migration(self, migration_id, state):
+        migrations = self._code_migrations | {migration_id: state}
+        self._write_op(CODE_MIGRATION_OPERATION, migrations)
+        self._code_migrations = migrations
+
+    def preview_code_migration(self, *, migration):
+        definition = self._migration_definition(migration)
+        with self._lock:
+            if self._migration_active():
+                raise RuntimeError("代码迁移正在运行，结束后再预览")
+        with self.borrow_store() as store:
+            summary = code_migrations.preview(store, definition)
+        with self._lock:
+            if self.store is not store:
+                raise RuntimeError("目标数据库已切换，请重新预览")
+            if self._migration_active():
+                raise RuntimeError("代码迁移正在运行，结束后再预览")
+            previous = self._code_migrations.get(migration) or {}
+            state = {"preview": summary | {"created_at": timestamp()}, "run": previous.get("run")}
+            try:
+                self._save_migration(migration, state)
+            except (OSError, SQLAlchemyError):
+                raise RuntimeError("无法保存预览结果，请检查目标数据库连接") from None
+        self.ops_log.emit("migration.previewed", "INFO", kind="job", lane=CODE_MIGRATION, mode=CODE_MIGRATION,
+                          dataset_id=definition["dataset_id"],
+                          message=(f"代码迁移预览：{definition['title']}，待迁移 {summary['pending_rows']} 行"
+                                   f"（{summary['legacy_codes']} 个旧代码），同日冲突 {summary['conflicts']} 行，"
+                                   f"未映射代码 {len(summary['unmapped'])} 个"),
+                          detail={key: summary[key] for key in ("rows", "pending_rows", "current_rows", "conflicts",
+                                                                "conflicts_differing", "legacy_codes", "unmapped_rows")}
+                          | {"unmapped": [item["code"] for item in summary["unmapped"]][:40]})
+        return deepcopy(state)
+
+    def start_code_migration(self, *, migration, preview_id):
+        definition = self._migration_definition(migration)
+        dataset_id = definition["dataset_id"]
+        with self._lock:
+            store = self.query_store()
+            if self._shutdown.is_set():
+                raise RuntimeError("采集服务正在关闭")
+            if self._migration_active():
+                raise RuntimeError("已有代码迁移正在运行")
+            if self._repair_active():
+                raise RuntimeError("请等待当前补齐结束再迁移")
+            state = self._code_migrations.get(migration) or {}
+            preview = state.get("preview")
+            if not preview or preview.get("fingerprint") != preview_id:
+                raise RuntimeError("请先预览，并按最新一次预览启动迁移")
+            if not preview["mapped"]:
+                raise RuntimeError("最新一次预览里没有待迁移的旧代码")
+            busy = self._dataset_owners.get(dataset_id) or next(
+                (run for run in self._active_runs() if dataset_id in run.datasets), None)
+            if busy is not None:
+                raise RuntimeError(f"{dataset_id} 在「{self._job_label(busy.job)}」里，请等任务结束再迁移")
+            job = {"id": uuid4().hex, "mode": CODE_MIGRATION, "lane": CODE_MIGRATION, "trigger": CODE_MIGRATION,
+                   "title": definition["title"], "dataset_id": dataset_id}
+            owner = _CollectionRun(job=job, datasets={dataset_id: {"dataset_id": dataset_id, "dependency": False}})
+            run = {"id": job["id"], "status": "starting", "preview_id": preview_id, "started_at": timestamp(),
+                   "finished_at": None, "message": None,
+                   "progress": {"total": len(preview["mapped"]), "processed": 0, "moved": 0, "dropped": 0,
+                                "dropped_differing": 0, "current_code": None, "samples": []}}
+            try:
+                self._save_migration(migration, state | {"run": run})
+            except (OSError, SQLAlchemyError):
+                raise RuntimeError("无法保存迁移状态，请检查目标数据库连接") from None
+            self._dataset_owners[dataset_id] = owner
+            self._migration_stop.clear()
+            worker = Thread(target=self._run_code_migration, args=(store, migration, definition, owner, preview_id),
+                            name="finance-code-migration", daemon=True)
+            self._migration_worker = worker
+            try:
+                worker.start()
+            except RuntimeError:
+                del self._dataset_owners[dataset_id]
+                self._code_migrations[migration]["run"] |= {"status": "failed", "finished_at": timestamp(),
+                                                            "message": "无法启动迁移。"}
+                raise RuntimeError("无法启动迁移。") from None
+            return self._migration_views()
+
+    def stop_code_migration(self, *, migration):
+        self._migration_definition(migration)
+        with self._lock:
+            run = (self._code_migrations.get(migration) or {}).get("run") or {}
+            if run.get("status") not in {"starting", "running"}:
+                raise RuntimeError("该代码迁移当前未运行")
+            self._migration_stop.set()
+            run["status"] = "stopping"
+            self.ops_log.emit("migration.stop_requested", "INFO", kind="job", run_id=run["id"], lane=CODE_MIGRATION,
+                              mode=CODE_MIGRATION, message="已请求停止代码迁移")
+            return self._migration_views()
+
+    def _migration_progress(self, migration, progress):
+        with self._lock:
+            run = self._code_migrations[migration]["run"]
+            run["progress"] = progress
+
+    def _run_code_migration(self, store, migration, definition, owner, expected):
+        WORKBENCH_JOB.set(True)
+        dataset_id = definition["dataset_id"]
+        fields = self._job_log_fields(owner.job)
+        status, message, progress, after = "failed", "代码迁移失败。", None, None
+        self.ops_log.emit("migration.started", "INFO", **fields, message=f"代码迁移已启动：{definition['title']}")
+        try:
+            with self._log_bind(run_id=owner.job["id"], dataset_id=dataset_id):
+                plan = code_migrations.preview(store, definition)
+                if plan["fingerprint"] != expected:
+                    message = "预览之后表里的数据有变化，没有迁移。请重新预览后再启动。"
+                else:
+                    with self._lock:
+                        run = self._code_migrations[migration]["run"]
+                        if run["status"] == "starting":
+                            run["status"] = "running"
+                    progress = code_migrations.apply(
+                        store, definition, plan, cancelled=self._migration_stop.is_set,
+                        notify=lambda value: self._migration_progress(migration, value))
+                    after = code_migrations.preview(store, definition)
+                    status = "complete" if not after["mapped"] else "partial"
+                    message = (f"已迁移 {progress['moved']} 行；删除与新代码同日重复的旧行 {progress['dropped']} 行，"
+                               f"其中值不同的 {progress['dropped_differing']} 行保留新代码的值。"
+                               f"未映射代码 {len(after['unmapped'])} 个，原样保留。")
+                    if status == "partial":
+                        message += f"仍有 {len(after['mapped'])} 个旧代码待迁移，可重新预览后继续。"
+        except Exception as error:
+            LOGGER.warning("Code migration failed (%s)", type(error).__name__, extra=QUIET)
+            self.ops_log.exception("migration.crashed", error, **fields,
+                                   message=f"代码迁移异常结束：{type(error).__name__}: {error}")
+            message = f"代码迁移异常结束：{type(error).__name__}。已迁完的代码保留，重新预览后可继续。"
+        finally:
+            with self._slots:
+                if self._dataset_owners.get(dataset_id) is owner:
+                    del self._dataset_owners[dataset_id]
+                self._slots.notify_all()
+            with self._lock:
+                if self._migration_stop.is_set():
+                    status = "interrupted" if self._shutdown.is_set() else "cancelled"
+                    message = "迁移已停止。已迁完的代码保留，重新预览后可继续。"
+                state = self._code_migrations[migration]
+                run = state["run"] | {"status": status, "message": message, "finished_at": timestamp()}
+                if progress is not None:
+                    run["progress"] = progress
+                updated = {"preview": after | {"created_at": timestamp()} if after else state.get("preview"), "run": run}
+                try:
+                    self._save_migration(migration, updated)
+                except (OSError, SQLAlchemyError):
+                    self._code_migrations = self._code_migrations | {migration: updated}
+                    LOGGER.warning("Could not save code migration state", extra=QUIET)
+                self._stats_at = float("-inf")
+            self.ops_log.emit(
+                "migration.finished", JOB_LEVELS.get(status, "INFO"), **fields, status=status,
+                rows_written=(progress or {}).get("moved"), message=f"代码迁移结束：{message}",
+                detail={key: (progress or {}).get(key) for key in ("total", "processed", "moved", "dropped",
+                                                                    "dropped_differing")}
+                | {"samples": (progress or {}).get("samples", [])[:20],
+                   "unmapped": [item["code"] for item in (after or {}).get("unmapped", [])][:40]})
+
+    def _retired_datasets(self):
+        return [{"dataset_id": key, "title": profile.get("title", key), "category": profile.get("category", "其他"),
+                 **profile["retired"]}
+                for key, profile in self.profiles.items() if profile.get("retired")]
 
     def _audit_progress(self, progress):
         with self._lock:
@@ -2314,6 +2513,7 @@ class JobManager:
                     "ops_log": self.ops_log.status() | {"target_id": self.target_id()},
                     "alerts": self.alerts.summary(self.target_id()),
                     "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
+                    "code_migrations": self._migration_views(), "retired_datasets": self._retired_datasets(),
                     "full_history_categories": list(categories), "initialized_categories": initialized,
                     "all_categories_initialized": bool(categories) and len(initialized) == len(categories),
                     "initialization_batch_categories": [name for name in INITIALIZATION_BATCH if name in categories]}

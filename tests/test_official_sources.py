@@ -161,6 +161,10 @@ class OfficialSourceTest(unittest.TestCase):
         for profile in official:
             self.assertEqual(profile["provider"], "official")
             self.assertEqual(profile["category"], "官方公开数据")
+            if profile.get("retired"):
+                self.assertFalse(runnable(profile, "history"))
+                self.assertFalse(runnable(profile, "incremental"))
+                continue
             self.assertTrue(runnable(profile, "history"))
             self.assertTrue(runnable(profile, "incremental"))
             self.assertIn(profile["id"], self.profiles)
@@ -645,7 +649,10 @@ CIK|Company Name|Form Type|Date Filed|File Name
                 walk(node.get("children") or [])
 
         walk(history_backfill_tree(self.profiles, snapshot))
-        self.assertTrue(set(OFFICIAL_DATASET_IDS) <= listed)
+        retired = {key for key in OFFICIAL_DATASET_IDS if self.profiles[key].get("retired")}
+        self.assertEqual(retired, {"hb_labor_ss"})
+        self.assertTrue(set(OFFICIAL_DATASET_IDS) - retired <= listed)
+        self.assertFalse(retired & listed)
 
         manager = JobManager(self.url, client_factory=lambda token: (_ for _ in ()).throw(AssertionError("tushare")),
                              runner=lambda *args, **kwargs: {"status": "complete", "datasets": []})

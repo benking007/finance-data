@@ -41,7 +41,7 @@ PR #2，合并提交 `06628736`。
 | `cn_goods_trade` | 人民币货物进出口 |
 | `cn_dev_inv` | 房地产开发投资 |
 | `cn_budget_exp` | 全国一般公共预算累计支出 |
-| `cn_rmb_credit` | 金融机构人民币信贷收支 |
+| `cn_rmb_credit` | 金融机构人民币信贷收支。`item_code` 是从顶层起的路径（`各项存款/境内存款/住户存款/活期存款`）。fin-data 导入的旧行名在工作台「代码迁移」里改成路径代码，见 SKILL.md「代码迁移」 |
 | `cn_bop_bpm6` | 国际收支与金融账户 |
 | `us_tic_ltn` | 外资净买入美国长期国债 |
 | `cn_cfets_valuation` | 中国货币网债券估值 |
@@ -76,7 +76,7 @@ PR #2，合并提交 `06628736`。
 | `cn_house_sales` | 商品房销售面积 |
 | `cn_cb_assets` | 货币当局总资产 |
 | `cn_annual_release` | 全年财政、保险资产、年末外储、年度货物贸易顺差。每行有官方稿 URL。索引不存在的来源跳过，单篇稿 404 跳过并在分区留警告，不写没有稿 URL 的行 |
-| `hb_labor_ss` | 湖北就业与社保。不是全国城镇调查失业率。2026-12-10 核对：上游已没有湖北月度表格，采不到，见 SKILL.md「采集行为」 |
+| `hb_labor_ss` | 湖北就业与社保。不是全国城镇调查失业率。2026-12-10 起停用（`offline_enabled: false` 加 `retired`）：上游已没有湖北月度表格。不进增量、分类任务和回刷，已入库历史可查，工作台「已停用的数据表」里列出，见 SKILL.md「停用的表」 |
 
 `cftc_comex_gold` 仍只有黄金。`eia_weekly_petroleum` 仍只有原来的三条。`fred_us_macro` 和 `fred_us_series` 不收 H.6、H.10。
 

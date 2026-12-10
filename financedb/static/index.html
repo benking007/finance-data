@@ -253,6 +253,45 @@
         </div>
       </section>
 
+      <section class="panel data-audit-panel" id="code-migration-panel" aria-labelledby="code-migration-heading" hidden>
+        <div class="ops-card-header">
+          <h2 id="code-migration-heading">代码迁移</h2>
+          <div class="schedule-card-actions">
+            <span id="code-migration-state" class="state-pill">待预览</span>
+            <button class="button" id="code-migration-stop" type="button" hidden disabled>停止迁移</button>
+          </div>
+        </div>
+        <div class="ops-card-body">
+          <p class="muted fine">把库里按旧规则记的项目代码改成新代码。先预览（只读），核对映射数、同日冲突和未映射代码后再启动。每个代码单独提交，停止后已迁完的代码保留，重新预览再启动即可继续；迁完后再跑一遍不会改动数据。</p>
+          <form id="code-migration-form" class="inline-form data-audit-controls">
+            <label>迁移<select id="code-migration-select" name="migration" disabled></select></label>
+            <button class="button" id="code-migration-preview" type="submit" disabled>预览</button>
+            <button class="primary" id="code-migration-start" type="button" disabled>开始迁移</button>
+          </form>
+          <p id="code-migration-description" class="muted fine"></p>
+          <p id="code-migration-blocked" class="muted fine"></p>
+          <p id="code-migration-feedback" class="feedback" role="status"></p>
+          <div id="code-migration-report" class="data-audit-report" hidden>
+            <dl id="code-migration-metrics" class="ops-kv"></dl>
+            <div class="overall-progress" id="code-migration-progress-line" hidden>
+              <progress id="code-migration-progress" max="100" value="0" aria-label="代码迁移进度"></progress>
+              <output id="code-migration-percent" for="code-migration-progress">0%</output>
+            </div>
+            <p id="code-migration-message" class="muted fine"></p>
+            <h3 class="fine">待迁移的旧代码</h3>
+            <div id="code-migration-mapped" class="table-scroller audit-results" tabindex="0" aria-label="待迁移的旧代码"></div>
+            <h3 class="fine">未映射的代码（不迁移，原样保留）</h3>
+            <div id="code-migration-unmapped" class="table-scroller audit-results" tabindex="0" aria-label="未映射的代码"></div>
+            <h3 class="fine">同日冲突且值不同（保留新代码的值）</h3>
+            <div id="code-migration-conflicts" class="table-scroller audit-results" tabindex="0" aria-label="值不同的同日冲突"></div>
+            <details>
+              <summary class="fine">查看完整映射表</summary>
+              <div id="code-migration-mapping" class="table-scroller audit-results" tabindex="0" aria-label="代码映射表"></div>
+            </details>
+          </div>
+        </div>
+      </section>
+
       <section class="panel job-panel" aria-labelledby="job-heading">
         <div class="ops-card-header">
           <h2 id="job-heading">全库离线 · 最近 1 年</h2>
@@ -342,6 +381,11 @@
               <tbody id="table-schedule-rows"></tbody>
             </table>
           </div>
+        </div>
+        <div class="panel table-schedule-panel" id="retired-panel" hidden>
+          <h3 id="retired-heading">已停用的数据表</h3>
+          <p class="muted fine">这些表不再出现在定时增量、分类任务和历史回刷里，也不再报错；已入库的历史照常可查。</p>
+          <div id="retired-datasets" class="table-scroller" tabindex="0" aria-labelledby="retired-heading"></div>
         </div>
         <section class="category-jobs" aria-labelledby="category-jobs-heading">
           <h3 id="category-jobs-heading">分类增量任务</h3>
