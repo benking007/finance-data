@@ -89,7 +89,7 @@ FAI_CODES = {
 }
 FAI_REQUIRED = {"110115280", "110114481", "110114479", "110114672"}
 TRADE_ROWS = {
-    "八、进出口总额（亿元）": ("110081729", "110081749", "110183587", "110183586"),
+    "进出口总额（亿元）": ("110081729", "110081749", "110183587", "110183586"),
     "出口额": ("110127295", "110006286", "110183585", "110183584"),
     "进口额": ("110005221", "110005222", "110183583", "110183582"),
 }
@@ -337,23 +337,45 @@ def parse_fai(raw: str) -> list[dict]:
     return _unique(rows, ("indicator_code", "period_end"))
 
 
+def _trade_period(flat: str, title: str, published: str) -> str:
+    match = re.search(r"(20\d{2})年\s*(\d{1,2})月份(?:及|主要)", flat)
+    if match:
+        return _end_month(*match.groups())
+    # Since 2026 the monthly release names the month only in the title
+    # ("10月份国民经济运行…"); the year is the release year, or the year before
+    # for December figures released in January.
+    match = re.match(r"(\d{1,2})月份", title)
+    quarter = re.match(r"(前三季度|上半年|一季度|全年)", title)
+    if not (match or quarter) or not published:
+        return ""
+    month = int(match.group(1)) if match else {"前三季度": 9, "上半年": 6, "一季度": 3, "全年": 12}[quarter.group(1)]
+    released = date.fromisoformat(published)
+    year = released.year - 1 if month >= released.month else released.year
+    return _end_month(year, month)
+
+
+def _trade_row_name(cell: str) -> str:
+    return re.sub(r"^[一二三四五六七八九十]+、", "", _clean(cell))
+
+
 def parse_trade(raw: str) -> list[dict]:
     page = parse_html(raw)
     text = " ".join("".join(page.text).split())
     flat = _clean(text)
-    if "进出口总额" not in flat and "海关总署" not in flat:
+    plain = _plain_rows(page)
+    if not any(row and _trade_row_name(row[0]) in TRADE_ROWS for row in plain):
         return []
     published = _published(page)
-    match = re.search(r"(20\d{2})年\s*(\d{1,2})月份(?:及|主要)", flat)
-    if not published or not match:
+    title = _clean("".join(page.title))
+    period = _trade_period(flat, title, published)
+    if not published or not period:
         raise IngestError("进出口稿缺少发布日期或观察月")
     if "进出口数据来源于海关总署" not in flat:
         raise IngestError("进出口稿没有海关总署来源")
-    period = _end_month(*match.groups())
     found = {}
     rows = []
-    for row in _plain_rows(page):
-        name = _clean(row[0]) if row else ""
+    for row in plain:
+        name = _trade_row_name(row[0]) if row else ""
         if name in TRADE_ROWS and len(row) == 5:
             found[name] = row
             for code, value in zip(TRADE_ROWS[name], row[1:]):
@@ -417,6 +439,34 @@ def parse_budget(raw: str) -> list[dict]:
     ], ("indicator_code", "period_end"))
 
 
+_CREDIT_LEVELS = (
+    (re.compile(r"^[一二三四五六七八九十]+、"), 1),
+    (re.compile(r"^（[一二三四五六七八九十]+）"), 2),
+    (re.compile(r"^\d+[.．、]"), 3),
+    (re.compile(r"^（\d+）"), 4),
+)
+
+
+def _credit_label(raw: str) -> tuple[int, str]:
+    """Return (level, Chinese name) for a credit table row label.
+
+    Since 2026 the PBOC table prints "一、各项存款 Total Deposits". The English
+    half and the ordinal are dropped. Totals have level 0; an unnumbered row
+    (消费贷款 under 短期贷款) sits one level below the numbered row above it.
+    """
+    text = _clean(raw)
+    level = 5
+    for pattern, depth in _CREDIT_LEVELS:
+        match = pattern.match(text)
+        if match:
+            text, level = text[match.end():], depth
+            break
+    name = re.split(r"[A-Za-z]", text, maxsplit=1)[0].strip("　 ")
+    if name.endswith("总计"):
+        level = 0
+    return level, name
+
+
 def parse_credit_text(text: str) -> list[dict]:
     flat = _clean(text)
     if "金融机构人民币信贷收支表" not in flat or "Unit:100 Million Yuan" not in text:
@@ -425,30 +475,35 @@ def parse_credit_text(text: str) -> list[dict]:
         raise IngestError("这份表是存款类金融机构，不入库")
     dates: list[str] = []
     rows = []
+    path: list[tuple[int, str]] = []
     for line in text.splitlines():
         if not dates:
             dates = re.findall(r"20\d{2}\.\d{2}", line)
             continue
         values = re.search(r"(?<![\d.])(-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?){0,11})\s*$", line)
-        label = _clean(line[:values.start()]) if values else ""
-        if not values or not label or len(label) > 80:
+        level, name = _credit_label(line[:values.start()]) if values else (0, "")
+        if not values or not name or len(name) > 80:
             if "资金运用总计" in _clean(line):
                 break
             continue
         numbers = values.group(1).split()
         if not 1 <= len(numbers) <= len(dates):
             raise IngestError("信贷收支表的月份和数字对不上")
+        # Sub-items repeat under different parents (活期存款 under households
+        # and enterprises), so the code is the path of names from the top item.
+        path = [item for item in path if item[0] < level] + [(level, name)] if level else []
+        code = "/".join(item[1] for item in path) if level else name
         for stamp, value in zip(dates, numbers):
             year, month = stamp.split(".")
             rows.append({
-                "item_code": label,
-                "item_name": label,
+                "item_code": code,
+                "item_name": name,
                 "period_end": _end_month(year, month),
                 "value": _num(_decimal(value)),
                 "unit": "亿元",
                 "source": "中国人民银行",
             })
-        if "资金运用总计" in label:
+        if name == "资金运用总计":
             break
     if not dates or not rows or not any(row["item_code"] == "资金运用总计" for row in rows):
         raise IngestError("信贷收支表没有月份或资金运用总计")
@@ -505,8 +560,12 @@ def read_xlsx(raw: bytes) -> tuple[str, dict[str, list[list]]]:
             continue
         rel = node.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
         target = targets.get(rel) or ""
-        if not target.startswith("xl/"):
-            target = "xl/" + target.lstrip("/")
+        # A leading slash is relative to the package root (LME writes
+        # "/xl/worksheets/sheet1.xml"); otherwise it is relative to xl/.
+        if target.startswith("/"):
+            target = target.lstrip("/")
+        elif not target.startswith("xl/"):
+            target = "xl/" + target
         sheets.append((node.get("name") or "", target))
     parsed = {}
     for name, target in sheets:
@@ -1034,16 +1093,6 @@ def _cfets(client, dataset_id, start, end, cancelled):
     return _unique(rows, ("bond_code", "value_date")) if rows else []
 
 
-_YOY_QUANTUM = Decimal("1e-18")
-
-
-def _published_value(value: Decimal, transform: str) -> str:
-    """Store year-over-year percents at the DECIMAL(45, 18) scale. Raw levels stay exact."""
-    if transform == "yoy":
-        value = value.quantize(_YOY_QUANTUM)
-    return _num(value)
-
-
 def _fred_rows(client, dataset_id, profile, params, cancelled):
     series_id = str(params.get("series_id") or "")
     spec = FRED_NEXT.get(series_id)
@@ -1059,7 +1108,7 @@ def _fred_rows(client, dataset_id, profile, params, cancelled):
             "series_id": series_id,
             "series_title": spec["series_title"],
             "obs_date": observed.isoformat(),
-            "value": _published_value(value, spec["transform"]),
+            "value": _num(value),
             "raw_value": _num(raw),
             "source_obs_date": source_date.isoformat(),
             "unit": spec["unit"],

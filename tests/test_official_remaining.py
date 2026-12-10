@@ -1,6 +1,6 @@
 """Remaining official batch: fixtures only, no live upstreams."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +19,7 @@ from financedb.ingest import run_ingestion
 from financedb.official_remaining import (
     BIS_POLICY_AREAS, HUBEI_PINNED, QQQ_URL, SF_FLOW_ITEMS, SPY_PAGE, _today, parse_bis_policy, parse_cftc_other,
     parse_ecb_fx, parse_ecb_key_rates, parse_etf_holdings, parse_fed_package, parse_fiscal_year, parse_fx_year,
-    parse_gas_storage, parse_gov_fund, parse_hubei_labor, parse_invesco_holdings, parse_ishares_snapshot,
+    lme_workbook_url, parse_gas_storage_page, parse_gov_fund, parse_hubei_labor, parse_invesco_holdings, parse_ishares_snapshot,
     parse_lme_stock, parse_sf_flow,
 )
 from financedb.official_sources import OFFICIAL_DATASET_IDS, OfficialClient
@@ -45,6 +45,17 @@ ISHARES_TAGGED_PAGE = (
 )
 
 
+# Layout of the EIA dnav weekly page nw2_epg0_swo_r48_bcfw.htm (2026-12-10),
+# synthetic values: a month row, then week-ending and value cell pairs.
+GAS_PAGE = (
+    "<html><head><title>Lower 48 States Natural Gas Working Underground Storage (Billion Cubic Feet)</title></head>"
+    "<body><table><tr><td class='B6'>&nbsp;&nbsp;2024-Jan</td>"
+    "<td class='B5'>01/05&nbsp;</td><td class='B3'>3,500&nbsp;&nbsp;</td>"
+    "<td class='B5'>01/12&nbsp;</td><td class='B3'>3,336&nbsp;&nbsp;</td>"
+    "<td class='B5'>&nbsp;</td><td class='B3'>&nbsp;&nbsp;</td></tr></table></body></html>"
+)
+
+
 def page(title, body, published="2024-03-18"):
     return (
         f"<html><head><meta name=\"pubDate\" content=\"{published}\"><title>{title}</title></head>"
@@ -52,8 +63,10 @@ def page(title, body, published="2024-03-18"):
     )
 
 
-def xlsx(sheets):
+def xlsx(sheets, *, rooted=False):
+    """Build a workbook. ``rooted`` writes "/xl/worksheets/..." targets, as LME does."""
     shared = []
+    prefix = "/xl/" if rooted else ""
 
     def cell(column, row_number, value):
         letters = ""
@@ -76,7 +89,7 @@ def xlsx(sheets):
         archive.writestr("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
                          "<Default Extension=\"xml\" ContentType=\"application/xml\"/>" + overrides + "</Types>")
         rels = "".join(
-            f'<Relationship Id="rId{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{index}.xml"/>'
+            f'<Relationship Id="rId{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{prefix}worksheets/sheet{index}.xml"/>'
             for index in range(1, len(sheets) + 1)
         )
         archive.writestr("xl/_rels/workbook.xml.rels", "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
@@ -190,14 +203,16 @@ class RemainingParserTest(unittest.TestCase):
         ])
         self.assertEqual([row["market_code"] for row in cot], ["067651"])
         self.assertEqual(cot[0]["noncomm_net"], "200")
-        gas = parse_gas_storage(xlsx([("gas", [
-            ["Date", "Lower 48", "East", "5-year"],
-            ["2024-01-05", 3500, 800, 3400],
-        ])]))
+        gas = parse_gas_storage_page(GAS_PAGE)
         self.assertEqual(gas, [{
             "series_id": "L48_BCF", "series_title": "美国本土48州地下工作气库存", "obs_date": "2024-01-05",
             "value": "3500", "unit": "十亿立方英尺", "source": "EIA",
+        }, {
+            "series_id": "L48_BCF", "series_title": "美国本土48州地下工作气库存", "obs_date": "2024-01-12",
+            "value": "3336", "unit": "十亿立方英尺", "source": "EIA",
         }])
+        with self.assertRaisesRegex(IngestError, "EIA 周度页面不是 L48_BCF"):
+            parse_gas_storage_page(GAS_PAGE.replace("Lower 48 States", "East Region"))
         with self.assertRaises(IngestError):
             parse_lme_stock(xlsx([("Closing Stock", [
                 ["BusinessDate", *["AA", "AH", "CA", "CO", "NA", "NI", "PB", "SN", "ZS"], "Total"],
@@ -479,16 +494,14 @@ class RemainingParserTest(unittest.TestCase):
                     {"cftc_contract_market_code": "067651", "contract_market_name": "WTI", "report_date_as_yyyy_mm_dd": "2024-01-02",
                      "noncomm_positions_long_all": "300", "noncomm_positions_short_all": "100", "open_interest_all": "800"},
                 ])
-            if "Stocks-summary" in url:
-                return httpx.Response(200, text=(
-                    f'<html><a href="https://www.lme.com/stocks.xlsx">Stocks December 2026</a></html>'
-                ))
-            if url.endswith("stocks.xlsx"):
+            if url == lme_workbook_url(int(recent[:4]), int(recent[5:7])):
                 metals = ["AA", "AH", "CA", "CO", "NA", "NI", "PB", "SN", "ZS"]
                 return httpx.Response(200, content=xlsx([("Closing Stock", [
                     ["BusinessDate", *metals, "Total"],
                     [recent, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9],
                 ])]))
+            if "lme.com/-/media/" in url:
+                return httpx.Response(302, headers={"location": "/system-pages/404-page"})
             raise AssertionError(url)
 
         store = Store(self._url())
@@ -530,6 +543,55 @@ class RemainingParserTest(unittest.TestCase):
         saved = store.query_rows(profiles["lme_closing_stock"], code="CA")["rows"]
         self.assertEqual(saved[0]["inventory_close"], "1")
         self.assertEqual(len(store.query_rows(profiles["lme_closing_stock"])["rows"]), 9)
+
+    def test_lme_reads_monthly_workbooks_by_name_and_skips_an_unposted_month(self):
+        metals = ["AA", "AH", "CA", "CO", "NA", "NI", "PB", "SN", "ZS"]
+        today = _today()
+        this_month = (today.year, today.month)
+        last_month = (today.year - 1, 12) if today.month == 1 else (today.year, today.month - 1)
+        before = (last_month[0] - 1, 12) if last_month[1] == 1 else (last_month[0], last_month[1] - 1)
+        newest_day = date(*last_month, 3)
+        serial = float((newest_day - date(1899, 12, 30)).days)
+
+        def book(*rows):
+            # Live layout: title rows, a header in column C, dates as Excel serials.
+            return xlsx([("Closing Stock", [
+                [None, None, "LME Monthly Stock Report"],
+                [None, None, "BusinessDate", *metals, "Total"],
+                *rows,
+            ])], rooted=True)
+
+        requested = []
+
+        def respond(request):
+            url = str(request.url)
+            requested.append(url)
+            if url == lme_workbook_url(*last_month):
+                return httpx.Response(200, content=book([None, None, serial, *range(1, 10), 45]))
+            if url in {lme_workbook_url(*this_month), lme_workbook_url(*before)}:
+                return httpx.Response(302, headers={"location": "/system-pages/404-page"})
+            raise AssertionError(url)
+
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        self.addCleanup(client.close)
+        result = client.query(load_profiles()["lme_closing_stock"], {
+            "start_date": date(*before, 1).isoformat(), "end_date": today.isoformat(),
+        })
+        self.assertEqual({row["trade_date"] for row in result}, {newest_day.isoformat()})
+        self.assertEqual(next(row for row in result if row["metal_code"] == "CA")["inventory_close"], "3")
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn(lme_workbook_url(*before), result.warnings[0])
+        self.assertFalse(any("404-page" in url or "Stocks-summary?" in url for url in requested))
+
+        def challenged(request):
+            return httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="<title>Just a moment...</title>")
+
+        blocked = OfficialClient(transport=httpx.MockTransport(challenged), min_interval=0)
+        self.addCleanup(blocked.close)
+        with self.assertRaisesRegex(Exception, "Cloudflare 人机验证"):
+            blocked.query(load_profiles()["lme_closing_stock"], {
+                "start_date": today.isoformat(), "end_date": today.isoformat(),
+            })
 
     def test_etf_holdings_parse_live_layouts(self):
         spy = parse_etf_holdings(xlsx([("holdings", SPY_SSGA_ROWS)]), "SPY")

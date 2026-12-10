@@ -105,7 +105,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 给 C 端的响应不带 `tushare.pro` 直链。`GET /v1/realtime` 仍返回 `doc_url`，值为 `null`，不按 `doc_id` 拼链接。说明书 `/realtime` 的页面和示例 JSON 同样不放该直链。`GET /v1/source-catalog` 保留 `document_url` 和顶层 `source`，其中的直链改为 `null`。本地运营站对非管理员（普通注册用户和不带 `admin` 的 API 密钥）同样不给直链：`/v1/datasets` 和 `/v1/datasets/{id}` 保留 `source_url`，值是 tushare.pro 直链时改为 `null`；`/v1/api-reference*` 只对管理员带 `source_url`。管理员看到的不变。运营页和说明书页的「来源文档」链接只看 `source_doc_url`：服务端只在管理员且链接是 tushare.pro 时填值，其他情况为 `null`；前端有值就显示，不在 `financedb/static/` 的任何文件里写 tushare.pro 字样或主机名判断，静态资源不鉴权，普通用户也能下载。采集目录里的 `doc_url` 仍用来按 `doc_id` 对齐数据集。不改数据集 `id`、`doc_id` 和业务键。行情字段 `source` 的值 `tushare` 是来源名，不是链接。
 - 不改已经入库的 Tushare 表，也不改已经入库的官方表的列和业务键。
 - 测试用夹具，不请求真实上游。
-- SEC 必须设置 `FINANCEDB_SEC_CONTACT`（或 `SEC_CONTACT`），内容是真实姓名和邮箱。
+- SEC 必须设置 `FINANCEDB_SEC_CONTACT`（或 `SEC_CONTACT`），内容是真实姓名和邮箱（「Name name@example.com」，原样作 User-Agent）。403 的分类和全进程共用的限速见「采集行为」。
 - `sec_company_facts` 不把整份 companyfacts 历史解析进内存。只保留 us-gaap 里落在该分片申报日窗口的概念、单位和事实。SEC 每日索引缓存最多 32 天，超出后淘汰最久未用的日期。
 - `sec_company_facts`、`sec_form4_trade`、`sec_13f_holding`（`STREAMED_SEC_DATASETS`）经 `OfficialClient.iter_sec_batches` 逐批读：companyfacts 一家公司一批（批号是 CIK），Form 4 和 13F 一份申报一批（批号是 accession）。采集时每批经 `apply_business_rows` 按业务键覆盖写入后就释放，检查点只在当天结束时写一次，行数用已写入的累计数，不按空列表记 0 行；当天没有行记成 `empty`。走查同样逐批比对，只留有差异的批的摘要，计划项带 `batch`；修复只重下该公司或该申报。没有 `batch` 的旧计划项要求重新走查。直接调用 `query()` 仍返回整天的行，只给夹具和临时查询用，采集、走查和修复都不走它。
 - `FRED_API_KEY` 可以空着。空着时读 `fredgraph.csv`；设了之后先试 FRED API，失败再改读 CSV。
@@ -208,7 +208,21 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 
 `us_etf_constituent` 两个来源（2026-12-09 对线上核对）：SPY 读 SSGA `holdings-daily-us-en-spy.xlsx`，持仓日写在第 3 行，形如「As of 07-Dec-2026」，`parse_etf_holdings` 去掉「As of」再解析；2026-12-09 之前的版本不认这个前缀，整表一直报「SPY 持仓文件没有代码、权重或持仓日」，表里没有行。QQQ 原来的 `invesco.com/...holdings/0?action=download` 现在返回网站 HTML 外壳，改读 Invesco 产品页自己用的 JSON 接口 `dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/QQQ/holdings/fund?idType=ticker&productType=ETF`（`parse_invesco_holdings`，`effectiveDate` 是持仓日，`percentageOfTotalNetAssets` 是权重，`units` 是持股数）；`securityTypeCode` 为 `CURR`、`CURRCOL`、`SYN`、`IFUT`、`FUT` 的现金、抵押品和期货不入库，SPY 的「US DOLLAR」和「CONTRA <公司>」残留行也不入库。两只基金在同一分片里，任何一只解析失败整片记失败、不写行；上游给了网页时报错写「持仓文件不是 xlsx（上游返回了网页）」或「持仓接口不是 JSON」。上游只有当天快照，每个历史窗口都会重下同一份文件，只有包含持仓日的窗口落行。列和业务键不变。
 
-`fred_us_series` 的同比 `value` 在 `_fred_rows` 入库前量化到 18 位小数。`raw_value`、业务键和其他列不变。
+FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETPI`、`INDPRO`）都在 `official_sources.apply_fred_transform` 里算（2026-12-10 起）：按日期找去年同月（季度找去年同季）的水平，缺了那一期就不写这期，不往前数 12 个观测；结果量化到 18 位小数（`YOY_QUANTUM`），`DECIMAL(45,18)` 放得下。之前 `fred_us_macro` 不量化，CPI 同比有 25 位小数，`project_fields` 报「超出存储范围」，整表每次失败。FRED 没有 2025 年 10 月的 CPI（政府停摆），2025-10 本来就不写，2026-10 因为没有基期也不写；数 12 个观测的旧算法会把 2025-11 至 2026-10 都对错月份（例如 2025-12 记成 3.00%，实为 2.653%）。`AHETPI`、`INDPRO` 有 2025-10，没有错位。修复上线后在工作台对 `fred_us_macro` 做一次「单表历史回刷」覆盖这些月份。`raw_value`、业务键和其他列不变。
+
+### 2026-12-10 逐源排查（官方源）
+
+都在开发机上对线上核对过。代码改动有夹具测试：`tests/test_official_sources.py`、`tests/test_official_next.py`、`tests/test_official_remaining.py`。
+
+- 403 报错（`official_sources.forbidden_message`）按上游写清原因，不再一律说「SEC 与 BLS 需要真实联系人 User-Agent」：SEC 的「Undeclared Automated Tool」页写「未声明的自动化工具」，提示核对运营站进程的 `FINANCEDB_SEC_CONTACT`；SEC 的「Request Rate Threshold Exceeded」页写超过每秒 10 次；响应头有 `cf-mitigated: challenge` 写「Cloudflare 人机验证」；其他写主机名。
+- SEC：开发机上任何「姓名 邮箱」形式的 User-Agent 都返回 200，只有不带联系方式的才 403「Undeclared Automated Tool」。所以生产上一直 403，要么是运营站进程里 `FINANCEDB_SEC_CONTACT` 没设、设成了不像联系人的值，要么出口 IP 被 SEC 标记。前者在部署配置里改成「姓名 邮箱」后重启运营站；值没问题仍被拒，就换出口 IP 或写信给 opendata@sec.gov。SEC 的限速按出口 IP 算、所有进程合计，每秒不超过 10 次：每个任务各建一个 `OfficialClient`，所以 SEC 请求另有一把模块级的节流（`SEC_MIN_INTERVAL` 0.125 秒，`_pace_sec`），同一进程里几个 SEC 任务一起跑也只有约 8 次/秒。`min_interval=0` 的测试客户端不经过这道节流。
+- LME（`lme_closing_stock`）：Stocks Summary 页面和站内 API 都在 Cloudflare JS 验证后面，程序过不去，这是以前 403 的原因。月度工作簿在 `/-/media/` 下不验证，按名字直接取 `Stocks-{月份英文}-{年}.xlsx`（`LME_WORKBOOK`）。没发布的月份返回 302 跳到 404 页，按「不存在」处理：从今天往前找 3 个月内最新的一份，找不到才报错；最新营业日超过 90 天仍报错。历史窗口里缺的月份跳过并写警告「LME … 库存工作簿不存在，已跳过」，2025 年 12 月就缺（2026-12-10 核对）。工作簿的关系文件用以 `/` 开头的绝对路径，日期是 Excel 序列号，`read_xlsx` 和 `_excel_day` 都已兼容。
+- 中国货币网（`cn_cfets_valuation`）421：开发机经两个境内 IPv4 节点（180.168.81.211、27.115.79.93）直连都是 200，复现不了。421 说明复用的连接所属的主机或证书和请求不符，常见于代理或 HTTP/2 连接合并。现在这个客户端不复用连接（`max_keepalive_connections=0`），421 按可重试错误在新连接上重试（最多 3 次）。仍然 421 时检查运营站进程有没有设 `HTTPS_PROXY`/`HTTP_PROXY`，以及是否走 IPv6（`240e:e5:8f06::7`）。
+- `dol_ui_claims`：`ar539.csv` 现在是 ETA 539 的编码列，一个州一周一行（`st`、`rptdate`、`c1`…`c23`），不再有「Week Ending,Initial Claims」表头。`parse_claims_csv` 按 `rptdate` 把 `c3`（州 IC）加 `c7`（WSEIC）作初次申请，按 `c2`（所反映的周）把 `c8`（CW）加 `c12`（WSECW）作持续领取，和 FRED `ICNSA`、`CCNSA` 对得上。报告单位不足 53 个（`CLAIMS_REPORTING_UNITS`，50 州 + DC + PR + VI）的周不写，等下次补齐；同一州同一周出现两行直接报错。列和业务键不变。
+- `cn_rmb_credit`：2026 年起表里中英双语（「一、各项存款 Total Deposits」），同名子项（活期存款、定期存款、消费贷款等）在不同上级下重复，旧版按整行文字作代码，就报业务键冲突。现在 `item_name` 只留中文名，`item_code` 是从顶层起的路径（`各项存款/境内存款/住户存款/活期存款`）；顶层和「资金来源总计」「资金运用总计」的代码不变。fin-data 导入的历史行（`fin_data_import._map_credit`）仍用 fin-data 的行名作代码，子项和新采的代码对不上，按代码查子项时注意。
+- `cn_goods_trade`：统计局月度稿从 2026 年起只在标题写月份（「10月份国民经济运行…」），表里的行是「六、进出口总额（亿元）」。`parse_trade` 先按原来的正文匹配，匹配不上就按标题取月份（也认「一季度」「上半年」「前三季度」「全年」），年份取发布年，月份不早于发布月时算上一年。行名去掉中文序号再对 `TRADE_ROWS`。表里没有进出口行的稿（新动能等专题）返回空，不报错。
+- `eia_weekly_stocks` 天然气：`ir.eia.gov/ngs/ngshistory.xls` 现在是 BIFF 格式的 `.xls`，还要经签名的 CloudFront 302，读不了。改读 dnav 页 `nw2_epg0_swo_r48_bcfw.htm`（`EIA_GAS_URL`，`parse_gas_storage_page`），和原油、馏分油用同一种表格解析。
+- `hb_labor_ss` 修不了，代码没改：配置指向的稿是转载的全国人社部统计公报，没有表格；`tjxx/` 索引是跳到 `./2026_tjxx/` 的 JS 重定向；月度「主要统计数据」是人社部规划财务司的全国数字 PDF（含全国城镇调查失业率，按规则要整份拒绝）。湖北自己的数字只在年度「湖北省人力资源和社会保障事业统计公报」里，是正文不是表格。改用年度公报、改成全国口径还是停用，要用户定；定之前在工作台「按表定时增量」里停掉这张表，免得每次都失败。
 
 ## 习惯
 
