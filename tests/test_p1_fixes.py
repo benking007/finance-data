@@ -150,6 +150,7 @@ class P1FixesTest(unittest.TestCase):
             mock_store = MagicMock()
             mock_store.url = url
             mock_store.engine = MagicMock()
+            mock_store.engines = (mock_store.engine, MagicMock())
             captured_stores.append(mock_store)
             return mock_store
 
@@ -158,6 +159,7 @@ class P1FixesTest(unittest.TestCase):
                 patch("financedb.targets.event.listen") as listen_mock:
             open_mysql_store(make_url("mysql+pymysql://collector:secret@127.0.0.1:3306/finance?ssl=true"), verify_tls=True)
             self.assertNotIn("ssl", captured_stores[0].url.query)
+            self.assertEqual([call.args[0] for call in listen_mock.call_args_list], list(captured_stores[0].engines))
             callback = listen_mock.call_args[0][2]
             params = {}
             callback(None, None, (), params)

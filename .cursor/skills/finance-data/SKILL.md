@@ -39,6 +39,25 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 本地开发：用 `--database-url` 指向一个单独的开发库，例如 `sqlite:///data/dev.sqlite3`。和本地 `serve` 共用的库一旦有工作台记录，命令行也会拒绝写入。
 - 库结构升级（`init`）、跨库复制（`migrate`）、发布库（`build-release`）、fin-data 历史导入（`import-fin-data-history`）在工作台里还没有入口，生产上要做时先问用户，不要在终端绕过。
 
+## 任务并发和连接池
+
+用户 2026-12-10 定的默认值。起因是 2026-12-09 22:04 生产机重启：`ccass_hold` 回补跑了 3 小时，增量任务一轮轮叠上去，每轮 16 个分类线程，匿名内存挤掉页缓存，系统开始颠簸；同时 15 条 MySQL 连接被占满，收尾写 `job_history` 时连接池超时，线程崩溃。下面这些都能用环境变量覆盖，写在部署配置里，改完重启 `serve`；不在生产终端跑任何采集或写库命令。
+
+| 环境变量 | 默认 | 范围 | 管什么 |
+| --- | --- | --- | --- |
+| `FINANCEDB_MAX_CONCURRENT_JOBS` | 2 | 1–16 | 工作台同时运行的采集任务数，超出的排队 |
+| `FINANCEDB_INGEST_CATEGORY_WORKERS` | 3 | 1–16 | 一个任务里同时采集的表数（原来是 16） |
+| `FINANCEDB_INGEST_WORKERS` | 2 | 1–16 | 一张表同时发出的 Tushare 请求数（原来是 4） |
+| `FINANCEDB_MYSQL_POOL_SIZE` | 5 | 1–100 | MySQL 采集连接池常驻连接数 |
+| `FINANCEDB_MYSQL_MAX_OVERFLOW` | 5 | 0–100 | 采集连接池可额外借出的连接数（原来是 10） |
+| `FINANCEDB_MYSQL_CONTROL_POOL_SIZE` | 2 | 1–20 | 工作台状态小池的连接数，不额外借出 |
+
+- 准入（`JobManager._admit`）：全库离线、单表回刷、分类和按表增量、新鲜度刷新都算任务；数据走查、补齐和实时刷新不算。任务在 `_launch` 时按提交顺序进队，超出上限时状态是 `queued`（页面显示「排队中」），可以停止，停止后记为 cancelled，不会开始采集。`queued` 在 `ACTIVE` 里，所以同表、同分类的冲突判定照常算排队中的任务。`/ops/state` 的 `job_slots` 给出上限、运行数和排队数。
+- 同表互斥（`JobManager._hold_dataset`，经 `run_ingestion(dataset_gate=...)` 包住每张表）：同一张表同一时间只在一个任务里采，后到的任务等它采完。占着这张表的是历史任务（全库离线、单表回刷，且这张表不是它的依赖表）时不等：非依赖表记为 `blocked`，依赖表记为 complete 并写明「沿用库里已有数据」。`blocked` 在 `TABLE_RETRY_STATUSES` 里，按表计划 30 分钟后重试一次。依赖表 10 分钟内（`DEPENDENCY_REUSE_SECONDS`，同一自然日）已由别的增量任务采完，就直接沿用，不重复请求。自定义 `runner` 的测试不经过这道闸。
+- 连接池（`storage.mysql_pool_options`）：`operations` 表（`job_history`、`schedule`、分类和按表计划、全库离线和回刷视图）的 `read_operation`、`write_operation` 走单独的小池（`Store._control_engine`），其余读写走采集池。SQLite 只有一个引擎。`Store.engines` 列出全部引擎，`targets.open_mysql_store` 给每个引擎都挂 TLS 校验钩子，新加引擎时也要挂。每个进程最多占用「采集池常驻＋可借出＋小池」条 MySQL 连接，默认 12 条，比原来的 15 条少；调大前先看远程 MySQL 的 `max_connections`。
+- 状态写入（`JobManager._write_op`）：任务收尾、调度线程（`_watch_schedule`）和采集进度回调里的写入，在 `_deferred_writes()` 里只进队，先更新内存（`last_target`、计划状态、任务历史），释放 `JobManager._lock` 之后由 `_flush_operations` 写库，失败重试 3 次（间隔 1 秒、2 秒）。仍然失败就留在队列里，下一轮调度检查（10 秒）或下一个任务启动时再补写，同时记一条 ERROR `job.persist_failed`（`detail.operation` 是写失败的状态名），补写成功后记 INFO `job.persist_recovered`。`/ops/state` 的 `pending_writes` 列出还没写进库的状态名。因为内存已更新，写库失败不会让同一张表马上再跑一轮。管理员在页面上的操作（保存计划、手动启动任务）仍然同步写库，失败照常报错，内存不变；后台正在重试补写时最多等 10 秒（`SYNC_WRITE_WAIT_SECONDS`），等不到就报「目标数据库正在补写工作台状态，请稍后重试」，不会一直占着 `JobManager._lock`。同名状态只保留最新值，写库顺序由 `_flush_lock` 串行保证。
+- 测试见 `tests/test_job_limits.py`，`tests/test_concurrent_jobs.py` 里同一张表的两个任务改为依次采集。
+
 ## 运营日志
 
 工作台的统一日志在 `financedb/ops_log.py`，用户 2026-12-09 定的规则：存私有侧本地 SQLite，所有级别统一保留 7 天、总量上限 2 GB，告警只在工作台提示，日志里完全不存 tushare.pro 地址。排查同步和抓取问题时看工作台「运行日志」面板或 `GET /ops/logs`，不登录服务器翻终端日志。

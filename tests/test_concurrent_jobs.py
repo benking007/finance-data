@@ -218,61 +218,74 @@ class ConcurrentJobsTest(unittest.TestCase):
                 self.assertEqual((category["last_status"], category["last_target"]), ("complete", "2026-11-28"))
                 manager.close()
 
-    def test_overlapping_ingestion_writes_one_business_row_and_two_checkpoints(self):
-        both_requests = Barrier(2, timeout=4)
+    def test_overlapping_ingestion_runs_the_same_table_one_job_at_a_time(self):
+        entered = Event()
+        release = Event()
+        active = []
+        overlaps = []
 
         class Client:
             def query(self, profile, params, *, cancelled):
-                both_requests.wait()
+                active.append(params["trade_date"])
+                overlaps.append(len(active))
+                if len(overlaps) == 1:
+                    entered.set()
+                    release.wait(5)
+                active.pop()
                 return [{"ts_code": "000001.SZ", "trade_date": params["trade_date"], "close": "8.3"}]
 
         manager, _ = self.manager(None, "writes", client_factory=lambda _: Client())
-        for mode in ("history", "incremental"):
-            manager.start_job(mode=mode, datasets=["daily"], start=BACKFILL["start"], end=BACKFILL["start"])
+        try:
+            manager.start_job(mode="incremental", datasets=["daily"], start=BACKFILL["start"], end=BACKFILL["start"])
+            self.assertTrue(entered.wait(5))
+            manager.start_job(mode="history", datasets=["daily"], start=BACKFILL["start"], end=BACKFILL["start"])
+            waiting = self.state_until(manager.state, lambda state: state["offline_job"]["status"] == "running")
+            self.assertEqual(waiting["offline_job"]["datasets"][0]["status"], "queued")
+            self.assertEqual(len(overlaps), 1)
+        finally:
+            release.set()
 
         finished = self.state_until(manager.state, lambda state: not state["active_jobs"])
         self.assertEqual(finished["offline_job"]["status"], "complete")
         self.assertEqual(finished["incremental_job"]["status"], "complete")
+        self.assertEqual(overlaps, [1, 1])
         self.assertEqual(manager.store.row_count("daily"), 1)
         partitions = manager.store.list_partitions("daily")
         self.assertEqual(len(partitions), 2)
         self.assertTrue(all(item["status"] == "complete" and item["params"] == {"trade_date": "20261012"}
                             for item in partitions))
 
-    def test_overlapping_backfill_preserves_the_checkpoint_from_full_history(self):
+    def test_backfill_skips_a_table_that_full_history_is_collecting(self):
         full_requested = Event()
-        backfill_requested = Event()
-        release_backfill = Event()
+        release_full = Event()
         day = date.fromisoformat(BACKFILL["start"])
+        requests = []
 
-        class FullClient:
+        class Client:
             def query(self, profile, params, *, cancelled):
+                requests.append(params["trade_date"])
                 full_requested.set()
-                if not backfill_requested.wait(5):
-                    raise AssertionError("backfill did not request the overlapping shard")
+                if not release_full.wait(10):
+                    raise AssertionError("the test did not release full history")
                 return [{"ts_code": "000001.SZ", "trade_date": params["trade_date"], "close": "8.3"}]
 
-        class BackfillClient:
-            def query(self, profile, params, *, cancelled):
-                backfill_requested.set()
-                if not release_backfill.wait(10):
-                    raise AssertionError("full history did not finish")
-                return []
-
-        clients = iter((FullClient(), BackfillClient()))
-        manager, _ = self.manager(None, "overlapping-history", client_factory=lambda _: next(clients))
+        manager, _ = self.manager(None, "overlapping-history", client_factory=lambda _: Client())
         try:
             with patch("financedb.ops.recent_history_range", return_value=(day, day)):
                 manager.start_job(mode="history")
             self.assertTrue(full_requested.wait(5))
             manager.start_history_backfill(dataset_id="daily", start=day.isoformat(), end=day.isoformat())
-            active = self.state_until(manager.state, lambda state: state["full_job"]["status"] == "complete")
-            self.assertIn(active["history_backfill"]["status"], ACTIVE)
+            skipped = self.state_until(manager.state, lambda state: state["history_backfill"]["status"] not in ACTIVE)
+            self.assertIn(skipped["full_job"]["status"], ACTIVE)
+            entry, = skipped["history_backfill"]["datasets"]
+            self.assertEqual(entry["status"], "blocked")
+            self.assertIn("全库离线", entry["message"])
         finally:
-            release_backfill.set()
+            release_full.set()
 
         finished = self.state_until(manager.state, lambda state: not state["active_jobs"])
-        self.assertEqual(finished["history_backfill"]["status"], "complete")
+        self.assertEqual(finished["full_job"]["status"], "complete")
+        self.assertEqual(requests, ["20261012"])
         self.assertEqual(manager.store.row_count("daily"), 1)
         checkpoint, = manager.store.list_partitions("daily")
         self.assertEqual((checkpoint["status"], checkpoint["row_count"]), ("complete", 1))
