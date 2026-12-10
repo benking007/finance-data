@@ -26,7 +26,7 @@ from .ingest import (
     RateLimiter, TushareClient, category_worker_count, incremental_date_range, incremental_release_times,
     limit_history_days, profile_for_mode, recent_history_range, request_dependencies, run_ingestion,
 )
-from .realtime import REALTIME_INTERVAL, initialize_realtime, update_realtime
+from .realtime import REALTIME_INTERVAL, initialize_realtime, realtime_request_settings, update_realtime
 from .realtime_precious import precious_enabled, precious_open, update_precious
 from .realtime_tencent import global_index_open, tencent_enabled, update_global_index
 from .realtime_sessions import realtime_schedule
@@ -195,8 +195,10 @@ class JobManager:
         self._client_factory = client_factory if client_factory is not None else (
             lambda token: TushareClient(token, limiter=limiter)
         )
-        self._realtime_client_factory = client_factory or (
-            lambda token: TushareClient(token, limiter=limiter, timeout=5, attempts=1)
+        realtime_settings = realtime_request_settings()
+        self._realtime_budget = realtime_settings.pop("cycle_budget")
+        self._realtime_client_factory = (lambda token, deadline: client_factory(token)) if client_factory else (
+            lambda token, deadline: TushareClient(token, limiter=limiter, deadline=deadline, **realtime_settings)
         )
         if realtime_enabled is None:
             realtime_enabled = (client_factory is None and runner is None
@@ -2064,7 +2066,7 @@ class JobManager:
                              if start - calendar_attempts.get(key, float("-inf")) >= REALTIME_CALENDAR_RETRY]
                 if calendars and not cancelled():
                     calendar_attempts.update(dict.fromkeys(calendars, start))
-                    client = self._realtime_client_factory(token)
+                    client = self._realtime_client_factory(token, start + self._realtime_budget)
                     try:
                         run_ingestion(store, self.profiles, calendars, client=client, mode="history",
                                       start=now.date() - timedelta(days=1), end=now.date() + timedelta(days=4),
@@ -2097,7 +2099,7 @@ class JobManager:
                 reports = []
                 if manual or scopes:
                     if client is None:
-                        client = self._realtime_client_factory(token)
+                        client = self._realtime_client_factory(token, start + self._realtime_budget)
                     reports = update_realtime(store, client, cancelled=cancelled,
                                               scopes=None if manual else scopes, market_time=None if manual else now)
                 if (precious or (manual and precious_enabled())) and not cancelled():
@@ -2116,7 +2118,13 @@ class JobManager:
                     status = "partial" if committed else "failed"
                 with self._lock:
                     if not cancelled():
-                        self._realtime_state.update(status=status, datasets=reports, finished_at=timestamp(),
+                        finished_at = timestamp()
+                        completed = self._realtime_state.setdefault("completed_at", {})
+                        for item in reports:
+                            if item.get("status") == "complete":
+                                completed[item["id"]] = finished_at
+                            item["last_complete_at"] = completed.get(item["id"])
+                        self._realtime_state.update(status=status, datasets=reports, finished_at=finished_at,
                                                     run_id=cycle)
                 self._log_realtime_cycle(cycle, "manual" if manual else "automatic", status, reports,
                                          int((monotonic() - start) * 1000))

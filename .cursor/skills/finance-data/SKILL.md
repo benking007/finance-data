@@ -158,6 +158,24 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 `rt_k`、`rt_etf_k`、`rt_hk_k` 仍留在 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不走按用户授权。
 
+## Tushare 实时快照的超时和重试
+
+起因是 2026-12-10 交易时段 `rt_k`、`rt_hk_k`、`rt_etf_k`、`rt_idx_k` 持续 ReadTimeout（Project 存储 `internal/ops-log-20261210-triage.md` C 节）：运营站实时循环的客户端原来超时 5 秒、只试一次，而且一个前缀超时会让整张表这一轮剩下的前缀都不请求（例如 `6*.SH` 超时，深市、北交所也跟着不刷新）。下面这些都能用环境变量覆盖，写在部署配置里，改完重启 `serve`；取值超出范围时 `serve` 启动就报错。
+
+| 环境变量 | 默认 | 范围 | 管什么 |
+| --- | --- | --- | --- |
+| `FINANCEDB_REALTIME_TIMEOUT_SECONDS` | 15 | 1–60 | 单次实时请求的超时（原来是 5） |
+| `FINANCEDB_REALTIME_ATTEMPTS` | 3 | 1–5 | 每个请求最多尝试的次数，含第一次（原来是 1） |
+| `FINANCEDB_REALTIME_RETRY_BACKOFF_SECONDS` | 1 | 0–10 | 退避基数，第 n 次重试前等「基数 ×（2^(n−1) + 0–0.5 随机）」秒，默认约 1、2 秒 |
+| `FINANCEDB_REALTIME_CYCLE_BUDGET_SECONDS` | 90 | 10–100 | 一轮里所有 Tushare 实时请求和重试的总时间上限，从本轮开始算 |
+
+- 时间预算（`TushareClient(deadline=…)`，`JobManager` 每轮按「本轮开始 + 预算」建客户端）：离截止不到 2 秒（`DEADLINE_MIN_ATTEMPT_SECONDS`）不再发请求；每次请求的超时裁到剩余时间；退避后赶不上截止就不重试；限速器要等到截止之后才放行时直接报 `DeadlineExceeded`，不占名额。剩下的前缀记进本表的 message（「本轮时间已用完，剩余请求顺延到下一轮」），状态是 partial 或 failed，下一轮照常从头请求。预算上限 100 秒，给贵金属（3 个来源各 5 秒）、腾讯指数（5 秒）和写库留出 `REALTIME_INTERVAL`（120 秒）的余量，所以一轮不会超过刷新周期。交易日历补同步（`realtime_schedule` 缺日历时）用的是同一个客户端，也受这个预算管。
+- 限速：每次重试都重新经过 `ingest.RateLimiter`，实时表的上限照常按 90% 放行（`rt_k`、`rt_hk_k` 等 50 次/分钟的接口每分钟最多 45 次，`rt_min`、`rt_fut_min` 500→450）。重试只会让一轮更快用完名额，不会多发。
+- 只有 ReadTimeout（`RequestError.timed_out`）不再中断同表其余前缀；连不上（`network_unavailable`）、`blocked`、Token 无效、截止和其他 `stop_dataset` 错误仍然停在这张表。
+- 旧数据：失败或没请求到的代码保留上一轮的快照，不清空。公开 API `/v1/realtime` 按 `source_time`（没有就用 `collected_at`）超过 240 秒标 `stale=true`，所以超时期间返回的是带 stale 的旧值，不会当成新值。工作台实时面板每张表多一列「上次完整更新」（`/ops/state` 的 `realtime.datasets[].last_complete_at`，只存在内存里，重启或切库后为空），部分完成或失败、且上次完整更新超过 240 秒或从没完整更新过时显示「快照可能已过期」。
+- 公开 API 进程自己的直连 Tushare 客户端（`public_api`，超时 2 秒、只试一次，逐请求 3 秒截止）不受这几个变量影响。
+- 测试见 `tests/test_realtime_retry.py`，用假时钟和 MockTransport，不请求真实上游。
+
 ## 已在 main 的官方表
 
 第一批随 PR #1 进入 main，合并提交 `9f533d7`，12 张。第二批随 PR #2 进入 main，合并提交 `06628736`，13 张。第三批 18 张都进公开 API。名称和范围见 [datasets.md](datasets.md)。

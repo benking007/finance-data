@@ -8,6 +8,7 @@ from fnmatch import fnmatchcase
 import json
 import logging
 import math
+import os
 import re
 
 from sqlalchemy import Boolean, Column, Double, MetaData, String, Table, inspect, select
@@ -21,6 +22,15 @@ from .storage import json_text, mysql_options, operations
 
 LOGGER = logging.getLogger(__name__)
 REALTIME_INTERVAL = 120
+# Name, default, minimum, maximum and type of the realtime Tushare client settings.
+# The cycle budget bounds every Tushare request and retry of one round; the rest of
+# REALTIME_INTERVAL is left for the precious-metal and Tencent sources and the writes.
+REALTIME_REQUEST_SETTINGS = {
+    "timeout": ("FINANCEDB_REALTIME_TIMEOUT_SECONDS", 15.0, 1.0, 60.0, float),
+    "attempts": ("FINANCEDB_REALTIME_ATTEMPTS", 3, 1, 5, int),
+    "retry_backoff": ("FINANCEDB_REALTIME_RETRY_BACKOFF_SECONDS", 1.0, 0.0, 10.0, float),
+    "cycle_budget": ("FINANCEDB_REALTIME_CYCLE_BUDGET_SECONDS", 90.0, 10.0, 100.0, float),
+}
 CB_REALTIME_INTERVAL = 3600
 CB_REALTIME_QUOTA_STATE = "realtime.rt_cb_k.quota"
 CODE = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,31}", re.ASCII)
@@ -144,6 +154,24 @@ realtime_tables["rt_global_idx"] = _restricted_table(
     *(Column(field, Double) for field in GLOBAL_INDEX_FIELDS),
     Column("source", String(64)),
 )
+
+
+def realtime_request_settings():
+    settings = {}
+    for key, (name, default, low, high, kind) in REALTIME_REQUEST_SETTINGS.items():
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            settings[key] = default
+            continue
+        try:
+            value = kind(raw)
+        except ValueError:
+            value = None
+        if value is None or not math.isfinite(value) or not low <= value <= high:
+            kind_label = "整数" if kind is int else "数值"
+            raise ValueError(f"{name} 必须为 {low:g} 至 {high:g} 的{kind_label}")
+        settings[key] = value
+    return settings
 
 
 def realtime_catalog():
@@ -479,7 +507,9 @@ def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=No
                         warnings.append(f"{params['ts_code']} · {exc}")
                     continue
                 warnings.append(str(exc))
-                if exc.status == "blocked" or exc.network_unavailable or exc.invalid_token or exc.stop_dataset:
+                # A slow selector says nothing about the next one; the cycle deadline still bounds the loop.
+                if exc.status == "blocked" or exc.network_unavailable or exc.invalid_token or (
+                        exc.stop_dataset and not exc.timed_out):
                     break
             else:
                 _merge_latest(rows, chunk)

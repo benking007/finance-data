@@ -62,6 +62,8 @@ HIGH_TIER_REQUESTS_PER_MINUTE = 500
 # the exact limit still trip 40203 once latency shifts a few of them.
 MINUTE_HEADROOM_DIVISOR = 10
 ENDPOINT_QUOTA_COOLDOWN = 60
+# A deadline-bound client does not start an attempt with less time than this left.
+DEADLINE_MIN_ATTEMPT_SECONDS = 2.0
 NO_ROWS_BEYOND_PAGINATION_SAMPLE = "分页未返回触顶样本以外的记录，无法验证覆盖范围"
 PARTITION_LOG_LEVELS = {"split": "INFO", "partial": "WARN", "failed": "WARN", "blocked": "WARN"}
 # One day can carry thousands of SEC documents. These datasets are written,
@@ -135,6 +137,7 @@ class RequestError(IngestError):
         invalid_token: bool = False,
         network_unavailable: bool = False,
         retry_after: float = 0,
+        timed_out: bool = False,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -143,10 +146,18 @@ class RequestError(IngestError):
         self.invalid_token = invalid_token
         self.network_unavailable = network_unavailable
         self.retry_after = retry_after
+        self.timed_out = timed_out
 
 
 class GatewayError(RequestError):
     """An HTTP gateway or service availability failure."""
+
+
+class DeadlineExceeded(RequestError):
+    """The caller's time budget ran out before another attempt could finish."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, stop_dataset=True)
 
 
 class SourceRows(list):
@@ -254,7 +265,8 @@ class RateLimiter:
     def minute_budget(limit: int) -> int:
         return limit - limit // MINUTE_HEADROOM_DIVISOR
 
-    def acquire(self, profile: Mapping[str, Any], cancelled: Cancelled | None = None) -> None:
+    def acquire(self, profile: Mapping[str, Any], cancelled: Cancelled | None = None,
+                deadline: float | None = None) -> None:
         quota = profile.get("quota", {})
         endpoint = profile["api_name"]
         configured_limit = min(quota.get("per_minute", self.endpoint_per_minute), self.endpoint_per_minute)
@@ -278,6 +290,8 @@ class RateLimiter:
                     for period, _ in buckets:
                         self._calls[endpoint, period].append(now)
                     return
+            if deadline is not None and now + wait + DEADLINE_MIN_ATTEMPT_SECONDS > deadline:
+                raise DeadlineExceeded(f"{endpoint} 需等待限速 {wait:.1f} 秒，本轮时间不足，剩余请求顺延到下一轮")
             _wait(wait, cancelled)
 
 
@@ -291,13 +305,21 @@ class TushareClient:
         limiter: RateLimiter | None = None,
         transport: httpx.BaseTransport | None = None,
         workers: int | None = None,
+        retry_backoff: float = 1.0,
+        deadline: float | None = None,
     ) -> None:
         self._token = token.strip()
         if not self._token:
             raise ValueError("请配置 Tushare Token")
         if attempts < 1:
             raise ValueError("attempts must be positive")
+        if retry_backoff < 0:
+            raise ValueError("retry_backoff must not be negative")
         self._attempts = attempts
+        self._timeout = timeout
+        self._retry_backoff = retry_backoff
+        # time.monotonic() value after which no attempt starts and no retry waits.
+        self.deadline = deadline
         self._limiter = limiter or RateLimiter.from_environment()
         self.workers = _worker_count(os.getenv("FINANCEDB_INGEST_WORKERS", str(DEFAULT_FETCH_WORKERS)) if workers is None else workers)
         self._metrics_lock = Lock()
@@ -386,16 +408,19 @@ class TushareClient:
         dataset_id = profile.get("id") or profile["api_name"]
         gateway_cooldown = profile.get("request", {}).get("gateway_extra_retry_seconds", 0)
         for attempt in range(self._attempts + bool(gateway_cooldown)):
+            timeout = self._attempt_timeout(profile)
             started = time.monotonic()
             try:
-                self._limiter.acquire(profile, cancelled)
+                self._limiter.acquire(profile, cancelled, self.deadline)
             finally:
                 self._add_metrics(dataset_id, rate_wait_seconds=time.monotonic() - started)
+            if self.deadline is not None:
+                timeout = self._attempt_timeout(profile)
             try:
                 started = time.monotonic()
                 self._add_metrics(dataset_id, requests=1)
                 try:
-                    rows = self._query(profile, params)
+                    rows = self._query(profile, params, timeout=timeout)
                     self._add_metrics(dataset_id, response_rows=len(rows))
                     return rows
                 finally:
@@ -407,14 +432,18 @@ class TushareClient:
                     if attempt:
                         _log_request("request.failed", profile, attempt, exc)
                     raise
-                backoff = (2 ** attempt) + random.uniform(0, 0.5)
+                backoff = self._retry_backoff * ((2 ** attempt) + random.uniform(0, 0.5))
                 if attempt + 1 >= self._attempts:
                     if attempt + 1 != self._attempts or not gateway_cooldown or not isinstance(exc, GatewayError):
                         _log_request("request.failed", profile, attempt, exc)
                         raise
                     backoff = max(backoff, gateway_cooldown)
-                self._add_metrics(dataset_id, retries=1)
                 delay = max(backoff, exc.retry_after)
+                if (self.deadline is not None
+                        and time.monotonic() + delay + DEADLINE_MIN_ATTEMPT_SECONDS > self.deadline):
+                    _log_request("request.failed", profile, attempt, exc)
+                    raise
+                self._add_metrics(dataset_id, retries=1)
                 ops_log.note_retry(delay)
                 _log_request("request.retry", profile, attempt, exc, delay=delay)
                 started = time.monotonic()
@@ -424,8 +453,16 @@ class TushareClient:
                     self._add_metrics(dataset_id, retry_wait_seconds=time.monotonic() - started)
         raise AssertionError("at least one request attempt")
 
+    def _attempt_timeout(self, profile: Mapping[str, Any]) -> float:
+        if self.deadline is None:
+            return self._timeout
+        remaining = self.deadline - time.monotonic()
+        if remaining < DEADLINE_MIN_ATTEMPT_SECONDS:
+            raise DeadlineExceeded(f"{profile['api_name']} 本轮时间已用完，剩余请求顺延到下一轮")
+        return min(self._timeout, remaining)
+
     def _query(
-        self, profile: Mapping[str, Any], params: Mapping[str, Any]
+        self, profile: Mapping[str, Any], params: Mapping[str, Any], *, timeout: float | None = None
     ) -> list[dict[str, Any]]:
         request = profile.get("request", {})
         injected = request.get("inject_params", {})
@@ -439,6 +476,7 @@ class TushareClient:
                     "params": dict(params),
                     "fields": ",".join(fields),
                 },
+                timeout=self._timeout if timeout is None else timeout,
             )
         except httpx.RequestError as exc:
             raise RequestError(
@@ -446,6 +484,7 @@ class TushareClient:
                 retryable=True,
                 stop_dataset=True,
                 network_unavailable=isinstance(exc, httpx.ConnectError),
+                timed_out=isinstance(exc, httpx.ReadTimeout),
             ) from None
 
         status = response.status_code
