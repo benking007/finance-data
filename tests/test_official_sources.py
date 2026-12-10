@@ -85,7 +85,25 @@ FACTS = {
          "form": "10-K", "filed": "2023-11-03"},
     ]}}}},
 }
-CLAIMS = "Week Ending,Initial Claims,Continued Claims\n1967-01-07,208000,1200000\n2024-01-06,200000,1800000\n"
+CLAIM_UNITS = [f"S{index:02d}" for index in range(51)] + ["PR", "VI"]
+
+
+def claims_csv():
+    """ETA 539 layout of ar539.csv (2026-12-10): one row per state and week.
+
+    The 2024-01-06 week has all 53 reporting units; 2024-01-13 is missing one.
+    """
+    header = '"st","rptdate","c1","c2",' + ",".join(f'"c{index}"' for index in range(3, 24))
+    lines = [header]
+    for filed, reflected, units in (("2024-01-06", "2023-12-30", CLAIM_UNITS), ("2024-01-13", "2024-01-06", CLAIM_UNITS[:-1])):
+        for unit in units:
+            # c3 IC=100, c7 WSEIC=2, c8 CW=1000, c12 WSECW=10; other columns are noise.
+            cells = ["100", "5", "6", "7", "2", "1000", "50", "60", "70", "10", *["0"] * 6, "1.0", "1.0", "100", '"B"', "2023-12-31"]
+            lines.append(f'"{unit}","{filed}",1,{reflected},' + ",".join(cells))
+    return "\n".join(lines) + "\n"
+
+
+CLAIMS = claims_csv()
 BLS = {"status": "REQUEST_SUCCEEDED", "Results": {"series": [{"seriesID": "LNS13327709", "data": [
     {"year": "2024", "period": "M01", "value": "7.2"},
     {"year": "2024", "period": "M13", "value": "7.0"},
@@ -194,7 +212,13 @@ class OfficialSourceTest(unittest.TestCase):
         spread = next(row for row in rows if row["curve_id"] == "mtn_aaplus_minus_cdb")
         self.assertEqual(spread["spread_bp"], "50")
         self.assertEqual(spread["spread_basis"], "mtn_aaplus - cdb, same term, basis points")
-        self.assertEqual(parse_claims_csv(CLAIMS, retrieved_on="2024-01-08")[0]["series_id"], "INITIAL_CLAIMS")
+        claims = parse_claims_csv(CLAIMS, retrieved_on="2024-01-08")
+        self.assertEqual([(row["series_id"], row["week_ending"], row["value"]) for row in claims], [
+            ("INITIAL_CLAIMS", "2024-01-06", str(53 * 102)),
+            ("CONTINUED_CLAIMS", "2023-12-30", str(53 * 1010)),
+        ])
+        with self.assertRaisesRegex(Exception, "ETA 539"):
+            parse_claims_csv("Week Ending,Initial Claims,Continued Claims\n2024-01-06,1,2\n", retrieved_on="2024-01-08")
         u6 = parse_bls_series(BLS, retrieved_on="2024-01-08")
         self.assertEqual([(row["obs_date"], row["value"]) for row in u6], [("2024-01-01", "7.2")])
         calendar = parse_bls_schedule(SCHEDULE, retrieved_on="2024-01-08")
@@ -312,6 +336,101 @@ class OfficialSourceTest(unittest.TestCase):
         spread = store.query_rows(self.profiles["cn_credit_curve"], code="mtn_aaplus_minus_cdb")["rows"]
         self.assertEqual(spread[0]["spread_bp"], "50")
         self.assertNotIn("yc_cb", {row["curve_id"] for row in store.query_rows(self.profiles["cn_credit_curve"])["rows"]})
+
+    def test_fred_yoy_matches_the_same_month_a_year_earlier_and_fits_storage(self):
+        from decimal import Decimal
+        from financedb.business_tables import business_tables, project_fields
+
+        # FRED has no October 2025 CPI. Counting back 12 observations would
+        # compare every later month with the month before its true base.
+        points = [(date(2024, month, 1), Decimal("300") + month) for month in range(1, 13)]
+        points += [(date(2025, month, 1), Decimal("310.123") + month) for month in range(1, 13) if month != 10]
+        published = {observed: value for observed, value, _source, _raw in apply_fred_transform(points, "m", "yoy")}
+        self.assertNotIn(date(2025, 10, 1), published)
+        expected = ((Decimal("321.123") / Decimal("311") - 1) * 100).quantize(Decimal("1e-18"))
+        self.assertEqual(published[date(2025, 11, 1)], expected)
+        self.assertEqual(sorted(published), [date(2025, month, 1) for month in (1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12)])
+        later = points + [(date(2026, month, 1), Decimal("320")) for month in (10, 11)]
+        shifted = {observed for observed, *_rest in apply_fred_transform(later, "m", "yoy")}
+        self.assertNotIn(date(2026, 10, 1), shifted)
+        self.assertIn(date(2026, 11, 1), shifted)
+
+        def respond(request):
+            lines = ["observation_date,CPIAUCSL"] + [f"{day.isoformat()},{value}" for day, value in points]
+            lines.insert(22, "2025-10-01,")
+            return httpx.Response(200, text="\n".join(lines) + "\n")
+
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        self.addCleanup(client.close)
+        rows = client.query(self.profiles["fred_us_macro"], {
+            "series_id": "CPIAUCSL", "start_date": "2025-01-01", "end_date": "2025-12-31",
+        })
+        self.assertEqual(len(rows), 11)
+        for row in rows:
+            self.assertLessEqual(len(row["value"].partition(".")[2]), 18)
+            stored = project_fields(business_tables["fred_us_macro"], row)
+            self.assertEqual(stored["value"], row["value"])
+
+    def test_forbidden_messages_name_the_upstream_and_the_cause(self):
+        undeclared = "<title>SEC.gov | Your Request Originates from an Undeclared Automated Tool</title>"
+        throttled = "<title>SEC.gov | Request Rate Threshold Exceeded</title>"
+
+        def respond(request):
+            host = request.url.host
+            if host == "www.sec.gov":
+                return httpx.Response(403, text=throttled if "throttle" in request.url.path else undeclared)
+            if host == "www.lme.com":
+                return httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="Just a moment...")
+            return httpx.Response(403, text="denied")
+
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        self.addCleanup(client.close)
+        cases = (
+            ("https://www.sec.gov/Archives/edgar/daily-index/x.idx", "未声明的自动化工具.*FINANCEDB_SEC_CONTACT.*出口 IP"),
+            ("https://www.sec.gov/throttle", "每秒 10 次"),
+            ("https://www.lme.com/x", "www.lme.com 返回 Cloudflare 人机验证"),
+            ("https://example.org/x", r"上游拒绝访问（HTTP 403，example.org）"),
+        )
+        for url, message in cases:
+            with self.subTest(url=url), self.assertRaisesRegex(RequestError, message) as caught:
+                client._send("sec_filing_index", "GET", url)
+            self.assertNotIn("BLS", str(caught.exception))
+
+    def test_misdirected_request_is_retried_on_a_new_connection(self):
+        seen = []
+
+        def respond(request):
+            seen.append(request.url.host)
+            if len(seen) == 1:
+                return httpx.Response(421, text="Misdirected Request")
+            return httpx.Response(200, json={"head": {"rep_code": "200"}, "data": {"total": 0}})
+
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        self.addCleanup(client.close)
+        with patch("financedb.official_sources._wait"):
+            response = client._send("cn_cfets_valuation", "POST", "https://www.chinamoney.org.cn/ags/ms/x", content=b"")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(seen, ["www.chinamoney.org.cn"] * 2)
+        self.assertEqual(client.dataset_metrics("cn_cfets_valuation")["retries"], 1)
+
+    def test_sec_pace_is_shared_by_every_client_in_the_process(self):
+        from financedb import official_sources
+
+        stamps = []
+
+        def respond(request):
+            stamps.append(time.monotonic())
+            return httpx.Response(404)
+
+        first = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0.001)
+        second = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0.001)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        with patch.object(official_sources, "SEC_MIN_INTERVAL", 0.05):
+            for client in (first, second, first, second):
+                client._send("sec_filing_index", "GET", "https://www.sec.gov/x", headers={"User-Agent": "t a@b.co"})
+        gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+        self.assertTrue(all(gap >= 0.045 for gap in gaps), gaps)
 
     def test_sec_contact_is_required_before_any_request(self):
         def fail(request):

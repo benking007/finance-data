@@ -17,6 +17,8 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from urllib.parse import urlsplit
+import csv
+import io
 import json
 import os
 import re
@@ -129,6 +131,12 @@ FORM13F_FORMS = {"13F-HR", "13F-HR/A"}
 # One OfficialClient serves every SEC dataset. Incremental windows are a few
 # days; history must not keep every daily index for the life of the process.
 SEC_INDEX_CACHE_LIMIT = 32
+YOY_QUANTUM = Decimal("1e-18")
+# SEC counts requests per egress IP across every process. Each job builds its
+# own OfficialClient, so the SEC pace is shared at module level.
+SEC_MIN_INTERVAL = 0.125
+_SEC_PACE_LOCK = Lock()
+_sec_next_request = 0.0
 _COMPANY_FACT_KEYS = (
     "cik", "taxonomy", "tag", "unit", "start_date", "end_date", "accession", "frame", "filed_date",
 )
@@ -159,6 +167,8 @@ BLS_SERIES_URL = "https://api.bls.gov/publicAPI/v2/timeseries/data/"
 def bls_schedule_url(year: int) -> str:
     return f"https://www.bls.gov/schedule/{year}/"
 CLAIMS_URL = "https://oui.doleta.gov/unemploy/csv/ar539.csv"
+# 50 states, DC, Puerto Rico and the Virgin Islands; every week since 1989.
+CLAIMS_REPORTING_UNITS = 53
 NYFED_URL = "https://markets.newyorkfed.org/api/rates/all/search.json"
 AUCTION_URL = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/auctions_query"
 AVG_RATE_URL = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates"
@@ -173,6 +183,24 @@ _MONTHS = {
 
 def is_official(profile) -> bool:
     return profile.get("provider") == "official"
+
+
+def _is_sec(host: str) -> bool:
+    return host == "sec.gov" or host.endswith(".sec.gov")
+
+
+def forbidden_message(host: str, response) -> str:
+    """Name the upstream and the kind of refusal behind an HTTP 403."""
+    head = response.content[:8000].decode("utf-8", "replace")
+    if _is_sec(host):
+        if "Request Rate Threshold Exceeded" in head:
+            return ("SEC 拒绝访问（HTTP 403，请求超过每秒 10 次的限速）。"
+                    "同一出口 IP 上所有进程合计超限都会被封约 10 分钟，降速后自动恢复")
+        return ("SEC 拒绝访问（HTTP 403，未声明的自动化工具）。核对运营站进程的 FINANCEDB_SEC_CONTACT "
+                "是否为「姓名 邮箱」；格式正确仍被拒，说明出口 IP 被 SEC 标记，需要换出口或联系 opendata@sec.gov")
+    if response.headers.get("cf-mitigated") == "challenge":
+        return f"{host} 返回 Cloudflare 人机验证（HTTP 403），程序无法通过"
+    return f"上游拒绝访问（HTTP 403，{host or '未知主机'}）"
 
 
 def sec_user_agent() -> str:
@@ -852,7 +880,11 @@ def apply_fred_transform(points: list[tuple[date, Decimal]], freq: str, transfor
     """Match fin-data macro_store: CPI year-over-year, GDP raw, WALCL month-end.
 
     Each result is (published_date, published_value, source_observation_date, raw_level).
-    Year-over-year uses the 12th previous observation, the same lag as fin-data.
+    Year-over-year compares with the observation dated one year earlier. A
+    missing month (FRED has no October 2025 CPI) leaves that month and the one
+    a year later without a value; fin-data took the 12th previous observation
+    and shifted every later month by one. The percent is quantized to the
+    DECIMAL(45, 18) storage scale.
     """
     ordered = sorted(points, key=lambda item: item[0])
     if transform == "month_end":
@@ -866,14 +898,19 @@ def apply_fred_transform(points: list[tuple[date, Decimal]], freq: str, transfor
     if transform == "raw":
         return [(observed, value, observed, value) for observed, value in ordered]
     if transform == "yoy":
-        lag = 4 if freq == "q" else 12
+        if freq not in {"m", "q"}:
+            raise IngestError(f"FRED 同比只支持月度和季度（{freq}）")
+        levels = dict(ordered)
         published = []
-        for index in range(lag, len(ordered)):
-            previous = ordered[index - lag][1]
-            if previous == 0:
+        for observed, value in ordered:
+            try:
+                previous = levels.get(observed.replace(year=observed.year - 1))
+            except ValueError:
+                previous = None
+            if previous is None or previous == 0:
                 continue
-            observed, value = ordered[index]
-            published.append((observed, (value / previous - 1) * 100, observed, value))
+            percent = ((value / previous - 1) * 100).quantize(YOY_QUANTUM)
+            published.append((observed, percent, observed, value))
         return published
     raise IngestError(f"未知 FRED 加工方式 {transform}")
 
@@ -1100,57 +1137,50 @@ def average_rate_row(item: dict) -> dict | None:
 
 
 def parse_claims_csv(text: str, *, retrieved_on: str) -> list[dict]:
-    lines = [line for line in text.splitlines() if line.strip()]
-    if not lines:
-        return []
-    sample = lines[0]
-    delimiter = "," if sample.count(",") >= sample.count("\t") else "\t"
-    header = [item.strip() for item in sample.split(delimiter)]
-    lowered = [item.lower() for item in header]
+    """Sum the ETA 539 state rows into national unadjusted claims.
 
-    def find(*needles, reject=()):
-        for index, name in enumerate(lowered):
-            if any(word in name for word in reject):
-                continue
-            if all(word in name for word in needles):
-                return index
-        return None
-
-    week = find("week", "end")
-    if week is None:
-        week = find("week")
-    initial = find("initial")
-    continued = find("continued")
-    if continued is None:
-        continued = find("insured", "unemployment")
-    state = find("state")
-    if week is None or initial is None or continued is None:
-        raise IngestError("失业金周报缺少周、初请或续请列")
-    rows = []
-    for line in lines[1:]:
-        cells = [item.strip() for item in line.split(delimiter)]
-        if state is not None and state < len(cells):
-            label = cells[state].upper()
-            if label not in {"", "US", "USA", "UNITED STATES", "U.S.", "TOTAL"}:
-                continue
-        if max(week, initial, continued) >= len(cells):
+    ar539.csv has one row per state and report week, with coded columns (DOL
+    data map "TABLE ar539"): rptdate is the week the claims were filed, c2 the
+    week the continued claims reflect, c3 state UI initial claims, c7 workshare
+    equivalent initial claims, c8 continued weeks claimed, c12 workshare
+    equivalent continued weeks. IC + WSEIC and CW + WSECW summed over the 50
+    states, DC, PR and VI match the DOL national ICNSA and CCNSA series.
+    Continued claims are dated by the reflected week, as DOL publishes them.
+    """
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    needed = {"st", "rptdate", "c2", "c3", "c7", "c8", "c12"}
+    if not needed <= set(reader.fieldnames or ()):
+        raise IngestError("失业金周报缺少 ETA 539 的州、周、初请或续请列")
+    weeks: dict[str, dict] = {}
+    for item in reader:
+        state = (item.get("st") or "").strip().upper()
+        filed = _iso(item.get("rptdate") or "")
+        if not state or not filed:
             continue
-        observed = _iso(cells[week])
-        if not observed:
-            try:
-                observed = datetime.strptime(cells[week], "%m/%d/%Y").date().isoformat()
-            except ValueError:
-                continue
-        initial_value = _decimal(cells[initial])
-        continued_value = _decimal(cells[continued])
-        if initial_value is not None:
+        week = weeks.setdefault(filed, {"states": set(), "reflected": set(), "initial": Decimal(0), "continued": Decimal(0)})
+        if state in week["states"]:
+            raise IngestError(f"失业金周报同一周同一州出现两行（{state}，{filed}）")
+        claims, claimed = _decimal(item.get("c3")), _decimal(item.get("c8"))
+        reflected = _iso(item.get("c2") or "")
+        if claims is None or claimed is None or not reflected:
+            continue
+        week["states"].add(state)
+        week["reflected"].add(reflected)
+        week["initial"] += claims + (_decimal(item.get("c7")) or 0)
+        week["continued"] += claimed + (_decimal(item.get("c12")) or 0)
+    rows = []
+    for filed, week in sorted(weeks.items()):
+        # A week still missing a state would understate the national total.
+        if len(week["states"]) < CLAIMS_REPORTING_UNITS:
+            continue
+        if len(week["reflected"]) != 1:
+            raise IngestError(f"失业金周报 {filed} 的续请反映周不一致")
+        for series_id, observed, value in (
+            ("INITIAL_CLAIMS", filed, week["initial"]),
+            ("CONTINUED_CLAIMS", next(iter(week["reflected"])), week["continued"]),
+        ):
             rows.append({
-                "series_id": "INITIAL_CLAIMS", "week_ending": observed, "value": _num(initial_value),
-                "unit": "人", "source": "DOL ETA", "retrieved_on": retrieved_on,
-            })
-        if continued_value is not None:
-            rows.append({
-                "series_id": "CONTINUED_CLAIMS", "week_ending": observed, "value": _num(continued_value),
+                "series_id": series_id, "week_ending": observed, "value": _num(value),
                 "unit": "人", "source": "DOL ETA", "retrieved_on": retrieved_on,
             })
     return _unique(rows, ("series_id", "week_ending"))
@@ -1284,11 +1314,30 @@ class OfficialClient:
             import ssl
             context = ssl.create_default_context()
             context.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
-            options = {"timeout": self._timeout, "follow_redirects": True, "transport": self._transport}
+            # No keep-alive: a reused connection can draw HTTP 421 from the
+            # chinamoney front end, and a retry must open a new connection.
+            options = {
+                "timeout": self._timeout, "follow_redirects": True, "transport": self._transport,
+                "limits": httpx.Limits(max_keepalive_connections=0),
+            }
             if self._transport is None:
                 options["verify"] = context
             self._cfets = httpx.Client(**options)
         return self._cfets
+
+    def _pace_sec(self, cancelled) -> float:
+        global _sec_next_request
+        if self._min_interval <= 0:
+            return 0.0
+        with _SEC_PACE_LOCK:
+            now = time.monotonic()
+            delay = max(0.0, _sec_next_request - now)
+            _sec_next_request = max(now, _sec_next_request) + SEC_MIN_INTERVAL
+        if not delay:
+            return 0.0
+        started = time.monotonic()
+        _wait(delay, cancelled)
+        return time.monotonic() - started
 
     def _bucket(self, dataset_id):
         return self._metrics.setdefault(dataset_id, {
@@ -1325,10 +1374,12 @@ class OfficialClient:
         error = None
         for attempt in range(3):
             _check_cancelled(cancelled)
+            host = urlsplit(url).hostname or ""
             waited = self._pace(cancelled) or 0.0
+            if _is_sec(host):
+                waited += self._pace_sec(cancelled)
             self._add(dataset_id, rate_wait_seconds=waited, requests=1)
             started = time.monotonic()
-            host = urlsplit(url).hostname or ""
             http = self._cfets_client() if "chinamoney" in host else self._http
             log_host, log_path = ops_log.upstream(url)
             trace = {"kind": "request", "dataset_id": dataset_id, "source": "official", "upstream_host": log_host,
@@ -1349,10 +1400,15 @@ class OfficialClient:
                 trace["http_status"] = status
                 if status in {408, 429, 500, 502, 503, 504} and attempt < 2:
                     error = RequestError(f"上游 HTTP {status}", retryable=True, stop_dataset=True)
+                elif status == 421 and attempt < 2:
+                    # Misdirected Request: the server will not answer for this
+                    # host on that connection. RFC 9110 allows a retry on a new one.
+                    error = RequestError(f"上游 HTTP 421（{host}，连接被拒绝服务该主机）", retryable=True, stop_dataset=True)
                 elif status == 403:
+                    message = forbidden_message(host, response)
                     ops_log.emit("request.failed", "WARN", **trace, error_code="permission", retryable=False,
-                                 message="上游拒绝访问（HTTP 403）")
-                    raise RequestError("上游拒绝访问（HTTP 403）。SEC 与 BLS 需要真实联系人 User-Agent", stop_dataset=True)
+                                 message=message)
+                    raise RequestError(message, stop_dataset=True)
                 else:
                     return response
             delay = min(2 ** attempt, 4)
