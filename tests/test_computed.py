@@ -3,7 +3,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import math
 import unittest
+from unittest.mock import patch
 
+from financedb import computed
 from financedb.catalog import load_profiles, needs_tushare
 from financedb.computed import (
     TECH_DAYS, bullion_change_rows, compute_crowding, compute_etf_entry, compute_factor_history, compute_gsr,
@@ -393,6 +395,35 @@ class ComputedIngestTest(unittest.TestCase):
         metal = self.store.query_rows(self.profiles["metal_indicator_daily"], limit=1)["rows"][0]
         self.assertEqual(metal["gsr"], "80")
         self.assertIsNone(metal.get("xau_percentile_250d"))
+
+    def test_equity_inputs_are_read_in_code_batches(self):
+        days = trading_days(date(2024, 1, 2), 30)
+        codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ", "600000.SH"]
+        self.seed("daily", [{k: v for k, v in bar(day, 10 + i * 0.1 + n).items() if k != "_date"}
+                            | {"ts_code": code, "amount": 1, "change": 0, "pct_chg": 0}
+                            for n, code in enumerate(codes) for i, day in enumerate(days)])
+        # 000003.SZ has no factors; 600001.SH has factors but no bars.
+        self.seed("adj_factor", [{"ts_code": code, "trade_date": day.strftime("%Y%m%d"), "adj_factor": 1}
+                                 for code in [*codes[:2], *codes[3:], "600001.SH"] for day in days])
+        profile = {**self.profiles["equity_tech_indicator"], "history_start": "2024-01-01"}
+        params = {"market": "A", "start_date": days[10].strftime("%Y%m%d"), "end_date": days[-1].strftime("%Y%m%d")}
+        scans = []
+        original = self.store.scan_rows
+
+        def recording_scan(dataset_id, fields, **kwargs):
+            scans.append((dataset_id, kwargs.get("codes")))
+            return original(dataset_id, fields, **kwargs)
+
+        with patch.object(self.store, "scan_rows", recording_scan), patch.object(computed, "TECH_CODE_BATCH", 2):
+            rows = computed._equity_rows(self.store, profile, params, None)
+        self.assertEqual(scans, [(table, batch) for batch in (codes[:2], codes[2:4], codes[4:])
+                                 for table in ("daily", "adj_factor")])
+
+        with patch.object(computed, "TECH_CODE_BATCH", 1000):
+            whole = computed._equity_rows(self.store, profile, params, None)
+        self.assertEqual(rows, whole)
+        self.assertEqual(sorted({row["ts_code"] for row in rows}), [*codes[:2], *codes[3:]])
+        self.assertEqual(len(rows), 4 * 20)
 
     def test_gold_factors_read_local_inputs(self):
         days = trading_days(date(2024, 1, 2), 3)

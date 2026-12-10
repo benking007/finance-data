@@ -34,6 +34,9 @@ NAN = float("nan")
 TECH_DAYS = 120
 # Calendar span that holds 120 bars for instruments with ordinary suspensions.
 TECH_LOOKBACK_DAYS = 550
+# Codes per input query, so each read stays on the (code, date) index and the
+# server sorts only that batch instead of a market's whole lookback window.
+TECH_CODE_BATCH = 200
 EQUITY_MARKETS = {
     # market: (daily table, factor table, factor field, volume in shares rather than hands)
     "A": ("daily", "adj_factor", "adj_factor", False),
@@ -322,14 +325,21 @@ def _equity_rows(store, profile, params, cancelled):
     first, last = _window(profile, params)
     daily_table, factor_table, factor_field, _ = EQUITY_MARKETS[market]
     scan_start = first - timedelta(days=TECH_LOOKBACK_DAYS)
-    bars = store.scan_rows(daily_table, ("ts_code", "trade_date", *PRICE_FIELDS, "vol"),
-                           start=scan_start, end=last)
-    factors = store.scan_rows(factor_table, ("ts_code", "trade_date", factor_field), start=scan_start, end=last)
+    codes = store.instrument_values(daily_table)
     rows = []
-    for code, code_bars, code_factors in _join(bars, factors, "ts_code"):
+    for offset in range(0, len(codes), TECH_CODE_BATCH):
         _check_cancelled(cancelled)
-        rows.extend(equity_rows_for_code(code, market, code_bars, code_factors, factor_field,
-                                         first=_iso(first), last=_iso(last)))
+        batch = codes[offset:offset + TECH_CODE_BATCH]
+        # Read each batch to the end before the next query so only one pooled
+        # connection is held and no server-side cursor waits on the other.
+        bars = list(store.scan_rows(daily_table, ("ts_code", "trade_date", *PRICE_FIELDS, "vol"),
+                                    start=scan_start, end=last, codes=batch))
+        factors = list(store.scan_rows(factor_table, ("ts_code", "trade_date", factor_field),
+                                       start=scan_start, end=last, codes=batch))
+        for code, code_bars, code_factors in _join(bars, factors, "ts_code"):
+            _check_cancelled(cancelled)
+            rows.extend(equity_rows_for_code(code, market, code_bars, code_factors, factor_field,
+                                             first=_iso(first), last=_iso(last)))
     return rows
 
 
