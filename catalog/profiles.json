@@ -32585,7 +32585,7 @@
       "category": "股票数据",
       "doc_id": 274,
       "doc_url": "https://tushare.pro/document/2?doc_id=274",
-      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。",
+      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。整日触顶时按当日中央结算系统持股汇总里的代码逐个补采。",
       "api_name": "ccass_hold_detail",
       "mode": "history",
       "key": [
@@ -32645,8 +32645,13 @@
         "calendar_dataset": "hk_tradecal",
         "date_param": "trade_date",
         "code_param": "ts_code",
+        "cap_split": ["ts_code"],
+        "date_cap_code_source": "ccass_hold",
         "incremental_include_today": false,
         "incremental_next_day_release_time": "09:30"
+      },
+      "quota": {
+        "per_minute": 300
       },
       "date_field": "trade_date",
       "code_field": "ts_code",
