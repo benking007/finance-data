@@ -93,6 +93,39 @@ Unit:100 Million Yuan
 各项存款 100.5 101.2
 资金运用总计 200 201
 """
+# Layout of the 2026 PBOC table (pypdf layout text): Chinese and English labels,
+# repeated sub-items under different parents, fewer months than columns.
+CREDIT_2026 = """                金融机构人民币信贷收支表
+Summary of Sources And Uses of Credit Funds of Financial Institutions（in RMB）
+                                                   单位：亿元
+                                       Unit:100 Million Yuan
+   项目 Item                         2026.01         2026.02        2026.03
+来源方项目\xa0Funds\xa0Sources
+一、各项存款\xa0Total\xa0Deposits                 300     310
+        （一）境内存款\xa0Domestic\xa0Deposits     290     300
+                  1.住户存款\xa0Deposits\xa0of\xa0Households   150   160
+                   （1）活期存款\xa0Demand\xa0\xa0Deposits       40    41
+                  2.非金融企业存款\xa0Deposits\xa0of\xa0Non-financial\xa0Enterprises   80  81
+                  （1）活期存款\xa0Demand\xa0\xa0Deposits       20    21
+资金来源总计\xa0Total\xa0Funds\xa0Sources          500     510
+运用方项目\xa0Funds\xa0Uses
+一、各项贷款\xa0Total\xa0Loans                     400     410
+                  （1）短期贷款\xa0Short-term\xa0\xa0Loans   30   31
+消费贷款\xa0Consumption\xa0Loans                     10      11
+（2）\xa0中长期贷款\xa0Mid\xa0&\xa0Long-term\xa0\xa0Loans   50   51
+消费贷款\xa0Consumption\xa0Loans                     12      13
+五、中央银行外汇占款Foreign Exchange                 7       8
+资金运用总计\xa0Total\xa0Funds\xa0Uses            500     510
+注：1.本表机构包括中国人民银行。 2026 1
+"""
+# The monthly NBS release since 2026: the month is only in the title, the
+# table row carries the section number 六.
+TRADE_MONTHLY = page("10月份国民经济运行总体平稳 - 国家统计局", """
+<p>（2026年11月16日）国家统计局 10月份，货物进出口总额48683亿元。</p><table>
+<tr><td>六、进出口总额（亿元）</td><td>48683</td><td>31.2</td><td>448100</td><td>20.0</td></tr>
+<tr><td>出口额</td><td>27905</td><td>28.7</td><td>259866</td><td>17.6</td></tr>
+<tr><td>进口额</td><td>20778</td><td>34.7</td><td>188234</td><td>23.6</td></tr></table>
+<p>注：2.进出口数据来源于海关总署。</p>""", published="2026-11-16")
 PBOC = '<html><table><tr><td>金融机构人民币信贷收支表</td><td><a href="https://www.pbc.gov.cn/credit.pdf">下载</a></td></tr><tr><td>存款类金融机构人民币信贷收支表</td><td><a href="https://www.pbc.gov.cn/other.pdf">下载</a></td></tr></table></html>'
 
 
@@ -156,6 +189,19 @@ class NextOfficialTest(unittest.TestCase):
         credit = parse_credit_text(CREDIT)
         self.assertEqual(credit[0]["item_code"], "各项存款")
         self.assertTrue(all(row["unit"] == "亿元" for row in credit))
+        credit = parse_credit_text(CREDIT_2026)
+        by_code = {(row["item_code"], row["period_end"]): row for row in credit}
+        self.assertEqual({row["period_end"] for row in credit}, {"2026-01-31", "2026-02-28"})
+        self.assertEqual(by_code[("各项存款/境内存款/住户存款/活期存款", "2026-02-28")]["value"], "41")
+        self.assertEqual(by_code[("各项存款/境内存款/非金融企业存款/活期存款", "2026-01-31")]["value"], "20")
+        self.assertEqual(by_code[("各项贷款/中长期贷款/消费贷款", "2026-01-31")]["value"], "12")
+        self.assertEqual(by_code[("资金来源总计", "2026-01-31")]["item_name"], "资金来源总计")
+        self.assertEqual(by_code[("资金运用总计", "2026-02-28")]["value"], "510")
+        self.assertFalse(any("Deposits" in row["item_name"] for row in credit))
+        monthly = {row["indicator_code"]: row for row in parse_trade(TRADE_MONTHLY)}
+        self.assertEqual(monthly["210032348"]["period_end"], "2026-10-31")
+        self.assertEqual(monthly["210032348"]["value"], "7127")
+        self.assertEqual(parse_trade(page("新动能持续壮大 - 国家统计局", "<table><tr><td>工业增加值</td><td>1</td></tr></table>")), [])
         tight = parse_tight_oil(xlsx([("tight", [
             ["note"],
             ["Short-Term Energy Outlook, March 2024"],

@@ -8,7 +8,7 @@ fixtures and do not call these hosts.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from urllib.parse import urlencode, urljoin, urlsplit
 from zoneinfo import ZoneInfo
@@ -73,6 +73,13 @@ EIA_STOCKS = {
     "WCSSTUS1": ("美国战略储备原油库存", "Thousand Barrels", "Weekly U.S. Ending Stocks of Crude Oil in SPR", "千桶"),
     "WDISTUS1": ("美国馏分油库存", "Thousand Barrels", "Weekly U.S. Ending Stocks of Distillate Fuel Oil", "千桶"),
 }
+# ir.eia.gov/ngs/ngshistory.xls is a BIFF .xls behind a signed CloudFront
+# redirect; the dnav page carries the same weekly Lower 48 series as HTML.
+EIA_GAS_URL = "https://www.eia.gov/dnav/ng/hist/nw2_epg0_swo_r48_bcfw.htm"
+EIA_GAS = (
+    "L48_BCF", "美国本土48州地下工作气库存", "Billion Cubic Feet",
+    "Lower 48 States Natural Gas Working Underground Storage", "十亿立方英尺",
+)
 # Locked to the 2021+ increment template, total excluded. A different header fails the period.
 SF_FLOW_ITEMS = (
     "人民币贷款",
@@ -90,7 +97,11 @@ SF_FLOW_ITEMS = (
 )
 HUBEI_PINNED = "https://rst.hubei.gov.cn/zfxxgk/fdzdgknr/tjxx/2026_tjxx/202608/t20260805_5989346.shtml"
 HUBEI_INDEX = "https://rst.hubei.gov.cn/zfxxgk/fdzdgknr/tjxx/"
-LME_LANDING = "https://www.lme.com/Market-data/Reports-and-data/Warehouse-and-stocks-reports/Stocks-summary"
+LME_WORKBOOK = (
+    "https://www.lme.com/-/media/Files/Data/Reports-and-data/Warehouse-and-stock-reports/"
+    "Stocks-summary/Stocks-{month}-{year}.xlsx"
+)
+LME_LOOKBACK_MONTHS = 3
 SPDR_ARCHIVE = "https://api.spdrgoldshares.com/api/v1/historical-archive"
 ISHARES = {
     "IAU": "https://www.ishares.com/us/products/239561/iau-ishares-gold-trust-fund",
@@ -149,6 +160,12 @@ def _obs_date(value) -> str:
             return _end_month(observed.year, observed.month)
         return observed.isoformat()
     return ""
+
+
+def _excel_day(serial: float) -> str:
+    if not serial.is_integer() or not 20000 < serial < 80000:
+        return ""
+    return (date(1899, 12, 30) + timedelta(days=int(serial))).isoformat()
 
 
 def _sheet_rows(raw: bytes, name: str) -> list[list]:
@@ -358,6 +375,15 @@ def parse_cftc_other(payload) -> list[dict]:
 
 def parse_eia_stock_page(raw: str, series_id: str) -> list[dict]:
     label, english_unit, heading, unit = EIA_STOCKS[series_id]
+    return _eia_leaf_rows(raw, series_id, label, english_unit, heading, unit)
+
+
+def parse_gas_storage_page(raw: str) -> list[dict]:
+    """Read the Lower 48 working gas page; it has the petroleum leaf layout."""
+    return _eia_leaf_rows(raw, *EIA_GAS)
+
+
+def _eia_leaf_rows(raw: str, series_id: str, label: str, english_unit: str, heading: str, unit: str) -> list[dict]:
     page = parse_html(raw)
     title = " ".join("".join(page.title).split())
     if heading not in title or english_unit not in title:
@@ -399,41 +425,6 @@ def parse_eia_stock_page(raw: str, series_id: str) -> list[dict]:
     return _unique(output, ("series_id", "obs_date"))
 
 
-def parse_gas_storage(raw: bytes) -> list[dict]:
-    _blob, sheets = read_xlsx(raw)
-    rows = next((table for table in sheets.values() if table), None)
-    if not rows:
-        raise IngestError("天然气库存工作簿是空的")
-    header_index = next((
-        index for index, row in enumerate(rows)
-        if any(str(cell or "").strip() == "Lower 48" for cell in row)
-    ), None)
-    if header_index is None:
-        raise IngestError("天然气库存工作簿没有本土 48 州合计列")
-    header = [str(cell or "").strip() for cell in rows[header_index]]
-    total_at = header.index("Lower 48")
-    date_at = next((index for index, name in enumerate(header) if name.lower() in {"date", "week", "week ending"}), 0)
-    output = []
-    for row in rows[header_index + 1:]:
-        if date_at >= len(row) or total_at >= len(row):
-            continue
-        observed = _obs_date(row[date_at])
-        value = _decimal(row[total_at])
-        if not observed or value is None:
-            continue
-        output.append({
-            "series_id": "L48_BCF",
-            "series_title": "美国本土48州地下工作气库存",
-            "obs_date": observed,
-            "value": _num(value),
-            "unit": "十亿立方英尺",
-            "source": "EIA",
-        })
-    if not output:
-        raise IngestError("天然气库存工作簿没有合计观测")
-    return _unique(output, ("series_id", "obs_date"))
-
-
 def parse_lme_stock(raw: bytes) -> list[dict]:
     rows = _sheet_rows(raw, "Closing Stock")
     header = next((row for row in rows if row and "BusinessDate" in [str(cell) for cell in row]), None)
@@ -446,7 +437,8 @@ def parse_lme_stock(raw: bytes) -> list[dict]:
     seen = set()
     for row in rows:
         stamp = row[positions["BusinessDate"]] if positions["BusinessDate"] < len(row) else None
-        observed = _obs_date(stamp)
+        # The live workbooks store BusinessDate as an Excel serial day number.
+        observed = _excel_day(stamp) if isinstance(stamp, float) else _obs_date(stamp)
         if not observed:
             continue
         if observed in seen:
@@ -1026,40 +1018,65 @@ def _query_cftc(client, dataset_id, start, end, cancelled):
     return _clip(_unique(rows, ("market_code", "report_date")) if rows else [], "report_date", start, end)
 
 
+def lme_workbook_url(year: int, month: int) -> str:
+    return LME_WORKBOOK.format(month=date(year, month, 1).strftime("%B"), year=year)
+
+
+def _lme_workbook(client, dataset_id, year: int, month: int, cancelled):
+    """Return the month's workbook, or None when LME has not published it.
+
+    A missing workbook is a 302 to /system-pages/404-page, and that page sits
+    behind the Cloudflare challenge, so redirects are not followed.
+    """
+    response = client._send(dataset_id, "GET", lme_workbook_url(year, month), cancelled=cancelled, follow_redirects=False)
+    if response.status_code == 404 or (
+        response.is_redirect and "404" in response.headers.get("location", "")
+    ):
+        return None
+    _require(response, "LME")
+    if not response.content.startswith(b"PK"):
+        raise IngestError("LME 月度库存不是 xlsx 工作簿")
+    return parse_lme_stock(response.content)
+
+
+def _months(first: date, last: date):
+    year, month = first.year, first.month
+    while (year, month) <= (last.year, last.month):
+        yield year, month
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+
+
 def _query_lme(client, dataset_id, start, end, cancelled):
-    landing = _get(client, dataset_id, LME_LANDING, cancelled, "LME")
-    if landing is None:
-        raise RequestError("LME 库存落地页不存在", stop_dataset=True)
-    page = parse_html(_text_response(landing))
-    candidates = []
-    for href, title in page.links:
-        match = re.search(r"Stocks ([A-Za-z]+) (20\d{2})", title)
-        if match and href.lower().split("?")[0].endswith(".xlsx"):
-            when = datetime.strptime(match.group(1) + " " + match.group(2), "%B %Y").date()
-            candidates.append((when, urljoin(LME_LANDING, href)))
-    if not candidates:
-        raise IngestError("LME 落地页没有月度库存工作簿")
-    newest = max(candidates)[1]
-    latest = _get(client, dataset_id, newest, cancelled, "LME")
-    if latest is None:
-        raise RequestError("LME 最新工作簿不存在", stop_dataset=True)
-    latest_rows = parse_lme_stock(latest.content)
-    last_day = max(row["trade_date"] for row in latest_rows)
-    if (_today() - date.fromisoformat(last_day)).days > 90:
+    # The Stocks summary landing page is behind a Cloudflare challenge. The
+    # monthly workbooks under /-/media/ are not, so they are addressed by name.
+    today = _today()
+    newest = None
+    for back in range(LME_LOOKBACK_MONTHS):
+        year, month = today.year, today.month - back
+        while month < 1:
+            year, month = year - 1, month + 12
+        newest_rows = _lme_workbook(client, dataset_id, year, month, cancelled)
+        if newest_rows is not None:
+            newest = (year, month)
+            break
+    if newest is None:
+        raise IngestError(f"LME 最近 {LME_LOOKBACK_MONTHS} 个月都没有月度库存工作簿")
+    last_day = max(row["trade_date"] for row in newest_rows)
+    if (today - date.fromisoformat(last_day)).days > 90:
         raise IngestError("LME 最新公开库存超过 90 天")
-    rows = list(latest_rows)
-    for when, url in candidates:
-        if url == newest or when.year < start.year - 1 or when > end:
+    rows = list(newest_rows)
+    skipped = []
+    for year, month in _months(start, min(end, today)):
+        if (year, month) >= newest:
             continue
-        if when.year > end.year or (when.year == end.year and when.month > end.month and when > end):
+        monthly = _lme_workbook(client, dataset_id, year, month, cancelled)
+        if monthly is None:
+            # LME never posted some months (December 2025). The other months
+            # still complete the window; the gap is noted on the partition.
+            skipped.append(f"LME {year} 年 {month} 月库存工作簿不存在，已跳过：{lme_workbook_url(year, month)}")
             continue
-        if date(when.year, when.month, 1) > end:
-            continue
-        response = _get(client, dataset_id, url, cancelled, "LME")
-        if response is None:
-            raise RequestError("LME 月度工作簿不存在", stop_dataset=True)
-        rows.extend(parse_lme_stock(response.content))
-    return _clip(_unique(rows, ("metal_code", "trade_date")), "trade_date", start, end)
+        rows.extend(monthly)
+    return SourceRows(_clip(_unique(rows, ("metal_code", "trade_date")), "trade_date", start, end), skipped)
 
 
 def _query_hubei(client, dataset_id, start, end, cancelled):
@@ -1177,10 +1194,10 @@ def query_remaining(client, dataset_id, api_name, profile, params, cancelled):
             if response is None:
                 raise RequestError(f"EIA 周度页面不存在（{series_id}）", stop_dataset=True)
             rows.extend(parse_eia_stock_page(_text_response(response), series_id))
-        gas = _get(client, dataset_id, "https://ir.eia.gov/ngs/ngshistory.xls", cancelled, "EIA")
+        gas = _get(client, dataset_id, EIA_GAS_URL, cancelled, "EIA")
         if gas is None:
-            raise RequestError("EIA 天然气库存工作簿不存在", stop_dataset=True)
-        rows.extend(parse_gas_storage(gas.content))
+            raise RequestError("EIA 天然气库存页面不存在", stop_dataset=True)
+        rows.extend(parse_gas_storage_page(_text_response(gas)))
         return _clip(rows, "obs_date", start, end)
     if api_name == "lme_closing_stock":
         return _query_lme(client, dataset_id, start, end, cancelled)
