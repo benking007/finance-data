@@ -119,7 +119,10 @@
           <h1>数据运营</h1>
           <p>管理上游凭证、离线采集、数据走查和定时增量。</p>
         </div>
-        <button type="button" id="ops-refresh" class="button">刷新状态</button>
+        <div class="page-header-actions">
+          <button type="button" id="ops-settings-toggle" class="button" aria-controls="settings-panel" aria-expanded="false">参数配置</button>
+          <button type="button" id="ops-refresh" class="button">刷新状态</button>
+        </div>
       </header>
       <p class="notice" id="ops-demo" hidden>当前为演示库。请打开正式本地数据库以配置 Token 和运行采集。</p>
       <p id="ops-status" class="feedback" role="status"></p>
@@ -130,6 +133,26 @@
         </div>
         <button class="button" id="ops-alert-view" type="button">查看告警</button>
       </div>
+
+      <section class="panel settings-panel" id="settings-panel" aria-labelledby="settings-heading" hidden>
+        <div class="ops-card-header">
+          <div>
+            <h2 id="settings-heading">参数配置</h2>
+            <p class="fine muted">生效优先级：界面设置 &gt; 环境变量 &gt; 默认值。保存后新任务立即使用新值，运行中的任务不受影响。</p>
+          </div>
+          <span id="settings-state" class="state-pill">加载中</span>
+        </div>
+        <form id="settings-form" class="ops-card-body" autocomplete="off" novalidate>
+          <p id="settings-resources" class="fine muted"></p>
+          <div id="settings-table" class="settings-table"></div>
+          <div id="settings-risks" class="settings-risks" aria-live="polite"></div>
+          <div class="settings-footer">
+            <button type="button" id="settings-reset-all" class="button">全部恢复默认</button>
+            <button type="submit" id="settings-save" class="primary">保存</button>
+          </div>
+          <p id="settings-feedback" class="feedback" role="status"></p>
+        </form>
+      </section>
 
       <section class="panel database-panel" aria-labelledby="database-target-heading">
         <div class="ops-card-header">
@@ -442,6 +465,7 @@
                 <option value="freshness">新鲜度</option>
                 <option value="audit">走查补齐</option>
                 <option value="target">目标库</option>
+                <option value="config">参数配置</option>
                 <option value="system">系统</option>
               </select>
             </label>

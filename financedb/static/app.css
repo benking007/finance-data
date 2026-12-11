@@ -281,6 +281,34 @@ tr:nth-child(even) td { background: #f9fbff; }
 .ops-alerts td:nth-child(6) { min-width: 16rem; overflow-wrap: anywhere; }
 .ops-alert-actions { display: flex; gap: .6rem; white-space: nowrap; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.page-header-actions { display: flex; flex-wrap: wrap; gap: .55rem; }
+.settings-panel { margin-bottom: 1rem; }
+.settings-panel .ops-card-header p { margin-top: .3rem; }
+.settings-table { overflow-x: auto; border: 1px solid var(--faint); border-radius: .62rem; }
+.settings-grid { width: 100%; min-width: 960px; border-collapse: collapse; }
+.settings-grid td { font-size: .92rem; }
+.settings-grid td:first-child { min-width: 11rem; }
+.settings-grid td:first-child strong, .settings-grid td:first-child code { display: block; }
+.settings-grid td:first-child code { margin-top: .15rem; overflow-wrap: anywhere; }
+.settings-grid td:last-child { min-width: 16rem; color: #4a4e57; }
+.settings-group th { padding-top: .7rem; color: var(--ink); background: #fafbfd; font-size: .9rem; }
+.settings-grid tr.changed td { background: #f4f8ff; }
+.settings-grid tr.invalid td { background: #fff4f2; }
+.setting-value strong { font-size: 1.02rem; }
+.setting-note { display: block; margin-top: .2rem; color: var(--muted); font-size: .8rem; }
+.setting-note.warning { color: #855b1c; }
+.setting-restart { display: inline-block; margin-top: .3rem; padding: .05rem .4rem; border-radius: .3rem; color: #855b1c; background: #fff8e8; border: 1px solid #f1d7a3; font-size: .78rem; font-weight: 620; }
+.setting-source { display: flex; flex-direction: column; align-items: flex-start; gap: .2rem; }
+.setting-source + .fine { display: block; margin-top: .35rem; }
+.setting-control { white-space: nowrap; }
+.setting-control input { width: 7.5rem; margin-right: .45rem; }
+.setting-control input[aria-invalid=true] { border-color: #d2574b; }
+.settings-risks ul { margin: .85rem 0 0; padding-left: 1.2rem; }
+.settings-risks p { margin-top: .85rem; }
+.settings-risk { margin: .3rem 0; font-size: .92rem; }
+.settings-risk.warning { color: #8a4b12; }
+.settings-risk.info { color: var(--muted); }
+.settings-footer { display: flex; justify-content: flex-end; gap: .6rem; margin-top: .9rem; }
 @media (max-width: 940px) {
   .workspace { grid-template-columns: 1fr; }
   .dataset-navigation { max-height: 320px; }

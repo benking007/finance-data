@@ -131,7 +131,7 @@ class P1FixesTest(unittest.TestCase):
 
         observed_calls = []
 
-        def fake_open(url, *, verify_tls=False, create_missing=False):
+        def fake_open(url, *, verify_tls=False, create_missing=False, pool_options=None):
             observed_calls.append((url, verify_tls, create_missing))
             store = Store("sqlite://")
             store.initialize()
@@ -146,7 +146,7 @@ class P1FixesTest(unittest.TestCase):
 
         captured_stores = []
 
-        def fake_store_factory(url):
+        def fake_store_factory(url, pool_options=None):
             mock_store = MagicMock()
             mock_store.url = url
             mock_store.engine = MagicMock()

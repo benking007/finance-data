@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security
@@ -25,7 +25,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, StrictInt
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -143,6 +143,11 @@ class TableRefreshInput(BaseModel):
 
 class CodeMigrationInput(BaseModel):
     preview_id: str = Field(min_length=1, max_length=64)
+
+
+class SettingsInput(BaseModel):
+    values: dict[Annotated[str, Field(max_length=64)], StrictInt | None] = Field(min_length=1, max_length=32)
+    confirm: bool = Field(default=False, strict=True)
 
 
 class TableScheduleInput(TableRefreshInput):
@@ -894,6 +899,20 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         def ops_clear_token(request: Request):
             run_operation(editable_operations(request).clear_token)
             return ops_state(request)
+
+        @app.get("/ops/settings", include_in_schema=False)
+        def ops_settings_state(request: Request):
+            require_user(request, admin=True)
+            if request.app.state.jobs is None:
+                raise HTTPException(404, "当前没有运营工作台")
+            return request.app.state.jobs.settings_state()
+
+        @app.put("/ops/settings", include_in_schema=False)
+        def ops_update_settings(input_data: SettingsInput, request: Request):
+            jobs = editable_operations(request)
+            user = require_user(request, admin=True)
+            return run_operation(jobs.update_settings, input_data.values, user=user["username"],
+                                 confirm=input_data.confirm)
 
         @app.post("/ops/jobs", status_code=202, include_in_schema=False)
         def ops_start_job(input_data: JobInput, request: Request):

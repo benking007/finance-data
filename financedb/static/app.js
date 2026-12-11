@@ -2317,8 +2317,226 @@ async function performOperation(path, method, body, success, target = "ops-statu
   }
 }
 
+const settingsUi = {state: null, drafts: new Map(), busy: false};
+const settingSources = {ui: ["界面设置", "busy"], env: ["环境变量", "warning"], default: ["默认值", ""]};
+
+function settingSource(source, envName) {
+  const [label, tone] = settingSources[source] || [source, ""];
+  const wrap = node("span", undefined, "setting-source");
+  const badge = node("span", label, "state-pill");
+  badge.dataset.state = tone;
+  wrap.append(badge);
+  if (source === "env" && envName) wrap.append(node("code", envName, "fine"));
+  return wrap;
+}
+
+function settingDraft(row) {
+  if (!settingsUi.drafts.has(row.key)) return {value: row.saved_value, changed: false};
+  const draft = settingsUi.drafts.get(row.key);
+  if (draft === null) return {value: row.env_value ?? row.default, changed: row.ui_value !== null, reset: true};
+  return {value: draft, changed: draft !== row.saved_value};
+}
+
+function settingInvalid(row, value) {
+  return !Number.isInteger(value) || value < row.minimum || value > row.maximum;
+}
+
+function renderSettingsRisks(risks) {
+  const target = element("settings-risks");
+  target.replaceChildren();
+  if (!risks?.length) {
+    target.append(node("p", "当前组合没有发现资源风险。", "fine muted"));
+    return;
+  }
+  const list = node("ul");
+  for (const risk of risks) list.append(node("li", risk.message, `settings-risk ${risk.level}`));
+  target.append(list);
+}
+
+function renderSettings(state) {
+  settingsUi.state = state;
+  const editable = !app.config.demo && !settingsUi.busy;
+  const resources = state.resources || {};
+  const memory = resources.memory_bytes ? `${(resources.memory_bytes / 1024 ** 3).toFixed(1)} GB 内存` : "内存未知";
+  element("settings-resources").textContent = `本机 ${resources.cpu_count || "?"} 核 CPU，${memory}。`
+    + (state.discarded?.length ? ` 已忽略无效的界面设置：${state.discarded.join("、")}。` : "");
+  pill("settings-state", state.restart_pending ? "有待重启项" : "已生效", state.restart_pending ? "warning" : "ok");
+
+  const table = node("table", undefined, "settings-grid");
+  const head = node("tr");
+  for (const label of ["参数", "当前生效值", "来源", "默认值", "范围", "界面设置", "说明"]) {
+    const cell = node("th", label);
+    cell.scope = "col";
+    head.append(cell);
+  }
+  const thead = node("thead");
+  thead.append(head);
+  const body = node("tbody");
+  let group = "";
+  for (const row of state.settings) {
+    if (row.group !== group) {
+      group = row.group;
+      const line = node("tr", undefined, "settings-group");
+      const cell = node("th", group);
+      cell.colSpan = 7;
+      cell.scope = "colgroup";
+      line.append(cell);
+      body.append(line);
+    }
+    const draft = settingDraft(row);
+    const line = node("tr");
+    line.dataset.key = row.key;
+    if (draft.changed) line.classList.add("changed");
+
+    const name = node("td");
+    name.append(node("strong", row.label), node("code", row.env[0], "fine muted"));
+    if (row.restart) name.append(node("span", "需重启生效", "setting-restart"));
+
+    const current = node("td", undefined, "setting-value");
+    current.append(node("strong", String(row.value)));
+    if (row.pending) current.append(node("span", `已保存 ${row.saved_value}，重启后生效`, "setting-note warning"));
+    if (row.applied_value !== undefined) {
+      current.append(node("span", `受增量值限制，实际按 ${row.applied_value}`, "setting-note"));
+    }
+
+    const source = node("td");
+    source.append(settingSource(row.source, row.source_env));
+    if (row.pending) {
+      source.append(node("span", "保存值来自", "fine muted"), settingSource(row.saved_source, row.saved_env));
+    }
+
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = String(row.minimum);
+    input.max = String(row.maximum);
+    input.step = "1";
+    input.required = true;
+    input.value = String(draft.value);
+    input.disabled = !editable;
+    input.setAttribute("aria-label", `${row.label}（${row.minimum}–${row.maximum}）`);
+    input.addEventListener("input", () => {
+      const value = input.value === "" ? NaN : Number(input.value);
+      settingsUi.drafts.set(row.key, value);
+      const invalid = settingInvalid(row, value);
+      input.setAttribute("aria-invalid", String(invalid));
+      line.classList.toggle("changed", value !== row.saved_value);
+      line.classList.toggle("invalid", invalid);
+    });
+    const reset = node("button", "恢复默认", "link-button");
+    reset.type = "button";
+    reset.disabled = !editable || (row.ui_value === null && !settingsUi.drafts.has(row.key));
+    reset.title = row.env_value === null ? `恢复为默认值 ${row.default}` : `恢复为环境变量值 ${row.env_value}`;
+    reset.addEventListener("click", () => {
+      if (row.ui_value === null) settingsUi.drafts.delete(row.key);
+      else settingsUi.drafts.set(row.key, null);
+      renderSettings(settingsUi.state);
+    });
+    const control = node("td", undefined, "setting-control");
+    control.append(input, reset);
+    if (draft.reset) control.append(node("span", "保存后清除界面设置", "setting-note"));
+
+    line.append(name, current, source, node("td", String(row.default)), node("td", `${row.minimum}–${row.maximum}`),
+      control, node("td", row.description, "fine"));
+    body.append(line);
+  }
+  table.append(thead, body);
+  element("settings-table").replaceChildren(table);
+  renderSettingsRisks(state.risks);
+  element("settings-save").disabled = !editable;
+  element("settings-reset-all").disabled = !editable || !state.settings.some((row) => row.ui_value !== null);
+}
+
+function settingChanges() {
+  const changes = {};
+  for (const row of settingsUi.state?.settings || []) {
+    if (!settingsUi.drafts.has(row.key)) continue;
+    const draft = settingsUi.drafts.get(row.key);
+    if (draft === null) {
+      if (row.ui_value !== null) changes[row.key] = null;
+    } else if (settingInvalid(row, draft)) {
+      throw new Error(`「${row.label}」必须为 ${row.minimum} 至 ${row.maximum} 的整数`);
+    } else if (draft !== row.saved_value) {
+      changes[row.key] = draft;
+    }
+  }
+  return changes;
+}
+
+async function loadSettings() {
+  try {
+    renderSettings(await request("/ops/settings"));
+  } catch (error) {
+    pill("settings-state", "读取失败", "error");
+    feedback("settings-feedback", error.message, true);
+  }
+}
+
+async function saveSettings(changes, success) {
+  if (settingsUi.busy) return;
+  if (!Object.keys(changes).length) {
+    feedback("settings-feedback", "没有需要保存的修改。");
+    return;
+  }
+  settingsUi.busy = true;
+  renderSettings(settingsUi.state);
+  feedback("settings-feedback", "正在保存…");
+  let state = settingsUi.state;
+  let proposedRisks = null;
+  try {
+    let result = await request("/ops/settings", {method: "PUT", body: JSON.stringify({values: changes})});
+    if (!result.saved) {
+      const warnings = result.risks.filter((risk) => risk.level === "warning").map((risk) => `· ${risk.message}`);
+      if (!window.confirm(`这组参数有资源风险：\n${warnings.join("\n")}\n\n仍要保存吗？`)) {
+        proposedRisks = result.risks;
+        feedback("settings-feedback", "已取消保存，修改仍保留在表格中。");
+        return;
+      }
+      result = await request("/ops/settings", {method: "PUT", body: JSON.stringify({values: changes, confirm: true})});
+    }
+    settingsUi.drafts.clear();
+    state = result;
+    const restart = result.changes.some((change) => change.restart);
+    feedback("settings-feedback", result.changes.length
+      ? `${success}（${result.changes.length} 项）${restart ? "，部分参数需重启服务后生效" : ""}。`
+      : "参数没有变化。");
+  } catch (error) {
+    feedback("settings-feedback", error.message, true);
+  } finally {
+    settingsUi.busy = false;
+    renderSettings(state);
+    if (proposedRisks) renderSettingsRisks(proposedRisks);
+  }
+}
+
+element("ops-settings-toggle").addEventListener("click", (event) => {
+  const panel = element("settings-panel");
+  panel.hidden = !panel.hidden;
+  event.currentTarget.setAttribute("aria-expanded", String(!panel.hidden));
+  if (panel.hidden) return;
+  panel.scrollIntoView({behavior: "smooth", block: "start"});
+  void loadSettings();
+});
+element("settings-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  let changes;
+  try {
+    changes = settingChanges();
+  } catch (error) {
+    feedback("settings-feedback", error.message, true);
+    return;
+  }
+  void saveSettings(changes, "参数已保存，新任务将使用新值");
+});
+element("settings-reset-all").addEventListener("click", () => {
+  const rows = (settingsUi.state?.settings || []).filter((row) => row.ui_value !== null);
+  if (!rows.length || !window.confirm(`清除 ${rows.length} 项界面设置，恢复为环境变量或默认值？`)) return;
+  void saveSettings(Object.fromEntries(rows.map((row) => [row.key, null])), "已恢复默认");
+});
 element("refresh").addEventListener("click", loadCatalog);
-element("ops-refresh").addEventListener("click", pollOperations);
+element("ops-refresh").addEventListener("click", () => {
+  void pollOperations();
+  if (!element("settings-panel").hidden) void loadSettings();
+});
 element("ops-log-form").addEventListener("submit", (event) => {
   event.preventDefault();
   void loadOpsLog();

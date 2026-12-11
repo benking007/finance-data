@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import ops_log
+from . import ops_log, ops_settings
 from .business_tables import BusinessFieldError, business_tables, project_fields
 from .catalog import needs_tushare, retention_policy
 from .announcement_scope import (
@@ -218,44 +218,38 @@ def _worker_count(value, label="采集并发数"):
     raise ValueError(f"{label}必须为 1 至 16 的整数")
 
 
-DEFAULT_CATEGORY_WORKERS = 6
-DEFAULT_FETCH_WORKERS = 4
-DEFAULT_HISTORY_CATEGORY_WORKERS = 3
-DEFAULT_HISTORY_FETCH_WORKERS = 2
-# Columns × rows per page. The four *_factor_pro tables are 0.71–2.61 million; every other table is at most 0.375 million.
-WIDE_TABLE_VALUES = 500_000
+def _mode_workers(kind, mode, limits):
+    """``limits`` is a resolved ``ops_settings`` mapping; None reads the environment and defaults."""
+    limits = limits or ops_settings.resolve()
+    workers = limits[f"incremental_{kind}_workers"]
+    return workers if mode == "incremental" else min(workers, limits[f"history_{kind}_workers"])
 
 
-def _configured_workers(name, default):
-    return _worker_count(os.getenv(name, str(default)), name)
-
-
-def category_worker_count(mode="incremental"):
+def category_worker_count(mode="incremental", limits=None):
     """Tables collected at once in one job; history jobs never exceed the incremental limit."""
-    workers = _configured_workers("FINANCEDB_INGEST_CATEGORY_WORKERS", DEFAULT_CATEGORY_WORKERS)
-    if mode == "incremental":
-        return workers
-    return min(workers, _configured_workers("FINANCEDB_HISTORY_CATEGORY_WORKERS", DEFAULT_HISTORY_CATEGORY_WORKERS))
+    return _mode_workers("category", mode, limits)
 
 
-def fetch_worker_count(mode="incremental"):
+def fetch_worker_count(mode="incremental", limits=None):
     """Concurrent upstream requests per table; history jobs never exceed the incremental limit."""
-    workers = _configured_workers("FINANCEDB_INGEST_WORKERS", DEFAULT_FETCH_WORKERS)
-    if mode == "incremental":
-        return workers
-    return min(workers, _configured_workers("FINANCEDB_HISTORY_WORKERS", DEFAULT_HISTORY_FETCH_WORKERS))
+    return _mode_workers("fetch", mode, limits)
 
 
-def wide_table(profile):
-    return len(profile.get("fields") or ()) * (profile.get("row_limit") or 0) >= WIDE_TABLE_VALUES
+def table_size(profile):
+    return len(profile.get("fields") or ()) * (profile.get("row_limit") or 0)
 
 
-def table_fetch_workers(profile, workers):
+def wide_table(profile, limits=None):
+    return table_size(profile) >= (limits or ops_settings.resolve())["wide_table_values"]
+
+
+def table_fetch_workers(profile, workers, limits=None):
     """Wide pages are fetched one at a time; official and computed sources keep the history limit."""
-    if wide_table(profile):
+    limits = limits or ops_settings.resolve()
+    if wide_table(profile, limits):
         return 1
     if not needs_tushare(profile):
-        return min(workers, fetch_worker_count("history"))
+        return min(workers, fetch_worker_count("history", limits))
     return workers
 
 
@@ -272,19 +266,8 @@ class RateLimiter:
 
     @classmethod
     def from_environment(cls) -> RateLimiter:
-        name = "FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE"
-        if name not in os.environ:
-            name = "FINANCEDB_TUSHARE_REQUESTS_PER_MINUTE"
-        configured = os.environ.get(name)
-        if configured is None:
-            return cls()
-        try:
-            value = int(configured)
-            if value > 0:
-                return cls(value)
-        except ValueError:
-            pass
-        raise ValueError(f"{name} 必须为正整数")
+        configured = ops_settings.environment_value(ops_settings.BY_KEY["tushare_requests_per_minute"])
+        return cls(configured[0]) if configured else cls()
 
     def defer_endpoint(self, profile: Mapping[str, Any], per_minute: int) -> None:
         endpoint = profile["api_name"]
@@ -2781,12 +2764,15 @@ def run_ingestion(
     refresh_dataset: str | None = None,
     scheduled_snapshot_after: Mapping[str, datetime] | None = None,
     dataset_gate: Callable[[str, Cancelled], ContextManager[tuple[str, str] | None]] | None = None,
+    settings: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Run ready datasets by category and commit each dataset in plan order.
 
     ``dataset_gate`` wraps each table; it yields ``None`` to run it, or a ``(status, message)``
-    pair to record that table without collecting it.
+    pair to record that table without collecting it. ``settings`` is the resolved ``ops_settings``
+    snapshot the job started with.
     """
+    settings = settings or ops_settings.resolve()
     if mode not in ("sample", "history", "incremental"):
         raise ValueError(f"未知采集模式 {mode}")
     if auditor is not None and mode != "incremental":
@@ -3096,7 +3082,7 @@ def run_ingestion(
                     universe=verified_universe, dated_universe=verified_date_universe, report_size=meter.set_planned,
                     allow_range_probes=max_partitions is None,
                 )
-                planned, _ = runner.pull_all(partitions, table_fetch_workers(profile, workers))
+                planned, _ = runner.pull_all(partitions, table_fetch_workers(profile, workers, settings))
                 meter.planned = meter.completed + meter.skipped + meter.failed
                 if meter.failed:
                     meter.status = "partial" if meter.completed or meter.skipped or meter.rows else "failed"
