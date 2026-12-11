@@ -155,7 +155,8 @@ class CategorySchedulerTest(unittest.TestCase):
                 return []
 
         with (patch("financedb.ops.load_profiles", return_value=profiles),
-              patch.dict(os.environ, {"FINANCEDB_INGEST_CATEGORY_WORKERS": "16"})):
+              patch.dict(os.environ, {"FINANCEDB_INGEST_CATEGORY_WORKERS": "16",
+                                      "FINANCEDB_HISTORY_CATEGORY_WORKERS": "16"})):
             manager = self.manager(client_factory=lambda token: Client())
             self.addCleanup(release.set)
             manager.set_token("synthetic-full-token")

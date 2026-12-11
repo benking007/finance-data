@@ -31,7 +31,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from . import ops_log
 from .business_tables import BusinessFieldError, business_tables, project_fields
-from .catalog import retention_policy
+from .catalog import needs_tushare, retention_policy
 from .announcement_scope import (
     AnnouncementScopeError, SCOPE_OPERATION, SCOPE_RETRY_COOLDOWN, SCOPE_SOURCE, SCOPE_VERSION,
     directory_label, fetch_exchange_codes, valid_codes,
@@ -218,13 +218,45 @@ def _worker_count(value, label="采集并发数"):
     raise ValueError(f"{label}必须为 1 至 16 的整数")
 
 
-DEFAULT_CATEGORY_WORKERS = 3
-DEFAULT_FETCH_WORKERS = 2
+DEFAULT_CATEGORY_WORKERS = 6
+DEFAULT_FETCH_WORKERS = 4
+DEFAULT_HISTORY_CATEGORY_WORKERS = 3
+DEFAULT_HISTORY_FETCH_WORKERS = 2
+# Columns × rows per page. The four *_factor_pro tables are 0.71–2.61 million; every other table is at most 0.375 million.
+WIDE_TABLE_VALUES = 500_000
 
 
-def category_worker_count():
-    name = "FINANCEDB_INGEST_CATEGORY_WORKERS"
-    return _worker_count(os.getenv(name, str(DEFAULT_CATEGORY_WORKERS)), name)
+def _configured_workers(name, default):
+    return _worker_count(os.getenv(name, str(default)), name)
+
+
+def category_worker_count(mode="incremental"):
+    """Tables collected at once in one job; history jobs never exceed the incremental limit."""
+    workers = _configured_workers("FINANCEDB_INGEST_CATEGORY_WORKERS", DEFAULT_CATEGORY_WORKERS)
+    if mode == "incremental":
+        return workers
+    return min(workers, _configured_workers("FINANCEDB_HISTORY_CATEGORY_WORKERS", DEFAULT_HISTORY_CATEGORY_WORKERS))
+
+
+def fetch_worker_count(mode="incremental"):
+    """Concurrent upstream requests per table; history jobs never exceed the incremental limit."""
+    workers = _configured_workers("FINANCEDB_INGEST_WORKERS", DEFAULT_FETCH_WORKERS)
+    if mode == "incremental":
+        return workers
+    return min(workers, _configured_workers("FINANCEDB_HISTORY_WORKERS", DEFAULT_HISTORY_FETCH_WORKERS))
+
+
+def wide_table(profile):
+    return len(profile.get("fields") or ()) * (profile.get("row_limit") or 0) >= WIDE_TABLE_VALUES
+
+
+def table_fetch_workers(profile, workers):
+    """Wide pages are fetched one at a time; official and computed sources keep the history limit."""
+    if wide_table(profile):
+        return 1
+    if not needs_tushare(profile):
+        return min(workers, fetch_worker_count("history"))
+    return workers
 
 
 class RateLimiter:
@@ -321,7 +353,7 @@ class TushareClient:
         # time.monotonic() value after which no attempt starts and no retry waits.
         self.deadline = deadline
         self._limiter = limiter or RateLimiter.from_environment()
-        self.workers = _worker_count(os.getenv("FINANCEDB_INGEST_WORKERS", str(DEFAULT_FETCH_WORKERS)) if workers is None else workers)
+        self.workers = fetch_worker_count() if workers is None else _worker_count(workers)
         self._metrics_lock = Lock()
         self.metrics = {"requests": 0, "response_rows": 0, "retries": 0,
                         "http_seconds": 0.0, "rate_wait_seconds": 0.0, "retry_wait_seconds": 0.0,
@@ -3064,7 +3096,7 @@ def run_ingestion(
                     universe=verified_universe, dated_universe=verified_date_universe, report_size=meter.set_planned,
                     allow_range_probes=max_partitions is None,
                 )
-                planned, _ = runner.pull_all(partitions, workers)
+                planned, _ = runner.pull_all(partitions, table_fetch_workers(profile, workers))
                 meter.planned = meter.completed + meter.skipped + meter.failed
                 if meter.failed:
                     meter.status = "partial" if meter.completed or meter.skipped or meter.rows else "failed"

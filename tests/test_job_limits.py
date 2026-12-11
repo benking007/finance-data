@@ -11,7 +11,10 @@ from unittest.mock import patch
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from financedb.catalog import load_profiles
-from financedb.ingest import TushareClient, category_worker_count, run_ingestion
+from financedb.ingest import (
+    TushareClient, _DatasetPull, category_worker_count, fetch_worker_count, run_ingestion, table_fetch_workers,
+    wide_table,
+)
 from financedb.ops import CATEGORY_OPERATION, DEPENDENCY_REUSE_SECONDS, LOCAL_ZONE, JobManager, _CollectionRun
 from financedb.storage import Store, mysql_pool_options
 
@@ -391,27 +394,182 @@ class FinishPersistenceTest(JobLimitTestCase):
         self.assertEqual(manager.state()["pending_writes"], [])
 
 
+class WideTableSlotTest(DatasetOwnershipTest):
+    def setUp(self):
+        super().setUp()
+        registry = load_profiles()
+        for key in ("stk_factor_pro", "cb_factor_pro"):
+            self.profiles[key] = registry[key]
+
+    def test_incremental_jobs_collect_one_wide_table_at_a_time(self):
+        manager = self.manager(complete)
+        first = self.run_for(manager, "incremental", ["stk_factor_pro"])
+        second = self.run_for(manager, "incremental", ["cb_factor_pro", "daily"])
+        decisions = []
+        holding = self.hold(manager, first, "stk_factor_pro")
+        self.assertIsNone(holding.__enter__())
+        with self.hold(manager, second, "daily") as decision:
+            self.assertIsNone(decision)
+
+        def contend():
+            with self.hold(manager, second, "cb_factor_pro") as decision:
+                decisions.append(decision)
+
+        worker = Thread(target=contend)
+        worker.start()
+        sleep(0.3)
+        self.assertEqual(decisions, [])
+        holding.__exit__(None, None, None)
+        worker.join(3)
+        self.assertEqual(decisions, [None])
+
+    def test_history_and_incremental_jobs_have_separate_wide_slots(self):
+        manager = self.manager(complete)
+        backfill = self.run_for(manager, "history", ["stk_factor_pro"])
+        backfill.job.update(lane="backfill", trigger="history_backfill", is_full=False, dataset_id="stk_factor_pro")
+        incremental = self.run_for(manager, "incremental", ["cb_factor_pro"])
+        full = self.run_for(manager, "history", ["cb_factor_pro"])
+        with self.hold(manager, backfill, "stk_factor_pro") as decision:
+            self.assertIsNone(decision)
+            with self.hold(manager, incremental, "cb_factor_pro") as decision:
+                self.assertIsNone(decision)
+            stop = Event()
+            decisions = []
+            worker = Thread(target=lambda: decisions.append(
+                self.hold(manager, full, "cb_factor_pro", stop.is_set).__enter__()))
+            worker.start()
+            sleep(0.3)
+            self.assertEqual(decisions, [])
+            stop.set()
+            worker.join(3)
+        self.assertEqual(decisions, [("cancelled", "任务已停止")])
+
+
+class ModeWorkerOptionsTest(JobLimitTestCase):
+    def recording_manager(self, name, environment=None):
+        calls = []
+
+        def runner(store, profiles, datasets, *, progress, **kwargs):
+            calls.append(kwargs)
+            return complete(store, profiles, datasets, progress=progress)
+
+        with patch("financedb.ops.run_ingestion", runner), patch.dict(os.environ, environment or {}):
+            manager = JobManager(f"sqlite:///{self.directory / (name + '.sqlite3')}",
+                                 client_factory=lambda _: object())
+        self.addCleanup(manager.close)
+        manager.set_token("fixture-limit-token")
+        return manager, calls
+
+    def test_incremental_jobs_run_wider_than_history_jobs(self):
+        self.enterContext(patch.dict(os.environ, {}))
+        for name in DefaultLimitsTest.NAMES:
+            os.environ.pop(name, None)
+        manager, calls = self.recording_manager("modes")
+        manager.start_table_job(dataset_id="daily")
+        self.until(lambda: calls, lambda value: len(value) == 1)
+        self.until(manager.state, lambda value: not value["active_jobs"])
+        manager.start_history_backfill(dataset_id="weekly", start="2026-01-01", end="2026-01-31")
+        self.until(lambda: calls, lambda value: len(value) == 2)
+        incremental, history = calls
+        self.assertEqual((incremental["category_workers"], incremental["workers"]), (6, 4))
+        self.assertEqual((history["category_workers"], history["workers"]), (3, 2))
+
+    def test_undersized_pool_is_reported_at_startup(self):
+        manager, _ = self.recording_manager("pool-ok")
+        manager.ops_log.flush()
+        self.assertEqual(manager.ops_log.query({"event": ["config.pool_undersized"]})["events"], [])
+        small = {"FINANCEDB_MYSQL_POOL_SIZE": "4", "FINANCEDB_MYSQL_MAX_OVERFLOW": "2"}
+        manager, _ = self.recording_manager("pool-small", small)
+        manager.ops_log.flush()
+        warning, = manager.ops_log.query({"event": ["config.pool_undersized"]})["events"]
+        self.assertEqual(warning["level"], "WARN")
+        self.assertEqual(warning["detail"], {"capacity": 6, "demand": 16})
+
+
+class TableFetchWorkersTest(unittest.TestCase):
+    def test_only_the_factor_pro_tables_are_wide(self):
+        profiles = load_profiles()
+        self.assertEqual(sorted(key for key, profile in profiles.items() if wide_table(profile)),
+                         ["cb_factor_pro", "fund_factor_pro", "idx_factor_pro", "stk_factor_pro"])
+
+    def test_wide_and_non_tushare_tables_fetch_conservatively(self):
+        profiles = load_profiles()
+        official = next(profile for profile in profiles.values() if profile.get("provider") == "official")
+        computed = next(profile for profile in profiles.values() if profile.get("provider") == "computed")
+        with patch.dict(os.environ, {}):
+            os.environ.pop("FINANCEDB_HISTORY_WORKERS", None)
+            os.environ.pop("FINANCEDB_INGEST_WORKERS", None)
+            self.assertEqual(table_fetch_workers(profiles["stk_factor_pro"], 4), 1)
+            self.assertEqual(table_fetch_workers(profiles["daily"], 4), 4)
+            self.assertEqual(table_fetch_workers(official, 4), 2)
+            self.assertEqual(table_fetch_workers(computed, 4), 2)
+            self.assertEqual(table_fetch_workers(official, 1), 1)
+
+    def test_run_ingestion_fetches_wide_pages_one_at_a_time(self):
+        registry = load_profiles()
+        request = {"strategy": "date", "date_param": "trade_date"}
+        profiles = {key: registry[key] | {"request": request} for key in ("daily", "stk_factor_pro")}
+        used = {}
+        original = _DatasetPull.pull_all
+
+        def pull_all(runner, partitions, workers):
+            used[runner.profile["id"]] = workers
+            return original(runner, partitions, workers)
+
+        class Client:
+            workers = 4
+
+            def query(self, profile, params, *, cancelled):
+                return []
+
+        with TemporaryDirectory() as directory, patch.object(_DatasetPull, "pull_all", pull_all):
+            store = Store(f"sqlite:///{directory}/wide.sqlite3")
+            try:
+                run_ingestion(store, profiles, ["daily", "stk_factor_pro"], client=Client(), mode="incremental",
+                              start="2026-10-12", end="2026-10-12", category_workers=6)
+            finally:
+                store.close()
+        self.assertEqual(used, {"daily": 4, "stk_factor_pro": 1})
+
+
 class DefaultLimitsTest(unittest.TestCase):
+    NAMES = ("FINANCEDB_INGEST_CATEGORY_WORKERS", "FINANCEDB_INGEST_WORKERS",
+             "FINANCEDB_HISTORY_CATEGORY_WORKERS", "FINANCEDB_HISTORY_WORKERS")
+
     def test_collection_concurrency_defaults_and_overrides(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("FINANCEDB_INGEST_CATEGORY_WORKERS", None)
-            os.environ.pop("FINANCEDB_INGEST_WORKERS", None)
-            self.assertEqual(category_worker_count(), 3)
-            self.assertEqual(TushareClient("fixture-token").workers, 2)
-        with patch.dict(os.environ, {"FINANCEDB_INGEST_CATEGORY_WORKERS": "6", "FINANCEDB_INGEST_WORKERS": "5"}):
-            self.assertEqual(category_worker_count(), 6)
+            for name in self.NAMES:
+                os.environ.pop(name, None)
+            self.assertEqual((category_worker_count(), fetch_worker_count()), (6, 4))
+            self.assertEqual((category_worker_count("history"), fetch_worker_count("history")), (3, 2))
+            self.assertEqual(TushareClient("fixture-token").workers, 4)
+        with patch.dict(os.environ, {"FINANCEDB_INGEST_CATEGORY_WORKERS": "8", "FINANCEDB_INGEST_WORKERS": "5",
+                                     "FINANCEDB_HISTORY_CATEGORY_WORKERS": "4", "FINANCEDB_HISTORY_WORKERS": "3"}):
+            self.assertEqual((category_worker_count(), fetch_worker_count()), (8, 5))
+            self.assertEqual((category_worker_count("history"), fetch_worker_count("history")), (4, 3))
             self.assertEqual(TushareClient("fixture-token").workers, 5)
 
-    def test_mysql_pools_default_to_five_plus_five_and_a_separate_state_pool(self):
+    def test_history_limits_never_exceed_incremental_limits(self):
+        with patch.dict(os.environ, {"FINANCEDB_INGEST_CATEGORY_WORKERS": "2", "FINANCEDB_INGEST_WORKERS": "1"}):
+            os.environ.pop("FINANCEDB_HISTORY_CATEGORY_WORKERS", None)
+            os.environ.pop("FINANCEDB_HISTORY_WORKERS", None)
+            self.assertEqual((category_worker_count("history"), fetch_worker_count("history")), (2, 1))
+
+    def test_history_limits_are_validated(self):
+        for name in self.NAMES[2:]:
+            with self.subTest(name=name), patch.dict(os.environ, {name: "17"}), self.assertRaisesRegex(ValueError, name):
+                category_worker_count("history") if "CATEGORY" in name else fetch_worker_count("history")
+
+    def test_mysql_pools_default_to_eight_plus_eight_and_a_separate_state_pool(self):
         names = ("FINANCEDB_MYSQL_POOL_SIZE", "FINANCEDB_MYSQL_MAX_OVERFLOW", "FINANCEDB_MYSQL_CONTROL_POOL_SIZE")
         with patch.dict(os.environ, {}, clear=False):
             for name in names:
                 os.environ.pop(name, None)
-            self.assertEqual(mysql_pool_options(), {"pool_size": 5, "max_overflow": 5, "control_pool_size": 2})
+            self.assertEqual(mysql_pool_options(), {"pool_size": 8, "max_overflow": 8, "control_pool_size": 2})
             store = Store("mysql+pymysql://fixture:fixture@127.0.0.1:9/fixture")
             self.addCleanup(store.close)
             main, control = store.engines
-            self.assertEqual((main.pool.size(), main.pool._max_overflow), (5, 5))
+            self.assertEqual((main.pool.size(), main.pool._max_overflow), (8, 8))
             self.assertEqual((control.pool.size(), control.pool._max_overflow), (2, 0))
             with patch.object(control, "connect", side_effect=RuntimeError("control read")), \
                     self.assertRaisesRegex(RuntimeError, "control read"):

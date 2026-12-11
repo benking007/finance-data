@@ -150,7 +150,9 @@ def database_command(args, parser):
         if args.command == "import-fin-data-history":
             from .fin_data_import import import_fin_data_history
             return import_fin_data_history(store, args.source, profiles)
-        from .ingest import SHANGHAI, TushareClient, category_worker_count, recent_history_range, run_ingestion
+        from .ingest import (
+            SHANGHAI, TushareClient, category_worker_count, fetch_worker_count, recent_history_range, run_ingestion,
+        )
         from .catalog import needs_tushare as tushare_profile
         from .official_sources import RoutingClient
         from .ops import dataset_order, runnable
@@ -171,11 +173,11 @@ def database_command(args, parser):
             today = datetime.now(SHANGHAI).date()
             start, end = recent_history_range(today)
             date_options.update(start=start, end=end, today=today, recent_history=True)
-        tushare = TushareClient(token) if needs_tushare else None
+        tushare = TushareClient(token, workers=fetch_worker_count(args.mode)) if needs_tushare else None
         with RoutingClient(tushare) as client:
             return run_ingestion(store, profiles, selected, client=client, mode=args.mode,
                                  codes=args.codes, max_partitions=args.max_partitions,
-                                 category_workers=category_worker_count(), **date_options)
+                                 category_workers=category_worker_count(args.mode), **date_options)
     finally:
         store.close()
 
