@@ -27,6 +27,8 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 .venv/bin/python -m financedb serve-public api --preview
 ```
 
+行情看板是第四个公开进程 `serve-public dashboard`，端口 8773，见下文「行情看板」。
+
 账号库和业务库分开。运营账号默认 `data/accounts.sqlite3`。公开网站账号默认 `data/public-accounts.sqlite3`（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）。
 
 ## 生产数据只在工作台处理
@@ -176,6 +178,24 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 旧数据：失败或没请求到的代码保留上一轮的快照，不清空。公开 API `/v1/realtime` 按 `source_time`（没有就用 `collected_at`）超过 240 秒标 `stale=true`，所以超时期间返回的是带 stale 的旧值，不会当成新值。工作台实时面板每张表多一列「上次完整更新」（`/ops/state` 的 `realtime.datasets[].last_complete_at`，只存在内存里，重启或切库后为空），部分完成或失败、且上次完整更新超过 240 秒或从没完整更新过时显示「快照可能已过期」。
 - 公开 API 进程自己的直连 Tushare 客户端（`public_api`，超时 2 秒、只试一次，逐请求 3 秒截止）不受这几个变量影响。
 - 测试见 `tests/test_realtime_retry.py`，用假时钟和 MockTransport，不请求真实上游。
+
+## 行情看板
+
+用户 2026-12-11 定的第一阶段：照 hangqing.r9aihub.com 的版式做一个公开行情看板，不用 R9 品牌、不做名人观点；只用本库已有数据，缺数据的模块显示占位；受限实时表可以公开展示；部署成金融数据库体系下单独的子站点。评估报告在 Project 存储 `docs/hangqing-dashboard-assessment.md`。派生表（成交额集中度、AAA 中票利差等）和新采集（原油、BTC、DR007、盘中板块资金流、资讯）留到后续 PR。
+
+- 进程：`.venv/bin/python -m financedb serve-public dashboard`，监听 `127.0.0.1:8773`，由同机 Nginx 以独立子域名对外。代码在 `financedb/dashboard.py`（FastAPI 应用、汇总各标签页）、`financedb/dashboard_data.py`（公开 API 客户端、SQLite 缓存、指标算法）、`financedb/dashboard_static/`（原生 JS 和手写 SVG，无构建步骤）。部署示例在 `deploy/dashboard/`：`nginx.conf.example`、`financedb-dashboard.service.example`、`dashboard.env.example`。
+- 只经公开 API 取数（`X-API-Key`），不连业务库，不读公开账号库，所以它和运营站、业务库之间没有写路径。离线序列缓存在本地 SQLite（`FINANCEDB_DASHBOARD_CACHE_PATH`，默认 `data/dashboard-cache.sqlite3`），只存从 API 读到的行，删掉会从 API 重新拉。
+- 刷新：每 `FINANCEDB_DASHBOARD_REFRESH_SECONDS`（默认 600 秒）读一次 `/v1/datasets`，某个数据集的 `max_date` 比缓存新才按代码读新日期（回看 10 天）；没更新的只花 1 次请求。请求之间至少隔 `FINANCEDB_DASHBOARD_REQUEST_INTERVAL`（默认 1 秒），429 按 `Retry-After` 等待。实时报价 `/api/live` 全站共用一份，55 秒内不重复请求 API；页面每 60 秒轮询一次，「资金流向」标签可见时每 60 秒重读。
+- 环境变量：`FINANCEDB_DASHBOARD_API_KEY`（必填）、`FINANCEDB_PUBLIC_DASHBOARD_URL`、`FINANCEDB_PUBLIC_API_URL`（都是 HTTPS 源地址，和 Nginx 的域名一致；本地 `--preview` 可省略），可选 `FINANCEDB_DASHBOARD_CACHE_PATH`、`FINANCEDB_DASHBOARD_REFRESH_SECONDS`（60–86400）、`FINANCEDB_DASHBOARD_REQUEST_INTERVAL`（0.1–60）。
+- 专用账号：在开放站点注册一个看板专用账号（建议用户名 `hangqing`），在「我的账户」生成 API Key 写进看板的环境文件。授权和每日额度都由开放站点管理员在 `https://open-api.invstbot.com/admin/users` 里改，不在生产终端跑 `public-grant`。
+- 要勾选的 15 张表（`dashboard_data.OFFLINE_DATASETS` 加两张受限实时表）：`index_daily`、`index_global`、`fx_daily`、`usd_index_daily`、`yc_cb`、`cn_credit_curve`、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`、`index_dailybasic`、`industry_peer_valuation`，以及「实时行情（按用户授权）」下的 `rt_global_idx`、`rt_precious`。缺哪张，对应卡片显示「未授权或未开放」占位，不影响其他卡片。
+- 实时来源（`dashboard_data.REALTIME_SOURCES`）：A 股三指数读 `rt_idx_k`（要在公开 API 进程的 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 里）；纳指、标普读 `rt_global_idx`（运营站和公开 API 进程都要 `FINANCEDB_TENCENT_REALTIME=1`）；黄金读 `rt_precious` 的 `XAUUSD`（运营站要 `FINANCEDB_PRECIOUS_REALTIME=1`）。这些快照由运营站每 120 秒刷新，看板 60 秒轮询只是更快地看到新快照。
+- 额度：页面一直开着时，实时报价每分钟最多 3 次请求（三张实时表各 1 次），一天最多约 4300 次；离线检查每天约 150 次，首次拉满历史约 200 次。默认每日 3000 次不够，管理员在 `/admin/users` 把该账号的每日额度调到 10000；公开 API 进程的 `FINANCEDB_UNLIMITED_MINUTE_USERS` 加上该用户名，首次拉历史时不会被每分钟 120 次卡住。
+- 口径：位置分位是近 10 年收盘价里不高于当前值的比例；波动率是 最近 20 个日收益率（简单收益）的样本标准差 ×√244；趋势用 365 天和 91 天前的收盘，动量分位是近 12 月涨幅在滚动 12 月涨幅里的分位；美股估值用价格偏离 3 年均线（732 个观测）代替 PE；A 股 PE 用 `index_dailybasic` 的 `pe_ttm`（指数整体法，不是等权）；行业 PE 用 `industry_peer_valuation` 申万一级 `pe_median`；债券温度是 100 − 10 年国债收益率 2 年分位；组合是中证全债 50% + 其余 6 个资产等权，在共同交易日上每日再平衡，起点 100。
+- 占位（后续 PR）：原油、BTC 两个资产；宏观的 DR007；沪深 300 成交额集中度卡；盘中板块资金流（「资金流向」只显示最近交易日和近 30 天盘后 `moneyflow_ind_dc`）；资讯；AAA 中票利差暂用 `cn_credit_curve` 的 AA+。
+- 检查：`GET /healthz` 只看进程；`GET /api/status` 列出每张表是否已授权、`max_date`、每条序列缓存到哪天和最近的错误，部署后先看这个。页面只接受 GET/HEAD，`Host` 必须是配置的源地址。
+- 本地预览（只用本地开发库）：先按「公开站点」起 `serve-public api --preview`，在本地账号库注册账号、授权、生成 Key，然后 `FINANCEDB_DASHBOARD_API_KEY=<本地 Key> .venv/bin/python -m financedb serve-public dashboard --preview`，打开 `http://127.0.0.1:8773/`。
+- 测试：`tests/test_dashboard.py`，夹具 `tests/dashboard_fixture.py` 往临时 SQLite 写合成行，看板经 `TestClient` 读真实的公开 API 应用，不请求外网。
 
 ## 已在 main 的官方表
 

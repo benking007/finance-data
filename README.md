@@ -254,6 +254,14 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH=data/dev-public-accounts.sqlite3
 
 生产使用 `FINANCEDB_PUBLIC_WEBSITE_URL`、`FINANCEDB_PUBLIC_DOCS_URL` 和 `FINANCEDB_PUBLIC_API_URL` 指定三套 HTTPS 源地址，启动时省略 `--preview`。服务绑定环回接口，由同机反向代理对外监听。代理启用 TLS，关闭业务响应缓存，设置请求速率、连接及请求体大小限制。转发时保留 `Host`，覆盖 `X-Forwarded-Proto` 为 `https`，并妥善设置 `X-Forwarded-For`。代理和应用日志应屏蔽 `X-API-Key`、登录 Cookie 和账户响应内容。 [Nginx TLS 配置](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_protocols)
 
+### 行情看板子站点
+
+`serve-public dashboard` 是独立的行情看板，默认端口 8773。它不连接业务库，只用一个专用公开账号的 API Key 经公开 API 读数据，离线序列缓存在本地 SQLite，实时报价全站共用、每 60 秒刷新。生产用 `FINANCEDB_PUBLIC_DASHBOARD_URL`、`FINANCEDB_PUBLIC_API_URL` 指定两个 HTTPS 源地址，`FINANCEDB_DASHBOARD_API_KEY` 设为专用账号的密钥。专用账号的数据集授权和每日额度由官网管理员在「管理用户」里设置。Nginx、systemd 和环境文件示例在 `deploy/dashboard/`，所需数据集和部署步骤见 `.cursor/skills/finance-data/SKILL.md`「行情看板」。
+
+```sh
+FINANCEDB_DASHBOARD_API_KEY=<本地预览账号的 API Key> .venv/bin/python -m financedb serve-public dashboard --preview
+```
+
 ### 在其他机器调用 API
 
 在官网生成 API Key，完整值在生成时显示一次。将密钥设置为调用端的 `FINANCEDB_API_KEY` 环境变量。使用以下命令，或在自己的程序里直接发 HTTPS 请求。将示例域名替换为实际的 API 地址。

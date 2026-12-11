@@ -1,0 +1,124 @@
+"""Synthetic rows for the market dashboard tests and local preview. Never real market data."""
+
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+import math
+import random
+
+from financedb.catalog import load_profiles
+from financedb.dashboard_data import OFFLINE_DATASETS
+from financedb.realtime import initialize_realtime, write_realtime
+from financedb.storage import Store
+
+
+DASHBOARD_GRANTS = [*OFFLINE_DATASETS, "rt_global_idx", "rt_precious"]
+INDUSTRIES = [("801010.SI", "农林牧渔", 104), ("801080.SI", "电子", 496), ("801780.SI", "银行", 42),
+              ("801120.SI", "食品饮料", 125), ("801750.SI", "计算机", 335), ("801030.SI", "基础化工", 413)]
+BOARDS = [("BK0428", "电力"), ("BK0427", "公用事业"), ("BK1201", "电子"), ("BK1207", "计算机"),
+          ("BK1036", "半导体"), ("BK1326", "半导体设备"), ("BK1216", "医药生物"), ("BK1200", "电力设备"),
+          ("BK0546", "玻璃玻纤"), ("BK1033", "电池")]
+
+
+def weekdays(end, years):
+    day = end - timedelta(days=round(365.25 * years))
+    while day <= end:
+        if day.weekday() < 5:
+            yield day
+        day += timedelta(days=1)
+
+
+def walk(seed, start, days, drift=0.0002, vol=0.012):
+    rng = random.Random(seed)
+    value = start
+    for day in days:
+        value *= math.exp(drift + rng.gauss(0, vol))
+        yield day, value
+
+
+def compact(day):
+    return day.strftime("%Y%m%d")
+
+
+def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True):
+    end = end or date.today()
+    profiles = load_profiles()
+    days = list(weekdays(end, years))
+    with closing(Store(database_url)) as store:
+        store.initialize()
+
+        def put(dataset, rows, part="fixture"):
+            store.commit_partition(profiles[dataset], f"{dataset}-{part}", {}, rows)
+
+        for seed, code, start in ((1, "000001.SH", 3000), (2, "000300.SH", 3800), (3, "399006.SZ", 2200),
+                                  (4, "H11001.CSI", 190)):
+            vol = 0.0012 if code == "H11001.CSI" else 0.013
+            drift = 0.0003 if code == "H11001.CSI" else 0.0001
+            put("index_daily", [{"ts_code": code, "trade_date": compact(day), "close": f"{value:.4f}"}
+                                for day, value in walk(seed, start, days, drift, vol)], code)
+        for seed, code, start in ((5, "IXIC", 12000), (6, "SPX", 4200)):
+            put("index_global", [{"ts_code": code, "trade_date": compact(day), "close": f"{value:.4f}"}
+                                 for day, value in walk(seed, start, days, 0.0004)], code)
+        put("index_global", [{"ts_code": "HSI", "trade_date": compact(days[-1]), "close": "20000"}], "HSI")
+        for seed, code, start, vol in ((7, "XAUUSD.FXCM", 1800, 0.009), (8, "USDCNH.FXCM", 6.9, 0.002)):
+            put("fx_daily", [{"ts_code": code, "trade_date": compact(day), "bid_close": f"{value:.4f}"}
+                             for day, value in walk(seed, start, days, 0.0001, vol)], code)
+        for seed, code, start in ((9, "000001.SH", 13), (10, "000300.SH", 12), (11, "399006.SZ", 30)):
+            put("index_dailybasic", [{"ts_code": code, "trade_date": compact(day), "pe_ttm": f"{value:.2f}"}
+                                     for day, value in walk(seed, start, days, 0, 0.008)], code)
+        put("usd_index_daily", [{"trade_date": compact(day), "dxy": f"{value:.4f}", "dxy_pct_chg": "0.12"}
+                                for day, value in walk(12, 100, days, 0, 0.003)])
+        recent = [day for day in days if day >= end - timedelta(days=800)]
+        curve = []
+        for (day, y10), (_, y2) in zip(walk(13, 2.6, recent, -0.0004, 0.004), walk(14, 2.0, recent, -0.0004, 0.006)):
+            for curve_type, shift in (("0", 0), ("1", 0.05)):
+                for term, value in ((2, y2), (3, y2 + 0.1), (5, y10 - 0.2), (10, y10)):
+                    curve.append({"trade_date": compact(day), "ts_code": "1001.CB", "curve_name": "国债",
+                                  "curve_type": curve_type, "curve_term": f"{term}.0",
+                                  "yield": f"{value + shift:.4f}"})
+        put("yc_cb", curve)
+        credit = []
+        for day, value in walk(15, 2.6, recent, -0.0004, 0.004):
+            for curve_id, term, shift in (("mtn_aaplus", "3", 0.0), ("mtn_aaplus", "5", 0.2), ("cdb", "3", -0.4)):
+                credit.append({"curve_id": curve_id, "curve_name": curve_id, "trade_date": day.isoformat(),
+                               "term": term, "yield_pct": f"{value + shift:.4f}", "source": "fixture"})
+        put("cn_credit_curve", credit)
+        months = sorted({(day.year, day.month) for day in days})[:-1]
+        for dataset, field, start in (("cn_cpi", "nt_yoy", 1.5), ("cn_ppi", "ppi_yoy", -1.0),
+                                      ("cn_pmi", "pmi010000", 50.0), ("cn_m", "m2_yoy", 8.5)):
+            rng = random.Random(dataset)
+            put(dataset, [{"month": f"{year}{month:02d}", field: f"{start + rng.uniform(-1.5, 1.5):.1f}"}
+                          for year, month in months])
+        peers = []
+        for index, (code, name, count) in enumerate(INDUSTRIES):
+            for day, value in walk(20 + index, 15 + 6 * index, days, 0.0001, 0.01):
+                peers.append({"trade_date": compact(day), "level": "L1", "ind_code": code, "ind_name": name,
+                              "n_members": count, "pe_median": f"{value:.2f}"})
+        for day in days[-5:]:
+            peers.append({"trade_date": compact(day), "level": "L2", "ind_code": "801081.SI", "ind_name": "半导体",
+                          "n_members": 150, "pe_median": "60"})
+        put("industry_peer_valuation", peers)
+        flow, rng = [], random.Random(30)
+        for day in days[-40:]:
+            for rank, (code, name) in enumerate(BOARDS):
+                net = rng.gauss(0, 2e9) + (3e9 if rank < 2 else -2e9 if rank in (2, 3) else 0)
+                flow.append({"trade_date": compact(day), "content_type": "行业", "ts_code": code, "name": name,
+                             "net_amount": f"{net:.0f}", "net_amount_rate": f"{net / 1e9:.2f}"})
+            flow.append({"trade_date": compact(day), "content_type": "概念", "ts_code": "BK9999", "name": "概念板块",
+                         "net_amount": "9e12", "net_amount_rate": "1"})
+        put("moneyflow_ind_dc", flow)
+        if realtime:
+            initialize_realtime(store)
+            stamp = datetime.now(timezone.utc).isoformat()
+            write_realtime(store, "rt_idx_k", {
+                code: {"ts_code": code, "name": code, "close": close, "pre_close": prev, "source_time": stamp,
+                       "collected_at": stamp}
+                for code, close, prev in (("000001.SH", 3100.5, 3080.0), ("000300.SH", 3900.0, 3950.0),
+                                          ("399006.SZ", 2250.0, 2240.0))})
+            write_realtime(store, "rt_global_idx", {
+                code: {"ts_code": code, "name": code, "close": close, "pre_close": prev, "source": "fixture",
+                       "source_time": stamp, "collected_at": stamp}
+                for code, close, prev in (("IXIC", 15000.0, 15100.0), ("SPX", 5000.0, 4990.0))})
+            write_realtime(store, "rt_precious", {"XAUUSD": {
+                "ts_code": "XAUUSD", "current_price": 2400.0, "last_close": 2390.0, "change_percent": 0.42,
+                "source": "fixture", "source_time": stamp, "collected_at": stamp}})
+    return days

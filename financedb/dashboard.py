@@ -1,0 +1,544 @@
+"""Public market dashboard (serve-public dashboard).
+
+Reads only through the public data API with a dedicated account. Offline slices are cached in a
+local SQLite file and refreshed incrementally when ``/v1/datasets`` reports a newer ``max_date``;
+realtime quotes are fetched at most once per ``LIVE_SECONDS`` however many browsers poll.
+"""
+
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
+import logging
+from pathlib import Path
+from threading import Event, Lock, Thread
+import time
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+import httpx
+
+from .dashboard_data import (
+    CREDIT_CURVE, INDUSTRY_FIELDS, INDUSTRY_YEARS, OFFLINE_DATASETS, REALTIME_SOURCES, PublicApiClient, SeriesCache,
+    SeriesSpec, UpstreamError, _number, _window, deviation_block, holding_block, iso_day, now_text, pct_rank,
+    pe_block, portfolio, position_block, series_specs, spark, trend_block, volatility_block,
+)
+from .public_transport import matches_public_origin, public_authority
+
+
+LOGGER = logging.getLogger(__name__)
+ASSETS = Path(__file__).with_name("dashboard_static")
+LIVE_SECONDS = 55
+RETRY_LAGGING_SECONDS = 3600
+DEFAULT_REFRESH_SECONDS = 600
+SHANGHAI = timezone(timedelta(hours=8))
+INDEX_PE_NOTE = "指数整体法 PE-TTM（index_dailybasic）；等权口径待派生表上线"
+ASSET_META = [
+    {"id": "sse", "name": "上证指数", "cls": "equity-cn", "unit": "", "dp": 2, "sub": None},
+    {"id": "hs300", "name": "沪深300", "cls": "equity-cn", "unit": "", "dp": 2, "sub": None},
+    {"id": "cyb", "name": "创业板指", "cls": "equity-cn", "unit": "", "dp": 2, "sub": None},
+    {"id": "nasdaq", "name": "纳斯达克", "cls": "equity-us", "unit": "", "dp": 2, "sub": None},
+    {"id": "spx", "name": "标普500", "cls": "equity-us", "unit": "", "dp": 2, "sub": None},
+    {"id": "gold", "name": "黄金", "cls": "commodity", "unit": "美元/盎司", "dp": 2, "sub": "伦敦金"},
+    {"id": "bond", "name": "中证全债", "cls": "bond", "unit": "", "dp": 2, "sub": "H11001"},
+    {"id": "oil", "name": "原油", "cls": "commodity", "unit": "美元/桶", "dp": 2, "sub": "ICE布伦特"},
+    {"id": "btc", "name": "比特币", "cls": "crypto", "unit": "美元", "dp": 0, "sub": "美元市场均价"},
+]
+PENDING_ASSETS = {
+    "oil": "布伦特原油日线和实时价尚未接入，后续版本补采",
+    "btc": "比特币日线和实时价尚未接入，后续版本补采",
+}
+PORTFOLIO_WEIGHTS = {"bond": 0.5, **{asset: 0.5 / 6 for asset in ("sse", "hs300", "cyb", "nasdaq", "spx", "gold")}}
+ASSET_SOURCES = {
+    "sse": "index_daily", "hs300": "index_daily", "cyb": "index_daily", "bond": "index_daily",
+    "nasdaq": "index_global", "spx": "index_global", "gold": "fx_daily",
+}
+
+
+def _round(value, digits=2):
+    return None if value is None else round(value, digits)
+
+
+def _compact(day):
+    return day.replace("-", "")
+
+
+def _month_label(day):
+    return f"{day[:4]}年{int(day[5:7])}月"
+
+
+class DashboardService:
+    def __init__(self, client, cache, *, clock=time.time, today=None):
+        self.client = client
+        self.cache = cache
+        self.clock = clock
+        self.today = today or (lambda: datetime.now(SHANGHAI).date())
+        self.catalog = {}
+        self.refreshed_at = None
+        self.refresh_error = None
+        self.payloads = {}
+        self._refresh_lock = Lock()
+        self._live_lock = Lock()
+        self._live = None
+        self._live_at = 0.0
+        self.rebuild()
+
+    # ------------------------------------------------------------ offline sync
+
+    def refresh(self):
+        if not self._refresh_lock.acquire(blocking=False):
+            return False
+        try:
+            try:
+                self.catalog = self.client.datasets()
+                self.refresh_error = None
+            except (UpstreamError, httpx.HTTPError) as exc:
+                self.refresh_error = str(exc)
+                LOGGER.warning("dashboard catalog refresh failed: %s", exc)
+                return False
+            for spec in series_specs():
+                self._sync(spec)
+            self._sync_industry()
+            self.refreshed_at = now_text()
+            self.rebuild()
+            return True
+        finally:
+            self._refresh_lock.release()
+
+    def _sync(self, spec):
+        info = self.catalog.get(spec.dataset)
+        now = self.clock()
+        if info is None:
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=None, error="未授权或未开放")
+            return
+        latest = iso_day(info.get("max_date"))
+        if latest is None:
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=None, error="数据集暂无数据")
+            return
+        last = self.cache.last_day(spec.key)
+        state = self.cache.state(spec.key)
+        if last is not None and last >= latest and not state.get("error"):
+            return
+        if (state.get("seen_max") == latest and not state.get("error")
+                and now - (state.get("attempted_at") or 0) < RETRY_LAGGING_SECONDS):
+            return
+        floor = (self.today() - timedelta(days=round(365.25 * spec.years))).isoformat()
+        since = floor if last is None else max(floor, (date.fromisoformat(last)
+                                                       - timedelta(days=spec.lookback_days)).isoformat())
+        try:
+            rows = []
+            for row in self.client.rows(spec.dataset, code=spec.code, start=_compact(since), fields=spec.fields):
+                day = iso_day(row.get(spec.date_field))
+                if day is None or day < since or (spec.keep and not spec.keep(row)):
+                    continue
+                rows.append((day, "|".join(str(row.get(name)) for name in spec.ident), row))
+        except (UpstreamError, httpx.HTTPError) as exc:
+            LOGGER.warning("dashboard sync %s failed: %s", spec.key, exc)
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
+            return
+        self.cache.replace_rows(spec.key, rows, since=since, keep_from=floor)
+        self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
+
+    def _industry_spec(self, code):
+        return SeriesSpec(f"industry:{code}", "industry_peer_valuation", INDUSTRY_YEARS, INDUSTRY_FIELDS, code=code,
+                          keep=lambda row: row.get("level") == "L1")
+
+    def _sync_industry(self):
+        info = self.catalog.get("industry_peer_valuation")
+        latest = iso_day(info.get("max_date")) if info else None
+        roster = self.cache.snapshot("industry_roster")
+        if latest and (roster is None or roster.get("max_date") != latest):
+            try:
+                rows = [row for row in self.client.rows("industry_peer_valuation", start=_compact(latest),
+                                                        end=_compact(latest), fields=INDUSTRY_FIELDS)
+                        if row.get("level") == "L1"]
+            except (UpstreamError, httpx.HTTPError) as exc:
+                LOGGER.warning("dashboard industry roster failed: %s", exc)
+                rows = None
+            if rows:
+                roster = {"max_date": latest, "items": [
+                    {"code": row["ind_code"], "name": row.get("ind_name"), "count": row.get("n_members")}
+                    for row in rows]}
+                self.cache.save_snapshot("industry_roster", roster)
+        for item in (roster or {}).get("items", []):
+            self._sync(self._industry_spec(item["code"]))
+
+    # ------------------------------------------------------------ payloads
+
+    def _points(self, key, field):
+        points = []
+        for day, row in self.cache.rows(key):
+            value = _number(row.get(field))
+            if value is not None and (not points or points[-1][0] != day):
+                points.append((day, value))
+        return points
+
+    def _missing_reason(self, key, dataset):
+        state = self.cache.state(key)
+        if self.catalog and dataset not in self.catalog:
+            return f"看板账号未获授权读取 {dataset}，请在开放站点「用户管理」勾选"
+        if state.get("error"):
+            return f"{dataset}：{state['error']}"
+        return f"{dataset} 暂无数据"
+
+    def _yields(self):
+        terms = {2: [], 3: [], 10: []}
+        for day, row in self.cache.rows("yield:cn"):
+            term, value = _number(row.get("curve_term")), _number(row.get("yield"))
+            for key in terms:
+                if term is not None and value is not None and abs(term - key) < 1e-9:
+                    terms[key].append((day, value))
+        return terms
+
+    def _bond_reads(self):
+        terms = self._yields()
+        y10, y2, y3 = (dict(terms[key]) for key in (10, 2, 3))
+        credit = dict(self._points("credit:aaplus", "yield_pct"))
+        y10_points = sorted(y10.items())
+        spread = sorted((day, (y10[day] - y2[day]) * 100) for day in y10 if day in y2)
+        credit_points = sorted((day, (credit[day] - y3[day]) * 100) for day in credit if day in y3)
+
+        def read(points):
+            window = _window(points, 2)
+            if not window:
+                return None
+            return {"v": window[-1][1], "pct": pct_rank([value for _, value in window], window[-1][1]),
+                    "date": window[-1][0]}
+
+        return read(y10_points), read(spread), read(credit_points)
+
+    def rebuild(self):
+        try:
+            self.payloads = {"assets": self._assets(), "macro": self._macro(), "industry": self._industry(),
+                             "flow": self._flow()}
+        except Exception:
+            LOGGER.exception("dashboard rebuild failed")
+
+    def _assets(self):
+        assets, series = [], {}
+        y10, spread, credit = self._bond_reads()
+        for meta in ASSET_META:
+            asset = meta["id"]
+            if asset in PENDING_ASSETS:
+                assets.append({**meta, "placeholder": True, "reason": PENDING_ASSETS[asset]})
+                continue
+            field = "bid_close" if asset == "gold" else "close"
+            points = self._points(f"close:{asset}", field)
+            if len(points) < 2:
+                assets.append({**meta, "placeholder": True,
+                               "reason": self._missing_reason(f"close:{asset}", ASSET_SOURCES[asset])})
+                continue
+            series[asset] = points
+            day, price = points[-1]
+            item = {**meta, "price": round(price, 4), "date": day,
+                    "chgPct": round((price / points[-2][1] - 1) * 100, 2),
+                    "pos": position_block(points), "vol": volatility_block(points), "trend": trend_block(points),
+                    "source": ASSET_SOURCES[asset]}
+            item["spark"], item["sparkD"] = spark(points)
+            if asset in ("sse", "hs300", "cyb"):
+                item["val"] = pe_block(self._points(f"pe:{asset}", "pe_ttm"), INDEX_PE_NOTE) or {
+                    "type": "placeholder", "reason": self._missing_reason(f"pe:{asset}", "index_dailybasic")}
+            elif asset in ("nasdaq", "spx"):
+                item["val"] = deviation_block(points) or {"type": "placeholder", "reason": "历史不足 3 年"}
+            elif asset == "gold":
+                item["val"] = holding_block(points)
+            else:
+                item["val"] = {"type": "bondsuite", "window": "近2年",
+                               "yield": _round(y10 and y10["v"]), "yieldPct": y10 and y10["pct"],
+                               "temp": None if not y10 or y10["pct"] is None else round(100 - y10["pct"], 1),
+                               "spread": _round(spread and spread["v"], 1), "spreadPct": spread and spread["pct"],
+                               "credit": _round(credit and credit["v"], 1), "creditPct": credit and credit["pct"],
+                               "creditLabel": "3Y AA+中票−国债", "date": y10 and y10["date"]}
+            if asset == "hs300":
+                item["top5"] = {"placeholder": True, "reason": "成交额集中度（全 A 前 5%）派生表待上线"}
+            assets.append(item)
+        live = [item for item in assets if not item.get("placeholder")]
+        latest = max((item["date"] for item in live), default=None)
+        leaders = [item for item in live if item["date"] == latest]
+        banner = max(leaders, key=lambda item: item["chgPct"])["id"] if leaders else None
+        return {"asOf": latest, "updatedAt": self.refreshed_at, "banner": banner, "assets": assets,
+                "portfolio": portfolio(series, PORTFOLIO_WEIGHTS)}
+
+    def _macro_card(self, key, field, *, digits=2, **meta):
+        points = self._points(key, field)
+        if not points:
+            return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
+        window = _window(points, 10)
+        day, value = points[-1]
+        card = {**meta, "v": round(value, digits), "pct": pct_rank([item for _, item in window], value),
+                "window": "近10年"}
+        if meta.get("monthly"):
+            card["date"] = _month_label(day)
+            card["prev"] = round(points[-2][1], 2) if len(points) > 1 else None
+        else:
+            card["date"] = day
+        return card
+
+    def _macro(self):
+        y10, spread, credit = self._bond_reads()
+        cards = []
+
+        def bond_card(read, *, key, digits, **meta):
+            if read is None:
+                return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
+            return {**meta, "v": round(read["v"], digits), "pct": read["pct"], "date": read["date"],
+                    "window": "近2年"}
+
+        cards.append(bond_card(y10, id="y10", name="10Y国债收益率", unit="%", digits=2, key="yield:cn",
+                               dataset="yc_cb", note="收益率越低债市越贵", src="中债国债收益率曲线"))
+        cards.append(bond_card(spread, id="spread", name="期限利差 10Y−2Y", unit="bp", digits=1, key="yield:cn",
+                               dataset="yc_cb", note="走阔＝曲线变陡", src="中债国债收益率曲线"))
+        cards.append(bond_card(credit, id="credit", name="信用利差 3Y AA+中票−国债", unit="bp", digits=1,
+                               key="credit:aaplus", dataset="cn_credit_curve",
+                               note="越窄＝信用债越贵；AAA 中票曲线待接入，暂用 AA+", src="中债官网 · 中债国债曲线"))
+        cards.append({"id": "dr007", "name": "DR007 资金面", "dataset": "—", "placeholder": True,
+                      "reason": "银行间 DR007 尚未接入（后续版本从中国货币网采集）"})
+        dxy = self._macro_card("dxy", "dxy", id="dxy", name="美元指数", unit="", dataset="usd_index_daily",
+                               note="强美元压制非美资产", src="FXCM 六币种复算", digits=4)
+        if not dxy.get("placeholder"):
+            last = self.cache.rows("dxy")[-1][1]
+            dxy["chg"] = _round(_number(last.get("dxy_pct_chg")))
+        cards.append(dxy)
+        cnh = self._macro_card("fx:usdcnh", "bid_close", id="usdcnh", name="离岸人民币", unit="",
+                               dataset="fx_daily", note="数值下降＝人民币升值", src="FXCM USDCNH", digits=4,
+                               inverse=True)
+        if not cnh.get("placeholder"):
+            points = self._points("fx:usdcnh", "bid_close")
+            cnh["chg"] = round((points[-1][1] / points[-2][1] - 1) * 100, 2) if len(points) > 1 else None
+        cards.append(cnh)
+        for key, field, card_id, name, unit, dataset, note, src in (
+            ("macro:cpi", "nt_yoy", "cpi", "CPI 同比", "%", "cn_cpi", "通胀水温", "国家统计局"),
+            ("macro:ppi", "ppi_yoy", "ppi", "PPI 同比", "%", "cn_ppi", "工业品价格，企业盈利先行", "国家统计局"),
+            ("macro:pmi", "pmi010000", "pmi", "制造业PMI", "", "cn_pmi", "50 为荣枯线", "国家统计局"),
+            ("macro:m2", "m2_yoy", "m2", "M2 同比", "%", "cn_m", "广义货币扩张速度", "中国人民银行"),
+        ):
+            cards.append(self._macro_card(key, field, id=card_id, name=name, unit=unit, dataset=dataset, note=note,
+                                          src=src, monthly=True))
+        dated = [card["date"] for card in cards if not card.get("placeholder") and not card.get("monthly")]
+        return {"asOf": max(dated, default=None), "updatedAt": self.refreshed_at, "cards": cards}
+
+    def _industry(self):
+        roster = self.cache.snapshot("industry_roster")
+        if not roster:
+            return {"asOf": None, "updatedAt": self.refreshed_at, "items": [], "placeholder": True,
+                    "reason": self._missing_reason("industry_roster", "industry_peer_valuation")}
+        items = []
+        for entry in roster["items"]:
+            points = self._points(f"industry:{entry['code']}", "pe_median")
+            if not points:
+                continue
+            window = _window(points, INDUSTRY_YEARS)
+            items.append({"code": entry["code"], "name": entry["name"], "count": entry["count"],
+                          "pe": round(points[-1][1], 2), "date": points[-1][0],
+                          "pct": pct_rank([value for _, value in window], points[-1][1])})
+        items.sort(key=lambda item: -(item["pct"] if item["pct"] is not None else -1))
+        return {"asOf": roster["max_date"], "updatedAt": self.refreshed_at, "items": items,
+                "method": "申万一级成分股 PE-TTM 中位数（industry_peer_valuation）及近 10 年分位"}
+
+    def _flow(self):
+        days = {}
+        for day, row in self.cache.rows("flow:industry"):
+            net = _number(row.get("net_amount"))
+            if net is not None:
+                days.setdefault(day, {})[row.get("ts_code")] = {
+                    "code": row.get("ts_code"), "name": row.get("name"), "net": net,
+                    "pct": _round(_number(row.get("net_amount_rate")))}
+        placeholder = {"placeholder": True, "reason": "盘中实时板块资金流尚未接入，下面显示最近交易日盘后数据"}
+        if not days:
+            return {"live": placeholder, "latest": None, "month": None,
+                    "reason": self._missing_reason("flow:industry", "moneyflow_ind_dc")}
+
+        def block(entries, **meta):
+            ordered = sorted(entries, key=lambda item: item["net"])
+            return {**meta, "total": len(entries), "totalNet": sum(item["net"] for item in entries),
+                    "inflow": [item for item in reversed(ordered) if item["net"] > 0][:8],
+                    "outflow": [item for item in ordered if item["net"] < 0][:8]}
+
+        ordered_days = sorted(days)
+        latest_day = ordered_days[-1]
+        month_days = ordered_days[-30:]
+        totals = {}
+        for day in month_days:
+            for code, item in days[day].items():
+                entry = totals.setdefault(code, {"code": code, "name": item["name"], "net": 0.0})
+                entry["net"] += item["net"]
+                entry["name"] = item["name"] or entry["name"]
+        return {"live": placeholder, "latest": block(list(days[latest_day].values()), asOf=latest_day),
+                "month": block(list(totals.values()), asOf=latest_day, days=len(month_days),
+                               range=f"{month_days[0]} ~ {month_days[-1]}"),
+                "updatedAt": self.refreshed_at}
+
+    # ------------------------------------------------------------ realtime
+
+    def live(self):
+        if not self._live_lock.acquire(blocking=self._live is None):
+            return self._live
+        try:
+            if self._live is not None and time.monotonic() - self._live_at < LIVE_SECONDS:
+                return self._live
+            quotes, errors = {}, []
+            for dataset, mapping in REALTIME_SOURCES.items():
+                try:
+                    body = self.client.realtime(dataset, list(mapping.values()))
+                except (UpstreamError, httpx.HTTPError) as exc:
+                    errors.append({"dataset": dataset, "message": str(exc)})
+                    continue
+                rows = {row.get("ts_code"): row for row in body.get("rows", [])}
+                for asset, code in mapping.items():
+                    row = rows.get(code)
+                    if row is None:
+                        continue
+                    price = _number(row.get("close", row.get("current_price")))
+                    prev = _number(row.get("pre_close", row.get("last_close")))
+                    change = _number(row.get("change_percent"))
+                    if change is None and price and prev:
+                        change = (price / prev - 1) * 100
+                    if price and price > 0:
+                        quotes[asset] = {"p": round(price, 4), "c": _round(change),
+                                         "t": row.get("source_time") or row.get("collected_at"),
+                                         "stale": bool(row.get("stale"))}
+            self._live = {"ts": now_text(), "quotes": quotes, "errors": errors,
+                          "pending": sorted(PENDING_ASSETS)}
+            self._live_at = time.monotonic()
+            return self._live
+        finally:
+            self._live_lock.release()
+
+    def status(self):
+        series = {}
+        for spec in series_specs():
+            state = self.cache.state(spec.key)
+            series[spec.key] = {"dataset": spec.dataset, "last_day": self.cache.last_day(spec.key),
+                                "error": state.get("error")}
+        return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
+                "datasets": {dataset: {"granted": dataset in self.catalog,
+                                       "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
+                             for dataset in OFFLINE_DATASETS},
+                "realtime": {dataset: list(codes.values()) for dataset, codes in REALTIME_SOURCES.items()},
+                "series": series}
+
+
+def _env_number(env, name, default, low, high):
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = None
+    if value is None or not low <= value <= high:
+        raise ValueError(f"{name} 必须在 {low} 到 {high} 之间")
+    return value
+
+
+def dashboard_settings(env):
+    api_key = (env.get("FINANCEDB_DASHBOARD_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError("请设置 FINANCEDB_DASHBOARD_API_KEY（看板专用账号的 API Key）")
+    return {
+        "api_key": api_key,
+        "cache_path": (env.get("FINANCEDB_DASHBOARD_CACHE_PATH") or "").strip() or "data/dashboard-cache.sqlite3",
+        "refresh_seconds": _env_number(env, "FINANCEDB_DASHBOARD_REFRESH_SECONDS", DEFAULT_REFRESH_SECONDS, 60, 86400),
+        "request_interval": _env_number(env, "FINANCEDB_DASHBOARD_REQUEST_INTERVAL", 1.0, 0.1, 60),
+    }
+
+
+def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, client=None,
+                     refresh_seconds=DEFAULT_REFRESH_SECONDS, request_interval=1.0):
+    authority = public_authority(origin, preview)
+    stop = Event()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        api = PublicApiClient(api_url, api_key, client=client, min_interval=request_interval)
+        cache = SeriesCache(cache_path)
+        service = DashboardService(api, cache)
+        app.state.service = service
+        worker = None
+        if refresh_seconds > 0:
+            def loop():
+                while not stop.is_set():
+                    try:
+                        service.refresh()
+                    except Exception:
+                        LOGGER.exception("dashboard refresh crashed")
+                    stop.wait(refresh_seconds)
+
+            worker = Thread(target=loop, name="dashboard-refresh", daemon=True)
+            worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            if worker is not None:
+                worker.join(timeout=5)
+            if client is None:
+                api.close()
+            cache.close()
+
+    app = FastAPI(title="行情看板", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
+                  redirect_slashes=False)
+
+    @app.middleware("http")
+    async def headers(request: Request, call_next):
+        if not matches_public_origin(request, origin, authority):
+            response = JSONResponse({"error_code": "invalid_transport", "message": "请使用配置的 HTTPS 看板地址"},
+                                    status_code=400)
+        elif request.method not in {"GET", "HEAD"}:
+            response = JSONResponse({"error_code": "method_not_allowed", "message": "看板只接受 GET"},
+                                    status_code=405)
+        else:
+            response = await call_next(request)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Request-ID"] = uuid4().hex
+        path = request.url.path
+        response.headers.setdefault("Cache-Control", "public, max-age=300" if path.startswith("/assets/")
+                                    else "no-store" if path.startswith("/api/") else "no-cache")
+        return response
+
+    @app.get("/healthz", include_in_schema=False)
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(ASSETS / "index.html", media_type="text/html")
+
+    @app.get("/assets/{name}", include_in_schema=False)
+    def asset(name: str):
+        types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript"}
+        if name not in types:
+            return JSONResponse({"error_code": "not_found", "message": "资源不存在"}, status_code=404)
+        return FileResponse(ASSETS / name, media_type=types[name])
+
+    def payload(request, name):
+        return request.app.state.service.payloads.get(name) or {"placeholder": True, "reason": "看板数据正在准备"}
+
+    @app.get("/api/assets")
+    def assets(request: Request):
+        return payload(request, "assets")
+
+    @app.get("/api/macro")
+    def macro(request: Request):
+        return payload(request, "macro")
+
+    @app.get("/api/industry")
+    def industry(request: Request):
+        return payload(request, "industry")
+
+    @app.get("/api/flow")
+    def flow(request: Request):
+        return payload(request, "flow")
+
+    @app.get("/api/live")
+    def live(request: Request):
+        return request.app.state.service.live()
+
+    @app.get("/api/status")
+    def status(request: Request):
+        return request.app.state.service.status()
+
+    return app

@@ -1,0 +1,400 @@
+'use strict';
+(() => {
+  const $ = (selector) => document.querySelector(selector);
+  const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const num = (value) => typeof value === 'number' && Number.isFinite(value);
+  const chgCls = (v) => (v > 0 ? 'up' : v < 0 ? 'down' : '');
+  const fmtChg = (v) => (num(v) ? (v > 0 ? '+' : '') + v.toFixed(2) + '%' : '—');
+  const fmtPrice = (v, dp) => (num(v) ? v.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp }) : '—');
+  const fmtYi = (v) => (v >= 0 ? '+' : '') + (v / 1e8).toFixed(2);
+  const show = (v, suffix = '') => (num(v) ? v + suffix : '—');
+
+  function bandOf(p) {
+    if (!num(p)) return ['—', '#9CA3AF'];
+    if (p < 10) return ['冰点', '#3B82F6'];
+    if (p < 30) return ['偏冷', '#7FA8F5'];
+    if (p < 70) return ['中性', '#9CA3AF'];
+    if (p < 90) return ['偏暖', '#F5A623'];
+    return ['炙热', '#EF4444'];
+  }
+  function donut(pct, color) {
+    const r = 22, c = 2 * Math.PI * r, v = Math.max(0, Math.min(100, pct || 0));
+    return `<svg class="donut" viewBox="0 0 54 54" aria-hidden="true"><circle cx="27" cy="27" r="${r}" fill="none" stroke="#EEF0F3" stroke-width="5"/>
+      <circle cx="27" cy="27" r="${r}" fill="none" stroke="${color}" stroke-width="5" stroke-linecap="round" stroke-dasharray="${(c * v / 100).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 27 27)"/>
+      <text x="27" y="31" text-anchor="middle" font-size="11" font-weight="700" fill="#14171F">${num(pct) ? Math.round(pct) + '%' : '—'}</text></svg>`;
+  }
+  const band = (p) => { const [label, color] = bandOf(p); return `<span class="band" style="background:${color}">${label}</span>`; };
+  const pill = (v) => `<span class="pill ${chgCls(v)}">${fmtChg(v)}</span>`;
+  const icon = (a) => `<span class="icon ${a.id === '__port' ? 'port' : esc(a.cls)}" aria-hidden="true">${esc((a.name || '').slice(0, 1))}</span>`;
+  const pendingCard = (title, reason) => `<div class="mcard pending"><div class="mcard-title"><span class="mcard-tag">${esc(title)}</span><span class="pending-tag">待接入</span></div><div class="why">${esc(reason)}</div></div>`;
+
+  async function getJSON(path) {
+    const response = await fetch(path, { cache: 'no-store' });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    return response.json();
+  }
+
+  /* ============ 全球市场读数 ============ */
+  let DATA = null, SEL = null;
+
+  function portAsset() {
+    const P = DATA && DATA.portfolio;
+    if (!P || !P.stats) return null;
+    const s = P.stats;
+    return { id: '__port', name: '组合', sub: '债50% + 6资产等权', price: s.nav, dp: 2, unit: '净值', date: s.date,
+      chgPct: s.chg, spark: P.nav, sparkD: P.d, trend: { r12m: s.r12m }, stats: s };
+  }
+  const findAsset = (id) => (id === '__port' ? portAsset() : DATA.assets.find((x) => x.id === id));
+
+  function alistHTML() {
+    const pa = portAsset();
+    const row = (a) => {
+      const fire = a.id === DATA.banner ? ' 🔥' : '';
+      const quote = a.placeholder
+        ? '<div class="arow-quote"><span class="pending-tag">待接入</span></div>'
+        : `<div class="arow-quote"><div class="arow-price">${fmtPrice(a.price, a.dp)}</div><div class="arow-chg ${chgCls(a.chgPct)}">${fmtChg(a.chgPct)}</div></div>`;
+      return `<button type="button" class="arow ${a.id === SEL ? 'sel' : ''} ${a.placeholder ? 'pending' : ''}" data-id="${esc(a.id)}">${icon(a)}
+        <div><div class="arow-name">${esc(a.name)}${fire}</div><div class="arow-sub">${esc(a.sub || a.unit || '')}</div></div>${quote}</button>`;
+    };
+    return (pa ? row(pa) : '') + DATA.assets.map(row).join('') + '<div class="alist-foot">点击切换 · 🔥 = 最新交易日领涨</div>';
+  }
+
+  function portSeries(a) {
+    const P = DATA.portfolio;
+    if (!P || !P.d || !a.sparkD) return null;
+    const map = {};
+    P.d.forEach((d, i) => { map[d] = P.nav[i]; });
+    const pv = a.sparkD.map((d) => (map[d] != null ? map[d] : null));
+    for (let i = 0; i < pv.length; i++) {
+      if (pv[i] != null) continue;
+      let l = i - 1; while (l >= 0 && pv[l] == null) l--;
+      let r = i + 1; while (r < pv.length && pv[r] == null) r++;
+      const lv = l >= 0 ? pv[l] : null, rv = r < pv.length ? pv[r] : null;
+      pv[i] = lv != null && rv != null ? lv + (rv - lv) * (i - l) / (r - l) : (lv != null ? lv : rv);
+    }
+    const first = pv.find((v) => v != null);
+    return first == null ? null : pv.map((v) => (v == null ? null : v / first * 100));
+  }
+
+  function chartGeometry(a) {
+    const sp = a.spark.map((v) => v / a.spark[0] * 100);
+    const port = a.id === '__port' ? null : portSeries(a);
+    const vals = sp.concat(port ? port.filter((v) => v != null) : []);
+    const min = Math.min(...vals), max = Math.max(...vals);
+    return { sp, port, min, max, rng: (max - min) || 1 };
+  }
+
+  function bigChartSVG(a) {
+    const { sp, port, min, rng } = chartGeometry(a);
+    const up = ((a.trend && a.trend.r12m) || 0) > 0;
+    const color = a.id === '__port' ? '#4861F2' : up ? '#E5484D' : '#12A56A';
+    const W = 720, H = 250, pt = 10, pb = 8, iw = W - 16, ih = H - pt - pb;
+    const px = (i) => (8 + i / (sp.length - 1) * iw).toFixed(1);
+    const py = (v) => (pt + (1 - (v - min) / rng) * ih).toFixed(1);
+    const pts = sp.map((v, i) => `${px(i)},${py(v)}`).join(' ');
+    const portPts = port ? port.map((v, i) => (v == null ? null : `${px(i)},${py(v)}`)).filter(Boolean).join(' ') : '';
+    const grid = [0.15, 0.38, 0.62, 0.85].map((f) => `<line x1="8" x2="${W - 8}" y1="${(pt + f * ih).toFixed(1)}" y2="${(pt + f * ih).toFixed(1)}" stroke="rgba(0,0,0,.06)" stroke-dasharray="1 3"/>`).join('');
+    const last = sp.length - 1;
+    return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="${esc(a.name)}走势">
+      <defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".22"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+      ${grid}<line x1="8" x2="${W - 8}" y1="${py(100)}" y2="${py(100)}" stroke="#D8DBE0" stroke-dasharray="4 4"/>
+      <polygon points="8,${H - pb} ${pts} ${W - 8},${H - pb}" fill="url(#ag)"/>
+      <polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      ${portPts ? `<polyline points="${portPts}" fill="none" stroke="#4861F2" stroke-width="1" opacity=".85" vector-effect="non-scaling-stroke"/>` : ''}
+      <circle class="live-dot" cx="${px(last)}" cy="${py(sp[last])}" r="3.2" fill="${color}" stroke="#fff" stroke-width="1.5"/></svg>`;
+  }
+
+  function detailHTML(a) {
+    if (a.placeholder) {
+      return `<div class="adetail-head"><span class="adetail-name">${icon(a)}${esc(a.name)}</span><span class="pending-tag">待接入</span></div>
+        <div class="placeholder" style="margin-top:18px">${esc(a.reason)}</div>`;
+    }
+    const { min, max } = chartGeometry(a);
+    const base = a.spark[0], scale = (v) => fmtPrice(v / 100 * base / a.spark[a.spark.length - 1] * a.price, a.dp);
+    const chips = a.id === '__port'
+      ? `<span class="chip">近12月涨幅<b>${fmtChg(a.stats.r12m)}</b></span><span class="chip">年化波动<b>${show(a.stats.vol20, '%')}</b></span>
+         <span class="chip">最大回撤<b>${show(a.stats.maxDD, '%')}</b></span><span class="chip">再平衡<b>每日</b></span>`
+      : `<span class="chip">近10年位置分位<b>${show(a.pos && a.pos.pct10y, '%')}</b></span><span class="chip">波动率(20日年化)<b>${show(a.vol && a.vol.ann20, '%')}</b></span>
+         <span class="chip">近12月涨幅<b>${fmtChg(a.trend && a.trend.r12m)}</b></span><span class="chip">距52周高点<b>${show(a.pos && a.pos.fromHigh52w, '%')}</b></span>`;
+    const members = a.id === '__port' && DATA.portfolio.members.length < 7 ? `<div class="sub">当前组合只含：${esc(DATA.portfolio.members.join('、'))}</div>` : '';
+    const mid = a.sparkD[Math.floor(a.sparkD.length / 2)];
+    return `<div class="adetail-head"><span class="adetail-name">${icon(a)}${esc(a.name)}</span>
+        <span class="adetail-price">${fmtPrice(a.price, a.dp)}</span><span class="adetail-chg ${chgCls(a.chgPct)}">${fmtChg(a.chgPct)}</span>
+        <span class="adetail-date">收盘 ${esc(a.date)}${a.unit ? ' · ' + esc(a.unit) : ''}</span>
+        <button class="refresh-btn" id="refresh-btn" type="button">↻ 刷新</button></div>
+      <div class="chips">${chips}</div>${members}
+      <div class="legend"><span><i style="background:${a.id === '__port' ? '#4861F2' : ((a.trend && a.trend.r12m) || 0) > 0 ? '#E5484D' : '#12A56A'}"></i>${esc(a.id === '__port' ? '组合净值' : a.name)}</span>
+        ${a.id === '__port' ? '' : '<span><i style="background:#4861F2"></i>组合（债50% + 其余等权）</span>'}<span>虚线＝起点</span></div>
+      <div class="achart">${bigChartSVG(a)}
+        <span class="ylab" style="top:2%">${scale(max)}</span><span class="ylab" style="top:47%">${scale((min + max) / 2)}</span><span class="ylab" style="bottom:4%">${scale(min)}</span>
+        <div class="vline" hidden></div><div class="tip" hidden></div></div>
+      <div class="achart-x"><span>${esc(a.sparkD[0])}</span><span>${esc(mid)}</span><span>${esc(a.sparkD[a.sparkD.length - 1])}</span></div>`;
+  }
+
+  function bindDetail(a) {
+    const btn = $('#refresh-btn');
+    if (btn) btn.onclick = async () => { btn.classList.add('spin'); btn.textContent = '⟳ 刷新中…'; await refreshLive(true); btn.classList.remove('spin'); btn.textContent = '↻ 刷新'; };
+    const box = document.querySelector('.achart');
+    if (!box || a.placeholder) return;
+    const { sp, port, min, rng } = chartGeometry(a);
+    const vline = box.querySelector('.vline'), tip = box.querySelector('.tip');
+    const lastRaw = a.spark[a.spark.length - 1];
+    box.onmousemove = (e) => {
+      const rect = box.getBoundingClientRect();
+      const fx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+      const i = Math.round(fx * (sp.length - 1));
+      const price = a.spark[i] / lastRaw * a.price;
+      const chg = i > 0 ? (a.spark[i] / a.spark[i - 1] - 1) * 100 : null;
+      vline.hidden = tip.hidden = false;
+      vline.style.left = (i / (sp.length - 1) * 100) + '%';
+      tip.style.left = Math.min(90, Math.max(10, i / (sp.length - 1) * 100)) + '%';
+      tip.style.top = ((1 - (sp[i] - min) / rng) * 88 + 6) + '%';
+      tip.innerHTML = `${esc(a.sparkD[i])}<br><b>${fmtPrice(price, a.dp)}</b>${chg != null ? ` <span>${fmtChg(chg)}</span>` : ''}${port && port[i] != null ? `<br>组合 ${port[i].toFixed(1)}` : ''}`;
+    };
+    box.onmouseleave = () => { vline.hidden = tip.hidden = true; };
+  }
+
+  function select(id) {
+    SEL = id;
+    const a = findAsset(id);
+    if (!a) return;
+    $('#alist').innerHTML = alistHTML();
+    $('#adetail').innerHTML = detailHTML(a);
+    document.querySelectorAll('.arow').forEach((r) => { r.onclick = () => select(r.dataset.id); });
+    bindDetail(a);
+  }
+
+  /* 四张卡 */
+  function cardPos(a) {
+    const p = a.pos;
+    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">位置 · 近10年分位</span>${band(p.pct10y)}</div>
+      <div class="mcard-main"><div><div class="big">${show(p.pct10y)}<small>%</small></div><div class="sub">比近10年 ${show(p.pct10y, '%')} 的交易日都高</div></div>${donut(p.pct10y, bandOf(p.pct10y)[1])}</div>
+      <div class="mrows"><div class="mrow"><span class="mrow-label">距52周高点</span><span class="mrow-val ${chgCls(p.fromHigh52w)}">${show(p.fromHigh52w, '%')}</span></div>
+      <div class="mrow"><span class="mrow-label">52周高点</span><span class="mrow-val">${fmtPrice(p.high52w, a.dp)}</span></div></div>
+      <div class="mcard-foot"><span>窗口：近10年</span><span>收盘 ${esc(a.date)}</span></div></div>`;
+  }
+  function cardVal(a) {
+    const v = a.val;
+    if (!v || v.type === 'placeholder') return pendingCard('估值', (v && v.reason) || '暂无估值数据');
+    if (v.type === 'pe') {
+      return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">估值 · ${esc(v.label)}</span>${band(v.pePct)}</div>
+        <div class="mcard-main"><div><div class="big">${show(v.pe)}<small>倍</small></div><div class="sub">${esc(v.note)}</div></div>${donut(v.pePct, bandOf(v.pePct)[1])}</div>
+        <div class="mrows"><div class="mrow"><span class="mrow-label">近10年分位</span><span class="mrow-val">${show(v.pePct, '%')}</span></div></div>
+        <div class="mcard-foot"><span>index_dailybasic</span><span>${esc(v.date)}</span></div></div>`;
+    }
+    if (v.type === 'dev') {
+      return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(v.label)}</span>${band(v.devPct)}</div>
+        <div class="mcard-main"><div><div class="big ${chgCls(v.dev)}">${v.dev > 0 ? '+' : ''}${show(v.dev)}<small>%</small></div><div class="sub">当前价相对3年均线偏离</div></div>${donut(v.devPct, bandOf(v.devPct)[1])}</div>
+        <div class="mrows"><div class="mrow"><span class="mrow-label">偏离度历史分位</span><span class="mrow-val">${show(v.devPct, '%')}</span></div>
+        <div class="mrow"><span class="mrow-label">${esc(v.note)}</span></div></div></div>`;
+    }
+    if (v.type === 'exp') {
+      const good = v.winProb1y >= 50;
+      return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">持有体验 · 近1年</span><span class="band" style="background:${good ? 'var(--up)' : 'var(--down)'}">${good ? '多数盈利' : '多数亏损'}</span></div>
+        <div class="mcard-main"><div><div class="big">${show(v.winProb1y)}<small>%</small></div><div class="sub">近1年任一日买入至今的盈利概率</div></div>${donut(v.winProb1y, good ? '#E5484D' : '#12A56A')}</div>
+        <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.note)}</span></div></div></div>`;
+    }
+    return '';
+  }
+  function cardVol(a) {
+    const v = a.vol;
+    if (!v) return pendingCard('波动', '历史不足 20 个交易日');
+    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">波动 · 20日年化</span>${band(v.pctAll)}</div>
+      <div class="mcard-main"><div><div class="big">${show(v.ann20)}<small>%</small></div><div class="sub">处于可得历史 ${show(v.pctAll, '%')} 分位</div></div>${donut(v.pctAll, bandOf(v.pctAll)[1])}</div>
+      <div class="mrows"><div class="mrow"><span class="mrow-label">历史分位</span><span class="mrow-val">${show(v.pctAll, '%')}</span></div>
+      <div class="mrow"><span class="mrow-label">口径</span><span class="mrow-val sub">日收益std×√244</span></div></div></div>`;
+  }
+  function cardTrend(a) {
+    const t = a.trend;
+    if (!t) return pendingCard('趋势', '历史不足 1 年');
+    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">趋势 · 动量</span>${band(t.momPct)}</div>
+      <div class="mcard-main"><div><div class="big ${chgCls(t.r12m)}">${fmtChg(t.r12m)}</div><div class="sub">近12月涨幅 · 动量分位 ${show(t.momPct, '%')}</div></div>${donut(t.momPct, bandOf(t.momPct)[1])}</div>
+      <div class="mrows"><div class="mrow"><span class="mrow-label">近12月</span>${pill(t.r12m)}</div><div class="mrow"><span class="mrow-label">近3月</span>${pill(t.r3m)}</div></div></div>`;
+  }
+  function bondCards(a) {
+    const v = a.val;
+    const one = (title, value, unit, pct, note) => (num(value)
+      ? `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${title}</span>${band(pct)}</div>
+          <div class="mcard-main"><div><div class="big">${value}<small>${unit}</small></div><div class="sub">${note}</div></div>${donut(pct, bandOf(pct)[1])}</div>
+          <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(pct, '%')}</span></div></div>
+          <div class="mcard-foot"><span>中债</span><span>${esc(v.date || '')}</span></div></div>`
+      : pendingCard(title, '对应曲线暂无数据或未授权'));
+    return one('债市温度 · 综合读数', v.temp, '°', v.temp, '温度越高＝债市越贵（100−10Y收益率分位）')
+      + one('利率环境 · 10Y国债', v.yield, '%', v.yieldPct, '收益率越低债市越贵')
+      + one('期限利差 · 10Y−2Y', v.spread, 'bp', v.spreadPct, '走阔＝曲线变陡')
+      + one('信用利差 · ' + esc(v.creditLabel), v.credit, 'bp', v.creditPct, 'AAA 中票曲线待接入，暂用 AA+');
+  }
+  function assetRow(a) {
+    if (a.placeholder) {
+      return `<section class="asset" id="asset-${esc(a.id)}"><div class="asset-head">${icon(a)}<span class="asset-name">${esc(a.name)}</span><span class="pending-tag">待接入</span></div>
+        <div class="placeholder">${esc(a.reason)}</div></section>`;
+    }
+    const cards = a.id === 'bond' ? bondCards(a)
+      : cardPos(a) + cardVal(a) + cardVol(a) + (a.id === 'hs300' ? pendingCard('拥挤度 · 成交TOP5%（全A）', a.top5.reason) : cardTrend(a));
+    return `<section class="asset" id="asset-${esc(a.id)}"><div class="asset-head">${icon(a)}<span class="asset-name">${esc(a.name)}</span>
+        <span class="asset-price">${fmtPrice(a.price, a.dp)}</span><span class="chg-pill ${chgCls(a.chgPct)}">${fmtChg(a.chgPct)}</span><span class="asset-date">${esc(a.date)}</span></div>
+      <div class="news-ph">相关资讯：待接入</div><div class="cards">${cards}</div></section>`;
+  }
+
+  function renderMarket(d) {
+    DATA = d;
+    $('#asof').textContent = d.asOf ? `数据截至 ${d.asOf}` : '数据准备中';
+    if (!d.assets) {
+      $('#hero').innerHTML = `<div class="placeholder">${esc(d.reason || '看板数据正在准备，请稍后刷新')}</div>`;
+      return;
+    }
+    $('#hero').innerHTML = `<div class="hero-crumb">行情看板 · 全部资产</div><div class="hero-title">全球大类资产 · 每日读数</div>
+      <div class="hero-body"><div class="alist" id="alist"></div><div class="adetail" id="adetail"></div></div>`;
+    $('#rows').innerHTML = d.assets.map(assetRow).join('');
+    const first = d.assets.find((a) => !a.placeholder);
+    select(SEL && findAsset(SEL) ? SEL : (d.banner || (first ? first.id : d.assets[0].id)));
+  }
+
+  async function refreshLive(force) {
+    if (!DATA || !DATA.assets) return;
+    let live;
+    try { live = await getJSON('/api/live'); } catch (e) { return; }
+    let changed = false;
+    for (const a of DATA.assets) {
+      const q = live.quotes && live.quotes[a.id];
+      if (a.placeholder || !q || !(q.p > 0)) continue;
+      a.price = q.p;
+      if (num(q.c)) a.chgPct = q.c;
+      changed = true;
+    }
+    if (changed || force) {
+      select(SEL);
+      for (const a of DATA.assets) {
+        const el = document.getElementById('asset-' + a.id);
+        if (!el || a.placeholder) continue;
+        el.querySelector('.asset-price').textContent = fmtPrice(a.price, a.dp);
+        const p = el.querySelector('.chg-pill');
+        p.textContent = fmtChg(a.chgPct);
+        p.className = 'chg-pill ' + chgCls(a.chgPct);
+      }
+    }
+    if (changed) {
+      $('#livebox').hidden = false;
+      $('#live-ts').textContent = new Date().toTimeString().slice(0, 5);
+    }
+  }
+
+  async function loadMarket() {
+    try {
+      renderMarket(await getJSON('/api/assets'));
+      setTimeout(refreshLive, 1500);
+    } catch (e) {
+      $('#asof').textContent = '数据未就绪';
+      $('#errbox').innerHTML = '<div class="err">数据加载失败，请稍后刷新重试。</div>';
+    }
+  }
+
+  /* ============ 宏观 ============ */
+  function macroCard(c) {
+    if (c.placeholder) return pendingCard(c.name, c.reason);
+    const [, color] = bandOf(c.pct);
+    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(c.name)}</span>${band(c.pct)}</div>
+      <div class="mcard-main"><div><div class="big">${esc(c.v)}<small>${esc(c.unit)}</small></div><div class="sub">${esc(c.note)}</div></div>${donut(c.pct, color)}</div>
+      <div class="mrows">${num(c.prev) ? `<div class="mrow"><span class="mrow-label">前值</span><span class="mrow-val">${c.prev}${esc(c.unit)}</span></div>` : ''}
+        ${num(c.chg) ? `<div class="mrow"><span class="mrow-label">日涨跌</span><span class="mrow-val ${chgCls(c.chg)}">${fmtChg(c.chg)}</span></div>` : ''}
+        <div class="mrow"><span class="mrow-label">历史分位（${esc(c.window)}）</span><span class="mrow-val">${show(c.pct, '%')}</span></div></div>
+      <div class="mcard-foot"><span>${esc(c.src)}</span><span>${esc(c.date)}</span></div></div>`;
+  }
+  async function loadMacro(box) {
+    const d = await getJSON('/api/macro');
+    if (!d.cards) { box.innerHTML = `<div class="placeholder">${esc(d.reason)}</div>`; return; }
+    box.innerHTML = `<div class="section-sub">宏观与流动性十读数 · 数据期 ${esc(d.asOf || '—')} · 分位窗口以卡片标注为准</div>
+      <div class="grid">${d.cards.map(macroCard).join('')}</div>`;
+  }
+
+  /* ============ 行业 ============ */
+  function industryCard(it) {
+    const [, color] = bandOf(it.pct);
+    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(it.name)} <span class="sub">${esc(it.count)}只</span></span>${band(it.pct)}</div>
+      <div class="mcard-main"><div><div class="big">${show(it.pe)}<small>倍</small></div><div class="sub">PE-TTM 中位数 · 申万一级</div></div>${donut(it.pct, color)}</div>
+      <div class="mrows"><div class="mrow"><span class="mrow-label">近10年分位</span><span class="mrow-val">${show(it.pct, '%')}</span></div></div>
+      <div class="mcard-foot"><span>industry_peer_valuation</span><span>${esc(it.date)}</span></div></div>`;
+  }
+  async function loadIndustry(box) {
+    const d = await getJSON('/api/industry');
+    if (!d.items || !d.items.length) { box.innerHTML = `<div class="placeholder">${esc(d.reason || '行业估值暂无数据')}</div>`; return; }
+    const hot = d.items.slice(0, 3).map((i) => i.name).join('、'), cold = d.items.slice(-3).map((i) => i.name).join('、');
+    box.innerHTML = `<div class="section-sub">${esc(d.method)} · 按分位从高到低 · 数据期 ${esc(d.asOf)}<br>分位最高：${esc(hot)} ｜ 分位最低：${esc(cold)}</div>
+      <div class="grid">${d.items.map(industryCard).join('')}</div>`;
+  }
+
+  /* ============ 资金流向 ============ */
+  function flowBlock(sfx, d, capOut, capIn, hub) {
+    const all = d.inflow.concat(d.outflow);
+    const maxAbs = Math.max(1, ...all.map((x) => Math.abs(x.net)));
+    const item = (x, side) => `<div class="flow-item" data-side="${side}" data-net="${x.net}"><div class="fi-name">${esc(x.name)}</div>
+      <div class="fi-amt ${side === 'in' ? 'up' : 'down'}">${fmtYi(x.net)} 亿</div><div class="fi-pct">${num(x.pct) ? '主力净占比 ' + x.pct + '%' : ''}</div>
+      <div class="fi-bar" style="width:${Math.max(5, Math.round(Math.abs(x.net) / maxAbs * 100))}%;background:${side === 'in' ? 'var(--up)' : 'var(--down)'}"></div></div>`;
+    return `<div class="flow-wrap" id="flow-wrap-${sfx}"><svg class="flow-svg" id="flow-svg-${sfx}"></svg>
+      <div class="flow-col"><div class="flow-cap down">▎${capOut} TOP${d.outflow.length}</div>${d.outflow.map((x) => item(x, 'out')).join('')}</div>
+      <div class="flow-hub"><div class="hub-core"><div class="hub-total ${chgCls(d.totalNet)}">${fmtYi(d.totalNet)} 亿</div><div class="hub-lbl">${hub}</div></div></div>
+      <div class="flow-col"><div class="flow-cap up">▎${capIn} TOP${d.inflow.length}</div>${d.inflow.map((x) => item(x, 'in')).join('')}</div></div>`;
+  }
+  function drawFlowLines(sfx) {
+    const wrap = document.getElementById('flow-wrap-' + sfx), svg = document.getElementById('flow-svg-' + sfx);
+    const hub = wrap && wrap.querySelector('.hub-core');
+    if (!hub) return;
+    const w = wrap.getBoundingClientRect(), h = hub.getBoundingClientRect();
+    svg.setAttribute('viewBox', `0 0 ${w.width} ${w.height}`);
+    const hx = h.left - w.left + h.width / 2, hy = h.top - w.top + h.height / 2;
+    const items = [...wrap.querySelectorAll('.flow-item')];
+    const maxAbs = Math.max(1, ...items.map((el) => Math.abs(+el.dataset.net)));
+    svg.innerHTML = items.map((el) => {
+      const r = el.getBoundingClientRect(), out = el.dataset.side === 'out';
+      const x1 = out ? r.right - w.left : hx + h.width / 2, y1 = out ? r.top - w.top + r.height / 2 : hy;
+      const x2 = out ? hx - h.width / 2 : r.left - w.left, y2 = out ? hy : r.top - w.top + r.height / 2;
+      const mx = (x1 + x2) / 2;
+      return `<path class="flow-line" d="M${x1.toFixed(1)},${y1.toFixed(1)} C${mx.toFixed(1)},${y1.toFixed(1)} ${mx.toFixed(1)},${y2.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}" stroke="${out ? '#0F9D63' : '#D43030'}" stroke-width="${(1.2 + Math.abs(+el.dataset.net) / maxAbs * 3.2).toFixed(1)}" opacity=".6"/>`;
+    }).join('');
+  }
+  async function loadFlow(box) {
+    const d = await getJSON('/api/flow');
+    let html = `<div class="placeholder">ETF资金流向 · 行业板块主力净流入（今日盘中实时）：${esc(d.live ? d.live.reason : '待接入')}</div>`;
+    if (!d.latest) {
+      box.innerHTML = html + `<div class="placeholder" style="margin-top:14px">${esc(d.reason || '板块资金流向暂无数据')}</div>`;
+      return;
+    }
+    html += `<div class="flow-head" style="margin-top:22px"><span class="flow-title">最近交易日板块主力净流入（盘后）</span>
+      <span class="flow-meta">东财 ${d.latest.total} 个行业板块 · ${esc(d.latest.asOf)} · 红＝流入 绿＝流出</span>
+      <button class="refresh-btn" id="flow-refresh" type="button">↻ 刷新</button></div>`
+      + flowBlock('latest', d.latest, '流出较大', '流入较大', '当日主力净流入合计<br>（全部行业板块）');
+    html += `<div class="flow-head"><span class="flow-title">近一个月板块主力净流入</span>
+      <span class="flow-meta">东财 ${d.month.total} 个行业板块 · 近${d.month.days}个交易日累计（${esc(d.month.range)}）· 每日收盘后更新</span></div>`
+      + flowBlock('month', d.month, '近一月流出较大', '近一月流入较大', `近${d.month.days}个交易日<br>主力净流入合计`);
+    box.innerHTML = html;
+    const btn = document.getElementById('flow-refresh');
+    if (btn) btn.onclick = () => { btn.classList.add('spin'); loadFlow(box).finally(() => btn.classList.remove('spin')); };
+    requestAnimationFrame(() => { drawFlowLines('latest'); drawFlowLines('month'); });
+  }
+
+  /* ============ 标签页 ============ */
+  const loaders = { macro: loadMacro, industry: loadIndustry, flow: loadFlow };
+  const loaded = {};
+  let current = 'market', flowTimer = null;
+  async function load(key) {
+    const box = document.getElementById('view-' + key);
+    if (!loaded[key]) box.innerHTML = '<div class="placeholder">正在加载…</div>';
+    try { await loaders[key](box); loaded[key] = true; } catch (e) {
+      box.innerHTML = `<div class="err">数据加载失败（${esc(e.message)}），请稍后刷新重试。</div>`;
+    }
+  }
+  function switchView(key) {
+    current = key;
+    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === key));
+    ['market', 'macro', 'industry', 'flow'].forEach((v) => { document.getElementById('view-' + v).hidden = v !== key; });
+    if (key !== 'market' && !loaded[key]) load(key);
+    if (key === 'flow' && !flowTimer) flowTimer = setInterval(() => { if (current === 'flow') load('flow'); }, 60000);
+    window.scrollTo({ top: 0 });
+  }
+  document.querySelectorAll('.tab').forEach((t) => { t.onclick = () => switchView(t.dataset.view); });
+  window.addEventListener('resize', () => { if (current === 'flow') { drawFlowLines('latest'); drawFlowLines('month'); } });
+
+  loadMarket();
+  setInterval(refreshLive, 60000);
+  setInterval(async () => { try { const d = await getJSON('/api/assets'); if (!DATA || d.asOf !== DATA.asOf) renderMarket(d); } catch (e) { /* keep current */ } }, 10 * 60000);
+})();
