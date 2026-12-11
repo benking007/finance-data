@@ -2389,7 +2389,7 @@ function renderSettings(state) {
     if (draft.changed) line.classList.add("changed");
 
     const name = node("td");
-    name.append(node("strong", row.label), node("code", row.env[0], "fine muted"));
+    name.append(node("strong", row.label), node("code", row.env, "fine muted"));
     if (row.restart) name.append(node("span", "需重启生效", "setting-restart"));
 
     const current = node("td", undefined, "setting-value");
