@@ -14,6 +14,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from .credential_vault import CredentialVault
+from .ops_settings import CollectionSettings
 from .storage import DEFAULT_DATABASE_URL, SchemaMismatch, Store, mysql_timeouts, operations
 
 
@@ -174,7 +175,7 @@ def _create_mysql_database(url, connect_args):
         admin.dispose()
 
 
-def open_mysql_store(url, *, verify_tls=False, create_missing=False):
+def open_mysql_store(url, *, verify_tls=False, create_missing=False, pool_options=None):
     """Open an initialized private destination, returning only sanitized errors."""
     if url.drivername == "mysql":
         url = url.set(drivername="mysql+pymysql")
@@ -186,7 +187,7 @@ def open_mysql_store(url, *, verify_tls=False, create_missing=False):
         default_ssl = ssl.create_default_context() if verify_tls else None
         connect_args = {"ssl": default_ssl} if default_ssl is not None else {}
         for attempt in range(2 if create_missing else 1):
-            store = Store(url)
+            store = Store(url, pool_options=pool_options)
             if default_ssl is not None:
                 def verified_connect(dialect, record, args, params):
                     existing_ssl = params.get("ssl")
@@ -221,7 +222,14 @@ class DatabaseTargets:
         if backend not in {"sqlite", "mysql"}:
             raise ValueError("采集目标只支持 SQLite 和 MySQL")
         self.local = Store(configured if backend == "sqlite" else DEFAULT_DATABASE_URL)
-        _initialize_private(self.local)
+        try:
+            _initialize_private(self.local)
+            # Pool sizes must be known before the MySQL target opens, so workbench values live in the private store.
+            self.collection = CollectionSettings(self.local)
+        except Exception:
+            self.local.close()
+            raise
+        self._pools = self.collection.pool_options()
         self._vault = CredentialVault(self.local.engine.url.database)
         saved = self.local.read_operation(TARGET_OPERATION, {})
         self._encrypted_mysql = saved.get("encrypted_password")
@@ -250,7 +258,7 @@ class DatabaseTargets:
             # Keep socket and transport options for compatible CLI environments.
             explicit_url = configured if password is None else configured.set(password=password)
             try:
-                self.store = open_mysql_store(explicit_url, verify_tls=self.settings.tls)
+                self.store = open_mysql_store(explicit_url, verify_tls=self.settings.tls, pool_options=self._pools)
             except (RuntimeError, ValueError) as error:
                 self.status = "unavailable"
                 self.error = str(error)
@@ -259,7 +267,7 @@ class DatabaseTargets:
             self.status = "needs_password"
             return
         try:
-            self.store = open_mysql_store(self.settings.url(password), verify_tls=self.settings.tls)
+            self.store = open_mysql_store(self.settings.url(password), verify_tls=self.settings.tls, pool_options=self._pools)
         except (RuntimeError, ValueError) as error:
             self.status = "unavailable"
             self.error = str(error)
@@ -291,7 +299,8 @@ class DatabaseTargets:
         environment = os.environ.get("FINANCEDB_MYSQL_PASSWORD")
         saved = self._saved_mysql_password(settings)
         resolved = next((value for value in (password, environment, saved) if value is not None), "")
-        store = open_mysql_store(settings.url(resolved), verify_tls=settings.tls, create_missing=True)
+        store = open_mysql_store(settings.url(resolved), verify_tls=settings.tls, create_missing=True,
+                                 pool_options=self._pools)
         try:
             if remember and (password is not None or (environment is None and saved is None)):
                 encrypted = self._vault.seal(settings.credential_context(), resolved)

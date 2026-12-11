@@ -30,6 +30,7 @@ from .business_schema import (
     ensure_factor_value_storage, migrate_business_tables,
 )
 from .business_tables import BusinessFieldError, business_columns, business_metadata, business_row, business_tables, project_fields
+from . import ops_settings
 from .catalog import retention_policy
 
 
@@ -37,9 +38,6 @@ DEFAULT_DATABASE_URL = "sqlite:///data/finance-v2.sqlite3"
 DEFAULT_MYSQL_CONNECT_TIMEOUT = 10
 DEFAULT_MYSQL_READ_TIMEOUT = 120
 DEFAULT_MYSQL_WRITE_TIMEOUT = 120
-DEFAULT_MYSQL_POOL_SIZE = 8
-DEFAULT_MYSQL_MAX_OVERFLOW = 8
-DEFAULT_MYSQL_CONTROL_POOL_SIZE = 2
 SCHEMA_VERSION = 3
 LOGGER = logging.getLogger(__name__)
 
@@ -66,14 +64,10 @@ def mysql_timeouts():
 
 
 def mysql_pool_options():
-    """Size the shared ingestion pool and the separate workbench-state pool."""
-    return {
-        "pool_size": _positive_timeout("FINANCEDB_MYSQL_POOL_SIZE", DEFAULT_MYSQL_POOL_SIZE, maximum=100),
-        "max_overflow": _positive_timeout("FINANCEDB_MYSQL_MAX_OVERFLOW", DEFAULT_MYSQL_MAX_OVERFLOW,
-                                          maximum=100, minimum=0),
-        "control_pool_size": _positive_timeout("FINANCEDB_MYSQL_CONTROL_POOL_SIZE", DEFAULT_MYSQL_CONTROL_POOL_SIZE,
-                                               maximum=20),
-    }
+    """Size the shared ingestion pool and the separate workbench-state pool from the environment."""
+    values = ops_settings.resolve()
+    return {"pool_size": values["mysql_pool_size"], "max_overflow": values["mysql_max_overflow"],
+            "control_pool_size": values["mysql_control_pool_size"]}
 PAGINATION_VERIFIED_MESSAGE = "分页完整性已核验"
 CODE_SCOPE_VERIFIED_PREFIX = "已按 ts_code 复核样本代码及名录。"
 metadata = MetaData()
@@ -467,7 +461,7 @@ def _parse_cursor(value, query_id):
 
 
 class Store:
-    def __init__(self, database_url=DEFAULT_DATABASE_URL, *, read_only=False):
+    def __init__(self, database_url=DEFAULT_DATABASE_URL, *, read_only=False, pool_options=None):
         url = make_url(database_url)
         backend = url.get_backend_name()
         if backend == "mysql" and url.drivername == "mysql":
@@ -503,7 +497,7 @@ class Store:
         else:
             defaults = mysql_timeouts()
             connect_args = {name: value for name, value in defaults.items() if name not in url.query}
-            pools = mysql_pool_options()
+            pools = pool_options or mysql_pool_options()
             options = {"pool_pre_ping": True, "pool_recycle": 1800, "connect_args": connect_args}
             self.engine = create_engine(
                 url, pool_size=pools["pool_size"], max_overflow=pools["max_overflow"], **options,
