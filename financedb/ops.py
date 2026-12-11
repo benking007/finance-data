@@ -24,8 +24,9 @@ from .catalog import needs_tushare as needs_tushare_profile
 from .freshness import DEFAULT_SNAPSHOT_CUTOFF, inspect_freshness, snapshot_observations, tracks_snapshot
 from .ingest import (
     SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, US_DAILY_RELEASE_TIME, CollectionRangeError,
-    RateLimiter, TushareClient, category_worker_count, incremental_date_range, incremental_release_times,
-    limit_history_days, profile_for_mode, recent_history_range, request_dependencies, run_ingestion,
+    RateLimiter, TushareClient, category_worker_count, fetch_worker_count, incremental_date_range,
+    incremental_release_times, limit_history_days, profile_for_mode, recent_history_range, request_dependencies,
+    run_ingestion, wide_table,
 )
 from .realtime import REALTIME_INTERVAL, initialize_realtime, realtime_request_settings, update_realtime
 from .realtime_precious import precious_enabled, precious_open, update_precious
@@ -33,7 +34,7 @@ from .realtime_tencent import global_index_open, tencent_enabled, update_global_
 from .realtime_sessions import realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
-from .storage import timestamp
+from .storage import mysql_pool_options, timestamp
 from .targets import WORKBENCH_JOB, DatabaseTargets
 
 LOCAL_ZONE = ZoneInfo("Asia/Shanghai")
@@ -77,6 +78,8 @@ ALERT_CHECK_INTERVAL = 60
 QUIET = {"ops_log": False}
 MAX_JOBS_ENV = "FINANCEDB_MAX_CONCURRENT_JOBS"
 DEFAULT_MAX_JOBS = 2
+# Connections beyond one per table thread, for realtime snapshots, /ops/state and roster reads in fetch threads.
+POOL_HEADROOM = 4
 DEPENDENCY_REUSE_SECONDS = 600
 PERSIST_ATTEMPTS = 3
 PERSIST_RETRY_SECONDS = 1.0
@@ -175,6 +178,10 @@ def _job_kind(mode):
     return "incremental" if mode == "incremental" else "offline"
 
 
+def _worker_mode(mode):
+    return "incremental" if mode == "incremental" else "history"
+
+
 def _category_lane(category):
     return FAST_INCREMENTAL if category in {US_DAILY, "量化因子库"} else SLOW_INCREMENTAL
 
@@ -209,7 +216,10 @@ class JobManager:
                                 and os.getenv("FINANCEDB_REALTIME_SYNC", "1").strip() != "0")
         self._realtime_enabled = realtime_enabled
         self._runner = runner or run_ingestion
-        self._runner_options = {"category_workers": category_worker_count()} if runner is None else {}
+        self._runner_options = {} if runner is not None else {
+            mode: {"category_workers": category_worker_count(mode), "workers": fetch_worker_count(mode)}
+            for mode in ("incremental", "history")
+        }
         self._lock = RLock()
         # Admission and per-table ownership share the manager lock so job state stays consistent.
         self._slots = Condition(self._lock)
@@ -252,6 +262,7 @@ class JobManager:
         self.ops_log.add_secret(self._token)
         ops_log.install(self.ops_log)
         self.alerts = ops_alerts.OpsAlerts(self.ops_log)
+        self._check_pool_capacity()
         self._stale_since = {}
         self._alerts_checked_at = 0.0
         self._freshness_logged_at = monotonic() - FRESHNESS_LOG_INTERVAL + FRESHNESS_LOG_DELAY
@@ -1485,7 +1496,10 @@ class JobManager:
             if not datasets:
                 final_status, message = "complete", "所有分类均已初始化，本次跳过全库离线。"
                 return
-            options = self._runner_options.copy()
+            official_only = not any(needs_tushare_profile(self.profiles[key]) for key in datasets)
+            options = dict(self._runner_options.get(_worker_mode(job["mode"]), {}))
+            if official_only:
+                options.pop("workers", None)
             if job["lane"] == TABLE_REFRESH:
                 dataset_id = job["dataset_id"]
                 options["refresh_dataset"] = dataset_id
@@ -1498,7 +1512,6 @@ class JobManager:
                                                        for key, value in job["snapshot_times"].items()}
             from .official_sources import RoutingClient
 
-            official_only = not any(needs_tushare_profile(self.profiles[key]) for key in datasets)
             inner = None if official_only else self._client_factory(token)
             client = RoutingClient(inner)
             if initialized_datasets:
@@ -1601,11 +1614,38 @@ class JobManager:
         self.ops_log.emit("job.queued", "INFO", **self._job_log_fields(job),
                           message=f"同时运行的任务已达上限 {self._job_limit} 个，排队等待：{self._job_label(job)}")
 
+    def _check_pool_capacity(self):
+        """Warn when an overridden MySQL pool is smaller than the configured table concurrency."""
+        incremental = self._runner_options.get("incremental")
+        if not incremental:
+            return
+        try:
+            pools = mysql_pool_options()
+        except ValueError:
+            return
+        capacity = pools["pool_size"] + pools["max_overflow"]
+        demand = self._job_limit * incremental["category_workers"] + POOL_HEADROOM
+        if capacity < demand:
+            message = (f"MySQL 采集连接池 {capacity} 条，小于并发需要的 {demand} 条"
+                       f"（任务上限 {self._job_limit} × 增量分类并发 {incremental['category_workers']} + {POOL_HEADROOM}），"
+                       "分片可能等连接超时")
+            LOGGER.warning(message, extra=QUIET)
+            self.ops_log.emit("config.pool_undersized", "WARN", kind="system", message=message,
+                              detail={"capacity": capacity, "demand": demand})
+
+    def _wide_slot_taken(self, run, dataset_id):
+        """Incremental jobs share one wide-table slot and history jobs share another."""
+        incremental = run.job["mode"] == "incremental"
+        return any(key != dataset_id and wide_table(self.profiles.get(key, {}))
+                   and (owner.job["mode"] == "incremental") == incremental
+                   for key, owner in self._dataset_owners.items())
+
     @contextmanager
     def _hold_dataset(self, run, dataset_id, should_stop):
         """Run one table in one job at a time; reuse a dependency another job just refreshed."""
         entry = run.datasets.get(dataset_id)
         dependency = entry is None or entry["dependency"]
+        wide = wide_table(self.profiles.get(dataset_id, {}))
         decision = None
         with self._slots:
             while True:
@@ -1619,13 +1659,16 @@ class JobManager:
                             and fresh[1] != run.job["id"] and fresh[2] == datetime.now(LOCAL_ZONE).date()
                             and monotonic() - fresh[0] <= DEPENDENCY_REUSE_SECONDS):
                         decision = "complete", "依赖表刚由其他任务更新，本次沿用"
-                    break
-                owner_entry = owner.datasets.get(dataset_id)
-                if owner.job["mode"] != "incremental" and owner_entry is not None and not owner_entry["dependency"]:
-                    label = self._job_label(owner.job)
-                    decision = (("complete", f"依赖表正在「{label}」中采集，本次沿用库里已有数据") if dependency else
-                                ("blocked", f"该表正在「{label}」中采集，本次跳过，结束后再采"))
-                    break
+                        break
+                    if not (wide and self._wide_slot_taken(run, dataset_id)):
+                        break
+                else:
+                    owner_entry = owner.datasets.get(dataset_id)
+                    if owner.job["mode"] != "incremental" and owner_entry is not None and not owner_entry["dependency"]:
+                        label = self._job_label(owner.job)
+                        decision = (("complete", f"依赖表正在「{label}」中采集，本次沿用库里已有数据") if dependency else
+                                    ("blocked", f"该表正在「{label}」中采集，本次跳过，结束后再采"))
+                        break
                 self._slots.wait(0.5)
             if decision is None:
                 self._dataset_owners[dataset_id] = run
