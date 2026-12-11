@@ -1,0 +1,29 @@
+# /etc/systemd/system/financedb-dashboard.service
+# 行情看板只经公开 API 取数，不连业务库，也不读公开账号库。
+# 仓库路径、用户和环境文件路径按实际部署修改。
+
+[Unit]
+Description=finance-data 行情看板 (serve-public dashboard, 127.0.0.1:8773)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=finance-data
+Group=finance-data
+WorkingDirectory=/opt/finance-data
+EnvironmentFile=/etc/finance-data/dashboard.env
+ExecStart=/opt/finance-data/.venv/bin/python -m financedb serve-public dashboard
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=finance-data-dashboard
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/finance-data-dashboard
+
+[Install]
+WantedBy=multi-user.target

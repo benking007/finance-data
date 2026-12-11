@@ -5,7 +5,7 @@ import os
 
 
 PUBLIC_COMMANDS = {"serve-public", "public-admin", "public-grant"}
-ROLE_PORTS = {"website": 8770, "docs": 8771, "api": 8772}
+ROLE_PORTS = {"website": 8770, "docs": 8771, "api": 8772, "dashboard": 8773}
 
 
 def add_public_commands(commands):
@@ -15,6 +15,7 @@ def add_public_commands(commands):
     serve.add_argument("--api-url", default=os.getenv("FINANCEDB_PUBLIC_API_URL"))
     serve.add_argument("--website-url", default=os.getenv("FINANCEDB_PUBLIC_WEBSITE_URL"))
     serve.add_argument("--docs-url", default=os.getenv("FINANCEDB_PUBLIC_DOCS_URL"))
+    serve.add_argument("--dashboard-url", default=os.getenv("FINANCEDB_PUBLIC_DASHBOARD_URL"))
     serve.add_argument("--preview", action="store_true", help="Allow HTTP requests from loopback for local preview")
 
     admin = commands.add_parser("public-admin", help="Grant account management to an existing public account")
@@ -49,7 +50,15 @@ def _serve(args):
         return value.rstrip("/")
 
     api_url = origin("api", args.api_url)
-    if args.role == "api":
+    if args.role == "dashboard":
+        from .dashboard import create_dashboard, dashboard_settings
+
+        dashboard_url = origin("dashboard", args.dashboard_url)
+        if dashboard_url == api_url:
+            raise ValueError("行情看板和数据 API 需要使用独立入口")
+        app = create_dashboard(origin=dashboard_url, api_url=api_url, preview=args.preview,
+                               **dashboard_settings(os.environ))
+    elif args.role == "api":
         app = create_public_api(origin=api_url, database_url=args.database_url, accounts_path=public_accounts_path(),
                                 preview=args.preview)
     else:
@@ -64,7 +73,7 @@ def _serve(args):
                                  accounts_path=public_accounts_path(), preview=args.preview)
     uvicorn.run(app, host="127.0.0.1", port=port, workers=1, proxy_headers=True,
                 forwarded_allow_ips="127.0.0.1,::1", access_log=False,
-                limit_concurrency=128 if args.role in {"api", "website"} else None)
+                limit_concurrency=128 if args.role in {"api", "website", "dashboard"} else None)
     return 0
 
 

@@ -119,7 +119,7 @@ PR #2，合并提交 `06628736`。
 
 ## 受限实时表
 
-不在 `REALTIME_DATASETS`，不进说明书 `/realtime`，也不看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`；`/v1/realtime/{id}` 只对在 `/admin/users` 勾选过的账户开放（目前只给 `lingwu`）。只有最新快照，没有历史。见 SKILL.md「贵金属实时」和「港美股指数和美股实时（腾讯）」。
+不在 `REALTIME_DATASETS`，不进说明书 `/realtime`，也不看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`；`/v1/realtime/{id}` 只对在 `/admin/users` 勾选过的账户开放（`lingwu`；行情看板专用账号另勾 `rt_global_idx`、`rt_precious`，用户 2026-12-11 同意在看板上公开展示）。只有最新快照，没有历史。见 SKILL.md「贵金属实时」和「港美股指数和美股实时（腾讯）」。
 
 | id | 代码 | 来源 | 刷新 |
 | --- | --- | --- | --- |
@@ -127,3 +127,7 @@ PR #2，合并提交 `06628736`。
 | `gold_cross_spread` | `AU9999-XAU` | 同一轮 `rt_precious`，汇率腾讯 `whUSDCNY`，回退 `fx_daily` | 同上 |
 | `rt_global_idx` | `HSI`、`HSTECH`、`HSCEI`、`NDX`、`SPX`、`DJI`、`IXIC`（固定名单）；别名 `DJIA`、`INDU`→`DJI`，`COMP`→`IXIC`，`GSPC`、`INX`→`SPX`，读同一行 | 腾讯 `qt.gtimg.cn`，`hkHSI` 等，`SPX` 读 `usINX`；时间按香港、纽约本地时间换成 UTC；港股指数晚约 15 分钟，`source_time` 超过 20 分钟才算 stale，美股指数仍是 240 秒 | 运营站实时循环，北京时间周一 06:00 至周六 08:00 每 120 秒；`FINANCEDB_TENCENT_REALTIME=1` |
 | `rt_us_k` | 同 `us_daily`，例如 `AAPL`、`BRK.B`，按请求 | 腾讯 `us{代码}`；不落库 | 公开 API 收到请求时直连，每个代码缓存 30 秒；`FINANCEDB_TENCENT_REALTIME=1` |
+
+## 行情看板读的表
+
+行情看板（SKILL.md「行情看板」）不新增表，只经公开 API 读已有的表：`index_daily`（`000001.SH`、`000300.SH`、`399006.SZ`、`H11001.CSI`）、`index_global`（`IXIC`、`SPX`）、`fx_daily`（`XAUUSD.FXCM`、`USDCNH.FXCM`）、`usd_index_daily`、`yc_cb`（`1001.CB`、`curve_type=0`，2、3、10 年）、`cn_credit_curve`（AA+ 中票 3 年）、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`（行业）、`index_dailybasic`（`pe_ttm`）、`industry_peer_valuation`（申万一级），实时读 `rt_idx_k`、`rt_global_idx`、`rt_precious`。改这些表的列或代码前先看 `financedb/dashboard_data.py` 的 `series_specs()`。

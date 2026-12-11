@@ -1,0 +1,267 @@
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from fastapi.testclient import TestClient
+
+from financedb.accounts import Accounts
+from financedb.catalog import load_profiles
+from financedb.dashboard import create_dashboard, dashboard_settings
+from financedb.dashboard_data import (
+    OFFLINE_DATASETS, PublicApiClient, annual_vol, deviation_block, holding_block, max_drawdown, pct_rank, portfolio,
+    position_block, spark, trend_block,
+)
+from financedb.public_api import create_public_api
+from financedb.public_cli import ROLE_PORTS
+from financedb.storage import Store
+from financedb.web import grantable_datasets
+from tests.dashboard_fixture import DASHBOARD_GRANTS, compact, seed_dashboard
+
+
+API = "https://api.example.test"
+DASHBOARD = "https://hangqing.example.test"
+
+
+def daily(values, start=date(2020, 1, 1)):
+    return [((start + timedelta(days=index)).isoformat(), value) for index, value in enumerate(values)]
+
+
+class IndicatorTest(unittest.TestCase):
+    def test_pct_rank_counts_values_at_or_below(self):
+        self.assertEqual(pct_rank([1, 2, 3, 4], 3), 75.0)
+        self.assertEqual(pct_rank([1, 2, 3, 4], 0), 0.0)
+        self.assertIsNone(pct_rank([], 1))
+
+    def test_volatility_uses_sample_std_and_244_days(self):
+        self.assertAlmostEqual(annual_vol([100, 101, 100, 101]), 18.0, delta=0.5)
+        self.assertIsNone(annual_vol([100, 101]))
+
+    def test_position_trend_and_holding(self):
+        points = daily([100 + index * 0.1 for index in range(800)])
+        position = position_block(points)
+        self.assertEqual(position["pct10y"], 100.0)
+        self.assertEqual(position["fromHigh52w"], 0.0)
+        trend = trend_block(points)
+        self.assertGreater(trend["r12m"], 0)
+        self.assertEqual(holding_block(points)["winProb1y"], 100.0)
+        self.assertIsNone(trend_block(points[:100]))
+
+    def test_deviation_needs_three_years_of_closes(self):
+        self.assertIsNone(deviation_block(daily([100] * 500)))
+        block = deviation_block(daily([100] * 732 + [110]))
+        self.assertGreater(block["dev"], 9)
+        self.assertEqual(block["devPct"], 100.0)
+
+    def test_spark_keeps_first_and_last_points(self):
+        points = daily(list(range(2000)))
+        values, days = spark(points, years=5, size=180)
+        self.assertEqual(len(values), 180)
+        self.assertEqual(days[-1], points[-1][0])
+
+    def test_portfolio_rebalances_daily_on_common_days(self):
+        bond = daily([100, 101, 102] * 20)
+        stock = daily([100, 90, 99] * 20)
+        result = portfolio({"bond": bond, "stock": stock}, {"bond": 0.5, "stock": 0.5})
+        self.assertEqual(result["nav"][0], 100.0)
+        self.assertEqual(result["members"], ["bond", "stock"])
+        self.assertAlmostEqual(result["nav"][1], 100 * (1 + 0.5 * 0.01 + 0.5 * -0.1), places=2)
+        self.assertLess(result["stats"]["maxDD"], 0)
+        self.assertAlmostEqual(max_drawdown([100, 120, 90, 130]), -25.0)
+
+    def test_client_requires_key_and_honours_retry_after(self):
+        with self.assertRaises(ValueError):
+            PublicApiClient(API, "")
+        transport = Mock()
+        limited = Mock(status_code=429, headers={"Retry-After": "2"})
+        ok = Mock(status_code=200, headers={})
+        ok.json.return_value = {"datasets": []}
+        transport.get.side_effect = [limited, ok]
+        sleeps = []
+        client = PublicApiClient(API, "key", client=transport, min_interval=0, sleep=sleeps.append)
+        self.assertEqual(client.datasets(), {})
+        self.assertEqual(sleeps, [2.0])
+
+
+class DashboardSettingsTest(unittest.TestCase):
+    def test_settings(self):
+        with self.assertRaises(ValueError):
+            dashboard_settings({})
+        settings = dashboard_settings({"FINANCEDB_DASHBOARD_API_KEY": " k ", "FINANCEDB_DASHBOARD_REFRESH_SECONDS": "900"})
+        self.assertEqual(settings["api_key"], "k")
+        self.assertEqual(settings["refresh_seconds"], 900)
+        self.assertEqual(settings["cache_path"], "data/dashboard-cache.sqlite3")
+        with self.assertRaises(ValueError):
+            dashboard_settings({"FINANCEDB_DASHBOARD_API_KEY": "k", "FINANCEDB_DASHBOARD_REFRESH_SECONDS": "5"})
+        self.assertEqual(ROLE_PORTS["dashboard"], 8773)
+
+    def test_required_datasets_are_grantable(self):
+        grantable = {item["id"] for item in grantable_datasets(load_profiles())}
+        self.assertLessEqual(set(DASHBOARD_GRANTS), grantable)
+
+
+class DashboardServiceTest(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.database_url = f"sqlite:///{directory / 'business.sqlite3'}"
+        self.accounts_path = directory / "accounts.sqlite3"
+        self.cache_path = directory / "dashboard-cache.sqlite3"
+        self.end = date(2026, 12, 10)
+        self.days = seed_dashboard(self.database_url, end=self.end)
+        accounts = Accounts(self.accounts_path)
+        user, _ = accounts.register("hangqing", "fixture-only-password")
+        self.key, _ = accounts.generate_api_key(user["id"])
+        accounts.set_daily_limit(user["id"], user["id"], 100000)
+        self.accounts = accounts
+        accounts.set_dataset_grants("hangqing", DASHBOARD_GRANTS)
+        internet = Mock()
+        internet.fetch.return_value = {}
+        self.enterContext(patch("financedb.public_api.InternetQuotes", return_value=internet))
+        self.enterContext(patch.dict("os.environ", {"FINANCEDB_REALTIME_PUBLISHED_DATASETS": "rt_idx_k",
+                                                    "FINANCEDB_REALTIME_DATABASE_URL": "", "TUSHARE_TOKEN": "",
+                                                    "FINANCEDB_TENCENT_REALTIME": "",
+                                                    "FINANCEDB_UNLIMITED_MINUTE_USERS": "hangqing"}))
+        self.api = self.enterContext(TestClient(self.api_app(), base_url=API))
+
+    def api_app(self):
+        return create_public_api(origin=API, database_url=self.database_url, accounts_path=self.accounts_path)
+
+    def dashboard(self):
+        app = create_dashboard(origin=DASHBOARD, api_url=API, api_key=self.key, cache_path=self.cache_path,
+                               client=self.api, refresh_seconds=0, request_interval=0)
+        return TestClient(app, base_url=DASHBOARD)
+
+    def test_refresh_builds_every_tab_from_the_public_api(self):
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            self.assertTrue(service.refresh())
+            assets = browser.get("/api/assets").json()
+            by_id = {item["id"]: item for item in assets["assets"]}
+            self.assertEqual(list(by_id), ["sse", "hs300", "cyb", "nasdaq", "spx", "gold", "bond", "oil", "btc"])
+            self.assertEqual(assets["asOf"], self.days[-1].isoformat())
+            for pending in ("oil", "btc"):
+                self.assertTrue(by_id[pending]["placeholder"])
+            sse = by_id["sse"]
+            self.assertEqual(sse["date"], self.days[-1].isoformat())
+            self.assertEqual(sse["val"]["type"], "pe")
+            self.assertEqual(len(sse["spark"]), 180)
+            self.assertIsNotNone(sse["pos"]["pct10y"])
+            self.assertEqual(by_id["nasdaq"]["val"]["type"], "dev")
+            self.assertEqual(by_id["gold"]["val"]["type"], "exp")
+            self.assertTrue(by_id["hs300"]["top5"]["placeholder"])
+            bond = by_id["bond"]["val"]
+            self.assertEqual(bond["type"], "bondsuite")
+            self.assertAlmostEqual(bond["temp"], 100 - bond["yieldPct"], places=1)
+            self.assertIsNotNone(bond["credit"])
+            self.assertEqual(len(assets["portfolio"]["members"]), 7)
+            self.assertIn(assets["banner"], by_id)
+
+            macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
+            self.assertEqual(list(macro), ["y10", "spread", "credit", "dr007", "dxy", "usdcnh", "cpi", "ppi", "pmi", "m2"])
+            self.assertTrue(macro["dr007"]["placeholder"])
+            self.assertEqual(macro["y10"]["window"], "近2年")
+            self.assertIn("年", macro["cpi"]["date"])
+            self.assertIsNotNone(macro["cpi"]["prev"])
+            self.assertEqual(macro["dxy"]["chg"], 0.12)
+            # Only curve_type 0 rows are used: type 1 is shifted by 5bp in the fixture.
+            raw = {float(row["curve_term"]): float(row["yield"]) for row in
+                   self.api.get("/v1/datasets/yc_cb/rows", headers={"X-API-Key": self.key},
+                                params={"start": compact(self.days[-1]), "end": compact(self.days[-1])}).json()["rows"]
+                   if row["curve_type"] == "0"}
+            self.assertAlmostEqual(macro["y10"]["v"], round(raw[10.0], 2))
+
+            industry = browser.get("/api/industry").json()
+            self.assertEqual(len(industry["items"]), 6)
+            self.assertNotIn("801081.SI", {item["code"] for item in industry["items"]})
+            pcts = [item["pct"] for item in industry["items"]]
+            self.assertEqual(pcts, sorted(pcts, reverse=True))
+
+            flow = browser.get("/api/flow").json()
+            self.assertTrue(flow["live"]["placeholder"])
+            self.assertEqual(flow["latest"]["asOf"], self.days[-1].isoformat())
+            self.assertEqual(flow["latest"]["total"], 10)
+            self.assertEqual(flow["month"]["days"], 30)
+            codes = {item["code"] for item in flow["month"]["inflow"] + flow["month"]["outflow"]}
+            self.assertNotIn("BK9999", codes)
+
+            status = browser.get("/api/status").json()
+            self.assertTrue(all(item["granted"] for item in status["datasets"].values()))
+
+    def test_second_refresh_only_reads_the_catalog_and_new_days(self):
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.refresh()
+            before = service.client.requests
+            service.refresh()
+            self.assertEqual(service.client.requests - before, 1)
+
+            next_day = self.days[-1] + timedelta(days=3)
+            with closing(Store(self.database_url)) as store:
+                store.commit_partition(load_profiles()["index_daily"], "next", {}, [
+                    {"ts_code": "000001.SH", "trade_date": compact(next_day), "close": "3333"}])
+            with TestClient(self.api_app(), base_url=API) as fresh:
+                service.client.client = fresh
+                before = service.client.requests
+                service.refresh()
+                self.assertLessEqual(service.client.requests - before, 6)
+            assets = browser.get("/api/assets").json()
+            sse = next(item for item in assets["assets"] if item["id"] == "sse")
+            self.assertEqual((sse["date"], sse["price"]), (next_day.isoformat(), 3333.0))
+            self.assertEqual(assets["asOf"], next_day.isoformat())
+
+        with self.dashboard() as restarted:
+            cached = restarted.get("/api/assets").json()
+            self.assertEqual(cached["asOf"], next_day.isoformat())
+
+    def test_missing_grant_becomes_a_placeholder(self):
+        self.accounts.set_dataset_grants("hangqing", [item for item in DASHBOARD_GRANTS if item != "index_global"])
+        with self.dashboard() as browser:
+            browser.app.state.service.refresh()
+            by_id = {item["id"]: item for item in browser.get("/api/assets").json()["assets"]}
+            self.assertTrue(by_id["nasdaq"]["placeholder"])
+            self.assertIn("用户管理", by_id["nasdaq"]["reason"])
+            self.assertEqual(len(browser.get("/api/assets").json()["portfolio"]["members"]), 5)
+            self.assertFalse(browser.get("/api/status").json()["datasets"]["index_global"]["granted"])
+
+    def test_live_quotes_are_shared_between_visitors(self):
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            live = browser.get("/api/live").json()
+            self.assertEqual(live["quotes"]["sse"]["p"], 3100.5)
+            self.assertAlmostEqual(live["quotes"]["sse"]["c"], (3100.5 / 3080 - 1) * 100, places=2)
+            self.assertEqual(live["quotes"]["nasdaq"]["p"], 15000.0)
+            self.assertEqual(live["quotes"]["gold"]["c"], 0.42)
+            self.assertEqual(live["errors"], [])
+            self.assertEqual(live["pending"], ["btc", "oil"])
+            before = service.client.requests
+            browser.get("/api/live")
+            self.assertEqual(service.client.requests, before)
+
+    def test_restricted_realtime_needs_a_grant(self):
+        self.accounts.set_dataset_grants("hangqing", list(OFFLINE_DATASETS))
+        with self.dashboard() as browser:
+            live = browser.get("/api/live").json()
+            self.assertIn("sse", live["quotes"])
+            self.assertNotIn("gold", live["quotes"])
+            self.assertEqual({item["dataset"] for item in live["errors"]}, {"rt_global_idx", "rt_precious"})
+
+    def test_pages_headers_and_transport(self):
+        with self.dashboard() as browser:
+            page = browser.get("/")
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("/assets/dashboard.js", page.text)
+            self.assertIn("script-src 'self'", page.headers["Content-Security-Policy"])
+            self.assertEqual(browser.get("/assets/dashboard.css").status_code, 200)
+            self.assertEqual(browser.get("/assets/../dashboard.py").status_code, 404)
+            self.assertEqual(browser.get("/assets/other.js").status_code, 404)
+            self.assertEqual(browser.get("/api/assets").headers["Cache-Control"], "no-store")
+            self.assertEqual(browser.post("/api/live").status_code, 405)
+            self.assertEqual(browser.get("http://hangqing.example.test/api/live").status_code, 400)
+            self.assertEqual(browser.get("https://evil.example.test/").status_code, 400)
+            self.assertNotIn(self.key, browser.get("/api/status").text)
+
+
+if __name__ == "__main__":
+    unittest.main()

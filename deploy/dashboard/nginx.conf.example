@@ -1,0 +1,46 @@
+# 行情看板子站点（serve-public dashboard，监听 127.0.0.1:8773）。
+# 把 hangqing.example.com 换成实际子域名，证书路径换成实际文件；
+# 这个域名要和看板进程的 FINANCEDB_PUBLIC_DASHBOARD_URL 完全一致。
+
+limit_req_zone $binary_remote_addr zone=financedb_dashboard:10m rate=10r/s;
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name hangqing.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name hangqing.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/hangqing.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/hangqing.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:financedb_dashboard_tls:10m;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    client_max_body_size 1k;
+    access_log /var/log/nginx/financedb-dashboard.access.log;
+
+    location / {
+        limit_req zone=financedb_dashboard burst=40 nodelay;
+        limit_except GET HEAD { deny all; }
+
+        proxy_pass http://127.0.0.1:8773;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Connection "";
+        proxy_read_timeout 30s;
+
+        # 看板自己带 Cache-Control，代理不另外缓存。
+        proxy_buffering on;
+        proxy_cache off;
+    }
+}
