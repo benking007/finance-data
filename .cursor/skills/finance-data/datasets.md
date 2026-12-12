@@ -102,7 +102,7 @@ PR #2，合并提交 `06628736`。
 | --- | --- | --- |
 | `ggt_daily` | 港股通每日成交统计。金额亿元，笔数万笔 | `hsgt_top10` |
 | `ggt_monthly` | 港股通每月成交统计。空月不补零。Tushare 已下线接口，2026-12-09 起停用采集（`offline_enabled: false`），已入库历史可查 | `ggt_daily` |
-| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日 | `hm_detail`、`stock_hsgt` |
+| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日。业务键 `trade_date`、`ts_code`（接口只有六列，没有参与者和 `hk_code`）；同日同代码数量不同时上游混了两只证券，该代码当天不入库并记 WARN `data.key_conflict_dropped`（已知 `ETF67.HK` 7 天、`300302.SZ` 20260630） | `hm_detail`、`stock_hsgt` |
 | `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日。整日触顶 6000 行时按当日 `ccass_hold` 的 `ts_code` 逐代码补采；每分钟 300 次 | `ccass_hold` |
 | `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
 | `dc_concept_cons` | 东财概念题材成分。整日触顶 3000 行时按当日 `dc_concept` 的 `theme_code` 逐题材补采 | `dc_member` |
