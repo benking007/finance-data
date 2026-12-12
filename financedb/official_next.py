@@ -161,7 +161,9 @@ def _text_response(response) -> str:
 def _require(response, label: str):
     if response.status_code != 200:
         retryable = response.status_code in {408, 429, 500, 502, 503, 504}
-        error = RequestError(f"{label} HTTP {response.status_code}", retryable=retryable, stop_dataset=True)
+        detail = response.extensions.get("financedb_detail")
+        suffix = f"（{detail}）" if detail else ""
+        error = RequestError(f"{label} HTTP {response.status_code}{suffix}", retryable=retryable, stop_dataset=True)
         try:
             host, path = ops_log.upstream(response.request.url)
         except RuntimeError:
