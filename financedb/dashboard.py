@@ -18,9 +18,9 @@ from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
 from .dashboard_data import (
-    CREDIT_CURVES, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, OFFLINE_DATASETS, REALTIME_SOURCES, PublicApiClient, SeriesCache,
-    SeriesSpec, UpstreamError, _number, crowding_block, deviation_block, holding_block, iso_day, now_text, pct_rank,
-    pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
+    ANNUAL_DAYS, CREDIT_CURVES, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, OFFLINE_DATASETS, REALTIME_SOURCES,
+    PublicApiClient, SeriesCache, SeriesSpec, UpstreamError, _number, crowding_block, deviation_block, holding_block,
+    iso_day, now_text, pct_rank, pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
 )
 from .public_transport import matches_public_origin, public_authority
 
@@ -44,17 +44,14 @@ ASSET_META = [
     {"id": "spx", "name": "标普500", "cls": "equity-us", "unit": "", "dp": 2, "sub": None},
     {"id": "gold", "name": "黄金", "cls": "commodity", "unit": "美元/盎司", "dp": 2, "sub": "伦敦金"},
     {"id": "bond", "name": "中证全债", "cls": "bond", "unit": "", "dp": 2, "sub": "H11001"},
-    {"id": "oil", "name": "原油", "cls": "commodity", "unit": "美元/桶", "dp": 2, "sub": "ICE布伦特"},
-    {"id": "btc", "name": "比特币", "cls": "crypto", "unit": "美元", "dp": 0, "sub": "美元市场均价"},
+    {"id": "oil", "name": "原油", "cls": "commodity", "unit": "美元/桶", "dp": 2, "sub": "ICE布伦特连续"},
+    {"id": "btc", "name": "比特币", "cls": "crypto", "unit": "美元", "dp": 0, "sub": "BTC/USD 指数"},
 ]
-PENDING_ASSETS = {
-    "oil": "布伦特原油日线和实时价尚未接入，后续版本补采",
-    "btc": "比特币日线和实时价尚未接入，后续版本补采",
-}
 PORTFOLIO_WEIGHTS = {"bond": 0.5, **{asset: 0.5 / 6 for asset in ("sse", "hs300", "cyb", "nasdaq", "spx", "gold")}}
 ASSET_SOURCES = {
     "sse": "index_daily", "hs300": "index_daily", "cyb": "index_daily", "bond": "index_daily",
     "nasdaq": "index_global", "spx": "index_global", "gold": "fx_daily",
+    "oil": "global_asset_daily", "btc": "global_asset_daily",
 }
 
 
@@ -274,9 +271,6 @@ class DashboardService:
         y10, spread, credit = self._bond_reads()
         for meta in ASSET_META:
             asset = meta["id"]
-            if asset in PENDING_ASSETS:
-                assets.append({**meta, "placeholder": True, "reason": PENDING_ASSETS[asset]})
-                continue
             field = "bid_close" if asset == "gold" else "close"
             points = self._points(f"close:{asset}", field)
             if len(points) < 2:
@@ -287,7 +281,7 @@ class DashboardService:
             day, price = points[-1]
             item = {**meta, "price": round(price, 4), "date": day,
                     "chgPct": round((price / points[-2][1] - 1) * 100, 2),
-                    "pos": position_block(points), "vol": volatility_block(points), "trend": trend_block(points),
+                    "pos": position_block(points), "vol": volatility_block(points, 365 if asset == "btc" else ANNUAL_DAYS), "trend": trend_block(points),
                     "source": ASSET_SOURCES[asset]}
             item["spark"], item["sparkD"] = spark(points)
             if asset in ("sse", "hs300", "cyb"):
@@ -299,7 +293,7 @@ class DashboardService:
                     or {"type": "placeholder", "reason": self._missing_reason(f"ewpe:{asset}", "index_ew_pe")})
             elif asset in ("nasdaq", "spx"):
                 item["val"] = deviation_block(points) or {"type": "placeholder", "reason": "历史不足 3 年"}
-            elif asset == "gold":
+            elif asset in ("gold", "oil", "btc"):
                 item["val"] = holding_block(points)
             else:
                 item["val"] = {"type": "bondsuite", "window": y10 and y10["window"],
@@ -314,7 +308,8 @@ class DashboardService:
                     "placeholder": True, "reason": self._missing_reason("crowding", "a_turnover_concentration")}
             assets.append(item)
         live = [item for item in assets if not item.get("placeholder")]
-        latest = max((item["date"] for item in live), default=None)
+        # Bitcoin also closes on weekends and holidays, so it does not move the as-of trading day.
+        latest = max((item["date"] for item in live if item["cls"] != "crypto"), default=None)
         leaders = [item for item in live if item["date"] == latest]
         banner = max(leaders, key=lambda item: item["chgPct"])["id"] if leaders else None
         return {"asOf": latest, "updatedAt": self.refreshed_at, "banner": banner, "assets": assets,
@@ -464,8 +459,7 @@ class DashboardService:
                         quotes[asset] = {"p": round(price, 4), "c": _round(change),
                                          "t": row.get("source_time") or row.get("collected_at"),
                                          "stale": bool(row.get("stale"))}
-            self._live = {"ts": now_text(), "quotes": quotes, "errors": errors,
-                          "pending": sorted(PENDING_ASSETS)}
+            self._live = {"ts": now_text(), "quotes": quotes, "errors": errors}
             self._live_at = time.monotonic()
             return self._live
         finally:

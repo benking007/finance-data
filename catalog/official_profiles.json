@@ -3464,6 +3464,93 @@
       "date_field": "trade_date",
       "history_start": "2015-01-01",
       "code_field": "rate_code"
+    },
+    {
+      "id": "global_asset_daily",
+      "title": "布伦特原油和比特币日线",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://finance.sina.com.cn/futures/quotes/OIL.shtml",
+      "doc_url": "https://finance.sina.com.cn/futures/quotes/OIL.shtml",
+      "description": "新浪财经行情页的两条日线：OIL 是 ICE 布伦特原油期货连续合约（美元/桶），新浪只给 2016-12-13 起的数据；BTCUSD 是新浪的比特币美元指数（美元），2013 年起有数。不是机构发布的数据，也没有单独授权，只用于行情看板这类展示。新浪的日线包含当天还没收盘的交易时段，次日增量会重新覆盖这一行；个别日的最高、最低价没把开盘或收盘价包进去，入库时按四个价格放宽。来源为新浪财经。",
+      "api_name": "global_asset_daily",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "ts_code",
+        "trade_date"
+      ],
+      "fields": [
+        "ts_code",
+        "name",
+        "trade_date",
+        "open",
+        "high",
+        "low",
+        "close",
+        "vol",
+        "source"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "OIL（ICE 布伦特原油连续）或 BTCUSD（比特币美元指数）"
+        },
+        "name": {
+          "type": "str",
+          "default": true,
+          "description": "中文名称"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日（YYYY-MM-DD，新浪按北京时间切日）"
+        },
+        "open": {
+          "type": "float",
+          "default": true,
+          "description": "开盘价"
+        },
+        "high": {
+          "type": "float",
+          "default": true,
+          "description": "最高价"
+        },
+        "low": {
+          "type": "float",
+          "default": true,
+          "description": "最低价"
+        },
+        "close": {
+          "type": "float",
+          "default": true,
+          "description": "收盘价（原油美元/桶，比特币美元）"
+        },
+        "vol": {
+          "type": "float",
+          "default": true,
+          "description": "成交量（新浪口径，没有时为空）"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "新浪财经"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 1830,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "08:30"
+      },
+      "date_field": "trade_date",
+      "history_start": "2015-01-01",
+      "code_field": "ts_code"
     }
   ]
 }

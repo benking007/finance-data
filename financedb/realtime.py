@@ -101,8 +101,8 @@ realtime_tables = {
 
 # Snapshots from non-Tushare sources. They stay out of the public docs and the
 # FINANCEDB_REALTIME_PUBLISHED_DATASETS switch; /v1/realtime serves them only to
-# accounts holding a dataset grant. Collection lives in realtime_precious and
-# realtime_tencent.
+# accounts holding a dataset grant. Collection lives in realtime_precious,
+# realtime_tencent and realtime_sina.
 PRECIOUS_FIELDS = ("current_price", "last_close", "change", "change_percent", "open", "high", "low")
 CROSS_SPREAD_FIELDS = ("spread_pct", "spread_usd_per_oz", "au9999_cny_per_g", "xau_usd_per_oz", "fx_rate",
                        "fut_spread_usd_per_oz", "au_close_cny_per_g", "gc_usd_per_oz")
@@ -112,6 +112,7 @@ RESTRICTED_REALTIME = {
     "gold_cross_spread": "沪伦金价差（实时）",
     "rt_global_idx": "港股、美股指数实时",
     "rt_us_k": "美股实时日线",
+    "rt_global_quote": "布伦特原油、比特币实时价",
 }
 # rt_us_k is read from the upstream per request and never stored.
 DIRECT_RESTRICTED_FIELDS = {
@@ -133,6 +134,13 @@ def _restricted_table(name, *columns):
 
 realtime_tables["rt_precious"] = _restricted_table(
     "rt_precious",
+    *(Column(field, Double) for field in PRECIOUS_FIELDS),
+    Column("date", String(10)),
+    Column("update_time", String(8)),
+    Column("source", String(64)),
+)
+realtime_tables["rt_global_quote"] = _restricted_table(
+    "rt_global_quote",
     *(Column(field, Double) for field in PRECIOUS_FIELDS),
     Column("date", String(10)),
     Column("update_time", String(8)),

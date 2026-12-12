@@ -213,6 +213,13 @@ _OFFICIAL_SAMPLES = {
             "rate_pct": "1.76", "source": "中国货币网",
         },
     },
+    "global_asset_daily": {
+        "query": {"code": "OIL", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "ts_code": "OIL", "name": "ICE布伦特原油连续", "trade_date": "2024-01-02", "open": "77.04",
+            "high": "79", "low": "75.72", "close": "75.89", "vol": "2000", "source": "新浪财经",
+        },
+    },
     "fred_us_macro": {
         "query": {"code": "CPIAUCSL", "start": "2024-01-01", "end": "2024-01-01"},
         "row": {

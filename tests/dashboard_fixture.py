@@ -11,7 +11,7 @@ from financedb.realtime import initialize_realtime, write_realtime
 from financedb.storage import Store
 
 
-DASHBOARD_GRANTS = [*OFFLINE_DATASETS, "rt_global_idx", "rt_precious"]
+DASHBOARD_GRANTS = [*OFFLINE_DATASETS, "rt_global_idx", "rt_precious", "rt_global_quote"]
 INDUSTRIES = [("801010.SI", "农林牧渔", 104), ("801080.SI", "电子", 496), ("801780.SI", "银行", 42),
               ("801120.SI", "食品饮料", 125), ("801750.SI", "计算机", 335), ("801030.SI", "基础化工", 413)]
 BOARDS = [("BK0428", "电力"), ("BK0427", "公用事业"), ("BK1201", "电子"), ("BK1207", "计算机"),
@@ -62,6 +62,15 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
         for seed, code, start, vol in ((7, "XAUUSD.FXCM", 1800, 0.009), (8, "USDCNH.FXCM", 6.9, 0.002)):
             put("fx_daily", [{"ts_code": code, "trade_date": compact(day), "bid_close": f"{value:.4f}"}
                              for day, value in walk(seed, start, days, 0.0001, vol)], code)
+        # Brent bars start on 2016-12-13 at Sina; Bitcoin trades every calendar day.
+        oil_days = [day for day in days if day >= date(2016, 12, 13)]
+        btc_days = [days[0] + timedelta(days=offset) for offset in range((end - days[0]).days + 1)]
+        global_last = {}
+        for seed, code, start, series, vol in ((34, "OIL", 75, oil_days, 0.015), (35, "BTCUSD", 30000, btc_days, 0.03)):
+            bars = list(walk(seed, start, series, 0.0003, vol))
+            global_last[code] = bars[-1][1]
+            put("global_asset_daily", [{"ts_code": code, "name": code, "trade_date": day.isoformat(),
+                                        "close": f"{value:.4f}", "source": "fixture"} for day, value in bars], code)
         for seed, code, start in ((9, "000001.SH", 13), (10, "000300.SH", 12), (11, "399006.SZ", 30)):
             put("index_dailybasic", [{"ts_code": code, "trade_date": compact(day), "pe_ttm": f"{value:.2f}"}
                                      for day, value in walk(seed, start, days, 0, 0.008)], code)
@@ -134,4 +143,9 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
             write_realtime(store, "rt_precious", {"XAUUSD": {
                 "ts_code": "XAUUSD", "current_price": 2400.0, "last_close": 2390.0, "change_percent": 0.42,
                 "source": "fixture", "source_time": stamp, "collected_at": stamp}})
+            write_realtime(store, "rt_global_quote", {
+                code: {"ts_code": code, "current_price": round(global_last[code] * (1 + change / 100), 2),
+                       "last_close": round(global_last[code], 2), "change_percent": change, "source": "fixture",
+                       "source_time": stamp, "collected_at": stamp}
+                for code, change in (("OIL", 0.73), ("BTCUSD", -1.84))})
     return days

@@ -202,7 +202,7 @@
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">波动 · 20日年化</span>${band(v.pctAll)}</div>
       <div class="mcard-main"><div><div class="big">${show(v.ann20)}<small>%</small></div><div class="sub">处于${esc(v.window)} ${show(v.pctAll, '%')} 分位</div></div>${donut(v.pctAll, bandOf(v.pctAll)[1])}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(v.pctAll, '%')}</span></div>
-      <div class="mrow"><span class="mrow-label">口径</span><span class="mrow-val sub">日收益std×√244</span></div></div></div>`;
+      <div class="mrow"><span class="mrow-label">口径</span><span class="mrow-val sub">日收益std×√${esc(v.perYear || 244)}</span></div></div></div>`;
   }
   function cardTrend(a) {
     const t = a.trend;

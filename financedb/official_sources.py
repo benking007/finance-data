@@ -122,6 +122,7 @@ OFFICIAL_DATASET_IDS = (
     "cn_annual_release",
     "hb_labor_ss",
     "cn_repo_fixing",
+    "global_asset_daily",
 )
 SEC_DATASETS = {
     "sec_filing_index", "sec_company_facts", "sec_form4_trade", "sec_13f_holding",
