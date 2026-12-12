@@ -59,7 +59,7 @@ TREASURY_NOTICE = (
 )
 CHINABOND_NOTICE = (
     "来源与 fin-data（ai-agent-platform 10300a2）中债官网任务相同："
-    "yield.chinabond.com.cn 到期收益率明细。曲线为 AA+ 中短期票据与国开债。"
+    "yield.chinabond.com.cn 到期收益率明细。曲线为 AA+、AAA 中短期票据与国开债。"
     "利差为同一交易日、同一期限的 AA+ 中票减国开，单位基点。"
     "不含国债到期收益率，不写入 yc_cb。"
     "对外再分发前须另行核对中债条款；本库未获得中债单独授权。"
@@ -121,6 +121,7 @@ OFFICIAL_DATASET_IDS = (
     "cn_cb_assets",
     "cn_annual_release",
     "hb_labor_ss",
+    "cn_repo_fixing",
 )
 SEC_DATASETS = {
     "sec_filing_index", "sec_company_facts", "sec_form4_trade", "sec_13f_holding",
@@ -148,6 +149,7 @@ CHINABOND_BASE = "https://yield.chinabond.com.cn/cbweb-mn/yc/downBzqxDetail"
 CHINABOND_CURVES = (
     ("cdb", "8a8b2ca037a7ca910137bfaa94fa5057", "中债国开债到期收益率"),
     ("mtn_aaplus", "2c90818811d3f4ae0111e8b341f560e0", "中债中短期票据到期收益率（AA+）"),
+    ("mtn_aaa", "2c9081880fa9d507010fb8505b393fe7", "中债中短期票据到期收益率（AAA）"),
 )
 SPREAD_ID = "mtn_aaplus_minus_cdb"
 SPREAD_NAME = "AA+中票减国开（同期限，基点）"

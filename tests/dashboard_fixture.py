@@ -84,10 +84,17 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
         put("yc_cb", curve)
         credit = []
         for day, value in walk(15, 2.6, recent, -0.0004, 0.004):
-            for curve_id, term, shift in (("mtn_aaplus", "3", 0.0), ("mtn_aaplus", "5", 0.2), ("cdb", "3", -0.4)):
+            for curve_id, term, shift in (("mtn_aaa", "3", -0.25), ("mtn_aaplus", "3", 0.0), ("mtn_aaplus", "5", 0.2),
+                                          ("cdb", "3", -0.4)):
                 credit.append({"curve_id": curve_id, "curve_name": curve_id, "trade_date": day.isoformat(),
                                "term": term, "yield_pct": f"{value + shift:.4f}", "source": "fixture"})
         put("cn_credit_curve", credit)
+        repo = []
+        for day, value in walk(16, 1.8, [day for day in days if day >= date(2017, 5, 31)], 0, 0.006):
+            for code, shift in (("FDR007", 0.0), ("FR007", 0.1)):
+                repo.append({"rate_code": code, "rate_name": code, "trade_date": day.isoformat(),
+                             "rate_pct": f"{value + shift:.4f}", "source": "fixture"})
+        put("cn_repo_fixing", repo)
         months = sorted({(day.year, day.month) for day in days})[:-1]
         for dataset, field, start in (("cn_cpi", "nt_yoy", 1.5), ("cn_ppi", "ppi_yoy", -1.0),
                                       ("cn_pmi", "pmi010000", 50.0), ("cn_m", "m2_yoy", 8.5)):

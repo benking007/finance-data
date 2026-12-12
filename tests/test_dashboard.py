@@ -184,7 +184,11 @@ class DashboardServiceTest(unittest.TestCase):
 
             macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
             self.assertEqual(list(macro), ["y10", "spread", "credit", "dr007", "dxy", "usdcnh", "cpi", "ppi", "pmi", "m2"])
-            self.assertTrue(macro["dr007"]["placeholder"])
+            repo = macro["dr007"]
+            self.assertEqual((repo["dataset"], repo["window"]), ("cn_repo_fixing", f"{max(2017, self.days[0].year)}年以来"))
+            self.assertIsNotNone(repo["prev"])
+            self.assertEqual(macro["credit"]["name"], "信用利差 3Y AAA中票−国债")
+            self.assertEqual(bond["creditLabel"], "3Y AAA中票−国债")
             # The fixture only has ~800 days of curves, so the window starts where the data does.
             self.assertEqual(macro["y10"]["window"], f"{(self.end - timedelta(days=800)).year}年以来")
             self.assertEqual(macro["cpi"]["window"], f"{self.days[0].year}年以来")

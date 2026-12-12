@@ -157,7 +157,7 @@ class OfficialSourceTest(unittest.TestCase):
         self.assertEqual(snapshot["offline_excluded_count"], 19)
         self.assertEqual(len(snapshot["categories"]), 15)
         official = [self.profiles[name] for name in OFFICIAL_DATASET_IDS]
-        self.assertEqual(len(official), 43)
+        self.assertEqual(len(official), 44)
         for profile in official:
             self.assertEqual(profile["provider"], "official")
             self.assertEqual(profile["category"], "官方公开数据")

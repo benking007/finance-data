@@ -35,6 +35,7 @@ SOURCE_MARKS = {
     "cn_bop_bpm6": "国家外汇管理局",
     "us_tic_ltn": "TIC",
     "cn_cfets_valuation": "中国货币网",
+    "cn_repo_fixing": "银银间回购定盘利率",
     "cftc_comex_gold": "CFTC",
     "ecb_key_rate": "ECB statistics",
     "ecb_yield_curve": "ECB statistics",

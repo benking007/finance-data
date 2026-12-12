@@ -206,6 +206,13 @@ _OFFICIAL_SAMPLES = {
             "spread_basis": "mtn_aaplus - cdb, same term, basis points", "source": "中债官网-到期",
         },
     },
+    "cn_repo_fixing": {
+        "query": {"code": "FDR007", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "rate_code": "FDR007", "rate_name": "7天银银间回购定盘利率", "trade_date": "2024-01-02",
+            "rate_pct": "1.76", "source": "中国货币网",
+        },
+    },
     "fred_us_macro": {
         "query": {"code": "CPIAUCSL", "start": "2024-01-01", "end": "2024-01-01"},
         "row": {

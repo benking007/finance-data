@@ -86,7 +86,9 @@ INDEX_CODES = {"sse": "000001.SH", "hs300": "000300.SH", "cyb": "399006.SZ", "bo
 GLOBAL_CODES = {"nasdaq": "IXIC", "spx": "SPX"}
 GOLD_CODE = "XAUUSD.FXCM"
 USDCNH_CODE = "USDCNH.FXCM"
-CREDIT_CURVE = "mtn_aaplus"
+# Preferred first: AA+ stands in until the AAA curve has been backfilled.
+CREDIT_CURVES = (("credit:aaa", "mtn_aaa", "AAA"), ("credit:aaplus", "mtn_aaplus", "AA+"))
+REPO_CODE = "FDR007"
 # Sector flow only shows the last 30 sessions, so it keeps a short rolling cache.
 FLOW_YEARS = 0.15
 
@@ -102,8 +104,10 @@ def series_specs():
         SeriesSpec("dxy", "usd_index_daily", None, "trade_date,dxy,dxy_pct_chg"),
         SeriesSpec("yield:cn", "yc_cb", None, "trade_date,ts_code,curve_type,curve_term,yield", code="1001.CB",
                    ident=("curve_type", "curve_term"), keep=_curve_rows(2, 3, 10)),
-        SeriesSpec("credit:aaplus", "cn_credit_curve", None, "curve_id,trade_date,term,yield_pct", code=CREDIT_CURVE,
-                   ident=("term",), keep=lambda row: _same_term(row.get("term"), 3)),
+        *(SeriesSpec(key, "cn_credit_curve", None, "curve_id,trade_date,term,yield_pct", code=curve,
+                     ident=("term",), keep=lambda row: _same_term(row.get("term"), 3))
+          for key, curve, _label in CREDIT_CURVES),
+        SeriesSpec("repo", "cn_repo_fixing", None, "rate_code,trade_date,rate_pct", code=REPO_CODE),
         SeriesSpec("macro:cpi", "cn_cpi", None, "month,nt_yoy", date_field="month", lookback_days=200),
         SeriesSpec("macro:ppi", "cn_ppi", None, "month,ppi_yoy", date_field="month", lookback_days=200),
         SeriesSpec("macro:pmi", "cn_pmi", None, "month,pmi010000", date_field="month", lookback_days=200),

@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
 from .dashboard_data import (
-    CREDIT_CURVE, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, OFFLINE_DATASETS, REALTIME_SOURCES, PublicApiClient, SeriesCache,
+    CREDIT_CURVES, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, OFFLINE_DATASETS, REALTIME_SOURCES, PublicApiClient, SeriesCache,
     SeriesSpec, UpstreamError, _number, crowding_block, deviation_block, holding_block, iso_day, now_text, pct_rank,
     pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
 )
@@ -245,18 +245,22 @@ class DashboardService:
     def _bond_reads(self):
         terms = self._yields()
         y10, y2, y3 = (dict(terms[key]) for key in (10, 2, 3))
-        credit = dict(self._points("credit:aaplus", "yield_pct"))
         y10_points = sorted(y10.items())
         spread = sorted((day, (y10[day] - y2[day]) * 100) for day in y10 if day in y2)
-        credit_points = sorted((day, (credit[day] - y3[day]) * 100) for day in credit if day in y3)
 
-        def read(points):
+        def read(points, **meta):
             if not points:
                 return None
             return {"v": points[-1][1], "pct": pct_rank([value for _, value in points], points[-1][1]),
-                    "date": points[-1][0], "window": since_label(points)}
+                    "date": points[-1][0], "window": since_label(points), **meta}
 
-        return read(y10_points), read(spread), read(credit_points)
+        credit = None
+        for key, _curve, label in CREDIT_CURVES:
+            yields = dict(self._points(key, "yield_pct"))
+            credit = read(sorted((day, (yields[day] - y3[day]) * 100) for day in yields if day in y3), label=label)
+            if credit:
+                break
+        return read(y10_points), read(spread), credit
 
     def rebuild(self):
         try:
@@ -303,7 +307,8 @@ class DashboardService:
                                "temp": None if not y10 or y10["pct"] is None else round(100 - y10["pct"], 1),
                                "spread": _round(spread and spread["v"], 1), "spreadPct": spread and spread["pct"],
                                "credit": _round(credit and credit["v"], 1), "creditPct": credit and credit["pct"],
-                               "creditLabel": "3Y AA+中票−国债", "date": y10 and y10["date"]}
+                               "creditLabel": f"3Y {credit['label'] if credit else 'AAA'}中票−国债",
+                               "date": y10 and y10["date"]}
             if asset == "hs300":
                 item["top5"] = crowding_block(self._points("crowding", "top_share")) or {
                     "placeholder": True, "reason": self._missing_reason("crowding", "a_turnover_concentration")}
@@ -343,11 +348,18 @@ class DashboardService:
                                dataset="yc_cb", note="收益率越低债市越贵", src="中债国债收益率曲线"))
         cards.append(bond_card(spread, id="spread", name="期限利差 10Y−2Y", unit="bp", digits=1, key="yield:cn",
                                dataset="yc_cb", note="走阔＝曲线变陡", src="中债国债收益率曲线"))
-        cards.append(bond_card(credit, id="credit", name="信用利差 3Y AA+中票−国债", unit="bp", digits=1,
-                               key="credit:aaplus", dataset="cn_credit_curve",
-                               note="越窄＝信用债越贵；AAA 中票曲线待接入，暂用 AA+", src="中债官网 · 中债国债曲线"))
-        cards.append({"id": "dr007", "name": "DR007 资金面", "dataset": "—", "placeholder": True,
-                      "reason": "银行间 DR007 尚未接入（后续版本从中国货币网采集）"})
+        label = credit["label"] if credit else CREDIT_CURVES[0][2]
+        fallback = "；AAA 曲线暂无数据，先用 AA+" if label != CREDIT_CURVES[0][2] else ""
+        cards.append(bond_card(credit, id="credit", name=f"信用利差 3Y {label}中票−国债", unit="bp", digits=1,
+                               key=CREDIT_CURVES[0][0], dataset="cn_credit_curve",
+                               note=f"越窄＝信用债越贵{fallback}", src="中债官网 · 中债国债曲线"))
+        repo = self._macro_card("repo", "rate_pct", id="dr007", name="资金面 FDR007", unit="%",
+                                dataset="cn_repo_fixing", src="中国货币网",
+                                note="7天银银间回购定盘利率（DR007 定盘口径），越高资金越紧")
+        if not repo.get("placeholder"):
+            points = self._points("repo", "rate_pct")
+            repo["prev"] = round(points[-2][1], 2) if len(points) > 1 else None
+        cards.append(repo)
         dxy = self._macro_card("dxy", "dxy", id="dxy", name="美元指数", unit="", dataset="usd_index_daily",
                                note="强美元压制非美资产", src="FXCM 六币种复算", digits=4)
         if not dxy.get("placeholder"):
