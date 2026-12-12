@@ -33,6 +33,9 @@ RETRY_LAGGING_SECONDS = 3600
 HEAD_RECHECK_SECONDS = 86400
 # A daily series starts on the first session after the floor; within this many days it counts as complete.
 HEAD_GRACE_DAYS = 31
+# Cached days further apart than this are a hole (a backfill that landed after the cache was filled).
+GAP_DAYS = 31
+MAX_GAPS_PER_PROBE = 5
 DEFAULT_REFRESH_SECONDS = 600
 FLOW_LIVE_DATASET = "rt_sector_flow"
 FLOW_LIVE_BATCH = 20
@@ -151,8 +154,10 @@ class DashboardService:
                 return
             if self._fetch(spec, floor, None, latest, now, replace_from=floor, floor=floor) is not None:
                 self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
+                self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
             return
         self._fill_head(spec, floor, catalog_min, latest, now)
+        self._fill_gaps(spec, floor, info.get("row_count"), latest, now)
         state = self.cache.state(spec.key)
         if (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now):
             return
@@ -211,6 +216,40 @@ class DashboardService:
         end = (date.fromisoformat(first) - timedelta(days=1)).isoformat()
         if self._fetch(spec, floor, end, latest, now, replace_from=floor, floor=floor) is not None:
             self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
+
+    def gaps(self, key):
+        """Holes longer than ``GAP_DAYS`` between cached days, as inclusive (first, last) missing days."""
+        days = self.cache.days(key)
+        found = []
+        for before, after in zip(days, days[1:]):
+            if (date.fromisoformat(after) - date.fromisoformat(before)).days > GAP_DAYS:
+                found.append(((date.fromisoformat(before) + timedelta(days=1)).isoformat(),
+                              (date.fromisoformat(after) - timedelta(days=1)).isoformat()))
+        return found
+
+    def _fill_gaps(self, spec, floor, row_count, latest, now):
+        """Re-read holes inside the cache once the platform may have them.
+
+        The tail sync only reads after the last cached day and ``_fill_head`` only before the first, so a
+        range backfilled after the cache was filled would never be read. A probe runs at most every
+        ``HEAD_RECHECK_SECONDS``, or after ``RETRY_LAGGING_SECONDS`` once the catalog's ``row_count`` moved.
+        """
+        if spec.years is not None:
+            return
+        holes = self.gaps(spec.key)
+        if not holes:
+            return
+        state = self.cache.state(spec.key)
+        waited = now - (state.get("gap_checked_at") or 0)
+        moved = row_count is not None and row_count != state.get("gap_row_count")
+        if waited < HEAD_RECHECK_SECONDS and not (moved and waited >= RETRY_LAGGING_SECONDS):
+            return
+        longest = sorted(holes, key=lambda hole: date.fromisoformat(hole[0]) - date.fromisoformat(hole[1]))
+        longest = longest[:MAX_GAPS_PER_PROBE]
+        for first, last in sorted(longest):
+            if self._fetch(spec, first, last, latest, now, replace_from=first, floor=floor) is None:
+                break
+        self.cache.set_gap(spec.key, checked_at=now, row_count=row_count)
 
     def _industry_spec(self, code):
         return SeriesSpec(f"industry:{code}", "industry_peer_valuation", None, INDUSTRY_FIELDS, code=code,
@@ -535,7 +574,9 @@ class DashboardService:
             state = self.cache.state(spec.key)
             series[spec.key] = {"dataset": spec.dataset, "first_day": self.cache.first_day(spec.key),
                                 "last_day": self.cache.last_day(spec.key), "error": state.get("error"),
-                                "head_checked_at": state.get("head_checked_at")}
+                                "head_checked_at": state.get("head_checked_at"),
+                                "gap_checked_at": state.get("gap_checked_at"),
+                                "gaps": self.gaps(spec.key)[:MAX_GAPS_PER_PROBE]}
         return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
                 "history_start": self.history_start,
                 "datasets": {dataset: {"granted": dataset in self.catalog,

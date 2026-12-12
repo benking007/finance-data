@@ -149,6 +149,17 @@ class DashboardServiceTest(unittest.TestCase):
             store.commit_partition(load_profiles()["index_daily"], f"backfill-{code}", {}, rows)
         return TestClient(self.api_app(), base_url=API)
 
+    @staticmethod
+    def record_reads(service):
+        reads, rows = [], service.client.rows
+
+        def recording(dataset, **options):
+            reads.append(options.get("code"))
+            return rows(dataset, **options)
+
+        service.client.rows = recording
+        return reads
+
     def test_refresh_builds_every_tab_from_the_public_api(self):
         with self.dashboard() as browser:
             service = browser.app.state.service
@@ -315,6 +326,63 @@ class DashboardServiceTest(unittest.TestCase):
             service = browser.app.state.service
             service.refresh()
             self.assertGreaterEqual(service.cache.first_day("close:sse"), start.isoformat())
+
+    def test_a_hole_backfilled_after_the_cache_was_filled_is_read(self):
+        # Production on 2026-12-12: the gold cache ran 2015 → 2021-01-12, then 2025-12-01 onwards, because
+        # fx_daily was still being backfilled when the dashboard first read it.
+        hole = (date(2021, 1, 13), date(2025, 11, 30))
+        self.database_url = self.database_url.replace("business.sqlite3", "gapped.sqlite3")
+        seed_dashboard(self.database_url, end=self.end, years=6.3, fx_gaps={"XAUUSD.FXCM": hole})
+        clock = [1_000_000.0]
+        with TestClient(self.api_app(), base_url=API) as api, self.dashboard() as browser:
+            service = browser.app.state.service
+            service.client.client = api
+            service.clock = lambda: clock[0]
+            service.refresh()
+            self.assertEqual(service.gaps("close:gold"), [("2021-01-13", "2025-11-30")])
+            portfolio_days = browser.get("/api/assets").json()["portfolio"]["d"]
+            self.assertFalse([day for day in portfolio_days if "2022" <= day < "2025"])
+            self.assertEqual(service.gaps("fx:usdcnh"), [])
+
+            # Nothing new upstream: gold is not read again within a day.
+            reads = self.record_reads(service)
+            clock[0] += 7200
+            service.refresh()
+            self.assertNotIn("XAUUSD.FXCM", reads)
+
+        rows = [{"ts_code": "XAUUSD.FXCM", "trade_date": compact(day), "bid_close": "1900"}
+                for day in (hole[0] + timedelta(days=index) for index in range((hole[1] - hole[0]).days + 1))
+                if day.weekday() < 5]
+        with closing(Store(self.database_url)) as store:
+            store.commit_partition(load_profiles()["fx_daily"], "backfill-gold", {}, rows)
+        with TestClient(self.api_app(), base_url=API) as api, self.dashboard() as browser:
+            service = browser.app.state.service
+            service.client.client = api
+            service.clock = lambda: clock[0]
+            # max_date and min_date did not move; the catalog row_count did.
+            clock[0] += 3601
+            service.refresh()
+            self.assertEqual(service.gaps("close:gold"), [])
+            portfolio_days = browser.get("/api/assets").json()["portfolio"]["d"]
+            self.assertLessEqual({"2022", "2023", "2024"}, {day[:4] for day in portfolio_days})
+            status = browser.get("/api/status").json()["series"]["close:gold"]
+            self.assertEqual((status["gaps"], status["gap_checked_at"]), ([], clock[0]))
+
+    def test_unfillable_hole_is_probed_once_a_day(self):
+        self.database_url = self.database_url.replace("business.sqlite3", "gapped.sqlite3")
+        seed_dashboard(self.database_url, end=self.end, fx_gaps={"XAUUSD.FXCM": (date(2024, 3, 1), date(2024, 6, 30))})
+        clock = [1_000_000.0]
+        with TestClient(self.api_app(), base_url=API) as api, self.dashboard() as browser:
+            service = browser.app.state.service
+            service.client.client = api
+            service.clock = lambda: clock[0]
+            service.refresh()
+            reads = self.record_reads(service)
+            for step, expected in ((3600 * 23, 0), (3601, 1)):
+                clock[0] += step
+                service.refresh()
+                self.assertEqual(reads.count("XAUUSD.FXCM"), expected)
+            self.assertEqual(service.gaps("close:gold"), [("2024-03-01", "2024-06-30")])
 
     def test_cache_created_before_the_upgrade_is_migrated(self):
         import sqlite3

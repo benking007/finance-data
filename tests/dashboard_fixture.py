@@ -53,7 +53,9 @@ def compact(day):
     return day.strftime("%Y%m%d")
 
 
-def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_days=800):
+def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_days=800, fx_gaps=None):
+    """``fx_gaps`` maps an ``fx_daily`` code to an inclusive (first, last) range left out of the table."""
+    fx_gaps = fx_gaps or {}
     end = end or date.today()
     profiles = load_profiles()
     days = list(weekdays(end, years))
@@ -75,7 +77,8 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
         put("index_global", [{"ts_code": "HSI", "trade_date": compact(days[-1]), "close": "20000"}], "HSI")
         for seed, code, start, vol in ((7, "XAUUSD.FXCM", 1800, 0.009), (8, "USDCNH.FXCM", 6.9, 0.002)):
             put("fx_daily", [{"ts_code": code, "trade_date": compact(day), "bid_close": f"{value:.4f}"}
-                             for day, value in walk(seed, start, days, 0.0001, vol)], code)
+                             for day, value in walk(seed, start, days, 0.0001, vol)
+                             if not (code in fx_gaps and fx_gaps[code][0] <= day <= fx_gaps[code][1])], code)
         # Brent bars start on 2016-12-13 at Sina; Bitcoin trades every calendar day.
         oil_days = [day for day in days if day >= date(2016, 12, 13)]
         btc_days = [days[0] + timedelta(days=offset) for offset in range((end - days[0]).days + 1)]

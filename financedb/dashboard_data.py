@@ -225,7 +225,8 @@ class PublicApiClient:
         return self.get(f"/v1/realtime/{dataset}", {"codes": ",".join(codes)}, paced=False)
 
 
-STATE_COLUMNS = {"head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL"}
+STATE_COLUMNS = {"head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL",
+                 "gap_checked_at": "REAL", "gap_row_count": "INTEGER"}
 
 
 class SeriesCache:
@@ -278,6 +279,12 @@ class SeriesCache:
         with self._lock:
             return self.db.execute("SELECT MIN(day) FROM series_rows WHERE series = ?", (series,)).fetchone()[0]
 
+    def days(self, series):
+        with self._lock:
+            found = self.db.execute("SELECT DISTINCT day FROM series_rows WHERE series = ? ORDER BY day",
+                                    (series,)).fetchall()
+        return [day for (day,) in found]
+
     def rows(self, series):
         with self._lock:
             found = self.db.execute("SELECT day, payload FROM series_rows WHERE series = ? ORDER BY day, ident",
@@ -309,6 +316,13 @@ class SeriesCache:
                             "VALUES (?, ?, ?, ?) ON CONFLICT(series) DO UPDATE SET head_floor = excluded.head_floor, "
                             "head_catalog_min = excluded.head_catalog_min, head_checked_at = excluded.head_checked_at",
                             (series, floor, catalog_min, checked_at))
+
+    def set_gap(self, series, *, checked_at, row_count):
+        """Remember when interior gaps were last probed and the table's catalog row count then."""
+        with self._lock, self.db:
+            self.db.execute("INSERT INTO series_state (series, gap_checked_at, gap_row_count) VALUES (?, ?, ?) "
+                            "ON CONFLICT(series) DO UPDATE SET gap_checked_at = excluded.gap_checked_at, "
+                            "gap_row_count = excluded.gap_row_count", (series, checked_at, row_count))
 
     def save_snapshot(self, name, payload):
         with self._lock, self.db:
