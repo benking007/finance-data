@@ -24,7 +24,8 @@ from .api_reference import API_KEY_HEADER
 ANNUAL_DAYS = 244
 DAILY_FIELDS = "ts_code,trade_date,close"
 MAX_RETRY_AFTER_SECONDS = 60
-DEFAULT_HISTORY_START = "2015-01-01"
+# Charts, percentile windows and the cache reach back at most this far from each series' latest day.
+LOOKBACK_YEARS = 5
 
 
 class UpstreamError(RuntimeError):
@@ -375,9 +376,27 @@ def annual_vol(values, per_year=ANNUAL_DAYS):
     return math.sqrt(variance) * math.sqrt(per_year) * 100
 
 
+def years_before(day, years=LOOKBACK_YEARS):
+    value = date.fromisoformat(day)
+    try:
+        return value.replace(year=value.year - years).isoformat()
+    except ValueError:
+        return value.replace(year=value.year - years, day=28).isoformat()
+
+
+def recent(points, years=LOOKBACK_YEARS):
+    """The points dated within ``years`` of the last one."""
+    if not points:
+        return points
+    return points[bisect_left([day for day, _ in points], years_before(points[-1][0], years)):]
+
+
 def since_label(points):
-    """Window label for a percentile taken over every cached point, e.g. 「2015年以来」."""
-    return f"{points[0][0][:4]}年以来" if points else None
+    """Window label for a percentile taken over ``points``: 「近5年」, or 「2023年以来」 for a shorter history."""
+    if not points:
+        return None
+    full = (date.fromisoformat(years_before(points[-1][0])) + timedelta(days=31)).isoformat()
+    return f"近{LOOKBACK_YEARS}年" if points[0][0] <= full else f"{points[0][0][:4]}年以来"
 
 
 def position_block(points):
