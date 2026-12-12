@@ -158,7 +158,7 @@ class OfficialSourceTest(unittest.TestCase):
         self.assertEqual(snapshot["offline_excluded_count"], 19)
         self.assertEqual(len(snapshot["categories"]), 15)
         official = [self.profiles[name] for name in OFFICIAL_DATASET_IDS]
-        self.assertEqual(len(official), 45)
+        self.assertEqual(len(official), 46)
         for profile in official:
             self.assertEqual(profile["provider"], "official")
             self.assertEqual(profile["category"], "官方公开数据")
@@ -169,8 +169,11 @@ class OfficialSourceTest(unittest.TestCase):
             self.assertTrue(runnable(profile, "history"))
             self.assertTrue(runnable(profile, "incremental"))
             self.assertIn(profile["id"], self.profiles)
-            first = next(plan_partitions(Store(self.url), profile, mode="history", today=date(2026, 11, 25),
-                                         start=date(2024, 1, 2), end=date(2024, 1, 3)))
+            today = date(2026, 12, 12)
+            start = max(date(2024, 1, 2), date.fromisoformat(profile.get("history_start", "2024-01-02")),
+                        today - timedelta(days=profile["request"].get("history_lookback_days", 10000)))
+            first = next(plan_partitions(Store(self.url), profile, mode="history", today=today,
+                                         start=start, end=start + timedelta(days=1)))
             self.assertIsNotNone(first.params)
         notices = {
             "nyfed_reference_rate": NYFED_NOTICE,

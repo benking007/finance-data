@@ -220,6 +220,14 @@ _OFFICIAL_SAMPLES = {
             "high": "79", "low": "75.72", "close": "75.89", "vol": "2000", "source": "新浪财经",
         },
     },
+    "sina_flash_news": {
+        "query": {"start": "2026-12-11", "end": "2026-12-11"},
+        "row": {
+            "news_id": "4912345", "pub_date": "2026-12-11", "pub_time": "2026-12-11 09:30:00",
+            "title": "央行开展逆回购操作", "content": "今日开展 1000 亿元 7 天逆回购操作。", "tags": "焦点,宏观",
+            "url": "https://finance.sina.cn/7x24/2026-12-11/detail-example.d.html", "source": "新浪财经 7×24",
+        },
+    },
     "fred_us_macro": {
         "query": {"code": "CPIAUCSL", "start": "2024-01-01", "end": "2024-01-01"},
         "row": {

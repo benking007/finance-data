@@ -18,9 +18,9 @@ from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
 from .dashboard_data import (
-    ANNUAL_DAYS, CREDIT_CURVES, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, OFFLINE_DATASETS, REALTIME_SOURCES,
+    ANNUAL_DAYS, CREDIT_CURVES, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, NEWS_KEYWORDS, OFFLINE_DATASETS, REALTIME_SOURCES,
     PublicApiClient, SeriesCache, SeriesSpec, UpstreamError, _number, crowding_block, deviation_block, holding_block,
-    iso_day, now_text, pct_rank, pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
+    iso_day, news_matches, now_text, pct_rank, pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
 )
 from .public_transport import matches_public_origin, public_authority
 from .realtime_sector_flow import sector_flow_open
@@ -293,6 +293,9 @@ class DashboardService:
     def _assets(self):
         assets, series = [], {}
         y10, spread, credit = self._bond_reads()
+        headlines = sorted((row for _day, row in self.cache.rows("news")),
+                           key=lambda row: str(row.get("pub_time") or ""), reverse=True)
+        news_reason = None if headlines else self._missing_reason("news", "sina_flash_news")
         for meta in ASSET_META:
             asset = meta["id"]
             field = "bid_close" if asset == "gold" else "close"
@@ -308,6 +311,7 @@ class DashboardService:
                     "pos": position_block(points), "vol": volatility_block(points, 365 if asset == "btc" else ANNUAL_DAYS), "trend": trend_block(points),
                     "source": ASSET_SOURCES[asset]}
             item["spark"], item["sparkD"] = spark(points)
+            item["news"] = {"items": news_matches(headlines, NEWS_KEYWORDS[asset]), "reason": news_reason}
             if asset in ("sse", "hs300", "cyb"):
                 item["val"] = (
                     pe_block(self._points(f"ewpe:{asset}", "pe_ttm_ew"), EW_PE_NOTE, label="等权市盈率 · TTM",

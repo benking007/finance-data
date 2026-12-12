@@ -235,6 +235,17 @@
       + one('期限利差 · 10Y−2Y', v.spread, 'bp', v.spreadPct, '走阔＝曲线变陡')
       + one('信用利差 · ' + esc(v.creditLabel), v.credit, 'bp', v.creditPct, '越窄＝信用债越贵');
   }
+  function newsStrip(a) {
+    const n = a.news || {};
+    const items = n.items || [];
+    if (!items.length) {
+      return `<div class="news-ph">相关资讯：${esc(n.reason || '近一周快讯里没有提到这项资产')}</div>`;
+    }
+    const link = (item) => (/^https:\/\//.test(item.url || '')
+      ? `<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(item.title)}</a>` : esc(item.title));
+    return `<ul class="news">${items.map((item) => `<li><span class="news-time">${esc(item.time)}</span>${link(item)}</li>`).join('')}
+      <li class="news-src">新浪财经 7×24 焦点快讯 · 标题含关键词即列出</li></ul>`;
+  }
   function assetRow(a) {
     if (a.placeholder) {
       return `<section class="asset" id="asset-${esc(a.id)}"><div class="asset-head">${icon(a)}<span class="asset-name">${esc(a.name)}</span><span class="pending-tag">待接入</span></div>
@@ -244,7 +255,7 @@
       : cardPos(a) + cardVal(a) + cardVol(a) + (a.id === 'hs300' ? cardCrowd(a) : cardTrend(a));
     return `<section class="asset" id="asset-${esc(a.id)}"><div class="asset-head">${icon(a)}<span class="asset-name">${esc(a.name)}</span>
         <span class="asset-price">${fmtPrice(a.price, a.dp)}</span><span class="chg-pill ${chgCls(a.chgPct)}">${fmtChg(a.chgPct)}</span><span class="asset-date">${esc(a.date)}</span></div>
-      <div class="news-ph">相关资讯：待接入</div><div class="cards">${cards}</div></section>`;
+      ${newsStrip(a)}<div class="cards">${cards}</div></section>`;
   }
 
   function renderMarket(d) {

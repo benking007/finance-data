@@ -258,7 +258,7 @@ class NextOfficialTest(unittest.TestCase):
             "CPIAUCSL", "CPILFESL", "A191RL1Q225SBEA", "A191RO1Q156NBEA", "WALCL",
         ])
         self.assertEqual(catalog_snapshot(self.profiles)["configured_count"], 243)
-        self.assertEqual(len(OFFICIAL_DATASET_IDS), 45)
+        self.assertEqual(len(OFFICIAL_DATASET_IDS), 46)
         for dataset_id in ("cn_cfets_valuation", "fred_us_series", "eia_weekly_petroleum", "cn_bop_bpm6"):
             self.assertNotIn("已获单独授权", self.profiles[dataset_id]["description"])
         self.assertIn("中国货币网", self.profiles["cn_cfets_valuation"]["description"])

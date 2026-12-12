@@ -3551,6 +3551,86 @@
       "date_field": "trade_date",
       "history_start": "2015-01-01",
       "code_field": "ts_code"
+    },
+    {
+      "id": "sina_flash_news",
+      "title": "新浪财经 7×24 焦点快讯",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://finance.sina.com.cn/7x24/",
+      "doc_url": "https://finance.sina.com.cn/7x24/",
+      "description": "新浪财经 7×24 直播里打了「焦点」标签的快讯，一天约 200 条，给行情看板的「相关资讯」用。一条快讯一行：编号、北京时间、标题（原文【】里的部分，没有就取前 60 字）、正文（去掉 HTML，最多 2000 字）、标签、原文链接。接口只能从最新一条往前翻，最多 100 页、每页 100 条（焦点约两个月），所以历史回补只覆盖最近 45 天，更早的快讯取不到。新浪的内容没有单独授权，看板只显示标题和原文链接，不对外转载正文。来源为新浪财经。",
+      "api_name": "sina_flash_news",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "news_id"
+      ],
+      "fields": [
+        "news_id",
+        "pub_date",
+        "pub_time",
+        "title",
+        "content",
+        "tags",
+        "url",
+        "source"
+      ],
+      "field_info": {
+        "news_id": {
+          "type": "str",
+          "default": true,
+          "description": "新浪快讯编号"
+        },
+        "pub_date": {
+          "type": "str",
+          "default": true,
+          "description": "发布日期（YYYY-MM-DD，北京时间）"
+        },
+        "pub_time": {
+          "type": "str",
+          "default": true,
+          "description": "发布时间（YYYY-MM-DD HH:MM:SS，北京时间）"
+        },
+        "title": {
+          "type": "str",
+          "default": true,
+          "description": "标题"
+        },
+        "content": {
+          "type": "str",
+          "default": true,
+          "description": "正文（纯文本，最多 2000 字）"
+        },
+        "tags": {
+          "type": "str",
+          "default": true,
+          "description": "新浪标签，英文逗号分隔，例如 焦点,国际"
+        },
+        "url": {
+          "type": "str",
+          "default": true,
+          "description": "原文链接"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "新浪财经 7×24"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 10,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 2,
+        "sample_days": 1,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "11:45",
+        "history_lookback_days": 45
+      },
+      "date_field": "pub_date",
+      "history_start": "2026-10-01"
     }
   ]
 }
