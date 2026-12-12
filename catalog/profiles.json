@@ -26589,7 +26589,11 @@
         "verify_capped_pagination": true,
         "verify_explicit_capped_pagination": true,
         "capped_pagination_date_range": false,
+        "capped_pagination_full_page_probe": true,
         "confirm_repeated_pagination_rows": true,
+        "cap_observed_dimensions": [
+          "ts_code"
+        ],
         "retain_capped_rows": true,
         "incremental_include_today": true,
         "incremental_release_time": "22:40",
@@ -32512,9 +32516,10 @@
       "category": "股票数据",
       "doc_id": 295,
       "doc_url": "https://tushare.pro/document/2?doc_id=295",
-      "description": "按官方接口采集中央结算系统持股汇总。持股量和占比按官网类型保留为文本。不是游资明细，也不是沪深股通名单。触顶时核验分页。未分页响应已经多于单次上限，且续页只复现这批记录时，整天直接完成。恰好等于上限时按港股名录逐代码补采。样本里不在名录中的代码仍补采，但不阻止整日检查点完成。名称里撇号前的反斜杠一律去掉。同一日同一代码上，三个数量字段相同、只有名称不同时（大小写、空白、全半角或改名）留一行，名称取统一写法后按字符顺序较小的一个。数量不同则整片失败，不留第一行。",
+      "description": "按官方接口采集中央结算系统持股汇总。持股量和占比按官网类型保留为文本。不是游资明细，也不是沪深股通名单。触顶时核验分页。未分页响应已经多于单次上限，且续页只复现这批记录时，整天直接完成。恰好等于上限时按港股名录逐代码补采。样本里不在名录中的代码仍补采，但不阻止整日检查点完成。名称里撇号前的反斜杠一律去掉。同一日同一代码上，三个数量字段相同、只有名称不同时（大小写、空白、全半角或改名）留一行，名称取统一写法后按字符顺序较小的一个。数量不同说明上游把两只证券放在同一代码下，该代码当天的几行都不入库并记警告，同日其余记录照常入库。",
       "api_name": "ccass_hold",
       "mode": "history",
+      "drop_conflicting_keys": true,
       "key": [
         "trade_date",
         "ts_code"
@@ -32585,9 +32590,15 @@
       "category": "股票数据",
       "doc_id": 274,
       "doc_url": "https://tushare.pro/document/2?doc_id=274",
-      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。整日触顶时按当日中央结算系统持股汇总里的代码逐个补采。",
+      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。整日触顶时按当日中央结算系统持股汇总里的代码逐个补采。同意披露的投资者户口持有人在港交所只列名称、没有参与者编号，这类行的参与者编号写成「IP:」加统一写法的大写名称；编号和名称都为空的行不入库。",
       "api_name": "ccass_hold_detail",
       "mode": "history",
+      "key_fallbacks": {
+        "col_participant_id": {
+          "field": "col_participant_name",
+          "prefix": "IP:"
+        }
+      },
       "key": [
         "trade_date",
         "ts_code",
