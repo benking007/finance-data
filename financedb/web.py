@@ -141,6 +141,10 @@ class TableRefreshInput(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=128)
 
 
+class TableJobsInput(BaseModel):
+    dataset_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1, max_length=2000)
+
+
 class CodeMigrationInput(BaseModel):
     preview_id: str = Field(min_length=1, max_length=64)
 
@@ -965,6 +969,12 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         def ops_table_job(input_data: TableRefreshInput, request: Request):
             run_operation(editable_operations(request).start_table_job, dataset_id=input_data.dataset_id)
             return ops_state(request)
+
+        @app.post("/ops/table-jobs/batch", status_code=202, include_in_schema=False)
+        def ops_table_jobs(input_data: TableJobsInput, request: Request):
+            batch = run_operation(editable_operations(request).start_table_jobs, dataset_ids=input_data.dataset_ids)
+            return ops_state(request) | {"batch": {"started": batch["started"], "skipped": batch["skipped"],
+                                                   "job_ids": [job["id"] for job in batch["jobs"]]}}
 
         @app.post("/ops/jobs/stop", include_in_schema=False)
         def ops_stop_job(request: Request, job_id: str | None = Query(default=None, min_length=1, max_length=64)):
