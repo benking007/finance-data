@@ -38,6 +38,9 @@ const app = {
   tableRefreshPending: new Set(),
   tableRefreshErrors: new Map(),
   tableScheduleRows: new Map(),
+  tableFilter: tableScheduleFilter.parse(location.search),
+  tableStateButtons: new Map(),
+  tableBatch: [],
   scheduleCards: new Map(),
 };
 
@@ -1466,6 +1469,106 @@ function updateTableScheduleRow(row, schedule, jobs) {
   updateTableScheduleControls(row);
 }
 
+function readTableFilter() {
+  return {
+    category: element("table-schedule-category").value,
+    kind: element("table-schedule-kind").value,
+    search: element("table-schedule-search").value.trim(),
+    states: app.tableFilter.states,
+  };
+}
+
+function saveTableFilter(filter) {
+  app.tableFilter = filter;
+  if (location.pathname !== "/operations") return;
+  const query = tableScheduleFilter.serialize(filter, location.search);
+  if (query !== location.search) history.replaceState(history.state, "", `${location.pathname}${query}${location.hash}`);
+}
+
+function renderTableStates(counts, total) {
+  const group = element("table-schedule-states");
+  if (!app.tableStateButtons.size) {
+    for (const state of [{id: null, label: "全部", tone: ""}, ...tableScheduleFilter.states]) {
+      const button = node("button", undefined, "table-state-chip");
+      button.type = "button";
+      button.dataset.tone = state.tone;
+      button.append(node("span", state.label), node("span", "0", "table-state-count"));
+      button.addEventListener("click", () => {
+        app.tableFilter = tableScheduleFilter.toggle(readTableFilter(), state.id);
+        renderTableSchedules(app.ops);
+      });
+      app.tableStateButtons.set(state.id, button);
+      group.append(button);
+    }
+  }
+  const chosen = new Set(app.tableFilter.states);
+  for (const [state, button] of app.tableStateButtons) {
+    const count = state === null ? total : counts[state];
+    const pressed = state === null ? !chosen.size : chosen.has(state);
+    button.lastChild.textContent = number.format(count);
+    button.setAttribute("aria-pressed", String(pressed));
+    button.setAttribute("aria-label", `${state === null ? "全部状态" : tableScheduleFilter.label(state)}：${count} 张表`);
+  }
+}
+
+function updateTableBatchControl(state, visible) {
+  const button = element("table-schedule-run-all");
+  app.tableBatch = tableScheduleFilter.runnable(visible);
+  const editable = !app.config.demo && databaseReady(state) && !app.targetSubmitting;
+  const unavailable = !editable ? collectionUnavailableReason(state) || "当前不能提交任务。"
+    : jobBlockedReason(state, "table-refresh", false);
+  const reason = unavailable || (!app.tableBatch.length
+    ? (visible.length ? "筛选结果里的表都已在运行、排队或所在通道正忙。" : "没有匹配的数据表。") : "");
+  button.textContent = app.tableBatch.length ? `全部立即更新（${number.format(app.tableBatch.length)}）` : "全部立即更新";
+  button.disabled = Boolean(reason) || app.opsBusy;
+  button.title = reason;
+}
+
+function tableFilterDescription(filter) {
+  return [
+    filter.states.length ? `状态：${filter.states.map(tableScheduleFilter.label).join("、")}` : "状态：全部",
+    `分类：${filter.category || "全部分类"}`,
+    filter.kind && `更新方式：${element("table-schedule-kind").selectedOptions[0]?.textContent || filter.kind}`,
+    filter.search && `查找：“${filter.search}”`,
+  ].filter(Boolean).join(" · ");
+}
+
+function openTableBatchConfirm() {
+  const button = element("table-schedule-run-all");
+  if (button.disabled || !app.ops) return;
+  const filter = readTableFilter();
+  const {visible} = tableScheduleFilter.apply(app.ops.table_schedules || [], filter);
+  const batch = tableScheduleFilter.runnable(visible);
+  if (!batch.length) return;
+  const dialog = element("table-schedule-confirm");
+  dialog.datasetIds = batch.map((schedule) => schedule.dataset_id);
+  const slots = app.ops.job_slots;
+  element("table-schedule-confirm-count").textContent = `将立即更新筛选出的 ${number.format(batch.length)} 张表`
+    + (slots ? `（同时运行上限 ${number.format(slots.limit)} 个任务，当前运行 ${number.format(slots.running)} 个、排队 ${number.format(slots.queued)} 个）。` : "。");
+  element("table-schedule-confirm-filter").textContent = tableFilterDescription(filter);
+  const shown = batch.slice(0, 8).map((schedule) => {
+    const item = node("li");
+    item.append(node("span", schedule.title || schedule.dataset_id), " ", node("code", schedule.dataset_id));
+    return item;
+  });
+  if (batch.length > shown.length) shown.push(node("li", `等共 ${number.format(batch.length)} 张`, "muted"));
+  element("table-schedule-confirm-tables").replaceChildren(...shown);
+  const skipped = visible.length - batch.length;
+  element("table-schedule-confirm-skipped").textContent = skipped
+    ? `另有 ${number.format(skipped)} 张已在运行、排队或所在通道正忙，本次不提交。` : "";
+  dialog.returnValue = "";
+  dialog.showModal();
+}
+
+function submitTableBatch(datasetIds) {
+  return performOperation("/ops/table-jobs/batch", "POST", {dataset_ids: datasetIds}, (result) => {
+    const started = result.batch?.started?.length || 0;
+    const skipped = result.batch?.skipped || [];
+    return [`已提交 ${number.format(started)} 张表的更新任务。`,
+      skipped.length && `${number.format(skipped.length)} 张未提交（已在运行、排队或所在通道正忙）。`].filter(Boolean).join("");
+  }, "table-schedule-feedback");
+}
+
 function renderTableSchedules(state) {
   const table = element("table-schedule-panel");
   const schedules = state?.table_schedules || [];
@@ -1482,18 +1585,19 @@ function renderTableSchedules(state) {
       option.value = name;
       return option;
     }));
-    category.value = categoryValues.length && (!previous || categories.includes(previous)) ? previous : categories[0];
+    const restored = categoryValues.length ? previous : app.tableFilter.category;
+    category.value = restored !== null && (!restored || categories.includes(restored)) ? restored : categories[0];
   }
-  const term = element("table-schedule-search").value.trim().toLowerCase();
-  const kind = element("table-schedule-kind").value;
-  const visible = schedules.filter((schedule) => (!category.value || category.value === schedule.category)
-    && (!kind || kind === schedule.kind)
-    && (!term || `${schedule.title || ""} ${schedule.dataset_id}`.toLowerCase().includes(term)));
+  const filter = readTableFilter();
+  const {visible, counts, base} = tableScheduleFilter.apply(schedules, filter);
+  renderTableStates(counts, base.length);
+  saveTableFilter(filter);
   const enabled = visible.filter((schedule) => schedule.enabled).length;
   const summary = element("table-schedule-summary");
   const label = visible.length ? `${number.format(visible.length)} 张表 · ${number.format(enabled)} 张已启用` : "没有匹配的数据表。";
   if (summary.textContent !== label) summary.textContent = label;
   element("table-schedule-results").hidden = !visible.length;
+  updateTableBatchControl(state, visible);
 
   const jobs = new Map([...(state.active_jobs || []), ...incrementalJobs(state)].map((job) => [job.id, job]));
   const body = element("table-schedule-rows");
@@ -2307,7 +2411,7 @@ async function performOperation(path, method, body, success, target = "ops-statu
     const result = await request(path, options);
     const state = result.has_token === undefined ? await request("/ops/state") : result;
     renderOperations(state);
-    feedback(target, success);
+    feedback(target, typeof success === "function" ? success(result) : success);
     return true;
   } catch (error) {
     feedback(target, error.message, true);
@@ -2566,6 +2670,14 @@ element("realtime-refresh").addEventListener("click", async (event) => {
 element("table-schedule-category").addEventListener("change", () => renderTableSchedules(app.ops));
 element("table-schedule-kind").addEventListener("change", () => renderTableSchedules(app.ops));
 element("table-schedule-search").addEventListener("input", () => renderTableSchedules(app.ops));
+element("table-schedule-kind").value = app.tableFilter.kind;
+element("table-schedule-search").value = app.tableFilter.search;
+element("table-schedule-run-all").addEventListener("click", openTableBatchConfirm);
+element("table-schedule-confirm").addEventListener("close", () => {
+  const dialog = element("table-schedule-confirm");
+  if (dialog.returnValue === "confirm" && dialog.datasetIds?.length) void submitTableBatch(dialog.datasetIds);
+  dialog.datasetIds = null;
+});
 element("freshness-scan").addEventListener("click", loadFreshness);
 element("history-backfill-retry").addEventListener("click", loadHistoryDatasets);
 element("search").addEventListener("input", renderList);
