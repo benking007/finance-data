@@ -114,7 +114,7 @@
     const chips = a.id === '__port'
       ? `<span class="chip">近12月涨幅<b>${fmtChg(a.stats.r12m)}</b></span><span class="chip">年化波动<b>${show(a.stats.vol20, '%')}</b></span>
          <span class="chip">最大回撤<b>${show(a.stats.maxDD, '%')}</b></span><span class="chip">再平衡<b>每日</b></span>`
-      : `<span class="chip">近10年位置分位<b>${show(a.pos && a.pos.pct10y, '%')}</b></span><span class="chip">波动率(20日年化)<b>${show(a.vol && a.vol.ann20, '%')}</b></span>
+      : `<span class="chip">${esc((a.pos && a.pos.window) || '')}位置分位<b>${show(a.pos && a.pos.pct, '%')}</b></span><span class="chip">波动率(20日年化)<b>${show(a.vol && a.vol.ann20, '%')}</b></span>
          <span class="chip">近12月涨幅<b>${fmtChg(a.trend && a.trend.r12m)}</b></span><span class="chip">距52周高点<b>${show(a.pos && a.pos.fromHigh52w, '%')}</b></span>`;
     const members = a.id === '__port' && DATA.portfolio.members.length < 7 ? `<div class="sub">当前组合只含：${esc(DATA.portfolio.members.join('、'))}</div>` : '';
     const mid = a.sparkD[Math.floor(a.sparkD.length / 2)];
@@ -167,11 +167,11 @@
   /* 四张卡 */
   function cardPos(a) {
     const p = a.pos;
-    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">位置 · 近10年分位</span>${band(p.pct10y)}</div>
-      <div class="mcard-main"><div><div class="big">${show(p.pct10y)}<small>%</small></div><div class="sub">比近10年 ${show(p.pct10y, '%')} 的交易日都高</div></div>${donut(p.pct10y, bandOf(p.pct10y)[1])}</div>
+    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">位置 · ${esc(p.window)}分位</span>${band(p.pct)}</div>
+      <div class="mcard-main"><div><div class="big">${show(p.pct)}<small>%</small></div><div class="sub">比${esc(p.window)} ${show(p.pct, '%')} 的交易日都高</div></div>${donut(p.pct, bandOf(p.pct)[1])}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">距52周高点</span><span class="mrow-val ${chgCls(p.fromHigh52w)}">${show(p.fromHigh52w, '%')}</span></div>
       <div class="mrow"><span class="mrow-label">52周高点</span><span class="mrow-val">${fmtPrice(p.high52w, a.dp)}</span></div></div>
-      <div class="mcard-foot"><span>窗口：近10年</span><span>收盘 ${esc(a.date)}</span></div></div>`;
+      <div class="mcard-foot"><span>窗口：${esc(p.window)}</span><span>收盘 ${esc(a.date)}</span></div></div>`;
   }
   function cardVal(a) {
     const v = a.val;
@@ -179,13 +179,13 @@
     if (v.type === 'pe') {
       return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">估值 · ${esc(v.label)}</span>${band(v.pePct)}</div>
         <div class="mcard-main"><div><div class="big">${show(v.pe)}<small>倍</small></div><div class="sub">${esc(v.note)}</div></div>${donut(v.pePct, bandOf(v.pePct)[1])}</div>
-        <div class="mrows"><div class="mrow"><span class="mrow-label">近10年分位</span><span class="mrow-val">${show(v.pePct, '%')}</span></div></div>
+        <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(v.pePct, '%')}</span></div></div>
         <div class="mcard-foot"><span>index_dailybasic</span><span>${esc(v.date)}</span></div></div>`;
     }
     if (v.type === 'dev') {
       return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(v.label)}</span>${band(v.devPct)}</div>
         <div class="mcard-main"><div><div class="big ${chgCls(v.dev)}">${v.dev > 0 ? '+' : ''}${show(v.dev)}<small>%</small></div><div class="sub">当前价相对3年均线偏离</div></div>${donut(v.devPct, bandOf(v.devPct)[1])}</div>
-        <div class="mrows"><div class="mrow"><span class="mrow-label">偏离度历史分位</span><span class="mrow-val">${show(v.devPct, '%')}</span></div>
+        <div class="mrows"><div class="mrow"><span class="mrow-label">偏离度分位（${esc(v.window)}）</span><span class="mrow-val">${show(v.devPct, '%')}</span></div>
         <div class="mrow"><span class="mrow-label">${esc(v.note)}</span></div></div></div>`;
     }
     if (v.type === 'exp') {
@@ -200,15 +200,15 @@
     const v = a.vol;
     if (!v) return pendingCard('波动', '历史不足 20 个交易日');
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">波动 · 20日年化</span>${band(v.pctAll)}</div>
-      <div class="mcard-main"><div><div class="big">${show(v.ann20)}<small>%</small></div><div class="sub">处于可得历史 ${show(v.pctAll, '%')} 分位</div></div>${donut(v.pctAll, bandOf(v.pctAll)[1])}</div>
-      <div class="mrows"><div class="mrow"><span class="mrow-label">历史分位</span><span class="mrow-val">${show(v.pctAll, '%')}</span></div>
+      <div class="mcard-main"><div><div class="big">${show(v.ann20)}<small>%</small></div><div class="sub">处于${esc(v.window)} ${show(v.pctAll, '%')} 分位</div></div>${donut(v.pctAll, bandOf(v.pctAll)[1])}</div>
+      <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(v.pctAll, '%')}</span></div>
       <div class="mrow"><span class="mrow-label">口径</span><span class="mrow-val sub">日收益std×√244</span></div></div></div>`;
   }
   function cardTrend(a) {
     const t = a.trend;
     if (!t) return pendingCard('趋势', '历史不足 1 年');
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">趋势 · 动量</span>${band(t.momPct)}</div>
-      <div class="mcard-main"><div><div class="big ${chgCls(t.r12m)}">${fmtChg(t.r12m)}</div><div class="sub">近12月涨幅 · 动量分位 ${show(t.momPct, '%')}</div></div>${donut(t.momPct, bandOf(t.momPct)[1])}</div>
+      <div class="mcard-main"><div><div class="big ${chgCls(t.r12m)}">${fmtChg(t.r12m)}</div><div class="sub">近12月涨幅 · ${esc(t.window)}动量分位 ${show(t.momPct, '%')}</div></div>${donut(t.momPct, bandOf(t.momPct)[1])}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">近12月</span>${pill(t.r12m)}</div><div class="mrow"><span class="mrow-label">近3月</span>${pill(t.r3m)}</div></div></div>`;
   }
   function bondCards(a) {
@@ -312,7 +312,7 @@
     const [, color] = bandOf(it.pct);
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(it.name)} <span class="sub">${esc(it.count)}只</span></span>${band(it.pct)}</div>
       <div class="mcard-main"><div><div class="big">${show(it.pe)}<small>倍</small></div><div class="sub">PE-TTM 中位数 · 申万一级</div></div>${donut(it.pct, color)}</div>
-      <div class="mrows"><div class="mrow"><span class="mrow-label">近10年分位</span><span class="mrow-val">${show(it.pct, '%')}</span></div></div>
+      <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(it.window)}分位</span><span class="mrow-val">${show(it.pct, '%')}</span></div></div>
       <div class="mcard-foot"><span>industry_peer_valuation</span><span>${esc(it.date)}</span></div></div>`;
   }
   async function loadIndustry(box) {

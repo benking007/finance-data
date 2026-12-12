@@ -18,9 +18,9 @@ from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
 from .dashboard_data import (
-    CREDIT_CURVE, INDUSTRY_FIELDS, INDUSTRY_YEARS, OFFLINE_DATASETS, REALTIME_SOURCES, PublicApiClient, SeriesCache,
-    SeriesSpec, UpstreamError, _number, _window, deviation_block, holding_block, iso_day, now_text, pct_rank,
-    pe_block, portfolio, position_block, series_specs, spark, trend_block, volatility_block,
+    CREDIT_CURVE, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, OFFLINE_DATASETS, REALTIME_SOURCES, PublicApiClient, SeriesCache,
+    SeriesSpec, UpstreamError, _number, deviation_block, holding_block, iso_day, now_text, pct_rank,
+    pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
 )
 from .public_transport import matches_public_origin, public_authority
 
@@ -29,6 +29,9 @@ LOGGER = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("dashboard_static")
 LIVE_SECONDS = 55
 RETRY_LAGGING_SECONDS = 3600
+HEAD_RECHECK_SECONDS = 86400
+# A daily series starts on the first session after the floor; within this many days it counts as complete.
+HEAD_GRACE_DAYS = 31
 DEFAULT_REFRESH_SECONDS = 600
 SHANGHAI = timezone(timedelta(hours=8))
 INDEX_PE_NOTE = "指数整体法 PE-TTM（index_dailybasic）；等权口径待派生表上线"
@@ -67,9 +70,10 @@ def _month_label(day):
 
 
 class DashboardService:
-    def __init__(self, client, cache, *, clock=time.time, today=None):
+    def __init__(self, client, cache, *, history_start=DEFAULT_HISTORY_START, clock=time.time, today=None):
         self.client = client
         self.cache = cache
+        self.history_start = history_start
         self.clock = clock
         self.today = today or (lambda: datetime.now(SHANGHAI).date())
         self.catalog = {}
@@ -114,32 +118,74 @@ class DashboardService:
         if latest is None:
             self.cache.set_state(spec.key, attempted_at=now, seen_max=None, error="数据集暂无数据")
             return
+        floor = self._floor(spec)
+        catalog_min = iso_day(info.get("min_date"))
+        self.cache.prune(spec.key, floor)
         last = self.cache.last_day(spec.key)
+        if last is None:
+            if self._fetch(spec, floor, None, latest, now, replace_from=floor, floor=floor):
+                self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
+            return
+        self._fill_head(spec, floor, catalog_min, latest, now)
         state = self.cache.state(spec.key)
-        if last is not None and last >= latest and not state.get("error"):
+        if last >= latest and not state.get("error"):
             return
         if (state.get("seen_max") == latest and not state.get("error")
                 and now - (state.get("attempted_at") or 0) < RETRY_LAGGING_SECONDS):
             return
-        floor = (self.today() - timedelta(days=round(365.25 * spec.years))).isoformat()
-        since = floor if last is None else max(floor, (date.fromisoformat(last)
-                                                       - timedelta(days=spec.lookback_days)).isoformat())
+        since = max(floor, (date.fromisoformat(last) - timedelta(days=spec.lookback_days)).isoformat())
+        self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
+
+    def _floor(self, spec):
+        if spec.years is None:
+            return self.history_start
+        return (self.today() - timedelta(days=round(365.25 * spec.years))).isoformat()
+
+    def _fetch(self, spec, start, end, latest, now, *, replace_from, floor):
         try:
             rows = []
-            for row in self.client.rows(spec.dataset, code=spec.code, start=_compact(since), fields=spec.fields):
+            for row in self.client.rows(spec.dataset, code=spec.code, start=_compact(start),
+                                        end=None if end is None else _compact(end), fields=spec.fields):
                 day = iso_day(row.get(spec.date_field))
-                if day is None or day < since or (spec.keep and not spec.keep(row)):
+                if day is None or day < start or (end and day > end) or (spec.keep and not spec.keep(row)):
                     continue
                 rows.append((day, "|".join(str(row.get(name)) for name in spec.ident), row))
         except (UpstreamError, httpx.HTTPError) as exc:
             LOGGER.warning("dashboard sync %s failed: %s", spec.key, exc)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
+            return None
+        if end is None:
+            self.cache.replace_rows(spec.key, rows, since=replace_from, keep_from=floor)
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
+        else:
+            self.cache.merge_rows(spec.key, rows, start=start, end=end, keep_from=floor)
+        return rows
+
+    def _fill_head(self, spec, floor, catalog_min, latest, now):
+        """Read history older than the cache once the platform has it (for example after a backfill).
+
+        A probe reads everything between the floor and the first cached day. It runs when the history
+        start moves, when the catalog's ``min_date`` changes, or at most once every
+        ``HEAD_RECHECK_SECONDS`` while the cache still starts after the floor (a backfill of one code
+        does not move the table's ``min_date``).
+        """
+        state = self.cache.state(spec.key)
+        first = self.cache.first_day(spec.key)
+        complete = (first is None or first <= (date.fromisoformat(floor) + timedelta(days=HEAD_GRACE_DAYS)).isoformat()
+                    or (catalog_min is not None and catalog_min >= first))
+        if complete:
+            if state.get("head_floor") != floor or state.get("head_catalog_min") != catalog_min:
+                self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
             return
-        self.cache.replace_rows(spec.key, rows, since=since, keep_from=floor)
-        self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
+        moved = state.get("head_floor") != floor or state.get("head_catalog_min") != catalog_min
+        if not moved and now - (state.get("head_checked_at") or 0) < HEAD_RECHECK_SECONDS:
+            return
+        end = (date.fromisoformat(first) - timedelta(days=1)).isoformat()
+        if self._fetch(spec, floor, end, latest, now, replace_from=floor, floor=floor) is not None:
+            self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
 
     def _industry_spec(self, code):
-        return SeriesSpec(f"industry:{code}", "industry_peer_valuation", INDUSTRY_YEARS, INDUSTRY_FIELDS, code=code,
+        return SeriesSpec(f"industry:{code}", "industry_peer_valuation", None, INDUSTRY_FIELDS, code=code,
                           keep=lambda row: row.get("level") == "L1")
 
     def _sync_industry(self):
@@ -198,11 +244,10 @@ class DashboardService:
         credit_points = sorted((day, (credit[day] - y3[day]) * 100) for day in credit if day in y3)
 
         def read(points):
-            window = _window(points, 2)
-            if not window:
+            if not points:
                 return None
-            return {"v": window[-1][1], "pct": pct_rank([value for _, value in window], window[-1][1]),
-                    "date": window[-1][0]}
+            return {"v": points[-1][1], "pct": pct_rank([value for _, value in points], points[-1][1]),
+                    "date": points[-1][0], "window": since_label(points)}
 
         return read(y10_points), read(spread), read(credit_points)
 
@@ -242,7 +287,7 @@ class DashboardService:
             elif asset == "gold":
                 item["val"] = holding_block(points)
             else:
-                item["val"] = {"type": "bondsuite", "window": "近2年",
+                item["val"] = {"type": "bondsuite", "window": y10 and y10["window"],
                                "yield": _round(y10 and y10["v"]), "yieldPct": y10 and y10["pct"],
                                "temp": None if not y10 or y10["pct"] is None else round(100 - y10["pct"], 1),
                                "spread": _round(spread and spread["v"], 1), "spreadPct": spread and spread["pct"],
@@ -262,10 +307,9 @@ class DashboardService:
         points = self._points(key, field)
         if not points:
             return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
-        window = _window(points, 10)
         day, value = points[-1]
-        card = {**meta, "v": round(value, digits), "pct": pct_rank([item for _, item in window], value),
-                "window": "近10年"}
+        card = {**meta, "v": round(value, digits), "pct": pct_rank([item for _, item in points], value),
+                "window": since_label(points)}
         if meta.get("monthly"):
             card["date"] = _month_label(day)
             card["prev"] = round(points[-2][1], 2) if len(points) > 1 else None
@@ -281,7 +325,7 @@ class DashboardService:
             if read is None:
                 return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
             return {**meta, "v": round(read["v"], digits), "pct": read["pct"], "date": read["date"],
-                    "window": "近2年"}
+                    "window": read["window"]}
 
         cards.append(bond_card(y10, id="y10", name="10Y国债收益率", unit="%", digits=2, key="yield:cn",
                                dataset="yc_cb", note="收益率越低债市越贵", src="中债国债收益率曲线"))
@@ -326,13 +370,13 @@ class DashboardService:
             points = self._points(f"industry:{entry['code']}", "pe_median")
             if not points:
                 continue
-            window = _window(points, INDUSTRY_YEARS)
             items.append({"code": entry["code"], "name": entry["name"], "count": entry["count"],
                           "pe": round(points[-1][1], 2), "date": points[-1][0],
-                          "pct": pct_rank([value for _, value in window], points[-1][1])})
+                          "pct": pct_rank([value for _, value in points], points[-1][1]),
+                          "window": since_label(points)})
         items.sort(key=lambda item: -(item["pct"] if item["pct"] is not None else -1))
         return {"asOf": roster["max_date"], "updatedAt": self.refreshed_at, "items": items,
-                "method": "申万一级成分股 PE-TTM 中位数（industry_peer_valuation）及近 10 年分位"}
+                "method": f"申万一级成分股 PE-TTM 中位数（industry_peer_valuation）及 {self.history_start[:4]} 年以来分位"}
 
     def _flow(self):
         days = {}
@@ -407,10 +451,13 @@ class DashboardService:
         series = {}
         for spec in series_specs():
             state = self.cache.state(spec.key)
-            series[spec.key] = {"dataset": spec.dataset, "last_day": self.cache.last_day(spec.key),
-                                "error": state.get("error")}
+            series[spec.key] = {"dataset": spec.dataset, "first_day": self.cache.first_day(spec.key),
+                                "last_day": self.cache.last_day(spec.key), "error": state.get("error"),
+                                "head_checked_at": state.get("head_checked_at")}
         return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
+                "history_start": self.history_start,
                 "datasets": {dataset: {"granted": dataset in self.catalog,
+                                       "min_date": (self.catalog.get(dataset) or {}).get("min_date"),
                                        "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                              for dataset in OFFLINE_DATASETS},
                 "realtime": {dataset: list(codes.values()) for dataset, codes in REALTIME_SOURCES.items()},
@@ -430,6 +477,19 @@ def _env_number(env, name, default, low, high):
     return value
 
 
+def _env_day(env, name, default):
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = date.fromisoformat(raw)
+    except ValueError:
+        value = None
+    if value is None or not date(1990, 1, 1) <= value <= date.today():
+        raise ValueError(f"{name} 必须是 1990-01-01 到今天之间的日期（YYYY-MM-DD）")
+    return value.isoformat()
+
+
 def dashboard_settings(env):
     api_key = (env.get("FINANCEDB_DASHBOARD_API_KEY") or "").strip()
     if not api_key:
@@ -439,11 +499,13 @@ def dashboard_settings(env):
         "cache_path": (env.get("FINANCEDB_DASHBOARD_CACHE_PATH") or "").strip() or "data/dashboard-cache.sqlite3",
         "refresh_seconds": _env_number(env, "FINANCEDB_DASHBOARD_REFRESH_SECONDS", DEFAULT_REFRESH_SECONDS, 60, 86400),
         "request_interval": _env_number(env, "FINANCEDB_DASHBOARD_REQUEST_INTERVAL", 1.0, 0.1, 60),
+        "history_start": _env_day(env, "FINANCEDB_DASHBOARD_HISTORY_START", DEFAULT_HISTORY_START),
     }
 
 
 def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, client=None,
-                     refresh_seconds=DEFAULT_REFRESH_SECONDS, request_interval=1.0):
+                     refresh_seconds=DEFAULT_REFRESH_SECONDS, request_interval=1.0,
+                     history_start=DEFAULT_HISTORY_START):
     authority = public_authority(origin, preview)
     stop = Event()
 
@@ -451,7 +513,7 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     async def lifespan(app):
         api = PublicApiClient(api_url, api_key, client=client, min_interval=request_interval)
         cache = SeriesCache(cache_path)
-        service = DashboardService(api, cache)
+        service = DashboardService(api, cache, history_start=history_start)
         app.state.service = service
         worker = None
         if refresh_seconds > 0:

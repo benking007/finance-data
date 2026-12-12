@@ -39,7 +39,7 @@ def compact(day):
     return day.strftime("%Y%m%d")
 
 
-def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True):
+def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_days=800):
     end = end or date.today()
     profiles = load_profiles()
     days = list(weekdays(end, years))
@@ -67,7 +67,7 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True):
                                      for day, value in walk(seed, start, days, 0, 0.008)], code)
         put("usd_index_daily", [{"trade_date": compact(day), "dxy": f"{value:.4f}", "dxy_pct_chg": "0.12"}
                                 for day, value in walk(12, 100, days, 0, 0.003)])
-        recent = [day for day in days if day >= end - timedelta(days=800)]
+        recent = [day for day in days if day >= end - timedelta(days=curve_days)]
         curve = []
         for (day, y10), (_, y2) in zip(walk(13, 2.6, recent, -0.0004, 0.004), walk(14, 2.0, recent, -0.0004, 0.006)):
             for curve_type, shift in (("0", 0), ("1", 0.05)):
