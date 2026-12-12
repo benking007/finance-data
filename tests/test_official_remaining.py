@@ -258,7 +258,7 @@ class RemainingParserTest(unittest.TestCase):
 
     def test_profiles_publish_every_new_table_without_touching_old_keys(self):
         profiles = load_profiles()
-        self.assertEqual(len(OFFICIAL_DATASET_IDS), 43)
+        self.assertEqual(len(OFFICIAL_DATASET_IDS), 44)
         for dataset_id in (
             "ecb_key_rate", "ecb_yield_curve", "ecb_fx", "bis_policy_rate", "fed_h6_money", "fed_h10_fx",
             "cftc_futures_cot", "eia_weekly_stocks", "lme_closing_stock", "issuer_bullion_holding",

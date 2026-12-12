@@ -956,7 +956,7 @@
       "provider": "official",
       "source_url": "https://yield.chinabond.com.cn/cbweb-mn/yc/downBzqxDetail",
       "doc_url": "https://yield.chinabond.com.cn/cbweb-mn/yc/downBzqxDetail",
-      "description": "来源与 fin-data（ai-agent-platform 10300a2）中债官网任务相同：yield.chinabond.com.cn 到期收益率明细。曲线为 AA+ 中短期票据与国开债。利差为同一交易日、同一期限的 AA+ 中票减国开，单位基点。不含国债到期收益率，不写入 yc_cb。对外再分发前须另行核对中债条款；本库未获得中债单独授权。",
+      "description": "来源与 fin-data（ai-agent-platform 10300a2）中债官网任务相同：yield.chinabond.com.cn 到期收益率明细。曲线为 AA+、AAA 中短期票据与国开债。利差为同一交易日、同一期限的 AA+ 中票减国开，单位基点。不含国债到期收益率，不写入 yc_cb。对外再分发前须另行核对中债条款；本库未获得中债单独授权。",
       "api_name": "cn_credit_curve",
       "mode": "history",
       "offline_enabled": true,
@@ -979,7 +979,7 @@
         "curve_id": {
           "type": "str",
           "default": true,
-          "description": "cdb、mtn_aaplus 或 mtn_aaplus_minus_cdb"
+          "description": "cdb、mtn_aaplus、mtn_aaa 或 mtn_aaplus_minus_cdb"
         },
         "curve_name": {
           "type": "str",
@@ -1024,7 +1024,8 @@
         "incremental_days": 5,
         "sample_days": 2,
         "incremental_include_today": true,
-        "incremental_release_time": "18:30"
+        "incremental_release_time": "18:30",
+        "version": 2
       },
       "date_field": "trade_date",
       "history_start": "2015-01-01",
@@ -3400,6 +3401,69 @@
       "date_field": "period_end",
       "history_start": "2016-01-01",
       "code_field": "item_code"
+    },
+    {
+      "id": "cn_repo_fixing",
+      "title": "银行间回购定盘利率",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.chinamoney.org.cn/chinese/bkfrr/",
+      "doc_url": "https://www.chinamoney.org.cn/chinese/bkfrr/",
+      "description": "中国货币网公布的回购定盘利率 FR001、FR007、FR014 和银银间回购定盘利率 FDR001、FDR007、FDR014，每个交易日上午 11:00 定盘、11:30 前后发布。FDR 以存款类金融机构间（DR）回购成交为基础定盘，2017-05-31 起才有数；某天没有定盘值（页面显示 ---）就不写那一行。FDR007 是 7 天银银间回购的定盘利率，和常说的 DR007（当天全部 DR007 成交的加权平均利率）口径不同，走势接近；中国货币网只公开最近两周的 DR007 加权利率，不能回补历史，所以本表不收。来源为中国货币网。",
+      "api_name": "cn_repo_fixing",
+      "mode": "history",
+      "offline_enabled": true,
+      "key": [
+        "rate_code",
+        "trade_date"
+      ],
+      "fields": [
+        "rate_code",
+        "rate_name",
+        "trade_date",
+        "rate_pct",
+        "source"
+      ],
+      "field_info": {
+        "rate_code": {
+          "type": "str",
+          "default": true,
+          "description": "FR001、FR007、FR014（回购定盘利率）或 FDR001、FDR007、FDR014（银银间回购定盘利率）"
+        },
+        "rate_name": {
+          "type": "str",
+          "default": true,
+          "description": "中文名称"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "定盘日（YYYY-MM-DD）"
+        },
+        "rate_pct": {
+          "type": "float",
+          "default": true,
+          "description": "利率（%）"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "中国货币网"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 180,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "11:45"
+      },
+      "date_field": "trade_date",
+      "history_start": "2015-01-01",
+      "code_field": "rate_code"
     }
   ]
 }

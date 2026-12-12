@@ -937,10 +937,14 @@ def _release_rows(parser, raw: str) -> list[dict]:
 
 def query_batch(client, dataset_id, api_name, profile, params, cancelled):
     """Return rows for a next-batch dataset, or None when another module owns it."""
+    from .official_market import query_market
     from .official_remaining import query_remaining
     remaining = query_remaining(client, dataset_id, api_name, profile, params, cancelled)
     if remaining is not None:
         return remaining
+    market = query_market(client, dataset_id, api_name, profile, params, cancelled)
+    if market is not None:
+        return market
     if api_name == "fred_us_series":
         return _fred_rows(client, dataset_id, profile, params, cancelled)
     if api_name not in BATCH_DATASET_IDS:

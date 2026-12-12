@@ -233,7 +233,7 @@
     return one('债市温度 · 综合读数', v.temp, '°', v.temp, '温度越高＝债市越贵（100−10Y收益率分位）')
       + one('利率环境 · 10Y国债', v.yield, '%', v.yieldPct, '收益率越低债市越贵')
       + one('期限利差 · 10Y−2Y', v.spread, 'bp', v.spreadPct, '走阔＝曲线变陡')
-      + one('信用利差 · ' + esc(v.creditLabel), v.credit, 'bp', v.creditPct, 'AAA 中票曲线待接入，暂用 AA+');
+      + one('信用利差 · ' + esc(v.creditLabel), v.credit, 'bp', v.creditPct, '越窄＝信用债越贵');
   }
   function assetRow(a) {
     if (a.placeholder) {

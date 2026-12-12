@@ -23,7 +23,7 @@ PR #1，合并提交 `9f533d7`。
 
 `fred_us_macro` 只收 `CPIAUCSL`、`CPILFESL`、`A191RL1Q225SBEA`、`A191RO1Q156NBEA`、`WALCL`。CPI 与核心 CPI 是同比，两条 GDP 是原值，`WALCL` 取当月最后一次观测并记在月末。不要把别的 FRED 序列加进这张表。
 
-`cn_credit_curve` 是 AA+ 中短期票据与国开债，以及二者同期限利差。不含国债到期收益率，不写入 `yc_cb`。描述写明未获得中债单独授权。
+`cn_credit_curve` 是 AA+、AAA（`mtn_aaa`，2026-12-12 为行情看板加入）中短期票据与国开债，以及 AA+ 与国开的同期限利差。加 AAA 时把 `request.version` 改成 2：历史分片 id 变了，工作台对这张表做单表历史回刷时会按天重取三条曲线（每天 3 次请求），AAA 才有历史。不含国债到期收益率，不写入 `yc_cb`。描述写明未获得中债单独授权。
 
 `sec_company_facts` 只写入当日 10-K、10-Q、20-F、40-F 及其修订申报公司在该申报日的 us-gaap 事实。采集按公司解析并按业务键覆盖，写完一家就释放；列和业务键不变。SEC 每日索引缓存最多保留 32 个日期。
 
@@ -96,6 +96,14 @@ PR #2，合并提交 `06628736`。
 | `index_ew_pe` | `trade_date`、`ts_code` | `daily_basic`（`pe_ttm`）、`index_weight`（`000300.SH`、`399006.SZ`） | 行情看板用。`000001.SH`、`000300.SH`、`399006.SZ` 各一行。`pe_ttm_ew` 是每只正 PE 成分股等额持有时组合的 PE，即正 PE(TTM) 的调和平均；Tushare 对亏损股不给 `pe_ttm`，这些股票计入 `loss_count`、不参与计算；另有正 PE 中位数。沪深300、创业板指的成分取 `index_weight` 当天或之前最近一期快照（`member_date`），快照超过 62 天就不写；上证指数（`method=exchange`）取当天全部沪市 A 股（60 开头，科创板 2020-07-23 起），不扣风险警示股和新股，是近似口径。`daily_basic` 当天没有数据不写 | 2015-01-01；31 天一窗；每天 18:30 增量回看 10 天 |
 | `a_turnover_concentration` | `trade_date` | `daily`（`amount`） | 行情看板用。当天成交额大于 0 的沪深北 A 股里，成交额前 5%（只数向上取整）的成交额占全部的比例 `top_share`（%）；另有股票数、前 5% 只数、全部和前 5% 成交额（亿元）。`daily` 当天没有数据不写 | 2015-01-01；31 天一窗；每天 18:30 增量回看 10 天 |
 
+## 行情看板加的官方表
+
+| id | 标题 | 业务键、口径 | 历史起点、调度 |
+| --- | --- | --- | --- |
+| `cn_repo_fixing` | 银行间回购定盘利率 | `rate_code`、`trade_date`。中国货币网 `cm-u-bk-currency/FrrHis`（同 `cn_cfets_valuation` 的主机和客户端）：FR001、FR007、FR014 和 FDR001、FDR007、FDR014，`---` 不写。FDR 2017-05-31 起才有数。一次请求一个窗口，上游限一年内 | 2015-01-01；180 天一窗；每天 11:45 增量回看 10 天 |
+
+看板的「资金面」卡用 `FDR007`，不是常说的 DR007 加权平均利率：货币网的质押式回购日报（`cm-u-dlrp/PrDlyBltn`、`pr-dly-bltn-mark.json`）只能查最近两周，补不了历史分位，所以没有采。FDR007 是用 DR 成交定的 7 天定盘利率，走势接近 DR007。要真正的 DR007 历史得另找来源，先问用户。
+
 ## 补进的 Tushare 表
 
 下面这六张原先不在目录里。列和业务键按 Tushare 文档，不改已有表。
@@ -134,4 +142,4 @@ PR #2，合并提交 `06628736`。
 
 ## 行情看板读的表
 
-行情看板（SKILL.md「行情看板」）只经公开 API 读表。阶段 C 为它新加的派生表是 `index_ew_pe`、`a_turnover_concentration`（见上文「派生指标」）。它读的表：`index_ew_pe`（三个指数）、`a_turnover_concentration`、`index_daily`（`000001.SH`、`000300.SH`、`399006.SZ`、`H11001.CSI`）、`index_global`（`IXIC`、`SPX`）、`fx_daily`（`XAUUSD.FXCM`、`USDCNH.FXCM`）、`usd_index_daily`、`yc_cb`（`1001.CB`、`curve_type=0`，2、3、10 年）、`cn_credit_curve`（AA+ 中票 3 年）、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`（行业）、`index_dailybasic`（`pe_ttm`）、`industry_peer_valuation`（申万一级），实时读 `rt_idx_k`、`rt_global_idx`、`rt_precious`。改这些表的列或代码前先看 `financedb/dashboard_data.py` 的 `series_specs()`。
+行情看板（SKILL.md「行情看板」）只经公开 API 读表。阶段 C 为它新加的派生表是 `index_ew_pe`、`a_turnover_concentration`（见上文「派生指标」），官方表是 `cn_repo_fixing`，`cn_credit_curve` 加了 AAA 曲线。它读的表：`index_ew_pe`（三个指数）、`a_turnover_concentration`、`index_daily`（`000001.SH`、`000300.SH`、`399006.SZ`、`H11001.CSI`）、`index_global`（`IXIC`、`SPX`）、`fx_daily`（`XAUUSD.FXCM`、`USDCNH.FXCM`）、`usd_index_daily`、`yc_cb`（`1001.CB`、`curve_type=0`，2、3、10 年）、`cn_credit_curve`（AAA 中票 3 年，没有时退回 AA+）、`cn_repo_fixing`（`FDR007`）、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`（行业）、`index_dailybasic`（`pe_ttm`）、`industry_peer_valuation`（申万一级），实时读 `rt_idx_k`、`rt_global_idx`、`rt_precious`。改这些表的列或代码前先看 `financedb/dashboard_data.py` 的 `series_specs()`。
