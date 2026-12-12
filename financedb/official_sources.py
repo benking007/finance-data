@@ -17,6 +17,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from urllib.parse import urlsplit
+from urllib.request import getproxies_environment, proxy_bypass_environment
 import csv
 import io
 import json
@@ -201,6 +202,38 @@ def forbidden_message(host: str, response) -> str:
     if response.headers.get("cf-mitigated") == "challenge":
         return f"{host} 返回 Cloudflare 人机验证（HTTP 403），程序无法通过"
     return f"上游拒绝访问（HTTP 403，{host or '未知主机'}）"
+
+
+def _peer_trace(peer: dict):
+    """httpcore trace hook that records the address the TCP connection reached."""
+    def record(name, info):
+        if name == "connection.connect_tcp.complete":
+            try:
+                address = info["return_value"].get_extra_info("server_addr")
+            except Exception:
+                return
+            if address:
+                peer["address"] = address[0]
+    return record
+
+
+def _env_proxied(url: str) -> bool:
+    parts = urlsplit(url)
+    proxies = getproxies_environment()
+    if not (proxies.get(parts.scheme) or proxies.get("all")):
+        return False
+    return not proxy_bypass_environment(parts.hostname or "", proxies)
+
+
+def misdirected_detail(response, peer: str | None, *, proxied: bool) -> str:
+    """Say which hop answered HTTP 421: the address reached, its Server/Via headers, and any proxy."""
+    parts = [f"对端 {peer}" if peer else "对端地址未知"]
+    for name in ("server", "via"):
+        value = " ".join(str(response.headers.get(name) or "").split())[:80]
+        if value:
+            parts.append(f"{name.capitalize()} {value}")
+    parts.append("经环境变量代理" if proxied else "未经代理")
+    return "，".join(parts)
 
 
 def sec_user_agent() -> str:
@@ -1296,6 +1329,7 @@ class OfficialClient:
         self._timeout = timeout
         self._transport = transport
         self._cfets = None
+        self._cfets_direct = None
         self._http = httpx.Client(timeout=timeout, follow_redirects=True, transport=transport)
 
     def __enter__(self) -> OfficialClient:
@@ -1306,24 +1340,40 @@ class OfficialClient:
 
     def close(self) -> None:
         self._http.close()
-        if self._cfets is not None:
-            self._cfets.close()
+        for client in (self._cfets, self._cfets_direct):
+            if client is not None:
+                client.close()
 
-    def _cfets_client(self):
-        if self._cfets is None:
-            import ssl
-            context = ssl.create_default_context()
-            context.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
-            # No keep-alive: a reused connection can draw HTTP 421 from the
-            # chinamoney front end, and a retry must open a new connection.
-            options = {
-                "timeout": self._timeout, "follow_redirects": True, "transport": self._transport,
-                "limits": httpx.Limits(max_keepalive_connections=0),
-            }
-            if self._transport is None:
-                options["verify"] = context
-            self._cfets = httpx.Client(**options)
-        return self._cfets
+    def _cfets_client(self, *, direct_ipv4=False):
+        """Return the chinamoney client; ``direct_ipv4`` is the fallback used after an HTTP 421.
+
+        The chinamoney origin needs legacy TLS renegotiation and answers on
+        IPv4 (180.168.81.211, 27.115.79.93) for any Host or SNI and on reused
+        connections, so a 421 comes from something between us and it: an
+        environment proxy or the IPv6 front end. The fallback binds to IPv4 and,
+        because it has an explicit transport, ignores HTTP(S)_PROXY.
+        """
+        current = self._cfets_direct if direct_ipv4 else self._cfets
+        if current is not None:
+            return current
+        import ssl
+        context = ssl.create_default_context()
+        context.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+        # No keep-alive, so every retry opens a new connection.
+        limits = httpx.Limits(max_keepalive_connections=0)
+        options = {"timeout": self._timeout, "follow_redirects": True}
+        if self._transport is not None:
+            options["transport"] = self._transport
+        elif direct_ipv4:
+            options["transport"] = httpx.HTTPTransport(verify=context, limits=limits, local_address="0.0.0.0")
+        else:
+            options.update(verify=context, limits=limits)
+        current = httpx.Client(**options)
+        if direct_ipv4:
+            self._cfets_direct = current
+        else:
+            self._cfets = current
+        return current
 
     def _pace_sec(self, cancelled) -> float:
         global _sec_next_request
@@ -1372,6 +1422,7 @@ class OfficialClient:
     def _send(self, dataset_id, method: str, url: str, *, cancelled=None, headers=None, **kwargs):
         headers = {"User-Agent": "finance-data/1.0", "Accept": "application/json,text/plain,*/*", **(headers or {})}
         error = None
+        misdirected = False
         for attempt in range(3):
             _check_cancelled(cancelled)
             host = urlsplit(url).hostname or ""
@@ -1380,12 +1431,17 @@ class OfficialClient:
                 waited += self._pace_sec(cancelled)
             self._add(dataset_id, rate_wait_seconds=waited, requests=1)
             started = time.monotonic()
-            http = self._cfets_client() if "chinamoney" in host else self._http
+            chinamoney = "chinamoney" in host
+            http = self._cfets_client(direct_ipv4=misdirected) if chinamoney else self._http
+            peer = {}
+            options = kwargs
+            if chinamoney:
+                options = {**kwargs, "extensions": {**(kwargs.get("extensions") or {}), "trace": _peer_trace(peer)}}
             log_host, log_path = ops_log.upstream(url)
             trace = {"kind": "request", "dataset_id": dataset_id, "source": "official", "upstream_host": log_host,
                      "upstream_path": log_path, "attempt": attempt + 1, "phase": "fetch"}
             try:
-                response = http.request(method, url, headers=headers, **kwargs)
+                response = http.request(method, url, headers=headers, **options)
             except httpx.RequestError as exc:
                 self._add(dataset_id, http_seconds=time.monotonic() - started)
                 error = RequestError(
@@ -1400,10 +1456,16 @@ class OfficialClient:
                 trace["http_status"] = status
                 if status in {408, 429, 500, 502, 503, 504} and attempt < 2:
                     error = RequestError(f"上游 HTTP {status}", retryable=True, stop_dataset=True)
-                elif status == 421 and attempt < 2:
-                    # Misdirected Request: the server will not answer for this
-                    # host on that connection. RFC 9110 allows a retry on a new one.
-                    error = RequestError(f"上游 HTTP 421（{host}，连接被拒绝服务该主机）", retryable=True, stop_dataset=True)
+                elif status == 421:
+                    # Misdirected Request: RFC 9110 allows a retry on a new connection.
+                    proxied = self._transport is None and not (misdirected and chinamoney) and _env_proxied(url)
+                    detail = misdirected_detail(response, peer.get("address"), proxied=proxied)
+                    response.extensions["financedb_detail"] = detail
+                    if attempt == 2:
+                        return response
+                    fallback = "，改走 IPv4 直连重试" if chinamoney else ""
+                    error = RequestError(f"上游 HTTP 421（{host}，{detail}{fallback}）", retryable=True, stop_dataset=True)
+                    misdirected = True
                 elif status == 403:
                     message = forbidden_message(host, response)
                     ops_log.emit("request.failed", "WARN", **trace, error_code="permission", retryable=False,
