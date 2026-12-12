@@ -112,8 +112,10 @@ def series_specs():
                    "trade_date,content_type,ts_code,name,net_amount,net_amount_rate",
                    ident=("ts_code",), keep=lambda row: row.get("content_type") == "行业", lookback_days=3),
     ]
-    specs += [SeriesSpec(f"pe:{asset}", "index_dailybasic", None, "ts_code,trade_date,pe_ttm",
-                         code=INDEX_CODES[asset]) for asset in ("sse", "hs300", "cyb")]
+    for asset in ("sse", "hs300", "cyb"):
+        specs += [SeriesSpec(f"ewpe:{asset}", "index_ew_pe", None, "ts_code,trade_date,pe_ttm_ew", code=INDEX_CODES[asset]),
+                  SeriesSpec(f"pe:{asset}", "index_dailybasic", None, "ts_code,trade_date,pe_ttm", code=INDEX_CODES[asset])]
+    specs.append(SeriesSpec("crowding", "a_turnover_concentration", None, "trade_date,top_share"))
     return specs
 
 
@@ -409,13 +411,25 @@ def holding_block(points):
             "note": "没有市盈率概念：近 1 年任一交易日买入并持有至今的盈利概率"}
 
 
-def pe_block(points, note):
+def pe_block(points, note, *, label, source):
     if not points:
         return None
     day, value = points[-1]
-    return {"type": "pe", "label": "市盈率 · TTM", "pe": round(value, 2),
+    return {"type": "pe", "label": label, "pe": round(value, 2),
             "pePct": pct_rank([item for _, item in points], value), "window": since_label(points),
-            "date": day, "note": note}
+            "date": day, "note": note, "source": source}
+
+
+def crowding_block(points, sessions=20):
+    """Top-5% turnover share now, its percentile since the first point, and the last ``sessions`` average."""
+    if not points:
+        return None
+    day, value = points[-1]
+    recent = [item for _, item in points[-sessions:]]
+    base = points[-sessions - 1][1] if len(points) > sessions else None
+    return {"share": round(value, 2), "pct": pct_rank([item for _, item in points], value),
+            "window": since_label(points), "avg20": round(sum(recent) / len(recent), 2),
+            "chg20": None if base is None else round(value - base, 2), "date": day}
 
 
 def spark(points, size=240):

@@ -487,6 +487,21 @@ _OFFICIAL_SAMPLES = {
             "roe_median": "10.2", "pe_min_code": "601169.SH", "total_mv_sum": "1050000000",
         },
     },
+    "index_ew_pe": {
+        "query": {"code": "000300.SH", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "trade_date": "20240102", "ts_code": "000300.SH", "name": "沪深300", "method": "index_weight",
+            "member_date": "20231229", "n_members": 300, "pe_count": 291, "loss_count": 9,
+            "pe_ttm_ew": "16.84", "pe_ttm_median": "19.7",
+        },
+    },
+    "a_turnover_concentration": {
+        "query": {"start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "trade_date": "20240102", "n_stocks": 5280, "top_n": 264, "total_amount": "7180.5",
+            "top_amount": "2650.3", "top_share": "36.91",
+        },
+    },
 }
 
 

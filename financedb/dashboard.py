@@ -19,7 +19,7 @@ import httpx
 
 from .dashboard_data import (
     CREDIT_CURVE, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, OFFLINE_DATASETS, REALTIME_SOURCES, PublicApiClient, SeriesCache,
-    SeriesSpec, UpstreamError, _number, deviation_block, holding_block, iso_day, now_text, pct_rank,
+    SeriesSpec, UpstreamError, _number, crowding_block, deviation_block, holding_block, iso_day, now_text, pct_rank,
     pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
 )
 from .public_transport import matches_public_origin, public_authority
@@ -34,7 +34,8 @@ HEAD_RECHECK_SECONDS = 86400
 HEAD_GRACE_DAYS = 31
 DEFAULT_REFRESH_SECONDS = 600
 SHANGHAI = timezone(timedelta(hours=8))
-INDEX_PE_NOTE = "指数整体法 PE-TTM（index_dailybasic）；等权口径待派生表上线"
+EW_PE_NOTE = "成分股等额持有的组合 PE（正 PE 调和平均，亏损股不计）"
+INDEX_PE_NOTE = "等权 PE 暂无数据，先显示指数整体法 PE-TTM"
 ASSET_META = [
     {"id": "sse", "name": "上证指数", "cls": "equity-cn", "unit": "", "dp": 2, "sub": None},
     {"id": "hs300", "name": "沪深300", "cls": "equity-cn", "unit": "", "dp": 2, "sub": None},
@@ -123,18 +124,24 @@ class DashboardService:
         self.cache.prune(spec.key, floor)
         last = self.cache.last_day(spec.key)
         if last is None:
-            if self._fetch(spec, floor, None, latest, now, replace_from=floor, floor=floor):
+            # A code the table does not carry yet (say, before its backfill) is asked again hourly or on a new max_date.
+            state = self.cache.state(spec.key)
+            if state.get("head_floor") == floor and self._recently_seen(state, latest, now):
+                return
+            if self._fetch(spec, floor, None, latest, now, replace_from=floor, floor=floor) is not None:
                 self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
             return
         self._fill_head(spec, floor, catalog_min, latest, now)
         state = self.cache.state(spec.key)
-        if last >= latest and not state.get("error"):
-            return
-        if (state.get("seen_max") == latest and not state.get("error")
-                and now - (state.get("attempted_at") or 0) < RETRY_LAGGING_SECONDS):
+        if (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now):
             return
         since = max(floor, (date.fromisoformat(last) - timedelta(days=spec.lookback_days)).isoformat())
         self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
+
+    @staticmethod
+    def _recently_seen(state, latest, now):
+        return (state.get("seen_max") == latest and not state.get("error")
+                and now - (state.get("attempted_at") or 0) < RETRY_LAGGING_SECONDS)
 
     def _floor(self, spec):
         if spec.years is None:
@@ -280,8 +287,12 @@ class DashboardService:
                     "source": ASSET_SOURCES[asset]}
             item["spark"], item["sparkD"] = spark(points)
             if asset in ("sse", "hs300", "cyb"):
-                item["val"] = pe_block(self._points(f"pe:{asset}", "pe_ttm"), INDEX_PE_NOTE) or {
-                    "type": "placeholder", "reason": self._missing_reason(f"pe:{asset}", "index_dailybasic")}
+                item["val"] = (
+                    pe_block(self._points(f"ewpe:{asset}", "pe_ttm_ew"), EW_PE_NOTE, label="等权市盈率 · TTM",
+                             source="index_ew_pe")
+                    or pe_block(self._points(f"pe:{asset}", "pe_ttm"), INDEX_PE_NOTE, label="整体法市盈率 · TTM",
+                                source="index_dailybasic")
+                    or {"type": "placeholder", "reason": self._missing_reason(f"ewpe:{asset}", "index_ew_pe")})
             elif asset in ("nasdaq", "spx"):
                 item["val"] = deviation_block(points) or {"type": "placeholder", "reason": "历史不足 3 年"}
             elif asset == "gold":
@@ -294,7 +305,8 @@ class DashboardService:
                                "credit": _round(credit and credit["v"], 1), "creditPct": credit and credit["pct"],
                                "creditLabel": "3Y AA+中票−国债", "date": y10 and y10["date"]}
             if asset == "hs300":
-                item["top5"] = {"placeholder": True, "reason": "成交额集中度（全 A 前 5%）派生表待上线"}
+                item["top5"] = crowding_block(self._points("crowding", "top_share")) or {
+                    "placeholder": True, "reason": self._missing_reason("crowding", "a_turnover_concentration")}
             assets.append(item)
         live = [item for item in assets if not item.get("placeholder")]
         latest = max((item["date"] for item in live), default=None)

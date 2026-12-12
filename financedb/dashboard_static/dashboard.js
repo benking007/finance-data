@@ -180,7 +180,7 @@
       return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">估值 · ${esc(v.label)}</span>${band(v.pePct)}</div>
         <div class="mcard-main"><div><div class="big">${show(v.pe)}<small>倍</small></div><div class="sub">${esc(v.note)}</div></div>${donut(v.pePct, bandOf(v.pePct)[1])}</div>
         <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(v.pePct, '%')}</span></div></div>
-        <div class="mcard-foot"><span>index_dailybasic</span><span>${esc(v.date)}</span></div></div>`;
+        <div class="mcard-foot"><span>${esc(v.source)}</span><span>${esc(v.date)}</span></div></div>`;
     }
     if (v.type === 'dev') {
       return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(v.label)}</span>${band(v.devPct)}</div>
@@ -211,6 +211,17 @@
       <div class="mcard-main"><div><div class="big ${chgCls(t.r12m)}">${fmtChg(t.r12m)}</div><div class="sub">近12月涨幅 · ${esc(t.window)}动量分位 ${show(t.momPct, '%')}</div></div>${donut(t.momPct, bandOf(t.momPct)[1])}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">近12月</span>${pill(t.r12m)}</div><div class="mrow"><span class="mrow-label">近3月</span>${pill(t.r3m)}</div></div></div>`;
   }
+  function cardCrowd(a) {
+    const c = a.top5;
+    if (!c || c.placeholder) return pendingCard('拥挤度 · 成交TOP5%（全A）', (c && c.reason) || '暂无数据');
+    const chg = num(c.chg20) ? `${c.chg20 > 0 ? '+' : ''}${show(c.chg20)}` : '—';
+    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">拥挤度 · 成交TOP5%（全A）</span>${band(c.pct)}</div>
+      <div class="mcard-main"><div><div class="big">${show(c.share)}<small>%</small></div><div class="sub">成交额前 5% 个股占全 A 成交额，越高越拥挤</div></div>${donut(c.pct, bandOf(c.pct)[1])}</div>
+      <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(c.window)}分位</span><span class="mrow-val">${show(c.pct, '%')}</span></div>
+      <div class="mrow"><span class="mrow-label">近20日均值</span><span class="mrow-val">${show(c.avg20, '%')}</span></div>
+      <div class="mrow"><span class="mrow-label">较20个交易日前</span><span class="mrow-val">${chg} 个百分点</span></div></div>
+      <div class="mcard-foot"><span>a_turnover_concentration</span><span>${esc(c.date)}</span></div></div>`;
+  }
   function bondCards(a) {
     const v = a.val;
     const one = (title, value, unit, pct, note) => (num(value)
@@ -230,7 +241,7 @@
         <div class="placeholder">${esc(a.reason)}</div></section>`;
     }
     const cards = a.id === 'bond' ? bondCards(a)
-      : cardPos(a) + cardVal(a) + cardVol(a) + (a.id === 'hs300' ? pendingCard('拥挤度 · 成交TOP5%（全A）', a.top5.reason) : cardTrend(a));
+      : cardPos(a) + cardVal(a) + cardVol(a) + (a.id === 'hs300' ? cardCrowd(a) : cardTrend(a));
     return `<section class="asset" id="asset-${esc(a.id)}"><div class="asset-head">${icon(a)}<span class="asset-name">${esc(a.name)}</span>
         <span class="asset-price">${fmtPrice(a.price, a.dp)}</span><span class="chg-pill ${chgCls(a.chgPct)}">${fmtChg(a.chgPct)}</span><span class="asset-date">${esc(a.date)}</span></div>
       <div class="news-ph">相关资讯：待接入</div><div class="cards">${cards}</div></section>`;
