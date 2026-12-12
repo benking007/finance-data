@@ -30,6 +30,7 @@ from .ingest import (
 )
 from .realtime import REALTIME_INTERVAL, initialize_realtime, realtime_request_settings, update_realtime
 from .realtime_precious import precious_enabled, precious_open, update_precious
+from .realtime_sina import global_quote_enabled, update_global_quote
 from .realtime_tencent import global_index_open, tencent_enabled, update_global_index
 from .realtime_sessions import realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target
@@ -2416,18 +2417,19 @@ class JobManager:
                     scopes, missing_calendars = realtime_schedule(store, now)
                 precious = precious_enabled() and precious_open(now)
                 global_indexes = tencent_enabled() and global_index_open(now)
+                global_quotes = global_quote_enabled()
                 with self._lock:
                     if cancelled():
                         continue
                     manual = self._realtime_state["status"] == "queued"
-                    if manual or scopes or precious or global_indexes:
+                    if manual or scopes or precious or global_indexes or global_quotes:
                         self._realtime_state.update(status="running", started_at=timestamp(),
                                                     trigger="manual" if manual else "automatic", message=None)
                     elif missing_calendars:
                         self._realtime_state.update(status="calendar_unavailable", message="交易日历待同步，可手动刷新。")
                     else:
                         self._realtime_state.update(status="closed", message="当前为休市时段，可手动刷新。")
-                if not manual and not scopes and not precious and not global_indexes:
+                if not manual and not scopes and not precious and not global_indexes and not global_quotes:
                     continue
                 if initialized_store is not store:
                     initialize_realtime(store)
@@ -2442,6 +2444,8 @@ class JobManager:
                     reports += update_precious(store)
                 if (global_indexes or (manual and tencent_enabled())) and not cancelled():
                     reports.append(update_global_index(store))
+                if global_quotes and not cancelled():
+                    reports.append(update_global_quote(store))
                 committed = any(item.get("rows", 0) for item in reports)
                 outcomes = {item["status"] for item in reports}
                 if outcomes == {"closed"}:

@@ -36,6 +36,7 @@ SOURCE_MARKS = {
     "us_tic_ltn": "TIC",
     "cn_cfets_valuation": "中国货币网",
     "cn_repo_fixing": "银银间回购定盘利率",
+    "global_asset_daily": "新浪财经",
     "cftc_comex_gold": "CFTC",
     "ecb_key_rate": "ECB statistics",
     "ecb_yield_curve": "ECB statistics",

@@ -288,7 +288,7 @@ class TencentRealtimeApiTest(unittest.TestCase):
     def test_not_in_public_realtime_docs(self):
         public = {item["id"] for item in realtime_catalog()}
         self.assertFalse({"rt_global_idx", "rt_us_k"} & public)
-        self.assertEqual([item["id"] for item in restricted_realtime_catalog()][-2:], ["rt_global_idx", "rt_us_k"])
+        self.assertEqual([item["id"] for item in restricted_realtime_catalog()][2:4], ["rt_global_idx", "rt_us_k"])
 
 
 if __name__ == "__main__":

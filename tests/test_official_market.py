@@ -7,7 +7,7 @@ import httpx
 
 from financedb.catalog import load_profiles
 from financedb.ingest import IngestError, run_ingestion
-from financedb.official_market import parse_repo_fixing
+from financedb.official_market import parse_repo_fixing, parse_sina_btc, parse_sina_oil
 from financedb.official_sources import CHINABOND_CURVES, OfficialClient
 from financedb.storage import Store
 
@@ -62,6 +62,66 @@ class RepoFixingTest(unittest.TestCase):
             rows = store.query_rows(profiles["cn_repo_fixing"], code="FDR007")["rows"]
             self.assertEqual([(row["trade_date"], row["rate_pct"]) for row in rows], [("2024-01-02", "1.76")])
             self.assertEqual(store.row_count("cn_repo_fixing"), 3)
+
+
+OIL_JSONP = (
+    "/*<script>location.href='//sina.com';</script>*/\nvar _OIL=(["
+    '{"date":"2023-12-28","open":"79.100","high":"79.600","low":"77.900","close":"78.390","volume":"1000",'
+    '"position":"0","s":"0.000"},'
+    '{"date":"2024-01-02","open":"77.040","high":"79.000","low":"75.720","close":"75.890","volume":"2000",'
+    '"position":"0","s":"0.000"},'
+    '{"date":"2024-01-03","open":"76.000","high":"75.900","low":"75.100","close":"78.250","volume":"0",'
+    '"position":"0","s":"0.000"}]);'
+)
+
+
+def btc_body(*lines):
+    return {"result": {"status": {"code": 0}, "data": "|".join(lines)}}
+
+
+class GlobalAssetDailyTest(unittest.TestCase):
+    def test_parsers_read_sina_layouts(self):
+        oil = parse_sina_oil(OIL_JSONP)
+        self.assertEqual([row["trade_date"] for row in oil], ["2023-12-28", "2024-01-02", "2024-01-03"])
+        last = oil[-1]
+        self.assertEqual((last["open"], last["high"], last["low"], last["close"], last["vol"]),
+                         ("76", "78.25", "75.1", "78.25", None))
+        self.assertEqual((last["ts_code"], last["name"], last["source"]), ("OIL", "ICE布伦特原油连续", "新浪财经"))
+        btc = parse_sina_btc(btc_body("2024-01-02,42280.1,42150.0,45899.7,44950.2,5100,0.0000",
+                                      "2024-01-03,44950.2,40750.0,45500.0,42850.0,0,0", "bad"))
+        self.assertEqual([(row["trade_date"], row["low"], row["high"], row["close"], row["vol"]) for row in btc],
+                         [("2024-01-02", "42150", "45899.7", "44950.2", "5100"),
+                          ("2024-01-03", "40750", "45500", "42850", None)])
+        with self.assertRaisesRegex(IngestError, "比特币"):
+            parse_sina_btc({"result": {"status": {"code": 1}, "data": ""}})
+        with self.assertRaisesRegex(IngestError, "JSONP"):
+            parse_sina_oil("<html></html>")
+
+    def test_history_window_clips_the_full_history_to_the_partition(self):
+        seen = []
+
+        def respond(request):
+            seen.append((request.url.host, request.headers.get("referer")))
+            if "OIL" in str(request.url):
+                return httpx.Response(200, text=OIL_JSONP)
+            return httpx.Response(200, json=btc_body("2023-12-31,42000,41000,43000,42200,1,0",
+                                                     "2024-01-02,42280.1,42150.0,45899.7,44950.2,5100,0"))
+
+        with TemporaryDirectory() as tmp:
+            store = Store(f"sqlite:///{Path(tmp) / 'db.sqlite'}")
+            self.addCleanup(store.close)
+            store.initialize()
+            profiles = load_profiles()
+            client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+            result = run_ingestion(store, profiles, ["global_asset_daily"], client=client, mode="history",
+                                   start="2024-01-01", end="2024-01-05", today="2024-01-10")
+            client.close()
+            self.assertEqual(result["datasets"][0]["status"], "complete", result)
+            self.assertEqual(seen, [("stock2.finance.sina.com.cn", "https://finance.sina.com.cn/"),
+                                    ("quotes.sina.cn", "https://finance.sina.com.cn/")])
+            rows = store.query_rows(profiles["global_asset_daily"], code="BTCUSD")["rows"]
+            self.assertEqual([(row["trade_date"], row["close"]) for row in rows], [("2024-01-02", "44950.2")])
+            self.assertEqual(store.row_count("global_asset_daily"), 3)
 
 
 class CreditCurveTest(unittest.TestCase):

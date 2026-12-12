@@ -86,6 +86,7 @@ INDEX_CODES = {"sse": "000001.SH", "hs300": "000300.SH", "cyb": "399006.SZ", "bo
 GLOBAL_CODES = {"nasdaq": "IXIC", "spx": "SPX"}
 GOLD_CODE = "XAUUSD.FXCM"
 USDCNH_CODE = "USDCNH.FXCM"
+GLOBAL_ASSET_CODES = {"oil": "OIL", "btc": "BTCUSD"}
 # Preferred first: AA+ stands in until the AAA curve has been backfilled.
 CREDIT_CURVES = (("credit:aaa", "mtn_aaa", "AAA"), ("credit:aaplus", "mtn_aaplus", "AA+"))
 REPO_CODE = "FDR007"
@@ -98,6 +99,8 @@ def series_specs():
              for asset, code in INDEX_CODES.items()]
     specs += [SeriesSpec(f"close:{asset}", "index_global", None, DAILY_FIELDS, code=code)
               for asset, code in GLOBAL_CODES.items()]
+    specs += [SeriesSpec(f"close:{asset}", "global_asset_daily", None, "ts_code,trade_date,close", code=code)
+              for asset, code in GLOBAL_ASSET_CODES.items()]
     specs += [
         SeriesSpec("close:gold", "fx_daily", None, "ts_code,trade_date,bid_close", code=GOLD_CODE),
         SeriesSpec("fx:usdcnh", "fx_daily", None, "ts_code,trade_date,bid_close", code=USDCNH_CODE),
@@ -130,6 +133,7 @@ REALTIME_SOURCES = {
     "rt_idx_k": {"sse": "000001.SH", "hs300": "000300.SH", "cyb": "399006.SZ"},
     "rt_global_idx": {"nasdaq": "IXIC", "spx": "SPX"},
     "rt_precious": {"gold": "XAUUSD"},
+    "rt_global_quote": {"oil": "OIL", "btc": "BTCUSD"},
 }
 
 
@@ -327,13 +331,13 @@ def _returns(values):
     return [values[i] / values[i - 1] - 1 for i in range(1, len(values)) if values[i - 1]]
 
 
-def annual_vol(values):
+def annual_vol(values, per_year=ANNUAL_DAYS):
     returns = _returns(values)
     if len(returns) < 2:
         return None
     mean = fmean(returns)
     variance = sum((item - mean) ** 2 for item in returns) / (len(returns) - 1)
-    return math.sqrt(variance) * math.sqrt(ANNUAL_DAYS) * 100
+    return math.sqrt(variance) * math.sqrt(per_year) * 100
 
 
 def since_label(points):
@@ -349,13 +353,14 @@ def position_block(points):
             "fromHigh52w": round((last / high - 1) * 100, 1), "high52w": round(high, 4)}
 
 
-def volatility_block(points):
+def volatility_block(points, per_year=ANNUAL_DAYS):
     values = [value for _, value in points]
     if len(values) < 22:
         return None
-    rolling = [annual_vol(values[i - 20:i + 1]) for i in range(20, len(values))]
+    rolling = [annual_vol(values[i - 20:i + 1], per_year) for i in range(20, len(values))]
     current = rolling[-1]
-    return {"ann20": round(current, 1), "pctAll": pct_rank(rolling, current), "window": since_label(points)}
+    return {"ann20": round(current, 1), "pctAll": pct_rank(rolling, current), "window": since_label(points),
+            "perYear": per_year}
 
 
 def change_over(points, days, end_index=None):

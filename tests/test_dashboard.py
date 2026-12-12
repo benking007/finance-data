@@ -157,8 +157,11 @@ class DashboardServiceTest(unittest.TestCase):
             by_id = {item["id"]: item for item in assets["assets"]}
             self.assertEqual(list(by_id), ["sse", "hs300", "cyb", "nasdaq", "spx", "gold", "bond", "oil", "btc"])
             self.assertEqual(assets["asOf"], self.days[-1].isoformat())
-            for pending in ("oil", "btc"):
-                self.assertTrue(by_id[pending]["placeholder"])
+            oil, btc = by_id["oil"], by_id["btc"]
+            self.assertEqual((oil["source"], oil["val"]["type"], btc["val"]["type"]),
+                             ("global_asset_daily", "exp", "exp"))
+            self.assertEqual(oil["pos"]["window"], f"{max(2016, self.days[0].year)}年以来")
+            self.assertGreater(btc["vol"]["ann20"], by_id["oil"]["vol"]["ann20"])
             sse = by_id["sse"]
             self.assertEqual(sse["date"], self.days[-1].isoformat())
             self.assertEqual(sse["val"]["type"], "pe")
@@ -311,6 +314,21 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertEqual(len(browser.get("/api/assets").json()["portfolio"]["members"]), 5)
             self.assertFalse(browser.get("/api/status").json()["datasets"]["index_global"]["granted"])
 
+    def test_weekend_bitcoin_close_does_not_move_the_as_of_day(self):
+        saturday = self.end + timedelta(days=(5 - self.end.weekday()) % 7)
+        with closing(Store(self.database_url)) as store:
+            store.commit_partition(load_profiles()["global_asset_daily"], "weekend", {}, [
+                {"ts_code": "BTCUSD", "name": "BTCUSD", "trade_date": saturday.isoformat(), "close": "999999",
+                 "source": "fixture"}])
+        self.api = self.enterContext(TestClient(self.api_app(), base_url=API))
+        with self.dashboard() as browser:
+            self.assertTrue(browser.app.state.service.refresh())
+            assets = browser.get("/api/assets").json()
+        btc = next(item for item in assets["assets"] if item["id"] == "btc")
+        self.assertEqual((btc["date"], btc["vol"]["perYear"]), (saturday.isoformat(), 365))
+        self.assertEqual(assets["asOf"], self.days[-1].isoformat())
+        self.assertNotEqual(assets["banner"], "btc")
+
     def test_live_quotes_are_shared_between_visitors(self):
         with self.dashboard() as browser:
             service = browser.app.state.service
@@ -320,7 +338,8 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertEqual(live["quotes"]["nasdaq"]["p"], 15000.0)
             self.assertEqual(live["quotes"]["gold"]["c"], 0.42)
             self.assertEqual(live["errors"], [])
-            self.assertEqual(live["pending"], ["btc", "oil"])
+            self.assertEqual((live["quotes"]["oil"]["c"], live["quotes"]["btc"]["c"]), (0.73, -1.84))
+            self.assertNotIn("pending", live)
             before = service.client.requests
             browser.get("/api/live")
             self.assertEqual(service.client.requests, before)
@@ -331,7 +350,7 @@ class DashboardServiceTest(unittest.TestCase):
             live = browser.get("/api/live").json()
             self.assertIn("sse", live["quotes"])
             self.assertNotIn("gold", live["quotes"])
-            self.assertEqual({item["dataset"] for item in live["errors"]}, {"rt_global_idx", "rt_precious"})
+            self.assertEqual({item["dataset"] for item in live["errors"]}, {"rt_global_idx", "rt_precious", "rt_global_quote"})
 
     def test_pages_headers_and_transport(self):
         with self.dashboard() as browser:
