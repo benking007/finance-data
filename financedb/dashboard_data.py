@@ -225,8 +225,8 @@ class PublicApiClient:
         return self.get(f"/v1/realtime/{dataset}", {"codes": ",".join(codes)}, paced=False)
 
 
-STATE_COLUMNS = {"head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL",
-                 "gap_checked_at": "REAL", "gap_row_count": "INTEGER"}
+STATE_COLUMNS = {"head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL", "head_error": "TEXT",
+                 "gap_checked_at": "REAL", "gap_row_count": "INTEGER", "gap_error": "TEXT"}
 
 
 class SeriesCache:
@@ -309,20 +309,21 @@ class SeriesCache:
                             "seen_max = excluded.seen_max, error = excluded.error",
                             (series, attempted_at, seen_max, error))
 
-    def set_head(self, series, *, floor, catalog_min, checked_at):
-        """Remember how far back the cache was last filled and what the catalog said then."""
+    def set_head(self, series, *, floor, catalog_min, checked_at, error=None):
+        """Remember how far back the cache was last filled, what the catalog said then and why it failed."""
         with self._lock, self.db:
-            self.db.execute("INSERT INTO series_state (series, head_floor, head_catalog_min, head_checked_at) "
-                            "VALUES (?, ?, ?, ?) ON CONFLICT(series) DO UPDATE SET head_floor = excluded.head_floor, "
-                            "head_catalog_min = excluded.head_catalog_min, head_checked_at = excluded.head_checked_at",
-                            (series, floor, catalog_min, checked_at))
+            self.db.execute("INSERT INTO series_state (series, head_floor, head_catalog_min, head_checked_at, head_error) "
+                            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(series) DO UPDATE SET head_floor = excluded.head_floor, "
+                            "head_catalog_min = excluded.head_catalog_min, head_checked_at = excluded.head_checked_at, "
+                            "head_error = excluded.head_error", (series, floor, catalog_min, checked_at, error))
 
-    def set_gap(self, series, *, checked_at, row_count):
-        """Remember when interior gaps were last probed and the table's catalog row count then."""
+    def set_gap(self, series, *, checked_at, row_count, error=None):
+        """Remember when interior gaps were last probed, the table's catalog row count then and any error."""
         with self._lock, self.db:
-            self.db.execute("INSERT INTO series_state (series, gap_checked_at, gap_row_count) VALUES (?, ?, ?) "
-                            "ON CONFLICT(series) DO UPDATE SET gap_checked_at = excluded.gap_checked_at, "
-                            "gap_row_count = excluded.gap_row_count", (series, checked_at, row_count))
+            self.db.execute("INSERT INTO series_state (series, gap_checked_at, gap_row_count, gap_error) "
+                            "VALUES (?, ?, ?, ?) ON CONFLICT(series) DO UPDATE SET "
+                            "gap_checked_at = excluded.gap_checked_at, gap_row_count = excluded.gap_row_count, "
+                            "gap_error = excluded.gap_error", (series, checked_at, row_count, error))
 
     def save_snapshot(self, name, payload):
         with self._lock, self.db:
