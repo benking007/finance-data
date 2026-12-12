@@ -26589,7 +26589,11 @@
         "verify_capped_pagination": true,
         "verify_explicit_capped_pagination": true,
         "capped_pagination_date_range": false,
+        "capped_pagination_full_page_probe": true,
         "confirm_repeated_pagination_rows": true,
+        "cap_observed_dimensions": [
+          "ts_code"
+        ],
         "retain_capped_rows": true,
         "incremental_include_today": true,
         "incremental_release_time": "22:40",
