@@ -7,6 +7,7 @@
   <title>金融数据台</title>
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/query-key.js" defer></script>
+  <script src="/assets/table-schedule-filter.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
@@ -396,6 +397,11 @@
             <label>查找数据表<input id="table-schedule-search" type="search" placeholder="表名或接口代码"></label>
             <p id="table-schedule-summary" class="muted fine" role="status"></p>
           </div>
+          <div class="table-schedule-status-bar">
+            <div id="table-schedule-states" class="table-schedule-states" role="group" aria-label="按最近一次运行的状态筛选"></div>
+            <button id="table-schedule-run-all" class="button" type="button" disabled>全部立即更新</button>
+          </div>
+          <p id="table-schedule-feedback" class="feedback table-schedule-feedback" role="status"></p>
           <div id="table-schedule-results" class="table-scroller table-schedule-scroller" tabindex="0" aria-label="数据表定时计划">
             <table class="table-schedule-table">
               <thead>
@@ -405,6 +411,20 @@
             </table>
           </div>
         </div>
+        <dialog id="table-schedule-confirm" class="confirm-dialog" aria-labelledby="table-schedule-confirm-heading">
+          <form method="dialog">
+            <h3 id="table-schedule-confirm-heading">全部立即更新</h3>
+            <p id="table-schedule-confirm-count"></p>
+            <p id="table-schedule-confirm-filter" class="muted fine"></p>
+            <ul id="table-schedule-confirm-tables" class="confirm-dialog-list fine"></ul>
+            <p id="table-schedule-confirm-skipped" class="muted fine"></p>
+            <p class="muted fine">按快任务、慢任务各提交一个批次，和定时增量一样占用任务名额：超出同时运行上限的批次排队。同一张表不会被两个任务同时采集：在别的增量任务里采集的表等它采完，正在全库离线或单表回刷里采集的表本次记为「受阻」。</p>
+            <div class="confirm-dialog-actions">
+              <button class="button" value="cancel" type="submit">取消</button>
+              <button id="table-schedule-confirm-submit" class="primary" value="confirm" type="submit">确认更新</button>
+            </div>
+          </form>
+        </dialog>
         <div class="panel table-schedule-panel" id="retired-panel" hidden>
           <h3 id="retired-heading">已停用的数据表</h3>
           <p class="muted fine">这些表不再出现在定时增量、分类任务和历史回刷里，也不再报错；已入库的历史照常可查。</p>

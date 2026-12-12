@@ -71,6 +71,15 @@ US_PLAN_TIMES = {
 }
 TABLE_RETRY_DELAY = timedelta(minutes=30)
 TABLE_RETRY_STATUSES = {"partial", "failed", "blocked"}
+TABLE_RUN_STATES = {
+    "success": COMPLETE_DATASET | {"initialized"},
+    "partial": {"partial"},
+    "failed": {"failed", "blocked", "unsupported"},
+    "stopped": {"cancelled", "interrupted", "stopped"},
+    "running": {"running", "stopping"},
+    "queued": {"queued", "starting", "unstarted"},
+}
+TABLE_BATCH_LIMIT = 2000
 REALTIME_CALENDAR_RETRY = 1800
 FRESHNESS_LOG_INTERVAL = 1800
 FRESHNESS_LOG_DELAY = 600
@@ -163,6 +172,13 @@ def _job_kind(mode):
 
 def _worker_mode(mode):
     return "incremental" if mode == "incremental" else "history"
+
+
+def table_run_state(status):
+    """Bucket a table's latest run status for the workbench filter; unknown statuses count as failed."""
+    if not status:
+        return "never"
+    return next((state for state, members in TABLE_RUN_STATES.items() if status in members), "failed")
 
 
 def _category_lane(category):
@@ -1492,7 +1508,8 @@ class JobManager:
                 options["refresh_dataset"] = dataset_id
                 if "category_workers" in options:
                     options["category_workers"] = 1
-            if job["trigger"] == "table_manual" and tracks_snapshot(self.profiles[job["dataset_id"]]):
+            if (job["trigger"] == "table_manual" and job.get("dataset_id")
+                    and tracks_snapshot(self.profiles[job["dataset_id"]])):
                 options["refresh_dataset"] = job["dataset_id"]
             if job.get("snapshot_times"):
                 options["scheduled_snapshot_after"] = {key: datetime.fromisoformat(value)
@@ -1840,6 +1857,48 @@ class JobManager:
             lane = _category_lane(self._table_job_category(dataset_id))
             return self._launch_table_jobs({dataset_id: None}, lane, manual=True)
 
+    def start_table_jobs(self, *, dataset_ids):
+        """Manually update many tables: one job per lane, admitted and table-locked like a scheduled batch."""
+        selected = list(dict.fromkeys(dataset_ids))
+        if not selected:
+            raise ValueError("请至少选择一张数据表")
+        if len(selected) > TABLE_BATCH_LIMIT:
+            raise ValueError(f"一次最多提交 {TABLE_BATCH_LIMIT} 张表")
+        unknown = [key for key in selected if not runnable(self.profiles.get(key, {}), "incremental")]
+        if unknown:
+            raise ValueError(f"以下数据表暂无可用的增量采集配置：{', '.join(unknown[:10])}")
+        with self._lock:
+            self.query_store()
+            if self._table_schedule is None:
+                self._save_table_schedules(self._inherited_table_schedules())
+            lanes, skipped = {}, []
+            for key in selected:
+                lane = _category_lane(self._table_job_category(key))
+                busy = self._conflicting_run(lane, set(), {key}, independent=True)
+                if busy is None:
+                    lanes.setdefault(lane, {})[key] = None
+                    continue
+                running = busy.datasets.get(key, {}).get("dependency") is False
+                skipped.append({"dataset_id": key, "reason": "该表已在运行或排队" if running
+                                else f"{'快' if lane == FAST_INCREMENTAL else '慢'}任务通道正忙：{self._job_label(busy.job)}"})
+            jobs, errors = [], []
+            for lane, targets in lanes.items():
+                try:
+                    jobs.append(self._launch_table_jobs(targets, lane, manual=True))
+                except (RuntimeError, ValueError) as error:
+                    errors.append(error)
+                    skipped.extend({"dataset_id": key, "reason": str(error)} for key in targets)
+            if not jobs:
+                if errors:
+                    raise errors[0]
+                raise RuntimeError("所选数据表都已在运行或排队，没有提交新的任务")
+            started = [key for job in jobs for key in job["table_targets"]]
+            self.ops_log.emit("job.batch_submitted", "INFO", kind="job", trigger="table_manual",
+                              message=f"批量立即更新：提交 {len(started)} 张表，跳过 {len(skipped)} 张",
+                              detail={"jobs": [job["id"] for job in jobs], "datasets": started[:200],
+                                      "skipped": skipped[:200]})
+            return {"jobs": jobs, "started": started, "skipped": skipped}
+
     def _persist_table_runs(self, job, *, tables=None):
         state = self._table_schedule or self._inherited_table_schedules()
         runs = state["runs"].copy()
@@ -2154,6 +2213,8 @@ class JobManager:
                 row["queued"] = bool(self._token)
                 if not self._token:
                     row.update(last_status="waiting_token", last_message="当前到期任务等待设置 Tushare Token。")
+            status = "queued" if row["queued"] else row.get("last_status")
+            row["run_state"] = table_run_state(run.get("last_status") if status == "waiting_token" else status)
             rows.append(row)
         return rows
 

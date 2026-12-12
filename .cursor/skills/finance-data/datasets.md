@@ -51,7 +51,7 @@ PR #2，合并提交 `06628736`。
 
 `eia_weekly_petroleum` 是 `WCESTUS1`、`WGTSTUS1`、`WPULEUS3`，不含库欣现货 `RWTC`。`eia_monthly_supply` 是 `MCRFPUS2`（千桶/日）和八个致密油产区的已实现月份；预测月不入库。
 
-统计局、财政部、央行这几张的历史下界是 `2016-01-01`。`cn_bop_bpm6` 的增量窗口是 800 天，更早的修订要重跑历史。`cn_cfets_valuation` 按日取最新已披露子集，最多约 10 个交易日，不逐年回补。
+统计局、财政部、央行这几张的历史下界是 `2016-01-01`。`cn_bop_bpm6` 的增量窗口是 800 天，更早的修订要重跑历史。`cn_cfets_valuation` 按日取最新已披露子集，最多约 10 个交易日，不逐年回补；子集是货币网每天第一页的 1000 只（全量约 4.6 万只），上游只能回查约 3 个月。
 
 ## 第三批
 
@@ -102,10 +102,12 @@ PR #2，合并提交 `06628736`。
 | --- | --- | --- |
 | `ggt_daily` | 港股通每日成交统计。金额亿元，笔数万笔 | `hsgt_top10` |
 | `ggt_monthly` | 港股通每月成交统计。空月不补零。Tushare 已下线接口，2026-12-09 起停用采集（`offline_enabled: false`），已入库历史可查 | `ggt_daily` |
-| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日 | `hm_detail`、`stock_hsgt` |
+| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日。业务键 `trade_date`、`ts_code`（接口只有六列，没有参与者和 `hk_code`）；同日同代码数量不同时上游混了两只证券，该代码当天不入库并记 WARN `data.key_conflict_dropped`（已知 `ETF67.HK` 7 天、`300302.SZ` 20260630） | `hm_detail`、`stock_hsgt` |
 | `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日。整日触顶 6000 行时按当日 `ccass_hold` 的 `ts_code` 逐代码补采；每分钟 300 次 | `ccass_hold` |
 | `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
 | `dc_concept_cons` | 东财概念题材成分。整日触顶 3000 行时按当日 `dc_concept` 的 `theme_code` 逐题材补采 | `dc_member` |
+
+`ccass_hold_detail` 业务键 `trade_date`、`ts_code`、`col_participant_id`。同意披露的投资者户口持有人（个人或公司）在港交所只列名称、没有参与者编号，这类行的 `col_participant_id` 写成 `IP:` 加名称（NFKC、连续空白收成一个、转大写），`col_participant_name` 保留上游原文；编号和名称都为空的行不入库，记 WARN `data.unidentified_row_dropped`。真实参与者编号是一个字母加五位数字，不会以 `IP:` 开头。
 
 自选和产品详情回复（Project 存储 `docs/watchlist-detail-reply.md` 第 6 项）又补了一张：
 
