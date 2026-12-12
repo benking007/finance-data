@@ -24,6 +24,7 @@ from .api_reference import API_KEY_HEADER
 ANNUAL_DAYS = 244
 DAILY_FIELDS = "ts_code,trade_date,close"
 MAX_RETRY_AFTER_SECONDS = 60
+DEFAULT_HISTORY_START = "2015-01-01"
 
 
 class UpstreamError(RuntimeError):
@@ -37,13 +38,14 @@ class UpstreamError(RuntimeError):
 class SeriesSpec:
     """One cached slice of a public dataset.
 
-    ``years`` bounds both the first download and what stays in the cache. ``keep`` drops rows the
-    dashboard never reads (for example other curve terms) before they are stored.
+    The cache starts at the dashboard's history start unless ``years`` gives a rolling window
+    instead. ``keep`` drops rows the dashboard never reads (for example other curve terms) before
+    they are stored.
     """
 
     key: str
     dataset: str
-    years: float
+    years: float | None
     fields: str
     code: str | None = None
     ident: tuple[str, ...] = ()
@@ -85,36 +87,37 @@ GLOBAL_CODES = {"nasdaq": "IXIC", "spx": "SPX"}
 GOLD_CODE = "XAUUSD.FXCM"
 USDCNH_CODE = "USDCNH.FXCM"
 CREDIT_CURVE = "mtn_aaplus"
+# Sector flow only shows the last 30 sessions, so it keeps a short rolling cache.
+FLOW_YEARS = 0.15
 
 
 def series_specs():
-    specs = [SeriesSpec(f"close:{asset}", "index_daily", 11, DAILY_FIELDS, code=code)
+    specs = [SeriesSpec(f"close:{asset}", "index_daily", None, DAILY_FIELDS, code=code)
              for asset, code in INDEX_CODES.items()]
-    specs += [SeriesSpec(f"close:{asset}", "index_global", 11, DAILY_FIELDS, code=code)
+    specs += [SeriesSpec(f"close:{asset}", "index_global", None, DAILY_FIELDS, code=code)
               for asset, code in GLOBAL_CODES.items()]
     specs += [
-        SeriesSpec("close:gold", "fx_daily", 11, "ts_code,trade_date,bid_close", code=GOLD_CODE),
-        SeriesSpec("fx:usdcnh", "fx_daily", 10, "ts_code,trade_date,bid_close", code=USDCNH_CODE),
-        SeriesSpec("dxy", "usd_index_daily", 10, "trade_date,dxy,dxy_pct_chg"),
-        SeriesSpec("yield:cn", "yc_cb", 2.2, "trade_date,ts_code,curve_type,curve_term,yield", code="1001.CB",
+        SeriesSpec("close:gold", "fx_daily", None, "ts_code,trade_date,bid_close", code=GOLD_CODE),
+        SeriesSpec("fx:usdcnh", "fx_daily", None, "ts_code,trade_date,bid_close", code=USDCNH_CODE),
+        SeriesSpec("dxy", "usd_index_daily", None, "trade_date,dxy,dxy_pct_chg"),
+        SeriesSpec("yield:cn", "yc_cb", None, "trade_date,ts_code,curve_type,curve_term,yield", code="1001.CB",
                    ident=("curve_type", "curve_term"), keep=_curve_rows(2, 3, 10)),
-        SeriesSpec("credit:aaplus", "cn_credit_curve", 2.2, "curve_id,trade_date,term,yield_pct", code=CREDIT_CURVE,
+        SeriesSpec("credit:aaplus", "cn_credit_curve", None, "curve_id,trade_date,term,yield_pct", code=CREDIT_CURVE,
                    ident=("term",), keep=lambda row: _same_term(row.get("term"), 3)),
-        SeriesSpec("macro:cpi", "cn_cpi", 11, "month,nt_yoy", date_field="month", lookback_days=200),
-        SeriesSpec("macro:ppi", "cn_ppi", 11, "month,ppi_yoy", date_field="month", lookback_days=200),
-        SeriesSpec("macro:pmi", "cn_pmi", 11, "month,pmi010000", date_field="month", lookback_days=200),
-        SeriesSpec("macro:m2", "cn_m", 11, "month,m2_yoy", date_field="month", lookback_days=200),
-        SeriesSpec("flow:industry", "moneyflow_ind_dc", 0.15,
+        SeriesSpec("macro:cpi", "cn_cpi", None, "month,nt_yoy", date_field="month", lookback_days=200),
+        SeriesSpec("macro:ppi", "cn_ppi", None, "month,ppi_yoy", date_field="month", lookback_days=200),
+        SeriesSpec("macro:pmi", "cn_pmi", None, "month,pmi010000", date_field="month", lookback_days=200),
+        SeriesSpec("macro:m2", "cn_m", None, "month,m2_yoy", date_field="month", lookback_days=200),
+        SeriesSpec("flow:industry", "moneyflow_ind_dc", FLOW_YEARS,
                    "trade_date,content_type,ts_code,name,net_amount,net_amount_rate",
                    ident=("ts_code",), keep=lambda row: row.get("content_type") == "行业", lookback_days=3),
     ]
-    specs += [SeriesSpec(f"pe:{asset}", "index_dailybasic", 10, "ts_code,trade_date,pe_ttm", code=INDEX_CODES[asset])
-              for asset in ("sse", "hs300", "cyb")]
+    specs += [SeriesSpec(f"pe:{asset}", "index_dailybasic", None, "ts_code,trade_date,pe_ttm",
+                         code=INDEX_CODES[asset]) for asset in ("sse", "hs300", "cyb")]
     return specs
 
 
 INDUSTRY_FIELDS = "trade_date,level,ind_code,ind_name,n_members,pe_median"
-INDUSTRY_YEARS = 10
 OFFLINE_DATASETS = tuple(dict.fromkeys(
     [spec.dataset for spec in series_specs()] + ["industry_peer_valuation"]))
 REALTIME_SOURCES = {
@@ -192,6 +195,9 @@ class PublicApiClient:
         return self.get(f"/v1/realtime/{dataset}", {"codes": ",".join(codes)}, paced=False)
 
 
+STATE_COLUMNS = {"head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL"}
+
+
 class SeriesCache:
     """Local SQLite copy of the slices the dashboard reads. It holds public API rows only."""
 
@@ -208,17 +214,39 @@ class SeriesCache:
                 PRIMARY KEY (series, day, ident))""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS series_state (
                 series TEXT PRIMARY KEY, attempted_at REAL, seen_max TEXT, error TEXT)""")
+            present = {row[1] for row in self.db.execute("PRAGMA table_info(series_state)")}
+            for column, kind in STATE_COLUMNS.items():
+                if column not in present:
+                    self.db.execute(f"ALTER TABLE series_state ADD COLUMN {column} {kind}")
             self.db.execute("CREATE TABLE IF NOT EXISTS snapshots (name TEXT PRIMARY KEY, payload TEXT NOT NULL)")
 
     def close(self):
         self.db.close()
 
+    @staticmethod
+    def _encoded(series, rows):
+        return [(series, day, ident, json.dumps(row, ensure_ascii=False)) for day, ident, row in rows]
+
     def replace_rows(self, series, rows, *, since, keep_from):
         with self._lock, self.db:
             self.db.execute("DELETE FROM series_rows WHERE series = ? AND (day >= ? OR day < ?)",
                             (series, since, keep_from))
-            self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)",
-                                [(series, day, ident, json.dumps(row, ensure_ascii=False)) for day, ident, row in rows])
+            self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)", self._encoded(series, rows))
+
+    def merge_rows(self, series, rows, *, start, end, keep_from):
+        """Replace the cached rows dated ``start``..``end`` (inclusive), leaving later rows alone."""
+        with self._lock, self.db:
+            self.db.execute("DELETE FROM series_rows WHERE series = ? AND ((day >= ? AND day <= ?) OR day < ?)",
+                            (series, start, end, keep_from))
+            self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)", self._encoded(series, rows))
+
+    def prune(self, series, keep_from):
+        with self._lock, self.db:
+            self.db.execute("DELETE FROM series_rows WHERE series = ? AND day < ?", (series, keep_from))
+
+    def first_day(self, series):
+        with self._lock:
+            return self.db.execute("SELECT MIN(day) FROM series_rows WHERE series = ?", (series,)).fetchone()[0]
 
     def rows(self, series):
         with self._lock:
@@ -231,15 +259,26 @@ class SeriesCache:
             return self.db.execute("SELECT MAX(day) FROM series_rows WHERE series = ?", (series,)).fetchone()[0]
 
     def state(self, series):
+        names = ("attempted_at", "seen_max", "error", *STATE_COLUMNS)
         with self._lock:
-            row = self.db.execute("SELECT attempted_at, seen_max, error FROM series_state WHERE series = ?",
+            row = self.db.execute(f"SELECT {', '.join(names)} FROM series_state WHERE series = ?",
                                   (series,)).fetchone()
-        return {"attempted_at": row[0], "seen_max": row[1], "error": row[2]} if row else {}
+        return dict(zip(names, row)) if row else {}
 
     def set_state(self, series, *, attempted_at, seen_max, error=None):
         with self._lock, self.db:
-            self.db.execute("INSERT OR REPLACE INTO series_state VALUES (?, ?, ?, ?)",
+            self.db.execute("INSERT INTO series_state (series, attempted_at, seen_max, error) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(series) DO UPDATE SET attempted_at = excluded.attempted_at, "
+                            "seen_max = excluded.seen_max, error = excluded.error",
                             (series, attempted_at, seen_max, error))
+
+    def set_head(self, series, *, floor, catalog_min, checked_at):
+        """Remember how far back the cache was last filled and what the catalog said then."""
+        with self._lock, self.db:
+            self.db.execute("INSERT INTO series_state (series, head_floor, head_catalog_min, head_checked_at) "
+                            "VALUES (?, ?, ?, ?) ON CONFLICT(series) DO UPDATE SET head_floor = excluded.head_floor, "
+                            "head_catalog_min = excluded.head_catalog_min, head_checked_at = excluded.head_checked_at",
+                            (series, floor, catalog_min, checked_at))
 
     def save_snapshot(self, name, payload):
         with self._lock, self.db:
@@ -291,12 +330,16 @@ def annual_vol(values):
     return math.sqrt(variance) * math.sqrt(ANNUAL_DAYS) * 100
 
 
+def since_label(points):
+    """Window label for a percentile taken over every cached point, e.g. 「2015年以来」."""
+    return f"{points[0][0][:4]}年以来" if points else None
+
+
 def position_block(points):
-    recent = _window(points, 10)
     last_day, last = points[-1]
     year = _window(points, 1)
     high = max(value for _, value in year)
-    return {"pct10y": pct_rank([value for _, value in recent], last),
+    return {"pct": pct_rank([value for _, value in points], last), "window": since_label(points),
             "fromHigh52w": round((last / high - 1) * 100, 1), "high52w": round(high, 4)}
 
 
@@ -306,7 +349,7 @@ def volatility_block(points):
         return None
     rolling = [annual_vol(values[i - 20:i + 1]) for i in range(20, len(values))]
     current = rolling[-1]
-    return {"ann20": round(current, 1), "pctAll": pct_rank(rolling, current)}
+    return {"ann20": round(current, 1), "pctAll": pct_rank(rolling, current), "window": since_label(points)}
 
 
 def change_over(points, days, end_index=None):
@@ -335,7 +378,8 @@ def trend_block(points):
             base = points[position - 1][1]
             if base:
                 rolling.append((points[index][1] / base - 1) * 100)
-    return {"r12m": round(r12, 1), "r3m": None if r3 is None else round(r3, 1), "momPct": pct_rank(rolling, r12)}
+    return {"r12m": round(r12, 1), "r3m": None if r3 is None else round(r3, 1), "momPct": pct_rank(rolling, r12),
+            "window": since_label(points)}
 
 
 def deviation_block(points, years=3):
@@ -350,7 +394,7 @@ def deviation_block(points, years=3):
         history.append((values[index] / (total / span) - 1) * 100)
     current = history[-1]
     return {"type": "dev", "label": "估值代理 · 价格偏离度", "dev": round(current, 1),
-            "devPct": pct_rank(history, current),
+            "devPct": pct_rank(history, current), "window": since_label(points[span:]),
             "note": "美股指数没有免费 PE 源：当前价相对 3 年均线的偏离度及其历史分位"}
 
 
@@ -368,14 +412,14 @@ def holding_block(points):
 def pe_block(points, note):
     if not points:
         return None
-    window = _window(points, 10)
     day, value = points[-1]
     return {"type": "pe", "label": "市盈率 · TTM", "pe": round(value, 2),
-            "pePct": pct_rank([item for _, item in window], value), "date": day, "note": note}
+            "pePct": pct_rank([item for _, item in points], value), "window": since_label(points),
+            "date": day, "note": note}
 
 
-def spark(points, years=5, size=180):
-    recent = _window(points, years)
+def spark(points, size=240):
+    recent = points
     if len(recent) <= size:
         chosen = recent
     else:
@@ -392,7 +436,7 @@ def max_drawdown(values):
     return worst * 100
 
 
-def portfolio(series, weights, years=5):
+def portfolio(series, weights):
     """Daily rebalanced NAV on the days every component has a close, starting at 100."""
     members = [asset for asset in weights if series.get(asset)]
     if not members:
@@ -402,8 +446,6 @@ def portfolio(series, weights, years=5):
     common = sorted(set.intersection(*(set(values) for values in lookup.values())))
     if len(common) < 30:
         return None
-    start = (date.fromisoformat(common[-1]) - timedelta(days=round(365.25 * years))).isoformat()
-    common = [day for day in common if day >= start]
     nav, days = [100.0], [common[0]]
     for prev, day in zip(common, common[1:]):
         step = sum(weights[a] / total * (lookup[a][day] / lookup[a][prev] - 1) for a in members)

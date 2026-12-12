@@ -42,7 +42,8 @@ class IndicatorTest(unittest.TestCase):
     def test_position_trend_and_holding(self):
         points = daily([100 + index * 0.1 for index in range(800)])
         position = position_block(points)
-        self.assertEqual(position["pct10y"], 100.0)
+        self.assertEqual(position["pct"], 100.0)
+        self.assertEqual(position["window"], "2020年以来")
         self.assertEqual(position["fromHigh52w"], 0.0)
         trend = trend_block(points)
         self.assertGreater(trend["r12m"], 0)
@@ -57,9 +58,9 @@ class IndicatorTest(unittest.TestCase):
 
     def test_spark_keeps_first_and_last_points(self):
         points = daily(list(range(2000)))
-        values, days = spark(points, years=5, size=180)
+        values, days = spark(points, size=180)
         self.assertEqual(len(values), 180)
-        self.assertEqual(days[-1], points[-1][0])
+        self.assertEqual((days[0], days[-1]), (points[0][0], points[-1][0]))
 
     def test_portfolio_rebalances_daily_on_common_days(self):
         bond = daily([100, 101, 102] * 20)
@@ -95,6 +96,13 @@ class DashboardSettingsTest(unittest.TestCase):
         self.assertEqual(settings["cache_path"], "data/dashboard-cache.sqlite3")
         with self.assertRaises(ValueError):
             dashboard_settings({"FINANCEDB_DASHBOARD_API_KEY": "k", "FINANCEDB_DASHBOARD_REFRESH_SECONDS": "5"})
+        self.assertEqual(settings["history_start"], "2015-01-01")
+        self.assertEqual(dashboard_settings({"FINANCEDB_DASHBOARD_API_KEY": "k",
+                                             "FINANCEDB_DASHBOARD_HISTORY_START": "2018-06-01"})["history_start"],
+                         "2018-06-01")
+        for bad in ("2015/01/01", "1980-01-01", "2999-01-01"):
+            with self.assertRaises(ValueError):
+                dashboard_settings({"FINANCEDB_DASHBOARD_API_KEY": "k", "FINANCEDB_DASHBOARD_HISTORY_START": bad})
         self.assertEqual(ROLE_PORTS["dashboard"], 8773)
 
     def test_required_datasets_are_grantable(self):
@@ -128,10 +136,18 @@ class DashboardServiceTest(unittest.TestCase):
     def api_app(self):
         return create_public_api(origin=API, database_url=self.database_url, accounts_path=self.accounts_path)
 
-    def dashboard(self):
+    def dashboard(self, **options):
         app = create_dashboard(origin=DASHBOARD, api_url=API, api_key=self.key, cache_path=self.cache_path,
-                               client=self.api, refresh_seconds=0, request_interval=0)
+                               client=self.api, refresh_seconds=0, request_interval=0, **options)
         return TestClient(app, base_url=DASHBOARD)
+
+    def backfill_index(self, code, start, days):
+        """Write older closes the way a workbench backfill would, then drop the API's catalog cache."""
+        rows = [{"ts_code": code, "trade_date": compact(start + timedelta(days=index)), "close": str(2000 + index)}
+                for index in range(days) if (start + timedelta(days=index)).weekday() < 5]
+        with closing(Store(self.database_url)) as store:
+            store.commit_partition(load_profiles()["index_daily"], f"backfill-{code}", {}, rows)
+        return TestClient(self.api_app(), base_url=API)
 
     def test_refresh_builds_every_tab_from_the_public_api(self):
         with self.dashboard() as browser:
@@ -146,8 +162,9 @@ class DashboardServiceTest(unittest.TestCase):
             sse = by_id["sse"]
             self.assertEqual(sse["date"], self.days[-1].isoformat())
             self.assertEqual(sse["val"]["type"], "pe")
-            self.assertEqual(len(sse["spark"]), 180)
-            self.assertIsNotNone(sse["pos"]["pct10y"])
+            self.assertEqual(len(sse["spark"]), 240)
+            self.assertEqual(sse["sparkD"][0], sse["pos"]["window"][:4] + sse["sparkD"][0][4:])
+            self.assertIsNotNone(sse["pos"]["pct"])
             self.assertEqual(by_id["nasdaq"]["val"]["type"], "dev")
             self.assertEqual(by_id["gold"]["val"]["type"], "exp")
             self.assertTrue(by_id["hs300"]["top5"]["placeholder"])
@@ -161,7 +178,9 @@ class DashboardServiceTest(unittest.TestCase):
             macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
             self.assertEqual(list(macro), ["y10", "spread", "credit", "dr007", "dxy", "usdcnh", "cpi", "ppi", "pmi", "m2"])
             self.assertTrue(macro["dr007"]["placeholder"])
-            self.assertEqual(macro["y10"]["window"], "近2年")
+            # The fixture only has ~800 days of curves, so the window starts where the data does.
+            self.assertEqual(macro["y10"]["window"], f"{(self.end - timedelta(days=800)).year}年以来")
+            self.assertEqual(macro["cpi"]["window"], f"{self.days[0].year}年以来")
             self.assertIn("年", macro["cpi"]["date"])
             self.assertIsNotNone(macro["cpi"]["prev"])
             self.assertEqual(macro["dxy"]["chg"], 0.12)
@@ -214,6 +233,62 @@ class DashboardServiceTest(unittest.TestCase):
         with self.dashboard() as restarted:
             cached = restarted.get("/api/assets").json()
             self.assertEqual(cached["asOf"], next_day.isoformat())
+
+    def test_backfilled_history_is_read_without_clearing_the_cache(self):
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.refresh()
+            first = service.cache.first_day("close:sse")
+            self.assertEqual(first[:4], str(self.days[0].year))
+            before = service.client.requests
+            service.refresh()
+            self.assertEqual(service.client.requests - before, 1)
+
+            with self.backfill_index("000001.SH", date(2019, 1, 2), 700) as fresh:
+                service.client.client = fresh
+                service.refresh()
+            self.assertEqual(service.cache.first_day("close:sse"), "2019-01-02")
+            self.assertEqual(service.cache.first_day("close:hs300"), first)
+            sse = next(item for item in browser.get("/api/assets").json()["assets"] if item["id"] == "sse")
+            self.assertEqual(sse["pos"]["window"], "2019年以来")
+            self.assertEqual(sse["sparkD"][0], "2019-01-02")
+            status = browser.get("/api/status").json()
+            self.assertEqual(status["series"]["close:sse"]["first_day"], "2019-01-02")
+            self.assertEqual(status["history_start"], "2015-01-01")
+
+            # Other index codes found nothing older: they are not probed again within a day.
+            before = service.client.requests
+            service.refresh()
+            self.assertEqual(service.client.requests - before, 1)
+
+    def test_an_earlier_history_start_extends_the_cache(self):
+        start = self.days[-1] - timedelta(days=400)
+        with self.dashboard(history_start=start.isoformat()) as browser:
+            service = browser.app.state.service
+            service.refresh()
+            self.assertGreaterEqual(service.cache.first_day("close:sse"), start.isoformat())
+            self.assertGreaterEqual(service.cache.first_day("yield:cn"), start.isoformat())
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.refresh()
+            for key in ("close:sse", "yield:cn", "macro:cpi", "pe:hs300"):
+                self.assertLess(service.cache.first_day(key), start.isoformat(), key)
+            self.assertEqual(service.cache.first_day("close:sse")[:4], str(self.days[0].year))
+        with self.dashboard(history_start=start.isoformat()) as browser:
+            service = browser.app.state.service
+            service.refresh()
+            self.assertGreaterEqual(service.cache.first_day("close:sse"), start.isoformat())
+
+    def test_cache_created_before_the_upgrade_is_migrated(self):
+        import sqlite3
+        with closing(sqlite3.connect(self.cache_path)) as db, db:
+            db.execute("CREATE TABLE series_state (series TEXT PRIMARY KEY, attempted_at REAL, seen_max TEXT, error TEXT)")
+            db.execute("INSERT INTO series_state VALUES ('close:sse', 1, '2026-01-01', NULL)")
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            self.assertEqual(service.cache.state("close:sse")["seen_max"], "2026-01-01")
+            self.assertTrue(service.refresh())
+            self.assertIsNotNone(service.cache.state("close:sse")["head_checked_at"])
 
     def test_missing_grant_becomes_a_placeholder(self):
         self.accounts.set_dataset_grants("hangqing", [item for item in DASHBOARD_GRANTS if item != "index_global"])
