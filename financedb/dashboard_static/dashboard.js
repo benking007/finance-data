@@ -365,14 +365,19 @@
   }
   async function loadFlow(box) {
     const d = await getJSON('/api/flow');
-    let html = `<div class="placeholder">ETF资金流向 · 行业板块主力净流入（今日盘中实时）：${esc(d.live ? d.live.reason : '待接入')}</div>`;
+    const L = d.live;
+    const refresh = '<button class="refresh-btn" id="flow-refresh" type="button">↻ 刷新</button>';
+    let html = L && !L.placeholder
+      ? `<div class="flow-head"><span class="flow-title">今日盘中板块主力净流入</span>
+      <span class="flow-meta">东财 ${L.total} 个行业板块 · 截至 ${esc(L.asOf || '—')} · 每 60 秒刷新${L.stale ? ' · <span class="pending-tag">非交易时段，显示最近一次快照</span>' : ''}</span>${refresh}</div>`
+        + flowBlock('live', L, '流出较大', '流入较大', '盘中主力净流入合计<br>（全部行业板块）')
+      : `<div class="placeholder">行业板块主力净流入（今日盘中实时）：${esc((L && L.reason) || '待接入')}</div>`;
     if (!d.latest) {
       box.innerHTML = html + `<div class="placeholder" style="margin-top:14px">${esc(d.reason || '板块资金流向暂无数据')}</div>`;
       return;
     }
     html += `<div class="flow-head" style="margin-top:22px"><span class="flow-title">最近交易日板块主力净流入（盘后）</span>
-      <span class="flow-meta">东财 ${d.latest.total} 个行业板块 · ${esc(d.latest.asOf)} · 红＝流入 绿＝流出</span>
-      <button class="refresh-btn" id="flow-refresh" type="button">↻ 刷新</button></div>`
+      <span class="flow-meta">东财 ${d.latest.total} 个行业板块 · ${esc(d.latest.asOf)} · 红＝流入 绿＝流出</span>${L && !L.placeholder ? '' : refresh}</div>`
       + flowBlock('latest', d.latest, '流出较大', '流入较大', '当日主力净流入合计<br>（全部行业板块）');
     html += `<div class="flow-head"><span class="flow-title">近一个月板块主力净流入</span>
       <span class="flow-meta">东财 ${d.month.total} 个行业板块 · 近${d.month.days}个交易日累计（${esc(d.month.range)}）· 每日收盘后更新</span></div>`
@@ -380,7 +385,7 @@
     box.innerHTML = html;
     const btn = document.getElementById('flow-refresh');
     if (btn) btn.onclick = () => { btn.classList.add('spin'); loadFlow(box).finally(() => btn.classList.remove('spin')); };
-    requestAnimationFrame(() => { drawFlowLines('latest'); drawFlowLines('month'); });
+    requestAnimationFrame(() => { ['live', 'latest', 'month'].forEach(drawFlowLines); });
   }
 
   /* ============ 标签页 ============ */
@@ -403,7 +408,7 @@
     window.scrollTo({ top: 0 });
   }
   document.querySelectorAll('.tab').forEach((t) => { t.onclick = () => switchView(t.dataset.view); });
-  window.addEventListener('resize', () => { if (current === 'flow') { drawFlowLines('latest'); drawFlowLines('month'); } });
+  window.addEventListener('resize', () => { if (current === 'flow') ['live', 'latest', 'month'].forEach(drawFlowLines); });
 
   loadMarket();
   setInterval(refreshLive, 60000);

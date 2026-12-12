@@ -112,7 +112,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 公开 API 按用户名白名单开放离线业务表，默认拒绝，管理员账户也不例外。授权在公开账号库的 `account_dataset_grants`（`user_id`、`dataset_id`），由 `Accounts.__init__` 用 `CREATE TABLE IF NOT EXISTS` 补建，`_assert_isolated_schema` 的允许表名同步加了它。账号库只有 SQLite，业务库用 SQLite 或 MySQL 都不影响授权。不往业务库加授权表。
 
 - `public_api.authenticated` 每次请求读 `Accounts.granted_datasets(user_id)`，生成 `scopes={id: None}`。`PublicQuery._columns`：未登记的表 404 `dataset_not_found`，已登记但未授权 403 `dataset_forbidden`，错误信封仍走 `_problem`，不带行数和日期。目录只列已授权的表。CSV 和游标翻页同样受限，撤销后旧游标也是 403。
-- `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`、`rt_global_quote` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」「港美股指数和美股实时（腾讯）」和「原油、比特币实时（新浪）」。
+- `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`、`rt_global_quote`、`rt_sector_flow` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」「港美股指数和美股实时（腾讯）」「原油、比特币实时（新浪）」和「盘中板块资金流（东方财富）」。
 - 命令行 `public-grant --all-datasets` 不含这四张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
 - 授权在开放站点（官网 website 进程，生产 `https://open-api.invstbot.com/admin/users`）的「用户管理」里按用户管理，只有开放站点管理员（`public-admin` 提升的账户）能看能改。每行有「数据集授权」列（已授权个数和「管理」），点开后按分类勾选、全选、筛选，「保存授权」整体替换。接口在 `public_accounts.mount_public_accounts`：`GET /auth/admin/datasets`（可授权目录）、`GET|PUT /auth/admin/users/{user_id}/datasets`（PUT 整体替换，走 `Accounts.set_user_dataset_grants`，校验同源 `Origin`；请求体上限 64 KiB），`GET /auth/admin/users` 多带 `dataset_count`。可授权的表是 `web.grantable_datasets(profiles)`：有业务表的数据集，加上 `RESTRICTED_REALTIME` 里的四张受限实时表（分类「实时行情（按用户授权）」）。
 - 运营工作台（`financedb serve`、`/operations`）不管公开站点的用户，也没有授权界面和 `/ops/public-grants` 接口，不要加回去。`account.html`、`account.js` 两边共用，授权部分只在 `/auth/session` 带 `dataset_grants: true`（仅开放站点）时显示。
@@ -196,6 +196,17 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 本地验证：`.venv/bin/python -m unittest tests.test_realtime_sina`，全用夹具和临时 SQLite。
 - 授权：在 `/admin/users` 给行情看板专用账号勾选「实时行情（按用户授权）」下的 `rt_global_quote`。表由运营站实时循环自己建，不用跑 `init`。
 
+## 盘中板块资金流（东方财富）
+
+行情看板阶段 C 加的受限实时表 `rt_sector_flow`，代码在 `financedb/realtime_sector_flow.py`，条件同 `rt_precious`：不进说明书，只按用户授权。开关 `FINANCEDB_SECTOR_FLOW_REALTIME=1`，只有运营站进程要设，默认不请求。
+
+- 来源：东方财富 push2 `clist`（`fs=m:90+t:2` 行业板块，`fid=f62`，每页 100 条翻页到 `total`，带 `data.eastmoney.com` 的 Referer，`ut` 同 `rt_precious` 可用 `FINANCEDB_EASTMONEY_UT` 覆盖）。和盘后的 `moneyflow_ind_dc`（`content_type=行业`）是同一套板块，代码按 Tushare 写成 `BK1032.DC`。
+- 列：`name`、`net_amount`（主力净流入，元，`f62`）、`net_amount_rate`（净占比 %，`f184`）、`pct_change`（`f3`）、`close`（板块指数，`f2`）、`flow_rank`（本轮按净流入从大到小的名次）、`source`、`source_time`（`f124`）、`collected_at`。
+- 运营站实时循环在工作日北京时间 09:25–15:05 每 120 秒请求一次，手动刷新也带上。不看交易日历，节假日东财重复上一交易日的数，`source_time` 旧，按 240 秒规则标 stale。只要有一页失败或总数对不上，这一轮整张不写，保留上一轮，避免名次按残缺名单排。
+- 开发机连不上 push2（2026-12-12 起 502），字段位置按 fin-data 和公开的东财板块资金流页面核对，解析只用夹具测过；上线后先在工作台手动刷新一次，看实时面板这张表是否 complete。
+- 本地验证：`.venv/bin/python -m unittest tests.test_realtime_sector_flow`。
+- 授权：在 `/admin/users` 给行情看板专用账号勾选「实时行情（按用户授权）」下的 `rt_sector_flow`。
+
 `rt_k`、`rt_etf_k`、`rt_hk_k` 仍留在 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不走按用户授权。
 
 ## Tushare 实时快照的超时和重试
@@ -218,21 +229,21 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 ## 行情看板
 
-用户 2026-12-11 定的第一阶段：照 hangqing.r9aihub.com 的版式做一个公开行情看板，不用 R9 品牌、不做名人观点；只用本库已有数据，缺数据的模块显示占位；受限实时表可以公开展示；部署成金融数据库体系下单独的子站点。评估报告在 Project 存储 `docs/hangqing-dashboard-assessment.md`。阶段 C（用户 2026-12-12 定）按类分 PR 补派生表和新采集，派生计算和采集都做成工作台任务；已接入的是等权 PE（`index_ew_pe`）、成交额集中度（`a_turnover_concentration`）、AAA 中票曲线（`cn_credit_curve` 的 `mtn_aaa`）、回购定盘利率（`cn_repo_fixing`，看板用 FDR007 代替 DR007，原因见 [datasets.md](datasets.md)「行情看板加的官方表」）、原油和比特币（日线 `global_asset_daily`，实时 `rt_global_quote`），盘中板块资金流、资讯在后续 PR。
+用户 2026-12-11 定的第一阶段：照 hangqing.r9aihub.com 的版式做一个公开行情看板，不用 R9 品牌、不做名人观点；只用本库已有数据，缺数据的模块显示占位；受限实时表可以公开展示；部署成金融数据库体系下单独的子站点。评估报告在 Project 存储 `docs/hangqing-dashboard-assessment.md`。阶段 C（用户 2026-12-12 定）按类分 PR 补派生表和新采集，派生计算和采集都做成工作台任务；已接入的是等权 PE（`index_ew_pe`）、成交额集中度（`a_turnover_concentration`）、AAA 中票曲线（`cn_credit_curve` 的 `mtn_aaa`）、回购定盘利率（`cn_repo_fixing`，看板用 FDR007 代替 DR007，原因见 [datasets.md](datasets.md)「行情看板加的官方表」）、原油和比特币（日线 `global_asset_daily`，实时 `rt_global_quote`）、盘中板块资金流（`rt_sector_flow`），资讯在后续 PR。
 
 - 进程：`.venv/bin/python -m financedb serve-public dashboard`，监听 `127.0.0.1:8773`，由同机 Nginx 以独立子域名对外。代码在 `financedb/dashboard.py`（FastAPI 应用、汇总各标签页）、`financedb/dashboard_data.py`（公开 API 客户端、SQLite 缓存、指标算法）、`financedb/dashboard_static/`（原生 JS 和手写 SVG，无构建步骤）。部署示例在 `deploy/dashboard/`：`nginx.conf.example`、`financedb-dashboard.service.example`、`dashboard.env.example`。
 - 只经公开 API 取数（`X-API-Key`），不连业务库，不读公开账号库，所以它和运营站、业务库之间没有写路径。离线序列缓存在本地 SQLite（`FINANCEDB_DASHBOARD_CACHE_PATH`，默认 `data/dashboard-cache.sqlite3`），只存从 API 读到的行，删掉会从 API 重新拉。
 - 刷新：每 `FINANCEDB_DASHBOARD_REFRESH_SECONDS`（默认 600 秒）读一次 `/v1/datasets`，某个数据集的 `max_date` 比缓存新才按代码读新日期（回看 10 天）；没更新的只花 1 次请求。缓存从 `FINANCEDB_DASHBOARD_HISTORY_START`（默认 2015-01-01，用户 2026-12-12 定：相关表已在工作台回刷到 2015 年起）开始；资金流只留约 55 天滚动缓存。工作台回刷补进更早的历史后不用删缓存：某条序列缓存的第一天比起点晚一个月以上时，`/v1/datasets` 的 `min_date` 一变、起点一改，或者每 24 小时一次，就读「起点 ～ 缓存第一天前一天」那段补进来（`DashboardService._fill_head`，状态在缓存 `series_state` 的 `head_*` 列，旧缓存文件启动时自动加列）。表的 `min_date` 不晚于缓存第一天时（例如上游本来就从更晚开始）不探测。起点改晚时，早于起点的缓存行会被删掉。请求之间至少隔 `FINANCEDB_DASHBOARD_REQUEST_INTERVAL`（默认 1 秒），429 按 `Retry-After` 等待。实时报价 `/api/live` 全站共用一份，55 秒内不重复请求 API；页面每 60 秒轮询一次，「资金流向」标签可见时每 60 秒重读。
 - 环境变量：`FINANCEDB_DASHBOARD_API_KEY`（必填）、`FINANCEDB_PUBLIC_DASHBOARD_URL`、`FINANCEDB_PUBLIC_API_URL`（都是 HTTPS 源地址，和 Nginx 的域名一致；本地 `--preview` 可省略），可选 `FINANCEDB_DASHBOARD_CACHE_PATH`、`FINANCEDB_DASHBOARD_REFRESH_SECONDS`（60–86400）、`FINANCEDB_DASHBOARD_REQUEST_INTERVAL`（0.1–60）、`FINANCEDB_DASHBOARD_HISTORY_START`（YYYY-MM-DD，1990-01-01 到今天）。
 - 专用账号：在开放站点注册一个看板专用账号（建议用户名 `hangqing`），在「我的账户」生成 API Key 写进看板的环境文件。授权和每日额度都由开放站点管理员在 `https://open-api.invstbot.com/admin/users` 里改，不在生产终端跑 `public-grant`。
-- 要勾选的 20 张表（`dashboard_data.OFFLINE_DATASETS` 加三张受限实时表）：`index_daily`、`index_global`、`global_asset_daily`、`fx_daily`、`usd_index_daily`、`yc_cb`、`cn_credit_curve`、`cn_repo_fixing`、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`、`index_ew_pe`、`index_dailybasic`、`a_turnover_concentration`、`industry_peer_valuation`，以及「实时行情（按用户授权）」下的 `rt_global_idx`、`rt_precious`、`rt_global_quote`。缺哪张，对应卡片显示「未授权或未开放」占位，不影响其他卡片。
-- 实时来源（`dashboard_data.REALTIME_SOURCES`）：A 股三指数读 `rt_idx_k`（要在公开 API 进程的 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 里）；纳指、标普读 `rt_global_idx`（运营站和公开 API 进程都要 `FINANCEDB_TENCENT_REALTIME=1`）；黄金读 `rt_precious` 的 `XAUUSD`（运营站要 `FINANCEDB_PRECIOUS_REALTIME=1`）；原油、比特币读 `rt_global_quote` 的 `OIL`、`BTCUSD`（运营站要 `FINANCEDB_GLOBAL_QUOTE_REALTIME=1`）。这些快照由运营站每 120 秒刷新，看板 60 秒轮询只是更快地看到新快照。
-- 额度：页面一直开着时，实时报价每分钟最多 4 次请求（四张实时表各 1 次），一天最多约 5800 次；离线检查每天约 150 次，起点之后还缺历史的序列每天各多 1 次探测。首次从 2015 年拉满历史的请求数主要看 `yc_cb`：公开 API 只能按 `ts_code` 过滤，`1001.CB` 每天所有期限的行都要读下来再挑 2、3、10 年，十几年可能要上千页，部署首日留出额度。默认每日 3000 次不够，管理员在 `/admin/users` 把该账号的每日额度调到 10000；公开 API 进程的 `FINANCEDB_UNLIMITED_MINUTE_USERS` 加上该用户名，首次拉历史时不会被每分钟 120 次卡住。
+- 要勾选的 21 张表（`dashboard_data.OFFLINE_DATASETS` 加四张受限实时表）：`index_daily`、`index_global`、`global_asset_daily`、`fx_daily`、`usd_index_daily`、`yc_cb`、`cn_credit_curve`、`cn_repo_fixing`、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`、`index_ew_pe`、`index_dailybasic`、`a_turnover_concentration`、`industry_peer_valuation`，以及「实时行情（按用户授权）」下的 `rt_global_idx`、`rt_precious`、`rt_global_quote`、`rt_sector_flow`。缺哪张，对应卡片显示「未授权或未开放」占位，不影响其他卡片。
+- 实时来源（`dashboard_data.REALTIME_SOURCES`）：A 股三指数读 `rt_idx_k`（要在公开 API 进程的 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 里）；纳指、标普读 `rt_global_idx`（运营站和公开 API 进程都要 `FINANCEDB_TENCENT_REALTIME=1`）；黄金读 `rt_precious` 的 `XAUUSD`（运营站要 `FINANCEDB_PRECIOUS_REALTIME=1`）；原油、比特币读 `rt_global_quote` 的 `OIL`、`BTCUSD`（运营站要 `FINANCEDB_GLOBAL_QUOTE_REALTIME=1`）；「资金流向」标签的盘中部分读 `rt_sector_flow`（运营站要 `FINANCEDB_SECTOR_FLOW_REALTIME=1`），代码取最近一个盘后交易日 `moneyflow_ind_dc` 的行业板块，按公开 API 每次 20 个的上限分批读（约 5 次），全站共用一份：交易时段 55 秒内不重读，其他时间 10 分钟重读一次。这些快照由运营站每 120 秒刷新，看板 60 秒轮询只是更快地看到新快照。
+- 额度：页面一直开着时，实时报价每分钟最多 4 次请求（四张实时表各 1 次），一天最多约 5800 次；「资金流向」标签开着时交易时段每分钟再加约 5 次（一天最多约 1200 次）；离线检查每天约 150 次，起点之后还缺历史的序列每天各多 1 次探测。首次从 2015 年拉满历史的请求数主要看 `yc_cb`：公开 API 只能按 `ts_code` 过滤，`1001.CB` 每天所有期限的行都要读下来再挑 2、3、10 年，十几年可能要上千页，部署首日留出额度。默认每日 3000 次不够，管理员在 `/admin/users` 把该账号的每日额度调到 10000；公开 API 进程的 `FINANCEDB_UNLIMITED_MINUTE_USERS` 加上该用户名，首次拉历史时不会被每分钟 120 次卡住。
 - 口径：分位窗口都是「起点以来」（卡片和接口的 `window` 写成「2015年以来」，某条序列数据更晚开始时写它自己的起始年）。位置分位是窗口内收盘价里不高于当前值的比例；距 52 周高点和持有体验仍按近 1 年；波动率是 最近 20 个日收益率（简单收益）的样本标准差 ×√244；趋势用 365 天和 91 天前的收盘，动量分位是近 12 月涨幅在窗口内滚动 12 月涨幅里的分位；比特币每天都有收盘，波动率按 √365 年化；黄金、原油、比特币的估值卡是近 1 年持有体验（任一交易日买入持有至今的盈利概率）；原油日线 2016-12-13 才开始，窗口写「2016年以来」；美股估值用价格偏离 3 年均线（732 个观测）代替 PE，偏离度分位从第一个完整 3 年后算；A 股 PE 用 `index_ew_pe` 的 `pe_ttm_ew`（等权），某个指数还没有等权行时退回 `index_dailybasic` 的 `pe_ttm`（指数整体法，卡片标题写「整体法市盈率」、底部写来源表）；沪深 300 第四张卡是成交额集中度（`a_turnover_concentration.top_share` 的当前值、窗口内分位、近 20 日均值和较 20 个交易日前的变化）；行业 PE 用 `industry_peer_valuation` 申万一级 `pe_median`；债券温度是 100 − 10 年国债收益率窗口内分位（第一版是近 2 年）；走势图从起点取 240 个点；组合是中证全债 50% + 其余 6 个资产等权，在共同交易日上每日再平衡，起点 100。
 - 缓存里还没有任何行的序列（例如表里还没回刷到的代码）在 `max_date` 不变时每小时最多再问 1 次。
 - 信用利差用 `cn_credit_curve` 的 `mtn_aaa` 3 年减国债 3 年；AAA 还没回刷到时退回 `mtn_aaplus`，卡片名写实际用的评级。资金面卡读 `cn_repo_fixing` 的 `FDR007`，显示当天和前值。
 - 原油、比特币：日线读 `global_asset_daily` 的 `OIL`、`BTCUSD`（新浪财经，见 [datasets.md](datasets.md)「行情看板加的官方表」）。不用 `fx_daily` 的 FXCM 代码：`fx_obasic` 有 COMMODITY、CRYPTO 两类，但 `UKOIL.FXCM`、`BTCUSD.FXCM` 是否入库、从哪年开始没法不连生产核对；以后要换，先在工作台「已入库」里看这两个代码的起止日期。比特币周末和节假日也有收盘，页面的「数据截至」和领涨标记只按其他资产的最新交易日算。
-- 占位（后续 PR）：盘中板块资金流（「资金流向」只显示最近交易日和近 30 天盘后 `moneyflow_ind_dc`）；资讯。
+- 占位（后续 PR）：资讯。
 - 检查：`GET /healthz` 只看进程；`GET /api/status` 列出起点、每张表是否已授权和 `min_date`、`max_date`，每条序列缓存的第一天、最后一天、上次向前补齐的时间和最近的错误，部署后先看这个。页面只接受 GET/HEAD，`Host` 必须是配置的源地址。
 - 本地预览（只用本地开发库）：先按「公开站点」起 `serve-public api --preview`，在本地账号库注册账号、授权、生成 Key，然后 `FINANCEDB_DASHBOARD_API_KEY=<本地 Key> .venv/bin/python -m financedb serve-public dashboard --preview`，打开 `http://127.0.0.1:8773/`。
 - 测试：`tests/test_dashboard.py`，夹具 `tests/dashboard_fixture.py` 往临时 SQLite 写合成行，看板经 `TestClient` 读真实的公开 API 应用，不请求外网。

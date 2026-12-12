@@ -11,7 +11,7 @@ from financedb.realtime import initialize_realtime, write_realtime
 from financedb.storage import Store
 
 
-DASHBOARD_GRANTS = [*OFFLINE_DATASETS, "rt_global_idx", "rt_precious", "rt_global_quote"]
+DASHBOARD_GRANTS = [*OFFLINE_DATASETS, "rt_global_idx", "rt_precious", "rt_global_quote", "rt_sector_flow"]
 INDUSTRIES = [("801010.SI", "农林牧渔", 104), ("801080.SI", "电子", 496), ("801780.SI", "银行", 42),
               ("801120.SI", "食品饮料", 125), ("801750.SI", "计算机", 335), ("801030.SI", "基础化工", 413)]
 BOARDS = [("BK0428", "电力"), ("BK0427", "公用事业"), ("BK1201", "电子"), ("BK1207", "计算机"),
@@ -148,4 +148,10 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
                        "last_close": round(global_last[code], 2), "change_percent": change, "source": "fixture",
                        "source_time": stamp, "collected_at": stamp}
                 for code, change in (("OIL", 0.73), ("BTCUSD", -1.84))})
+            # The last board has no intraday row, so the dashboard reports it as missing.
+            write_realtime(store, "rt_sector_flow", {
+                f"{code}.DC": {"ts_code": f"{code}.DC", "name": name, "net_amount": net, "net_amount_rate": net / 1e9,
+                               "flow_rank": rank, "source": "fixture", "source_time": stamp, "collected_at": stamp}
+                for rank, ((code, name), net) in enumerate(zip(BOARDS[:-1], (2.1e9, 1.4e9, -0.8e9, -1.9e9, 0.3e9,
+                                                                            -0.2e9, 0.9e9, 1.1e9, -0.5e9)), 1)})
     return days

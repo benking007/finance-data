@@ -11,7 +11,7 @@ import math
 import os
 import re
 
-from sqlalchemy import Boolean, Column, Double, MetaData, String, Table, inspect, select
+from sqlalchemy import Boolean, Column, Double, Integer, MetaData, String, Table, inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import ops_log
@@ -102,7 +102,7 @@ realtime_tables = {
 # Snapshots from non-Tushare sources. They stay out of the public docs and the
 # FINANCEDB_REALTIME_PUBLISHED_DATASETS switch; /v1/realtime serves them only to
 # accounts holding a dataset grant. Collection lives in realtime_precious,
-# realtime_tencent and realtime_sina.
+# realtime_tencent, realtime_sina and realtime_sector_flow.
 PRECIOUS_FIELDS = ("current_price", "last_close", "change", "change_percent", "open", "high", "low")
 CROSS_SPREAD_FIELDS = ("spread_pct", "spread_usd_per_oz", "au9999_cny_per_g", "xau_usd_per_oz", "fx_rate",
                        "fut_spread_usd_per_oz", "au_close_cny_per_g", "gc_usd_per_oz")
@@ -113,6 +113,7 @@ RESTRICTED_REALTIME = {
     "rt_global_idx": "港股、美股指数实时",
     "rt_us_k": "美股实时日线",
     "rt_global_quote": "布伦特原油、比特币实时价",
+    "rt_sector_flow": "行业板块盘中主力资金流",
 }
 # rt_us_k is read from the upstream per request and never stored.
 DIRECT_RESTRICTED_FIELDS = {
@@ -144,6 +145,16 @@ realtime_tables["rt_global_quote"] = _restricted_table(
     *(Column(field, Double) for field in PRECIOUS_FIELDS),
     Column("date", String(10)),
     Column("update_time", String(8)),
+    Column("source", String(64)),
+)
+realtime_tables["rt_sector_flow"] = _restricted_table(
+    "rt_sector_flow",
+    Column("name", String(64)),
+    Column("net_amount", Double),
+    Column("net_amount_rate", Double),
+    Column("pct_change", Double),
+    Column("close", Double),
+    Column("flow_rank", Integer),
     Column("source", String(64)),
 )
 realtime_tables["gold_cross_spread"] = _restricted_table(
