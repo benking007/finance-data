@@ -1372,12 +1372,12 @@ def _validated_rows(
     result = []
     keys = profile.get("key", [])
     required_fields = request.get("required_row_fields", ())
+    key_fallbacks = profile.get("key_fallbacks", {})
     nullable_keys = set(profile.get("nullable_keys", ()))
     required_keys = set(keys) - nullable_keys
     optional_keys = nullable_keys.intersection(request.get("optional_response_fields", ()))
     versioned = profile.get("versioned") or profile.get("revision_field")
     retain_conflicts = profile.get("retain_conflicting_rows", False)
-    key_fallbacks = profile.get("key_fallbacks", {})
     ccass = (profile.get("id") or profile.get("api_name")) == "ccass_hold"
     dimension_names = [*request.get("cap_dimensions", {}), *request.get("cap_observed_dimensions", ())]
     selectors = {name: name for name in dimension_names} | request.get("validate_parameters", {})
