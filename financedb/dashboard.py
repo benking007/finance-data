@@ -180,9 +180,13 @@ class DashboardService:
                 and now - (state.get("attempted_at") or 0) < RETRY_LAGGING_SECONDS)
 
     def _floor(self, spec, latest):
-        """First day kept: ``LOOKBACK_YEARS`` before the series' latest day unless a fixed start is configured."""
+        """First day kept: ``LOOKBACK_YEARS`` (plus the spec's warm-up) before the series' latest day.
+
+        A configured ``history_start`` replaces the rolling rule.
+        """
         if spec.years is None:
-            return self.history_start or years_before(self.cache.last_day(spec.key) or latest)
+            return self.history_start or years_before(self.cache.last_day(spec.key) or latest,
+                                                      LOOKBACK_YEARS + spec.warmup_years)
         return (self.today() - timedelta(days=round(365.25 * spec.years))).isoformat()
 
     def _read(self, spec, start, end):
@@ -337,13 +341,13 @@ class DashboardService:
 
     # ------------------------------------------------------------ payloads
 
-    def _points(self, key, field):
+    def _points(self, key, field, *, window=True):
         points = []
         for day, row in self.cache.rows(key):
             value = _number(row.get(field))
             if value is not None and (not points or points[-1][0] != day):
                 points.append((day, value))
-        return self._window(points)
+        return self._window(points) if window else points
 
     def _window(self, points):
         return points if self.history_start else recent(points)
@@ -422,7 +426,8 @@ class DashboardService:
                                 source="index_dailybasic")
                     or {"type": "placeholder", "reason": self._missing_reason(f"ewpe:{asset}", "index_ew_pe")})
             elif asset in ("nasdaq", "spx"):
-                item["val"] = deviation_block(points) or {"type": "placeholder", "reason": "历史不足 3 年"}
+                item["val"] = (deviation_block(self._points(f"close:{asset}", field, window=False), since=points[0][0])
+                               or {"type": "placeholder", "reason": "历史不足 3 年"})
             elif asset in ("gold", "oil", "btc"):
                 item["val"] = holding_block(points)
             else:

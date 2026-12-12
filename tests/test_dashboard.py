@@ -55,6 +55,10 @@ class IndicatorTest(unittest.TestCase):
         block = deviation_block(daily([100] * 732 + [110]))
         self.assertGreater(block["dev"], 9)
         self.assertEqual(block["devPct"], 100.0)
+        # Only days from ``since`` count toward the percentile; earlier ones are warm-up.
+        points = daily([100] * 732 + [130] * 20 + [95] * 50)
+        self.assertLess(deviation_block(points)["devPct"], 100.0)
+        self.assertEqual(deviation_block(points, since=points[-50][0])["devPct"], 100.0)
 
     def test_spark_keeps_first_and_last_points(self):
         points = daily(list(range(2000)))
@@ -370,7 +374,7 @@ class DashboardServiceTest(unittest.TestCase):
 
     def test_series_reach_back_five_years_from_their_latest_day(self):
         self.database_url = self.database_url.replace("business.sqlite3", "long.sqlite3")
-        seed_dashboard(self.database_url, end=self.end, years=6.3)
+        seed_dashboard(self.database_url, end=self.end, years=8.3)
         with TestClient(self.api_app(), base_url=API) as api, self.dashboard() as browser:
             service = browser.app.state.service
             service.client.client = api
@@ -391,6 +395,13 @@ class DashboardServiceTest(unittest.TestCase):
                 self.assertGreaterEqual(assets[asset]["sparkD"][0], cutoff)
                 self.assertEqual(assets[asset]["pos"]["window"], "近5年")
             self.assertGreaterEqual(browser.get("/api/assets").json()["portfolio"]["d"][0], cutoff)
+            # The US indices keep 3 more years as warm-up for the 3-year mean, but still chart 5 years.
+            for asset, key in (("nasdaq", "close:nasdaq"), ("spx", "close:spx")):
+                first, last = service.cache.first_day(key), service.cache.last_day(key)
+                self.assertGreaterEqual(first, years_before(last, 8))
+                self.assertLess(first, years_before(last, 7))
+                self.assertGreaterEqual(assets[asset]["sparkD"][0], cutoff)
+                self.assertEqual((assets[asset]["pos"]["window"], assets[asset]["val"]["window"]), ("近5年", "近5年"))
             macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
             self.assertEqual((macro["cpi"]["window"], macro["dxy"]["window"]), ("近5年", "近5年"))
             self.assertIn("近 5 年", browser.get("/api/industry").json()["method"])
