@@ -32585,9 +32585,15 @@
       "category": "股票数据",
       "doc_id": 274,
       "doc_url": "https://tushare.pro/document/2?doc_id=274",
-      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。整日触顶时按当日中央结算系统持股汇总里的代码逐个补采。",
+      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。整日触顶时按当日中央结算系统持股汇总里的代码逐个补采。同意披露的投资者户口持有人在港交所只列名称、没有参与者编号，这类行的参与者编号写成「IP:」加统一写法的大写名称；编号和名称都为空的行不入库。",
       "api_name": "ccass_hold_detail",
       "mode": "history",
+      "key_fallbacks": {
+        "col_participant_id": {
+          "field": "col_participant_name",
+          "prefix": "IP:"
+        }
+      },
       "key": [
         "trade_date",
         "ts_code",
