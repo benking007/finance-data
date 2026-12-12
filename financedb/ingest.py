@@ -1492,6 +1492,16 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
     request = profile["request"]
     cap = profile["row_limit"]
     confirm_repeats = request.get("confirm_repeated_pagination_rows", False)
+    # Some providers order tied rows differently for different limits, so a
+    # short head probe never matches the first full page. Probe offsets with
+    # the page size the walk uses and take the matching probe as that page.
+    full_page_probe = request.get("capped_pagination_full_page_probe", False)
+    probes = {}
+
+    def probe(offset, limit):
+        rows = fetch(offset, limit)
+        probes[offset] = rows
+        return _page_fingerprints(rows)
 
     def request_must_stop(error):
         if error.retryable or error.status == "blocked" or error.network_unavailable or error.invalid_token:
@@ -1506,22 +1516,22 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         )
         return not pagination_rejected
 
-    head_size = min(2, cap)
+    head_size = cap if full_page_probe else min(2, cap)
     try:
-        zero = _page_fingerprints(fetch(0, head_size))
+        zero = probe(0, head_size)
     except RequestError as exc:
         if request_must_stop(exc):
             raise
         zero = []
     try:
-        one = _page_fingerprints(fetch(1, head_size))
+        one = probe(1, head_size)
         if confirm_repeats and len(zero) > 1 and len(one) > 1 and zero[0] == zero[1] == one[0] == one[1]:
             # Identical leading records can make a zero-based source look
             # like offset 0 was clamped to 1. Look for a distinct witness.
-            head_size = min(32, cap)
+            head_size = max(head_size, min(32, cap))
             if len(zero) < head_size or len(one) < head_size:
-                zero = _page_fingerprints(fetch(0, head_size))
-                one = _page_fingerprints(fetch(1, head_size))
+                zero = probe(0, head_size)
+                one = probe(1, head_size)
             if zero[:head_size] == one[:head_size] and len(set(zero[:head_size])) < 2:
                 raise PaginationError("分页开头的重复记录无法判定起始偏移")
         shifted = zero[1:head_size]
@@ -1532,7 +1542,7 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
         else:
             raise PaginationError("起始偏移未验证，接口可能忽略 offset")
 
-        initial = fetch(offset, cap)
+        initial = probes[offset] if full_page_probe else fetch(offset, cap)
         observed_ceiling = max(cap, len(first_page))
         if len(initial) > observed_ceiling:
             raise PaginationError(f"分页首批返回 {len(initial)} 行，超过本次采用的响应上界 {observed_ceiling} 行")
