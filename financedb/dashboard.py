@@ -23,6 +23,7 @@ from .dashboard_data import (
     iso_day, now_text, pct_rank, pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
 )
 from .public_transport import matches_public_origin, public_authority
+from .realtime_sector_flow import sector_flow_open
 
 
 LOGGER = logging.getLogger(__name__)
@@ -33,6 +34,10 @@ HEAD_RECHECK_SECONDS = 86400
 # A daily series starts on the first session after the floor; within this many days it counts as complete.
 HEAD_GRACE_DAYS = 31
 DEFAULT_REFRESH_SECONDS = 600
+FLOW_LIVE_DATASET = "rt_sector_flow"
+FLOW_LIVE_BATCH = 20
+# Outside the A-share session the snapshot does not change, so it is re-read only every 10 minutes.
+FLOW_IDLE_SECONDS = 600
 SHANGHAI = timezone(timedelta(hours=8))
 EW_PE_NOTE = "成分股等额持有的组合 PE（正 PE 调和平均，亏损股不计）"
 INDEX_PE_NOTE = "等权 PE 暂无数据，先显示指数整体法 PE-TTM"
@@ -53,6 +58,21 @@ ASSET_SOURCES = {
     "nasdaq": "index_global", "spx": "index_global", "gold": "fx_daily",
     "oil": "global_asset_daily", "btc": "global_asset_daily",
 }
+
+
+def flow_block(entries, **meta):
+    ordered = sorted(entries, key=lambda item: item["net"])
+    return {**meta, "total": len(entries), "totalNet": sum(item["net"] for item in entries),
+            "inflow": [item for item in reversed(ordered) if item["net"] > 0][:8],
+            "outflow": [item for item in ordered if item["net"] < 0][:8]}
+
+
+def _local_clock(stamp):
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M") if moment.tzinfo else None
 
 
 def _round(value, digits=2):
@@ -82,6 +102,10 @@ class DashboardService:
         self._live_lock = Lock()
         self._live = None
         self._live_at = 0.0
+        self._flow_codes = ()
+        self._flow_live = None
+        self._flow_live_at = 0.0
+        self._flow_lock = Lock()
         self.rebuild()
 
     # ------------------------------------------------------------ offline sync
@@ -405,19 +429,15 @@ class DashboardService:
                 days.setdefault(day, {})[row.get("ts_code")] = {
                     "code": row.get("ts_code"), "name": row.get("name"), "net": net,
                     "pct": _round(_number(row.get("net_amount_rate")))}
-        placeholder = {"placeholder": True, "reason": "盘中实时板块资金流尚未接入，下面显示最近交易日盘后数据"}
         if not days:
-            return {"live": placeholder, "latest": None, "month": None,
+            return {"latest": None, "month": None,
                     "reason": self._missing_reason("flow:industry", "moneyflow_ind_dc")}
-
-        def block(entries, **meta):
-            ordered = sorted(entries, key=lambda item: item["net"])
-            return {**meta, "total": len(entries), "totalNet": sum(item["net"] for item in entries),
-                    "inflow": [item for item in reversed(ordered) if item["net"] > 0][:8],
-                    "outflow": [item for item in ordered if item["net"] < 0][:8]}
-
+        block = flow_block
         ordered_days = sorted(days)
         latest_day = ordered_days[-1]
+        # rt_sector_flow stores Tushare-style codes (BK1032.DC) whatever form the daily rows use.
+        self._flow_codes = tuple(sorted({code if code.endswith(".DC") else f"{code}.DC"
+                                         for code in days[latest_day] if code}))
         month_days = ordered_days[-30:]
         totals = {}
         for day in month_days:
@@ -425,12 +445,52 @@ class DashboardService:
                 entry = totals.setdefault(code, {"code": code, "name": item["name"], "net": 0.0})
                 entry["net"] += item["net"]
                 entry["name"] = item["name"] or entry["name"]
-        return {"live": placeholder, "latest": block(list(days[latest_day].values()), asOf=latest_day),
+        return {"latest": block(list(days[latest_day].values()), asOf=latest_day),
                 "month": block(list(totals.values()), asOf=latest_day, days=len(month_days),
                                range=f"{month_days[0]} ~ {month_days[-1]}"),
                 "updatedAt": self.refreshed_at}
 
     # ------------------------------------------------------------ realtime
+
+    def flow_live(self):
+        """Intraday board flow from rt_sector_flow, read in batches of 20 codes (the API's limit) for the
+        boards of the latest after-close day. Shared by all visitors like ``live``."""
+        if not self._flow_lock.acquire(blocking=self._flow_live is None):
+            return self._flow_live
+        try:
+            ttl = LIVE_SECONDS if sector_flow_open(datetime.now(timezone.utc)) else FLOW_IDLE_SECONDS
+            if self._flow_live is not None and time.monotonic() - self._flow_live_at < ttl:
+                return self._flow_live
+            self._flow_live = self._read_flow_live()
+            self._flow_live_at = time.monotonic()
+            return self._flow_live
+        finally:
+            self._flow_lock.release()
+
+    def _read_flow_live(self):
+        codes = self._flow_codes
+        if not codes:
+            return {"placeholder": True, "reason": "还没有盘后板块名单（moneyflow_ind_dc），盘中资金流无从对照"}
+        rows = []
+        for offset in range(0, len(codes), FLOW_LIVE_BATCH):
+            try:
+                body = self.client.realtime(FLOW_LIVE_DATASET, list(codes[offset:offset + FLOW_LIVE_BATCH]))
+            except UpstreamError as exc:
+                if exc.status == 503:
+                    continue
+                reason = "看板账号未授权 rt_sector_flow" if exc.status == 403 else f"读取失败：{exc}"
+                return {"placeholder": True, "reason": reason}
+            except httpx.HTTPError as exc:
+                return {"placeholder": True, "reason": f"读取失败：{type(exc).__name__}"}
+            rows += body.get("rows", [])
+        entries = [{"code": row.get("ts_code"), "name": row.get("name"), "net": net,
+                    "pct": _round(_number(row.get("net_amount_rate")))}
+                   for row in rows if (net := _number(row.get("net_amount"))) is not None]
+        if not entries:
+            return {"placeholder": True, "reason": "盘中快照暂无数据（运营站未开启采集或上游不可用）"}
+        stamps = sorted(str(row.get("source_time") or row.get("collected_at") or "") for row in rows)
+        return flow_block(entries, asOf=_local_clock(stamps[-1]), stale=all(row.get("stale") for row in rows),
+                          missing=len(codes) - len(entries))
 
     def live(self):
         if not self._live_lock.acquire(blocking=self._live is None):
@@ -478,7 +538,8 @@ class DashboardService:
                                        "min_date": (self.catalog.get(dataset) or {}).get("min_date"),
                                        "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                              for dataset in OFFLINE_DATASETS},
-                "realtime": {dataset: list(codes.values()) for dataset, codes in REALTIME_SOURCES.items()},
+                "realtime": {**{dataset: list(codes.values()) for dataset, codes in REALTIME_SOURCES.items()},
+                             FLOW_LIVE_DATASET: list(self._flow_codes)},
                 "series": series}
 
 
@@ -611,7 +672,10 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
 
     @app.get("/api/flow")
     def flow(request: Request):
-        return payload(request, "flow")
+        body = payload(request, "flow")
+        if body.get("placeholder"):
+            return body
+        return {**body, "live": request.app.state.service.flow_live()}
 
     @app.get("/api/live")
     def live(request: Request):

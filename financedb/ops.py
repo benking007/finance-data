@@ -30,6 +30,7 @@ from .ingest import (
 )
 from .realtime import REALTIME_INTERVAL, initialize_realtime, realtime_request_settings, update_realtime
 from .realtime_precious import precious_enabled, precious_open, update_precious
+from .realtime_sector_flow import sector_flow_enabled, sector_flow_open, update_sector_flow
 from .realtime_sina import global_quote_enabled, update_global_quote
 from .realtime_tencent import global_index_open, tencent_enabled, update_global_index
 from .realtime_sessions import realtime_schedule
@@ -2418,18 +2419,19 @@ class JobManager:
                 precious = precious_enabled() and precious_open(now)
                 global_indexes = tencent_enabled() and global_index_open(now)
                 global_quotes = global_quote_enabled()
+                sector_flow = sector_flow_enabled() and sector_flow_open(now)
                 with self._lock:
                     if cancelled():
                         continue
                     manual = self._realtime_state["status"] == "queued"
-                    if manual or scopes or precious or global_indexes or global_quotes:
+                    if manual or scopes or precious or global_indexes or global_quotes or sector_flow:
                         self._realtime_state.update(status="running", started_at=timestamp(),
                                                     trigger="manual" if manual else "automatic", message=None)
                     elif missing_calendars:
                         self._realtime_state.update(status="calendar_unavailable", message="交易日历待同步，可手动刷新。")
                     else:
                         self._realtime_state.update(status="closed", message="当前为休市时段，可手动刷新。")
-                if not manual and not scopes and not precious and not global_indexes and not global_quotes:
+                if not (manual or scopes or precious or global_indexes or global_quotes or sector_flow):
                     continue
                 if initialized_store is not store:
                     initialize_realtime(store)
@@ -2446,6 +2448,8 @@ class JobManager:
                     reports.append(update_global_index(store))
                 if global_quotes and not cancelled():
                     reports.append(update_global_quote(store))
+                if (sector_flow or (manual and sector_flow_enabled())) and not cancelled():
+                    reports.append(update_sector_flow(store))
                 committed = any(item.get("rows", 0) for item in reports)
                 outcomes = {item["status"] for item in reports}
                 if outcomes == {"closed"}:

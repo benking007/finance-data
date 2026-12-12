@@ -211,8 +211,16 @@ class DashboardServiceTest(unittest.TestCase):
             pcts = [item["pct"] for item in industry["items"]]
             self.assertEqual(pcts, sorted(pcts, reverse=True))
 
-            flow = browser.get("/api/flow").json()
-            self.assertTrue(flow["live"]["placeholder"])
+            with patch("financedb.dashboard.FLOW_LIVE_BATCH", 4):
+                before = service.client.requests
+                flow = browser.get("/api/flow").json()
+                self.assertEqual(service.client.requests - before, 3)
+                browser.get("/api/flow")
+                self.assertEqual(service.client.requests - before, 3)
+            live = flow["live"]
+            self.assertEqual((live["total"], live["missing"], live["stale"]), (9, 1, False))
+            self.assertEqual([item["code"] for item in live["inflow"][:2]], ["BK0428.DC", "BK0427.DC"])
+            self.assertEqual(live["outflow"][0]["code"], "BK1207.DC")
             self.assertEqual(flow["latest"]["asOf"], self.days[-1].isoformat())
             self.assertEqual(flow["latest"]["total"], 10)
             self.assertEqual(flow["month"]["days"], 30)
@@ -351,6 +359,9 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertIn("sse", live["quotes"])
             self.assertNotIn("gold", live["quotes"])
             self.assertEqual({item["dataset"] for item in live["errors"]}, {"rt_global_idx", "rt_precious", "rt_global_quote"})
+            browser.app.state.service.refresh()
+            self.assertEqual(browser.get("/api/flow").json()["live"],
+                             {"placeholder": True, "reason": "看板账号未授权 rt_sector_flow"})
 
     def test_pages_headers_and_transport(self):
         with self.dashboard() as browser:
