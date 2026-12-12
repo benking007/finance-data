@@ -107,6 +107,8 @@ PR #2，合并提交 `06628736`。
 | `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
 | `dc_concept_cons` | 东财概念题材成分。整日触顶 3000 行时按当日 `dc_concept` 的 `theme_code` 逐题材补采 | `dc_member` |
 
+`ccass_hold_detail` 业务键 `trade_date`、`ts_code`、`col_participant_id`。同意披露的投资者户口持有人（个人或公司）在港交所只列名称、没有参与者编号，这类行的 `col_participant_id` 写成 `IP:` 加名称（NFKC、连续空白收成一个、转大写），`col_participant_name` 保留上游原文；编号和名称都为空的行不入库，记 WARN `data.unidentified_row_dropped`。真实参与者编号是一个字母加五位数字，不会以 `IP:` 开头。
+
 自选和产品详情回复（Project 存储 `docs/watchlist-detail-reply.md` 第 6 项）又补了一张：
 
 | id | 标题 | 不并进 |

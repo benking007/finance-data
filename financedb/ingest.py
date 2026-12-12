@@ -1304,6 +1304,37 @@ def _merge_ccass_names(kept, row):
     return True
 
 
+def _fill_key_fallbacks(profile, fallbacks, row):
+    """Give rows without a key value a stable key built from another column.
+
+    CCASS lists consenting Investor Participants by name with no participant
+    ID. The prefix cannot occur in a real ID (one letter and five digits), and
+    the normalized name keeps the key the same across days and split requests.
+    A row with neither value cannot be identified; it is left out with a WARN.
+    """
+    for name, fallback in fallbacks.items():
+        value = row.get(name)
+        if isinstance(value, str) and value.strip():
+            continue
+        if value is not None and not isinstance(value, str):
+            continue
+        source = row.get(fallback["field"])
+        label = _ccass_name(source).upper() if isinstance(source, str) else ""
+        if label:
+            row[name] = fallback["prefix"] + label
+            continue
+        dataset = profile.get("id") or profile.get("api_name")
+        identity = {field: row.get(field) for field in profile.get("key", ()) if field != name}
+        ops_log.emit(
+            "data.unidentified_row_dropped", "WARN", kind="data",
+            message=f"{dataset} 有一行 {name} 和 {fallback['field']} 都为空，无法识别，不入库"
+                    f"（{', '.join(f'{field}={value}' for field, value in identity.items())}）",
+            detail={"dataset_id": dataset, "row": dict(row)},
+        )
+        return False
+    return True
+
+
 def _same_key_conflict(keys, identity, previous, row):
     """Only key values and column names: the message lands in checkpoints and the ops log."""
     key_text = ", ".join(f"{name}={str(value)[:64]}" for name, value in zip(keys, identity))
@@ -1364,6 +1395,7 @@ def _validated_rows(
     result = []
     keys = profile.get("key", [])
     required_fields = request.get("required_row_fields", ())
+    key_fallbacks = profile.get("key_fallbacks", {})
     nullable_keys = set(profile.get("nullable_keys", ()))
     required_keys = set(keys) - nullable_keys
     optional_keys = nullable_keys.intersection(request.get("optional_response_fields", ()))
@@ -1392,6 +1424,8 @@ def _validated_rows(
             value = row.get(name)
             if value is None or (isinstance(value, str) and not value.strip()):
                 row[name] = None
+        if key_fallbacks and not _fill_key_fallbacks(profile, key_fallbacks, row):
+            continue
         missing_keys = [name for name in keys if name not in row or (
             name in required_keys and row[name] in (None, "")
         )]
