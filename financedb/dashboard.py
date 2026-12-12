@@ -36,6 +36,9 @@ HEAD_GRACE_DAYS = 31
 # Cached days further apart than this are a hole (a backfill that landed after the cache was filled).
 GAP_DAYS = 31
 MAX_GAPS_PER_PROBE = 5
+# A one-year read of yc_cb answers within the public API's query wait on production; the full history does not.
+FETCH_WINDOW_DAYS = 366
+OPEN_END = "9999-12-31"
 DEFAULT_REFRESH_SECONDS = 600
 FLOW_LIVE_DATASET = "rt_sector_flow"
 FLOW_LIVE_BATCH = 20
@@ -152,9 +155,15 @@ class DashboardService:
             state = self.cache.state(spec.key)
             if state.get("head_floor") == floor and self._recently_seen(state, latest, now):
                 return
-            if self._fetch(spec, floor, None, latest, now, replace_from=floor, floor=floor) is not None:
-                self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
-                self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
+            try:
+                self._fetch_range(spec, floor, None, floor=floor)
+            except (UpstreamError, httpx.HTTPError) as exc:
+                LOGGER.warning("dashboard sync %s failed: %s", spec.key, exc)
+                self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
+                return
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
+            self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
+            self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
             return
         self._fill_head(spec, floor, catalog_min, latest, now)
         self._fill_gaps(spec, floor, info.get("row_count"), latest, now)
@@ -174,15 +183,19 @@ class DashboardService:
             return self.history_start
         return (self.today() - timedelta(days=round(365.25 * spec.years))).isoformat()
 
+    def _read(self, spec, start, end):
+        rows = []
+        for row in self.client.rows(spec.dataset, code=spec.code, start=_compact(start),
+                                    end=None if end is None else _compact(end), fields=spec.fields):
+            day = iso_day(row.get(spec.date_field))
+            if day is None or day < start or (end and day > end) or (spec.keep and not spec.keep(row)):
+                continue
+            rows.append((day, "|".join(str(row.get(name)) for name in spec.ident), row))
+        return rows
+
     def _fetch(self, spec, start, end, latest, now, *, replace_from, floor):
         try:
-            rows = []
-            for row in self.client.rows(spec.dataset, code=spec.code, start=_compact(start),
-                                        end=None if end is None else _compact(end), fields=spec.fields):
-                day = iso_day(row.get(spec.date_field))
-                if day is None or day < start or (end and day > end) or (spec.keep and not spec.keep(row)):
-                    continue
-                rows.append((day, "|".join(str(row.get(name)) for name in spec.ident), row))
+            rows = self._read(spec, start, end)
         except (UpstreamError, httpx.HTTPError) as exc:
             LOGGER.warning("dashboard sync %s failed: %s", spec.key, exc)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
@@ -194,13 +207,48 @@ class DashboardService:
             self.cache.merge_rows(spec.key, rows, start=start, end=end, keep_from=floor)
         return rows
 
+    def _windows(self, start, end):
+        """Newest-first ranges of at most ``FETCH_WINDOW_DAYS`` covering ``start``..``end`` (``None`` stays open)."""
+        last = date.fromisoformat(end) if end else max(self.today(), date.fromisoformat(start))
+        first = date.fromisoformat(start)
+        windows = []
+        while last >= first:
+            begin = max(first, last - timedelta(days=FETCH_WINDOW_DAYS - 1))
+            windows.append((begin.isoformat(), last.isoformat()))
+            last = begin - timedelta(days=1)
+        if end is None:
+            windows[0] = (windows[0][0], None)
+        return windows
+
+    def _fetch_range(self, spec, start, end, *, floor):
+        """Merge ``start``..``end`` (``None``: up to the latest row) into the cache; raises when a read fails.
+
+        One API query sorts its whole date range before returning the first page, so a long range of a
+        wide table (``yc_cb`` keeps every curve term) can outlast the API's query wait and come back as a
+        503. Such a range is read again in ``FETCH_WINDOW_DAYS`` windows, newest first, each merged as it
+        arrives, so a failed attempt still moves the first cached day back and the next one resumes there.
+        """
+        try:
+            rows = self._read(spec, start, end)
+        except UpstreamError as exc:
+            windows = self._windows(start, end)
+            if exc.status != 503 or len(windows) < 2:
+                raise
+            LOGGER.info("dashboard sync %s: %s, reading %d windows", spec.key, exc, len(windows))
+            for first, last in windows:
+                self.cache.merge_rows(spec.key, self._read(spec, first, last), start=first,
+                                      end=last or OPEN_END, keep_from=floor)
+            return
+        self.cache.merge_rows(spec.key, rows, start=start, end=end or OPEN_END, keep_from=floor)
+
     def _fill_head(self, spec, floor, catalog_min, latest, now):
         """Read history older than the cache once the platform has it (for example after a backfill).
 
         A probe reads everything between the floor and the first cached day. It runs when the history
         start moves, when the catalog's ``min_date`` changes, or at most once every
         ``HEAD_RECHECK_SECONDS`` while the cache still starts after the floor (a backfill of one code
-        does not move the table's ``min_date``).
+        does not move the table's ``min_date``). A failed probe waits as long as an empty one; its error
+        stays in ``head_error`` because the tail sync clears ``error``.
         """
         state = self.cache.state(spec.key)
         first = self.cache.first_day(spec.key)
@@ -214,8 +262,13 @@ class DashboardService:
         if not moved and now - (state.get("head_checked_at") or 0) < HEAD_RECHECK_SECONDS:
             return
         end = (date.fromisoformat(first) - timedelta(days=1)).isoformat()
-        if self._fetch(spec, floor, end, latest, now, replace_from=floor, floor=floor) is not None:
-            self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
+        try:
+            self._fetch_range(spec, floor, end, floor=floor)
+        except (UpstreamError, httpx.HTTPError) as exc:
+            LOGGER.warning("dashboard head fill %s failed: %s", spec.key, exc)
+            self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now, error=str(exc))
+            return
+        self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
 
     def gaps(self, key):
         """Holes longer than ``GAP_DAYS`` between cached days, as inclusive (first, last) missing days."""
@@ -246,10 +299,15 @@ class DashboardService:
             return
         longest = sorted(holes, key=lambda hole: date.fromisoformat(hole[0]) - date.fromisoformat(hole[1]))
         longest = longest[:MAX_GAPS_PER_PROBE]
+        error = None
         for first, last in sorted(longest):
-            if self._fetch(spec, first, last, latest, now, replace_from=first, floor=floor) is None:
+            try:
+                self._fetch_range(spec, first, last, floor=floor)
+            except (UpstreamError, httpx.HTTPError) as exc:
+                LOGGER.warning("dashboard gap fill %s failed: %s", spec.key, exc)
+                error = str(exc)
                 break
-        self.cache.set_gap(spec.key, checked_at=now, row_count=row_count)
+        self.cache.set_gap(spec.key, checked_at=now, row_count=row_count, error=error)
 
     def _industry_spec(self, code):
         return SeriesSpec(f"industry:{code}", "industry_peer_valuation", None, INDUSTRY_FIELDS, code=code,
@@ -575,7 +633,9 @@ class DashboardService:
             series[spec.key] = {"dataset": spec.dataset, "first_day": self.cache.first_day(spec.key),
                                 "last_day": self.cache.last_day(spec.key), "error": state.get("error"),
                                 "head_checked_at": state.get("head_checked_at"),
+                                "head_error": state.get("head_error"),
                                 "gap_checked_at": state.get("gap_checked_at"),
+                                "gap_error": state.get("gap_error"),
                                 "gaps": self.gaps(spec.key)[:MAX_GAPS_PER_PROBE]}
         return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
                 "history_start": self.history_start,

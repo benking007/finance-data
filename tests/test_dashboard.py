@@ -11,8 +11,8 @@ from financedb.accounts import Accounts
 from financedb.catalog import load_profiles
 from financedb.dashboard import create_dashboard, dashboard_settings
 from financedb.dashboard_data import (
-    OFFLINE_DATASETS, PublicApiClient, annual_vol, deviation_block, holding_block, max_drawdown, pct_rank, portfolio,
-    position_block, spark, trend_block,
+    OFFLINE_DATASETS, PublicApiClient, UpstreamError, annual_vol, deviation_block, holding_block, iso_day, max_drawdown,
+    pct_rank, portfolio, position_block, spark, trend_block,
 )
 from financedb.public_api import create_public_api
 from financedb.public_cli import ROLE_PORTS
@@ -383,6 +383,65 @@ class DashboardServiceTest(unittest.TestCase):
                 service.refresh()
                 self.assertEqual(reads.count("XAUUSD.FXCM"), expected)
             self.assertEqual(service.gaps("close:gold"), [("2024-03-01", "2024-06-30")])
+
+    @staticmethod
+    def slow_wide_reads(service, *, unreadable_before=None):
+        """Answer yc_cb like production: a read spanning more than a year times out with a 503."""
+        reads, rows = [], service.client.rows
+
+        def reading(dataset, **options):
+            if dataset == "yc_cb":
+                first = date.fromisoformat(iso_day(options["start"]))
+                last = date.fromisoformat(iso_day(options["end"])) if options.get("end") else service.today()
+                reads.append((first, last))
+                if (last - first).days > 366 or (unreadable_before and first < unreadable_before):
+                    raise UpstreamError(503, "query_timeout", "数据库查询超时，请稍后重试")
+            return rows(dataset, **options)
+
+        service.client.rows = reading
+        return reads
+
+    def test_wide_history_that_times_out_is_read_in_yearly_windows(self):
+        # Production on 2026-12-12: yield:cn started 2025-11-27 and its head fill never succeeded.
+        recent = (self.end - timedelta(days=300)).isoformat()
+        with self.dashboard(history_start=recent) as browser:
+            browser.app.state.service.refresh()
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.today = lambda: self.end
+            reads = self.slow_wide_reads(service)
+            service.refresh()
+            state = service.cache.state("yield:cn")
+            self.assertIsNone(state["head_error"])
+            self.assertIsNotNone(state["head_checked_at"])
+            self.assertLessEqual(service.cache.first_day("yield:cn"), (self.end - timedelta(days=795)).isoformat())
+            self.assertEqual(service.gaps("yield:cn"), [])
+            self.assertTrue(all((last - first).days <= 366 for first, last in reads[1:]))
+
+    def test_failed_head_fill_waits_a_day_and_keeps_its_error(self):
+        recent = (self.end - timedelta(days=300)).isoformat()
+        with self.dashboard(history_start=recent) as browser:
+            browser.app.state.service.refresh()
+        clock = [1_000_000.0]
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.today = lambda: self.end
+            service.clock = lambda: clock[0]
+            reads = self.slow_wide_reads(service, unreadable_before=self.end - timedelta(days=700))
+            service.refresh()
+            # The newest window still landed, so the next attempt starts from there.
+            first = service.cache.first_day("yield:cn")
+            self.assertLess(first, (self.end - timedelta(days=600)).isoformat())
+            status = browser.get("/api/status").json()["series"]["yield:cn"]
+            self.assertEqual((status["error"], status["head_error"]), (None, "数据库查询超时，请稍后重试"))
+
+            older = [read for read in reads if read[0].isoformat() < recent]
+            clock[0] += 600
+            service.refresh()
+            self.assertEqual(len([read for read in reads if read[0].isoformat() < recent]), len(older))
+            clock[0] += 86400
+            service.refresh()
+            self.assertGreater(len([read for read in reads if read[0].isoformat() < recent]), len(older))
 
     def test_cache_created_before_the_upgrade_is_migrated(self):
         import sqlite3
