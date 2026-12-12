@@ -36,7 +36,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 用户 2026-12-08 定的硬规则：生产上的采集、历史回刷、派生指标计算都只在数据运营工作台（`/operations`）做，工作台里看得到、停得了、能从检查点续跑。任何 agent 或终端都不处理生产数据。回复和文档里不写在生产终端跑 `ingest`、`init`、`import-*`、`migrate`、`build-release`、`public-grant`、`public-admin` 的步骤，也不在终端直接调用 `run_ingestion`。命令行只用于本地开发库。
 
 - 生产部署：`FINANCEDB_DATABASE_URL` 指向本机私有库 `sqlite:////var/lib/finance-data/private-v2.sqlite3`，里面只有运营账号、加密凭据和已保存的目标库设置。业务库是工作台保存的 MySQL（`targets.DatabaseTargets`），密码用私有库旁的 `<库文件>.credentials.key` 解密，只有 finance-data 用户读得到。命令行默认就连这个私有库，从来不会代入工作台保存的 MySQL。
-- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`；代码迁移 `POST /ops/code-migrations/{id}/preview|start|stop`（见下文「代码迁移」）。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
+- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`POST /ops/table-jobs/batch`（「全部立即更新」，见下文「按状态筛选和批量立即更新」）、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`；代码迁移 `POST /ops/code-migrations/{id}/preview|start|stop`（见下文「代码迁移」）。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
 - 防护（不要拆）：`targets.workbench_owner(url)` 判断一个库归不归工作台管。判断依据有三条：SQLite 文件旁有 `.credentials.key`；`operation_state` 里存了 `database_target`；或者有 `tushare_token`、`job_history`、`schedule` 记录。`__main__.WRITE_COMMANDS`（`init`、`demo`、`ingest`、`import-tick`、`import-fin-data-history`、`migrate`、`build-release`）碰到这种库，或 `--target-url` 指向这种库，都报 `WorkbenchOnly` 并退出 1。`status` 对这种库只读，不建表。`run_ingestion` 入口也会检查：只有 `JobManager` 的任务线程和实时线程设置了 `targets.WORKBENCH_JOB`，其他调用者写这种库都会被拒。测试要往工作台库里预置数据时，先写数据再保存 Token，或者在 `WORKBENCH_JOB` 上下文里写。
 - 本地开发：用 `--database-url` 指向一个单独的开发库，例如 `sqlite:///data/dev.sqlite3`。和本地 `serve` 共用的库一旦有工作台记录，命令行也会拒绝写入。
 - 库结构升级（`init`）、跨库复制（`migrate`）、发布库（`build-release`）、fin-data 历史导入（`import-fin-data-history`）在工作台里还没有入口，生产上要做时先问用户，不要在终端绕过。
@@ -81,6 +81,17 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 接口：`GET /ops/settings`（管理员）返回 `settings`、`risks`、`resources`、`restart_pending`、`discarded`；`PUT /ops/settings`（管理员、同源、非演示库）body 是 `{"values": {键: 整数或 null}, "confirm": false}`。
 - 只有 `serve` 的工作台读界面值。命令行 `ingest` 和公开站进程只读环境变量。
 - 测试见 `tests/test_ops_settings.py`。
+
+### 按状态筛选和批量立即更新（工作台）
+
+用户 2026-12-12 提的需求：「数据表定时增量」卡片按每张表最近一次运行的状态筛选，找出失败或停止的表后批量重新更新。
+
+- 状态：`/ops/state` 的每行 `table_schedules` 带 `run_state`，由 `ops.table_run_state` 按 `TABLE_RUN_STATES` 归类：`success`（complete、done、empty、skipped）、`partial`、`failed`（failed、blocked、unsupported，以及没登记的状态）、`stopped`（cancelled、interrupted）、`running`（running、stopping）、`queued`（queued、starting，也包括到期待启动的行）、`never`（没有运行记录）。正在跑的任务里看这张表自己的进度。行上显示「等待 Token」时，`run_state` 仍按上一次的结果算。新加任务状态时同步改 `TABLE_RUN_STATES`。
+- 页面：状态是一排可多选的按钮，每个按钮旁边是表数；数字按分类、更新方式、查找三个条件过滤后的结果来算，和点下去看到的行数一致。筛选逻辑在 `financedb/static/table-schedule-filter.js`（`tableScheduleFilter`，比 `app.js` 先加载，也能在 node 里 `require`）。四个条件都写进 `/operations` 的查询串（`tables_category`、`tables_kind`、`tables_q`、`tables_status`，用 `history.replaceState`），刷新后保留，也可以把链接发给别人。`tables_category` 为空表示全部分类，没有这个参数时用默认分类。
+- 「全部立即更新（N）」：N 是筛选结果里没有 `active_job_id`、也没有 `start_blocked` 的表。点了先弹 `<dialog>` 确认，写明表数、筛选条件、前 8 张表和当前任务名额，确认后才发 `POST /ops/table-jobs/batch {"dataset_ids": [...]}`（管理员、同源、非演示库，最多 2000 张）。
+- 并发保护不绕开：`JobManager.start_table_jobs` 按快、慢通道各调一次 `_launch_table_jobs(..., manual=True)`，和定时批次走同一条路：每个批次算一个任务，经过 `_admit` 排队，任务上限照常有效；每张表经过 `_hold_dataset`，同表互斥、宽表名额、遇到历史任务记为 `blocked` 都照旧。已在运行或排队的表、所在通道正忙的表（快任务同一时间只跑一个）不提交，列在返回的 `batch.skipped` 里；一张都没提交时报 409。手动批次不计入定时重试的 `attempts`。
+- 批次里有多张表时不带 `refresh_dataset`，当前名录和名单表照定时批次的规则判断要不要重新拉快照；要强制重拉某一张，用这一行的「立即更新」。批次只有一张表时和单行按钮一样。
+- 测试见 `tests/test_table_schedule_filter.py`（状态归类、名额排队、同表跳过、表锁、HTTP 权限，以及用 node 跑的筛选脚本测试，没装 node 时跳过）。
 
 ## 运营日志
 
