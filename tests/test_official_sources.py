@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import httpx
 
+from financedb import official_sources
 from financedb.__main__ import database_command
 from financedb.catalog import catalog_snapshot, load_profiles
 from financedb.ingest import RequestError, plan_partitions, run_ingestion
@@ -411,11 +412,60 @@ class OfficialSourceTest(unittest.TestCase):
 
         client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
         self.addCleanup(client.close)
-        with patch("financedb.official_sources._wait"):
+        picked = []
+        choose = client._cfets_client
+
+        def track(*, direct_ipv4=False):
+            picked.append(direct_ipv4)
+            return choose(direct_ipv4=direct_ipv4)
+
+        with patch("financedb.official_sources._wait"), patch.object(client, "_cfets_client", track):
             response = client._send("cn_cfets_valuation", "POST", "https://www.chinamoney.org.cn/ags/ms/x", content=b"")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(seen, ["www.chinamoney.org.cn"] * 2)
+        self.assertEqual(picked, [False, True])
         self.assertEqual(client.dataset_metrics("cn_cfets_valuation")["retries"], 1)
+
+    def test_persistent_misdirected_request_names_the_answering_hop(self):
+        from financedb.official_next import _require
+
+        def respond(request):
+            return httpx.Response(421, headers={"Server": "squid/5.7", "Via": "1.1 gw (squid/5.7)"}, text="no")
+
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        self.addCleanup(client.close)
+        with patch("financedb.official_sources._wait"):
+            response = client._send("cn_cfets_valuation", "POST", "https://www.chinamoney.org.cn/ags/ms/x", content=b"")
+        self.assertEqual(response.status_code, 421)
+        self.assertIsNotNone(client._cfets_direct)
+        with self.assertRaises(RequestError) as caught:
+            _require(response, "货币网")
+        message = str(caught.exception)
+        self.assertIn("货币网 HTTP 421", message)
+        self.assertIn("Server squid/5.7", message)
+        self.assertIn("Via 1.1 gw (squid/5.7)", message)
+        self.assertIn("未经代理", message)
+
+    def test_misdirected_fallback_binds_ipv4_and_ignores_environment_proxies(self):
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:3128", "NO_PROXY": ""}):
+            client = OfficialClient()
+            self.addCleanup(client.close)
+            default = client._cfets_client()
+            direct = client._cfets_client(direct_ipv4=True)
+            url = "https://www.chinamoney.org.cn/ags/ms/x"
+            self.assertTrue(official_sources._env_proxied(url))
+        self.assertIs(client._cfets_client(direct_ipv4=True), direct)
+        self.assertIsNot(default, direct)
+        self.assertTrue(default._mounts, "the normal client still honours HTTPS_PROXY")
+        self.assertEqual(direct._mounts, {})
+        self.assertEqual(direct._transport._pool._local_address, "0.0.0.0")
+        self.assertEqual(direct._transport._pool._max_keepalive_connections, 0)
+
+    def test_misdirected_detail_without_headers_or_peer(self):
+        response = httpx.Response(421)
+        self.assertEqual(official_sources.misdirected_detail(response, None, proxied=True), "对端地址未知，经环境变量代理")
+        self.assertEqual(official_sources.misdirected_detail(response, "240e:e5:8f06::7", proxied=False),
+                         "对端 240e:e5:8f06::7，未经代理")
 
     def test_sec_pace_is_shared_by_every_client_in_the_process(self):
         from financedb import official_sources

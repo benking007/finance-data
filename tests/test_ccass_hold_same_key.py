@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from financedb.catalog import load_profiles
 from financedb.ingest import run_ingestion
-from financedb.storage import Store
+from financedb.storage import PAGINATION_VERIFIED_MESSAGE, Store
 
 
 DAY = "2026-04-29"
@@ -59,6 +59,18 @@ class CappedNameClient:
             matched = [row for row in self.rows if row["ts_code"] == params["ts_code"]]
             return matched
         return matched[:profile["row_limit"]]
+
+
+class OverCapClient:
+    """The unpaged response is the whole day and is longer than the configured cap."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def query(self, profile, params, *, cancelled=None):
+        if "offset" in params:
+            return self.rows[params["offset"]:params["offset"] + params["limit"]]
+        return list(self.rows)
 
 
 class CcassHoldSameKeyTest(unittest.TestCase):
@@ -139,17 +151,32 @@ class CcassHoldSameKeyTest(unittest.TestCase):
         self.assertEqual(saved["00345.HK"]["hold_ratio"], "2.20")
         self.assertNotIn("\\", saved["00120.HK"]["name"])
 
-    def test_different_quantities_still_reject_the_whole_shard(self):
+    def test_different_quantities_drop_that_key_and_keep_the_day(self):
         plain = "COSMOPOL INT'L"
         rows = [
             holding("00700.HK", "腾讯控股", shares="500"),
             holding("00120.HK", plain.replace("'", ESCAPED), shares="1000", nums="2", ratio="1.10"),
             holding("00120.HK", plain, shares="1001", nums="2", ratio="1.10"),
         ]
-        report = self.collect(FixedClient(rows))
-        self.assertEqual(report["status"], "failed", report)
-        self.assertIn("业务键相同", report["message"])
-        self.assertEqual(self.store.row_count("ccass_hold"), 0)
+        events = []
+        with patch("financedb.ingest.ops_log.emit",
+                   side_effect=lambda event, *args, **fields: events.append((event, args, fields))):
+            report = self.collect(FixedClient(rows))
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual([row["ts_code"] for row in self.stored()], ["00700.HK"])
+        checkpoint = self.store.list_partitions("ccass_hold")[0]
+        self.assertEqual(checkpoint["status"], "complete")
+        self.assertIn("已丢弃业务键冲突的记录", checkpoint["message"])
+        self.assertIn(f"trade_date={STAMP}, ts_code=00120.HK", checkpoint["message"])
+        self.assertIn("不同字段：shareholding", checkpoint["message"])
+        self.assertNotIn("1001", checkpoint["message"])
+        dropped = [(args, fields) for event, args, fields in events if event == "data.key_conflict_dropped"]
+        self.assertEqual(len(dropped), 1)
+        args, fields = dropped[0]
+        self.assertEqual(args, ("WARN",))
+        self.assertEqual(fields["kind"], "data")
+        self.assertEqual(fields["detail"]["key"], {"trade_date": STAMP, "ts_code": "00120.HK"})
+        self.assertEqual([row["shareholding"] for row in fields["detail"]["rows"]], ["1000", "1001"])
 
         self.store.close()
         self.store = Store("sqlite://")
@@ -157,12 +184,83 @@ class CcassHoldSameKeyTest(unittest.TestCase):
         self.store.initialize()
         other_count = [
             holding("00511.HK", "TVB", shares="1000", nums="5", ratio="1.00"),
+            holding("00700.HK", "腾讯控股", shares="9", nums="1", ratio="3.00"),
             holding("00511.HK", "電視廣播", shares="1000", nums="6", ratio="1.00"),
         ]
         report = self.collect(FixedClient(other_count))
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual([row["ts_code"] for row in self.stored()], ["00700.HK"])
+        self.assertIn("不同字段：hold_nums, name", self.store.list_partitions("ccass_hold")[0]["message"])
+
+    def test_same_quantities_in_both_orders_drop_the_key_whatever_comes_first(self):
+        first = holding("300302.SZ", "同有科技", day="20260630", shares="3000000", nums="12", ratio="0.62")
+        second = holding("300302.SZ", "OTHER SECURITY", day="20260630", shares="45000000", nums="31", ratio="9.10")
+        neighbour = holding("600000.SH", "浦發銀行", day="20260630", shares="7", nums="1", ratio="0.10")
+        for ordered in ((first, second), (second, first)):
+            with self.subTest(first=ordered[0]["name"]):
+                self.store.close()
+                self.store = Store("sqlite://")
+                self.addCleanup(self.store.close)
+                self.store.initialize()
+                report = self.collect(FixedClient([ordered[0], neighbour, ordered[1]]),
+                                      start="2026-06-30", end="2026-06-30")
+                self.assertEqual(report["status"], "complete", report)
+                self.assertEqual([row["ts_code"] for row in self.stored()], ["600000.SH"])
+                self.assertEqual(self.stored("300302.SZ"), [])
+                message = self.store.list_partitions("ccass_hold")[0]["message"]
+                self.assertIn("trade_date=20260630, ts_code=300302.SZ", message)
+                self.assertIn("不同字段：hold_nums, hold_ratio, name, shareholding", message)
+
+    def test_tables_without_the_flag_still_reject_the_whole_shard(self):
+        flagged = [key for key, profile in load_profiles().items() if profile.get("drop_conflicting_keys")]
+        self.assertEqual(flagged, ["ccass_hold"])
+        strict = {key: value for key, value in self.profile.items() if key != "drop_conflicting_keys"}
+        rows = [
+            holding("00700.HK", "腾讯控股", shares="500"),
+            holding("00120.HK", "COSMOPOL INT'L", shares="1000"),
+            holding("00120.HK", "COSMOPOL INT'L", shares="1001"),
+        ]
+        report = self.collect(FixedClient(rows), profiles={"ccass_hold": strict})
         self.assertEqual(report["status"], "failed", report)
-        self.assertIn("不同字段：hold_nums, name", report["message"])
+        self.assertIn("业务键相同", report["message"])
         self.assertEqual(self.store.row_count("ccass_hold"), 0)
+
+    def test_a_conflict_split_by_the_cap_is_dropped_in_the_code_child(self):
+        rows = [
+            holding("00120.HK", "COSMOPOL INT'L", shares="11", nums="2", ratio="1.10"),
+            holding("300302.SZ", "同有科技", shares="3000000", nums="12", ratio="0.62"),
+            holding("00345.HK", "VITASOY INT'L", shares="22", nums="3", ratio="2.20"),
+            holding("00001.HK", "长和", shares="33", nums="4", ratio="3.30"),
+            holding("300302.SZ", "OTHER SECURITY", shares="45000000", nums="31", ratio="9.10"),
+        ]
+        profile = self.profile | {"row_limit": 3}
+        profiles = {"hk_basic": self.profiles["hk_basic"], "ccass_hold": profile}
+        client = CappedNameClient(rows)
+        report = self.collect(client, datasets=("hk_basic", "ccass_hold"), profiles=profiles)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertIn(("ccass_hold", {"trade_date": STAMP, "ts_code": "300302.SZ"}), client.calls)
+        self.assertCountEqual([row["ts_code"] for row in self.stored()], DIRECTORY)
+        child = next(item for item in self.store.list_partitions("ccass_hold")
+                     if item["params"].get("ts_code") == "300302.SZ")
+        self.assertEqual(child["status"], "empty")
+        self.assertIn("ts_code=300302.SZ", child["message"])
+
+    def test_verified_pages_keep_the_exact_completion_message(self):
+        rows = [holding(f"{index:05d}.HK", "样本", shares=str(index)) for index in range(1, 6)]
+        rows.insert(2, holding("ETF67.HK", "安碩恆生科技", shares="1500000000", nums="30", ratio="80.00"))
+        rows.append(holding("ETF67.HK", "工銀南方中國", shares="7900000", nums="9", ratio="1.10"))
+        profile = self.profile | {"row_limit": 4}
+        events = []
+        with patch("financedb.ingest.ops_log.emit",
+                   side_effect=lambda event, *args, **fields: events.append(event)):
+            report = self.collect(OverCapClient(rows), profiles={"ccass_hold": profile})
+        self.assertEqual(report["status"], "complete", report)
+        checkpoint = self.store.list_partitions("ccass_hold")[0]
+        self.assertEqual(checkpoint["message"], PAGINATION_VERIFIED_MESSAGE)
+        self.assertEqual(self.store.row_count("ccass_hold"), 5)
+        self.assertEqual(self.stored("ETF67.HK"), [])
+        self.assertEqual(events.count("data.key_conflict_dropped"), 1)
+        self.assertIn("ETF67.HK", report["message"])
 
     def test_name_only_conflicts_keep_one_row_with_an_order_free_name(self):
         cases = {
@@ -209,7 +307,7 @@ class CcassHoldSameKeyTest(unittest.TestCase):
         saved = {row["ts_code"]: row for row in self.stored()}
         self.assertEqual(saved["00120.HK"]["name"], "COSMOPOL INT'L")
 
-    def test_etf67_quantity_conflict_keeps_those_seven_days_failed(self):
+    def test_etf67_quantity_conflict_drops_that_code_on_those_seven_days(self):
         self.assertEqual(len(ETF_DAYS), 7)
         for stamp in ETF_DAYS:
             with self.subTest(day=stamp):
@@ -227,27 +325,29 @@ class CcassHoldSameKeyTest(unittest.TestCase):
                     ),
                 ]
                 report = self.collect(FixedClient(rows), start=day, end=day)
-                self.assertEqual(report["status"], "failed", report)
-                self.assertIn("业务键相同", report["message"])
-                self.assertEqual(self.store.row_count("ccass_hold"), 0)
-                failed = self.store.list_partitions("ccass_hold")
-                self.assertEqual(len(failed), 1)
-                self.assertEqual(failed[0]["status"], "failed")
-                self.assertEqual(failed[0]["params"], {"trade_date": stamp})
-                self.assertIn(f"trade_date={stamp}, ts_code=ETF67.HK", failed[0]["message"])
-                self.assertIn("不同字段：hold_nums, hold_ratio, name, shareholding", failed[0]["message"])
-                self.assertNotIn(ETF_OTHER_SHARES[stamp], failed[0]["message"])
+                self.assertEqual(report["status"], "complete", report)
+                self.assertEqual([row["ts_code"] for row in self.stored()], ["00700.HK"])
+                saved = self.store.list_partitions("ccass_hold")
+                self.assertEqual(len(saved), 1)
+                self.assertEqual(saved[0]["status"], "complete")
+                self.assertEqual(saved[0]["params"], {"trade_date": stamp})
+                self.assertIn(f"trade_date={stamp}, ts_code=ETF67.HK", saved[0]["message"])
+                self.assertIn("不同字段：hold_nums, hold_ratio, name, shareholding", saved[0]["message"])
+                self.assertNotIn(ETF_OTHER_SHARES[stamp], saved[0]["message"])
 
-    def test_conflict_message_names_only_the_differing_columns(self):
+    def test_only_conflicting_codes_are_listed_once_the_day_completes(self):
         rows = [
             holding("00120.HK", "COSMOPOL INT'L", shares="1000"),
             holding("00120.HK", "COSMOPOL INT'L", shares="1001"),
         ]
         report = self.collect(FixedClient(rows))
-        self.assertEqual(report["status"], "failed", report)
-        message = self.store.list_partitions("ccass_hold")[0]["message"]
-        self.assertIn(f"trade_date={STAMP}, ts_code=00120.HK", message)
-        self.assertTrue(message.endswith("不同字段：shareholding）"), message)
+        self.assertEqual(report["status"], "complete", report)
+        checkpoint = self.store.list_partitions("ccass_hold")[0]
+        self.assertEqual(checkpoint["status"], "empty")
+        self.assertEqual(
+            checkpoint["message"],
+            f"已丢弃业务键冲突的记录（trade_date={STAMP}, ts_code=00120.HK；不同字段：shareholding）",
+        )
 
 
 if __name__ == "__main__":

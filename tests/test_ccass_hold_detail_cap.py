@@ -130,10 +130,28 @@ class CcassHoldDetailCapTest(unittest.TestCase):
         self.assertNotEqual(self.parent()["status"], "complete")
         self.assertEqual(self.stored(), [])
 
-    def test_failed_summary_day_rejects_a_capped_day(self):
-        # Two securities under one code: the summary shard fails, so its codes are no roster.
+    def test_code_dropped_from_the_summary_is_outside_the_detail_roster(self):
+        # Two securities under one code: the summary day completes without that code,
+        # so a capped detail sample that shows it cannot be certified.
         conflict = summary("00700.HK") | {"shareholding": "8000000", "hold_nums": "9"}
         client = CcassClient(self.holdings, [*self.summaries, conflict], cap=3)
+        report = self.collect(client)
+        self.assertNotEqual(report["status"], "complete", report)
+        summary_day = self.store.list_partitions("ccass_hold")[0]
+        self.assertEqual(summary_day["status"], "complete")
+        self.assertIn("ts_code=00700.HK", summary_day["message"])
+        failed = self.parent()
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("名录外 ts_code 共 1 个（00700.HK）", failed["message"])
+        self.assertEqual(client.detail_calls(), [{"trade_date": STAMP}])
+        self.assertEqual(self.stored(), [])
+
+    def test_failed_summary_day_rejects_a_capped_day(self):
+        client = CcassClient(self.holdings, self.summaries, cap=3)
+        self.profiles["ccass_hold"] = {key: value for key, value in self.profiles["ccass_hold"].items()
+                                       if key != "drop_conflicting_keys"}
+        conflict = summary("00700.HK") | {"shareholding": "8000000", "hold_nums": "9"}
+        client.summaries = [*self.summaries, conflict]
         report = self.collect(client)
         self.assertNotEqual(report["status"], "complete", report)
         failed = self.parent()
