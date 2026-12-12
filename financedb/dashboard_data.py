@@ -92,6 +92,24 @@ CREDIT_CURVES = (("credit:aaa", "mtn_aaa", "AAA"), ("credit:aaplus", "mtn_aaplus
 REPO_CODE = "FDR007"
 # Sector flow only shows the last 30 sessions, so it keeps a short rolling cache.
 FLOW_YEARS = 0.15
+# News only shows the latest headlines per asset, so the cache keeps about a week.
+NEWS_YEARS = 0.02
+NEWS_FIELDS = "news_id,pub_date,pub_time,title,url"
+NEWS_PER_ASSET = 3
+# Matched against titles after the NEWS_NOISE phrases are taken out.
+NEWS_KEYWORDS = {
+    "sse": ("A股", "沪指", "上证", "沪深两市", "两市"),
+    "hs300": ("A股", "沪深300", "沪深两市", "两市"),
+    "cyb": ("创业板", "A股", "两市"),
+    "nasdaq": ("美股", "纳指", "纳斯达克"),
+    "spx": ("美股", "标普", "道指"),
+    "gold": ("黄金", "金价"),
+    "bond": ("国债", "债市", "降准", "降息", "LPR", "逆回购"),
+    "oil": ("原油", "油价", "布伦特", "OPEC", "欧佩克"),
+    "btc": ("比特币", "加密货币", "BTC"),
+}
+# Phrases that contain a keyword without being about the asset (the newspaper 上证报, the holiday 黄金周).
+NEWS_NOISE = ("上证报", "上证e互动", "黄金周", "黄金时段", "黄金期")
 
 
 def series_specs():
@@ -123,6 +141,8 @@ def series_specs():
         specs += [SeriesSpec(f"ewpe:{asset}", "index_ew_pe", None, "ts_code,trade_date,pe_ttm_ew", code=INDEX_CODES[asset]),
                   SeriesSpec(f"pe:{asset}", "index_dailybasic", None, "ts_code,trade_date,pe_ttm", code=INDEX_CODES[asset])]
     specs.append(SeriesSpec("crowding", "a_turnover_concentration", None, "trade_date,top_share"))
+    specs.append(SeriesSpec("news", "sina_flash_news", NEWS_YEARS, NEWS_FIELDS, ident=("news_id",),
+                            date_field="pub_date", lookback_days=1))
     return specs
 
 
@@ -439,6 +459,21 @@ def crowding_block(points, sessions=20):
     return {"share": round(value, 2), "pct": pct_rank([item for _, item in points], value),
             "window": since_label(points), "avg20": round(sum(recent) / len(recent), 2),
             "chg20": None if base is None else round(value - base, 2), "date": day}
+
+
+def news_matches(rows, keywords, limit=NEWS_PER_ASSET):
+    """Latest headlines whose title mentions one of ``keywords``; ``rows`` must be newest first."""
+    found = []
+    for row in rows:
+        title = str(row.get("title") or "")
+        text = title
+        for phrase in NEWS_NOISE:
+            text = text.replace(phrase, " ")
+        if any(word in text for word in keywords):
+            found.append({"title": title, "time": str(row.get("pub_time") or "")[5:16], "url": row.get("url")})
+            if len(found) == limit:
+                break
+    return found
 
 
 def spark(points, size=240):

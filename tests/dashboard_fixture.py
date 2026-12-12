@@ -17,6 +17,20 @@ INDUSTRIES = [("801010.SI", "农林牧渔", 104), ("801080.SI", "电子", 496), 
 BOARDS = [("BK0428", "电力"), ("BK0427", "公用事业"), ("BK1201", "电子"), ("BK1207", "计算机"),
           ("BK1036", "半导体"), ("BK1326", "半导体设备"), ("BK1216", "医药生物"), ("BK1200", "电力设备"),
           ("BK0546", "玻璃玻纤"), ("BK1033", "电池")]
+# (days before the end date, clock, title). Headlines older than the dashboard's week are never shown.
+NEWS = [
+    (0, "10:05:00", "沪指午前震荡走高，两市成交额突破万亿元"),
+    (0, "09:40:00", "现货黄金站上 2400 美元，金价续创阶段新高"),
+    (0, "09:10:00", "上证报：多家券商上调全年展望"),
+    (0, "08:00:00", "黄金周临近，多地文旅预订升温"),
+    (1, "22:30:00", "美股三大指数集体高开，纳指涨超 1%"),
+    (1, "15:20:00", "国际油价走低，布伦特原油跌破 75 美元"),
+    (1, "14:00:00", "黄金ETF持仓连续三日增加"),
+    (1, "11:30:00", "央行开展 2000 亿元 7 天逆回购操作"),
+    (2, "08:15:00", "比特币一度跌破 9 万美元，加密货币全线走弱"),
+    (2, "07:00:00", "金价隔夜小幅回落"),
+    (20, "10:00:00", "欧佩克+宣布延长减产，原油大涨"),
+]
 
 
 def weekdays(end, years):
@@ -128,6 +142,14 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
             flow.append({"trade_date": compact(day), "content_type": "概念", "ts_code": "BK9999", "name": "概念板块",
                          "net_amount": "9e12", "net_amount_rate": "1"})
         put("moneyflow_ind_dc", flow)
+        news = []
+        for index, (age, clock, title) in enumerate(NEWS):
+            day = end - timedelta(days=age)
+            news.append({"news_id": str(5000 + index), "pub_date": day.isoformat(),
+                         "pub_time": f"{day.isoformat()} {clock}", "title": title, "content": title,
+                         "tags": "焦点", "url": f"https://finance.sina.cn/7x24/{day.isoformat()}/detail-{index}.d.html",
+                         "source": "新浪财经 7×24"})
+        put("sina_flash_news", news)
         if realtime:
             initialize_realtime(store)
             stamp = datetime.now(timezone.utc).isoformat()

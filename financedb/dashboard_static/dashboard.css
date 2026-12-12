@@ -89,6 +89,12 @@ body { margin: 0; background: var(--bg); color: var(--ink); font-size: 14px; -we
 .pending-tag { font-size: 11px; color: #9a6b00; background: #fff4d6; padding: 2px 8px; border-radius: 999px; }
 .placeholder { border: 1px dashed #cfd4dc; border-radius: var(--radius); padding: 22px; color: var(--muted); background: #fafbfc; text-align: center; line-height: 1.7; }
 .news-ph { font-size: 12px; color: var(--faint); margin: -2px 0 10px; }
+.news { list-style: none; margin: -2px 0 12px; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.news li { display: flex; gap: 10px; min-width: 0; }
+.news a { color: var(--ink); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.news a:hover { text-decoration: underline; }
+.news-time { flex: none; color: var(--faint); font-variant-numeric: tabular-nums; }
+.news .news-src { font-size: 11px; color: var(--faint); }
 .section-sub { color: var(--muted); font-size: 13px; padding: 4px 2px 14px; line-height: 1.7; }
 .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
 .err { border: 1px solid #f3c4c4; background: #fff5f5; color: #9b1c1c; border-radius: 10px; padding: 12px 14px; }

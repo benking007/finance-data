@@ -152,6 +152,7 @@ class DashboardServiceTest(unittest.TestCase):
     def test_refresh_builds_every_tab_from_the_public_api(self):
         with self.dashboard() as browser:
             service = browser.app.state.service
+            service.today = lambda: self.end
             self.assertTrue(service.refresh())
             assets = browser.get("/api/assets").json()
             by_id = {item["id"]: item for item in assets["assets"]}
@@ -184,6 +185,20 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertIsNotNone(bond["credit"])
             self.assertEqual(len(assets["portfolio"]["members"]), 7)
             self.assertIn(assets["banner"], by_id)
+
+            headlines = {asset: [item["title"][:6] for item in by_id[asset]["news"]["items"]] for asset in by_id}
+            # Newest first, three per asset; 上证报 and 黄金周 do not count, and the 20-day-old OPEC story is gone.
+            self.assertEqual(headlines["sse"], ["沪指午前震荡"])
+            self.assertEqual(headlines["gold"], ["现货黄金站上", "黄金ETF持", "金价隔夜小幅"])
+            self.assertEqual(headlines["oil"], ["国际油价走低"])
+            self.assertEqual(headlines["bond"], ["央行开展 2"])
+            self.assertEqual(headlines["btc"], ["比特币一度跌"])
+            self.assertEqual(headlines["nasdaq"], headlines["spx"])
+            first = by_id["sse"]["news"]["items"][0]
+            self.assertEqual(first["time"], f"{self.end.isoformat()[5:]} 10:05")
+            self.assertTrue(first["url"].startswith("https://finance.sina.cn/"))
+            self.assertIsNone(by_id["cyb"]["news"]["reason"])
+            self.assertEqual(service.cache.first_day("news"), (self.end - timedelta(days=2)).isoformat())
 
             macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
             self.assertEqual(list(macro), ["y10", "spread", "credit", "dr007", "dxy", "usdcnh", "cpi", "ppi", "pmi", "m2"])
@@ -321,6 +336,14 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertIn("用户管理", by_id["nasdaq"]["reason"])
             self.assertEqual(len(browser.get("/api/assets").json()["portfolio"]["members"]), 5)
             self.assertFalse(browser.get("/api/status").json()["datasets"]["index_global"]["granted"])
+
+    def test_news_without_a_grant_says_so(self):
+        self.accounts.set_dataset_grants("hangqing", [item for item in DASHBOARD_GRANTS if item != "sina_flash_news"])
+        with self.dashboard() as browser:
+            browser.app.state.service.refresh()
+            gold = next(item for item in browser.get("/api/assets").json()["assets"] if item["id"] == "gold")
+            self.assertEqual(gold["news"]["items"], [])
+            self.assertIn("sina_flash_news", gold["news"]["reason"])
 
     def test_weekend_bitcoin_close_does_not_move_the_as_of_day(self):
         saturday = self.end + timedelta(days=(5 - self.end.weekday()) % 7)

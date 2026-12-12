@@ -2,12 +2,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 import unittest
+from unittest.mock import patch
 
 import httpx
 
 from financedb.catalog import load_profiles
 from financedb.ingest import IngestError, run_ingestion
-from financedb.official_market import parse_repo_fixing, parse_sina_btc, parse_sina_oil
+from financedb.official_market import parse_repo_fixing, parse_sina_btc, parse_sina_flash, parse_sina_oil
 from financedb.official_sources import CHINABOND_CURVES, OfficialClient
 from financedb.storage import Store
 
@@ -122,6 +123,70 @@ class GlobalAssetDailyTest(unittest.TestCase):
             rows = store.query_rows(profiles["global_asset_daily"], code="BTCUSD")["rows"]
             self.assertEqual([(row["trade_date"], row["close"]) for row in rows], [("2024-01-02", "44950.2")])
             self.assertEqual(store.row_count("global_asset_daily"), 3)
+
+
+def flash(*items):
+    return {"result": {"status": {"code": 0}, "data": {"feed": {"list": [
+        {"id": news_id, "create_time": stamp, "rich_text": text, "is_delete": 0,
+         "tag": [{"id": "9", "name": "焦点"}, {"id": "102", "name": "国际"}],
+         "docurl": f"https://finance.sina.cn/7x24/{stamp[:10]}/detail-{news_id}.d.html"}
+        for news_id, stamp, text in items]}}}}
+
+
+class SinaFlashNewsTest(unittest.TestCase):
+    def test_parser_splits_title_and_strips_markup(self):
+        rows = parse_sina_flash(flash(
+            (11, "2024-01-03 09:30:00", "【央行开展逆回购】<b>今日</b>开展 1000 亿元&amp;7 天逆回购。"),
+            (10, "2024-01-03 08:00:00", "国际油价小幅上涨，布伦特原油报 78 美元。"),
+            (9, "2024-01-03 07:00:00", "<br/>"),
+        ))
+        self.assertEqual([(row["news_id"], row["title"], row["content"]) for row in rows],
+                         [("11", "央行开展逆回购", "今日 开展 1000 亿元&7 天逆回购。"),
+                          ("10", "国际油价小幅上涨，布伦特原油报 78 美元。", "国际油价小幅上涨，布伦特原油报 78 美元。")])
+        self.assertEqual((rows[0]["pub_date"], rows[0]["tags"], rows[0]["source"]),
+                         ("2024-01-03", "焦点,国际", "新浪财经 7×24"))
+        with self.assertRaisesRegex(IngestError, "时间"):
+            parse_sina_flash(flash((1, "2024/01/03", "x")))
+        with self.assertRaisesRegex(IngestError, "没有成功"):
+            parse_sina_flash({"result": {"status": {"code": 1}}})
+
+    def test_pages_back_until_the_window_start(self):
+        pages = {
+            1: flash((30, "2026-12-05 10:00:00", "【一】a"), (29, "2026-12-04 23:00:00", "【二】b")),
+            # Item 29 shifted onto page 2 while paging; it is kept once.
+            2: flash((29, "2026-12-04 23:00:00", "【二】b"), (28, "2026-12-03 12:00:00", "【三】c"),
+                     (27, "2026-12-02 12:00:00", "【四】d")),
+            3: flash((26, "2026-12-01 12:00:00", "【五】e")),
+        }
+        seen = []
+
+        def respond(request):
+            query = parse_qs(urlsplit(str(request.url)).query)
+            seen.append((int(query["page"][0]), query["tag_id"][0]))
+            return httpx.Response(200, json=pages[int(query["page"][0])])
+
+        with TemporaryDirectory() as tmp:
+            store = Store(f"sqlite:///{Path(tmp) / 'db.sqlite'}")
+            self.addCleanup(store.close)
+            store.initialize()
+            profiles = load_profiles()
+            client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+            result = run_ingestion(store, profiles, ["sina_flash_news"], client=client, mode="history",
+                                   start="2026-12-03", end="2026-12-04", today="2026-12-10")
+            client.close()
+            self.assertEqual(result["datasets"][0]["status"], "complete", result)
+            self.assertEqual(seen, [(1, "9"), (2, "9")])
+            rows = store.query_rows(profiles["sina_flash_news"])["rows"]
+            self.assertEqual(sorted(row["news_id"] for row in rows), ["28", "29"])
+
+            seen.clear()
+            client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+            with patch("financedb.official_market.FLASH_MAX_PAGES", 2):
+                result = run_ingestion(store, profiles, ["sina_flash_news"], client=client, mode="history",
+                                       start="2026-11-30", end="2026-12-01", today="2026-12-10")
+            client.close()
+            self.assertEqual(result["datasets"][0]["status"], "failed", result)
+            self.assertEqual(len(seen), 2)
 
 
 class CreditCurveTest(unittest.TestCase):
