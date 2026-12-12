@@ -18,9 +18,10 @@ from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
 from .dashboard_data import (
-    ANNUAL_DAYS, CREDIT_CURVES, DEFAULT_HISTORY_START, INDUSTRY_FIELDS, NEWS_KEYWORDS, OFFLINE_DATASETS, REALTIME_SOURCES,
+    ANNUAL_DAYS, CREDIT_CURVES, INDUSTRY_FIELDS, LOOKBACK_YEARS, NEWS_KEYWORDS, OFFLINE_DATASETS, REALTIME_SOURCES,
     PublicApiClient, SeriesCache, SeriesSpec, UpstreamError, _number, crowding_block, deviation_block, holding_block,
-    iso_day, news_matches, now_text, pct_rank, pe_block, portfolio, position_block, series_specs, since_label, spark, trend_block, volatility_block,
+    iso_day, news_matches, now_text, pct_rank, pe_block, portfolio, position_block, recent, series_specs, since_label, spark,
+    trend_block, volatility_block, years_before,
 )
 from .public_transport import matches_public_origin, public_authority
 from .realtime_sector_flow import sector_flow_open
@@ -94,7 +95,7 @@ def _month_label(day):
 
 
 class DashboardService:
-    def __init__(self, client, cache, *, history_start=DEFAULT_HISTORY_START, clock=time.time, today=None):
+    def __init__(self, client, cache, *, history_start=None, clock=time.time, today=None):
         self.client = client
         self.cache = cache
         self.history_start = history_start
@@ -146,7 +147,7 @@ class DashboardService:
         if latest is None:
             self.cache.set_state(spec.key, attempted_at=now, seen_max=None, error="数据集暂无数据")
             return
-        floor = self._floor(spec)
+        floor = self._floor(spec, latest)
         catalog_min = iso_day(info.get("min_date"))
         self.cache.prune(spec.key, floor)
         last = self.cache.last_day(spec.key)
@@ -178,9 +179,14 @@ class DashboardService:
         return (state.get("seen_max") == latest and not state.get("error")
                 and now - (state.get("attempted_at") or 0) < RETRY_LAGGING_SECONDS)
 
-    def _floor(self, spec):
+    def _floor(self, spec, latest):
+        """First day kept: ``LOOKBACK_YEARS`` (plus the spec's warm-up) before the series' latest day.
+
+        A configured ``history_start`` replaces the rolling rule.
+        """
         if spec.years is None:
-            return self.history_start
+            return self.history_start or years_before(self.cache.last_day(spec.key) or latest,
+                                                      LOOKBACK_YEARS + spec.warmup_years)
         return (self.today() - timedelta(days=round(365.25 * spec.years))).isoformat()
 
     def _read(self, spec, start, end):
@@ -335,13 +341,16 @@ class DashboardService:
 
     # ------------------------------------------------------------ payloads
 
-    def _points(self, key, field):
+    def _points(self, key, field, *, window=True):
         points = []
         for day, row in self.cache.rows(key):
             value = _number(row.get(field))
             if value is not None and (not points or points[-1][0] != day):
                 points.append((day, value))
-        return points
+        return self._window(points) if window else points
+
+    def _window(self, points):
+        return points if self.history_start else recent(points)
 
     def _missing_reason(self, key, dataset):
         state = self.cache.state(key)
@@ -358,7 +367,7 @@ class DashboardService:
             for key in terms:
                 if term is not None and value is not None and abs(term - key) < 1e-9:
                     terms[key].append((day, value))
-        return terms
+        return {key: self._window(points) for key, points in terms.items()}
 
     def _bond_reads(self):
         terms = self._yields()
@@ -417,7 +426,8 @@ class DashboardService:
                                 source="index_dailybasic")
                     or {"type": "placeholder", "reason": self._missing_reason(f"ewpe:{asset}", "index_ew_pe")})
             elif asset in ("nasdaq", "spx"):
-                item["val"] = deviation_block(points) or {"type": "placeholder", "reason": "历史不足 3 年"}
+                item["val"] = (deviation_block(self._points(f"close:{asset}", field, window=False), since=points[0][0])
+                               or {"type": "placeholder", "reason": "历史不足 3 年"})
             elif asset in ("gold", "oil", "btc"):
                 item["val"] = holding_block(points)
             else:
@@ -520,7 +530,10 @@ class DashboardService:
                           "window": since_label(points)})
         items.sort(key=lambda item: -(item["pct"] if item["pct"] is not None else -1))
         return {"asOf": roster["max_date"], "updatedAt": self.refreshed_at, "items": items,
-                "method": f"申万一级成分股 PE-TTM 中位数（industry_peer_valuation）及 {self.history_start[:4]} 年以来分位"}
+                "method": f"申万一级成分股 PE-TTM 中位数（industry_peer_valuation）及{self._window_text()}分位"}
+
+    def _window_text(self):
+        return f" {self.history_start[:4]} 年以来" if self.history_start else f"近 {LOOKBACK_YEARS} 年"
 
     def _flow(self):
         days = {}
@@ -638,7 +651,7 @@ class DashboardService:
                                 "gap_error": state.get("gap_error"),
                                 "gaps": self.gaps(spec.key)[:MAX_GAPS_PER_PROBE]}
         return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
-                "history_start": self.history_start,
+                "history_start": self.history_start, "lookback_years": None if self.history_start else LOOKBACK_YEARS,
                 "datasets": {dataset: {"granted": dataset in self.catalog,
                                        "min_date": (self.catalog.get(dataset) or {}).get("min_date"),
                                        "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
@@ -683,13 +696,13 @@ def dashboard_settings(env):
         "cache_path": (env.get("FINANCEDB_DASHBOARD_CACHE_PATH") or "").strip() or "data/dashboard-cache.sqlite3",
         "refresh_seconds": _env_number(env, "FINANCEDB_DASHBOARD_REFRESH_SECONDS", DEFAULT_REFRESH_SECONDS, 60, 86400),
         "request_interval": _env_number(env, "FINANCEDB_DASHBOARD_REQUEST_INTERVAL", 1.0, 0.1, 60),
-        "history_start": _env_day(env, "FINANCEDB_DASHBOARD_HISTORY_START", DEFAULT_HISTORY_START),
+        "history_start": _env_day(env, "FINANCEDB_DASHBOARD_HISTORY_START", None),
     }
 
 
 def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, client=None,
                      refresh_seconds=DEFAULT_REFRESH_SECONDS, request_interval=1.0,
-                     history_start=DEFAULT_HISTORY_START):
+                     history_start=None):
     authority = public_authority(origin, preview)
     stop = Event()
 

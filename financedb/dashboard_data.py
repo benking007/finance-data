@@ -24,7 +24,10 @@ from .api_reference import API_KEY_HEADER
 ANNUAL_DAYS = 244
 DAILY_FIELDS = "ts_code,trade_date,close"
 MAX_RETRY_AFTER_SECONDS = 60
-DEFAULT_HISTORY_START = "2015-01-01"
+# Charts, percentile windows and the cache reach back at most this far from each series' latest day.
+LOOKBACK_YEARS = 5
+# The US valuation proxy compares the close with its 3-year mean, so those indices cache 3 more years.
+DEVIATION_YEARS = 3
 
 
 class UpstreamError(RuntimeError):
@@ -52,6 +55,8 @@ class SeriesSpec:
     keep: Callable[[dict], bool] | None = field(default=None, compare=False)
     date_field: str = "trade_date"
     lookback_days: int = 10
+    # Extra years cached before the display window, read only by indicators that need a warm-up.
+    warmup_years: int = 0
 
 
 def _number(value):
@@ -115,7 +120,7 @@ NEWS_NOISE = ("上证报", "上证e互动", "黄金周", "黄金时段", "黄金
 def series_specs():
     specs = [SeriesSpec(f"close:{asset}", "index_daily", None, DAILY_FIELDS, code=code)
              for asset, code in INDEX_CODES.items()]
-    specs += [SeriesSpec(f"close:{asset}", "index_global", None, DAILY_FIELDS, code=code)
+    specs += [SeriesSpec(f"close:{asset}", "index_global", None, DAILY_FIELDS, code=code, warmup_years=DEVIATION_YEARS)
               for asset, code in GLOBAL_CODES.items()]
     specs += [SeriesSpec(f"close:{asset}", "global_asset_daily", None, "ts_code,trade_date,close", code=code)
               for asset, code in GLOBAL_ASSET_CODES.items()]
@@ -375,9 +380,27 @@ def annual_vol(values, per_year=ANNUAL_DAYS):
     return math.sqrt(variance) * math.sqrt(per_year) * 100
 
 
+def years_before(day, years=LOOKBACK_YEARS):
+    value = date.fromisoformat(day)
+    try:
+        return value.replace(year=value.year - years).isoformat()
+    except ValueError:
+        return value.replace(year=value.year - years, day=28).isoformat()
+
+
+def recent(points, years=LOOKBACK_YEARS):
+    """The points dated within ``years`` of the last one."""
+    if not points:
+        return points
+    return points[bisect_left([day for day, _ in points], years_before(points[-1][0], years)):]
+
+
 def since_label(points):
-    """Window label for a percentile taken over every cached point, e.g. 「2015年以来」."""
-    return f"{points[0][0][:4]}年以来" if points else None
+    """Window label for a percentile taken over ``points``: 「近5年」, or 「2023年以来」 for a shorter history."""
+    if not points:
+        return None
+    full = (date.fromisoformat(years_before(points[-1][0])) + timedelta(days=31)).isoformat()
+    return f"近{LOOKBACK_YEARS}年" if points[0][0] <= full else f"{points[0][0][:4]}年以来"
 
 
 def position_block(points):
@@ -428,7 +451,8 @@ def trend_block(points):
             "window": since_label(points)}
 
 
-def deviation_block(points, years=3):
+def deviation_block(points, years=DEVIATION_YEARS, since=None):
+    """Close versus its ``years`` moving average; the percentile only counts days from ``since`` on."""
     values = [value for _, value in points]
     span = round(ANNUAL_DAYS * years)
     if len(values) <= span:
@@ -437,10 +461,11 @@ def deviation_block(points, years=3):
     history = []
     for index in range(span, len(values)):
         total += values[index] - values[index - span]
-        history.append((values[index] / (total / span) - 1) * 100)
-    current = history[-1]
+        history.append((points[index][0], (values[index] / (total / span) - 1) * 100))
+    shown = [item for item in history if since is None or item[0] >= since] or history[-1:]
+    current = shown[-1][1]
     return {"type": "dev", "label": "估值代理 · 价格偏离度", "dev": round(current, 1),
-            "devPct": pct_rank(history, current), "window": since_label(points[span:]),
+            "devPct": pct_rank([value for _, value in shown], current), "window": since_label(shown),
             "note": "美股指数没有免费 PE 源：当前价相对 3 年均线的偏离度及其历史分位"}
 
 

@@ -12,7 +12,7 @@ from financedb.catalog import load_profiles
 from financedb.dashboard import create_dashboard, dashboard_settings
 from financedb.dashboard_data import (
     OFFLINE_DATASETS, PublicApiClient, UpstreamError, annual_vol, deviation_block, holding_block, iso_day, max_drawdown,
-    pct_rank, portfolio, position_block, spark, trend_block,
+    pct_rank, portfolio, position_block, spark, trend_block, years_before,
 )
 from financedb.public_api import create_public_api
 from financedb.public_cli import ROLE_PORTS
@@ -55,6 +55,10 @@ class IndicatorTest(unittest.TestCase):
         block = deviation_block(daily([100] * 732 + [110]))
         self.assertGreater(block["dev"], 9)
         self.assertEqual(block["devPct"], 100.0)
+        # Only days from ``since`` count toward the percentile; earlier ones are warm-up.
+        points = daily([100] * 732 + [130] * 20 + [95] * 50)
+        self.assertLess(deviation_block(points)["devPct"], 100.0)
+        self.assertEqual(deviation_block(points, since=points[-50][0])["devPct"], 100.0)
 
     def test_spark_keeps_first_and_last_points(self):
         points = daily(list(range(2000)))
@@ -96,7 +100,7 @@ class DashboardSettingsTest(unittest.TestCase):
         self.assertEqual(settings["cache_path"], "data/dashboard-cache.sqlite3")
         with self.assertRaises(ValueError):
             dashboard_settings({"FINANCEDB_DASHBOARD_API_KEY": "k", "FINANCEDB_DASHBOARD_REFRESH_SECONDS": "5"})
-        self.assertEqual(settings["history_start"], "2015-01-01")
+        self.assertIsNone(settings["history_start"])
         self.assertEqual(dashboard_settings({"FINANCEDB_DASHBOARD_API_KEY": "k",
                                              "FINANCEDB_DASHBOARD_HISTORY_START": "2018-06-01"})["history_start"],
                          "2018-06-01")
@@ -292,17 +296,17 @@ class DashboardServiceTest(unittest.TestCase):
             service.refresh()
             self.assertEqual(service.client.requests - before, 1)
 
-            with self.backfill_index("000001.SH", date(2019, 1, 2), 700) as fresh:
+            with self.backfill_index("000001.SH", date(2022, 1, 3), 300) as fresh:
                 service.client.client = fresh
                 service.refresh()
-            self.assertEqual(service.cache.first_day("close:sse"), "2019-01-02")
+            self.assertEqual(service.cache.first_day("close:sse"), "2022-01-03")
             self.assertEqual(service.cache.first_day("close:hs300"), first)
             sse = next(item for item in browser.get("/api/assets").json()["assets"] if item["id"] == "sse")
-            self.assertEqual(sse["pos"]["window"], "2019年以来")
-            self.assertEqual(sse["sparkD"][0], "2019-01-02")
+            self.assertEqual(sse["pos"]["window"], "近5年")
+            self.assertEqual(sse["sparkD"][0], "2022-01-03")
             status = browser.get("/api/status").json()
-            self.assertEqual(status["series"]["close:sse"]["first_day"], "2019-01-02")
-            self.assertEqual(status["history_start"], "2015-01-01")
+            self.assertEqual(status["series"]["close:sse"]["first_day"], "2022-01-03")
+            self.assertEqual((status["history_start"], status["lookback_years"]), (None, 5))
 
             # Other index codes found nothing older: they are not probed again within a day.
             before = service.client.requests
@@ -329,8 +333,8 @@ class DashboardServiceTest(unittest.TestCase):
 
     def test_a_hole_backfilled_after_the_cache_was_filled_is_read(self):
         # Production on 2026-12-12: the gold cache ran 2015 → 2021-01-12, then 2025-12-01 onwards, because
-        # fx_daily was still being backfilled when the dashboard first read it.
-        hole = (date(2021, 1, 13), date(2025, 11, 30))
+        # fx_daily was still being backfilled when the dashboard first read it. The cache now keeps five years.
+        hole = (date(2022, 3, 1), date(2025, 11, 30))
         self.database_url = self.database_url.replace("business.sqlite3", "gapped.sqlite3")
         seed_dashboard(self.database_url, end=self.end, years=6.3, fx_gaps={"XAUUSD.FXCM": hole})
         clock = [1_000_000.0]
@@ -339,9 +343,9 @@ class DashboardServiceTest(unittest.TestCase):
             service.client.client = api
             service.clock = lambda: clock[0]
             service.refresh()
-            self.assertEqual(service.gaps("close:gold"), [("2021-01-13", "2025-11-30")])
+            self.assertEqual(service.gaps("close:gold"), [("2022-03-01", "2025-11-30")])
             portfolio_days = browser.get("/api/assets").json()["portfolio"]["d"]
-            self.assertFalse([day for day in portfolio_days if "2022" <= day < "2025"])
+            self.assertFalse([day for day in portfolio_days if "2023" <= day < "2025"])
             self.assertEqual(service.gaps("fx:usdcnh"), [])
 
             # Nothing new upstream: gold is not read again within a day.
@@ -364,9 +368,43 @@ class DashboardServiceTest(unittest.TestCase):
             service.refresh()
             self.assertEqual(service.gaps("close:gold"), [])
             portfolio_days = browser.get("/api/assets").json()["portfolio"]["d"]
-            self.assertLessEqual({"2022", "2023", "2024"}, {day[:4] for day in portfolio_days})
+            self.assertLessEqual({"2023", "2024"}, {day[:4] for day in portfolio_days})
             status = browser.get("/api/status").json()["series"]["close:gold"]
             self.assertEqual((status["gaps"], status["gap_checked_at"]), ([], clock[0]))
+
+    def test_series_reach_back_five_years_from_their_latest_day(self):
+        self.database_url = self.database_url.replace("business.sqlite3", "long.sqlite3")
+        seed_dashboard(self.database_url, end=self.end, years=8.3)
+        with TestClient(self.api_app(), base_url=API) as api, self.dashboard() as browser:
+            service = browser.app.state.service
+            service.client.client = api
+            service.today = lambda: self.end
+            service.refresh()
+            for key in ("close:sse", "close:gold", "close:btc", "dxy", "repo", "macro:cpi", "ewpe:sse", "crowding"):
+                first, last = service.cache.first_day(key), service.cache.last_day(key)
+                self.assertGreaterEqual(first, years_before(last), key)
+                self.assertLessEqual(first, (date.fromisoformat(years_before(last)) + timedelta(days=7)).isoformat(), key)
+            # Monthly series count back from their own latest month, not from today.
+            self.assertEqual(service.cache.first_day("macro:cpi"), years_before(service.cache.last_day("macro:cpi")))
+            # Short rolling windows keep their own lookback.
+            self.assertEqual(service.cache.first_day("news"), (self.end - timedelta(days=2)).isoformat())
+            self.assertGreater(service.cache.first_day("flow:industry"), (self.end - timedelta(days=60)).isoformat())
+            assets = {item["id"]: item for item in browser.get("/api/assets").json()["assets"]}
+            cutoff = years_before(self.days[-1].isoformat())
+            for asset in ("sse", "gold", "oil", "btc"):
+                self.assertGreaterEqual(assets[asset]["sparkD"][0], cutoff)
+                self.assertEqual(assets[asset]["pos"]["window"], "近5年")
+            self.assertGreaterEqual(browser.get("/api/assets").json()["portfolio"]["d"][0], cutoff)
+            # The US indices keep 3 more years as warm-up for the 3-year mean, but still chart 5 years.
+            for asset, key in (("nasdaq", "close:nasdaq"), ("spx", "close:spx")):
+                first, last = service.cache.first_day(key), service.cache.last_day(key)
+                self.assertGreaterEqual(first, years_before(last, 8))
+                self.assertLess(first, years_before(last, 7))
+                self.assertGreaterEqual(assets[asset]["sparkD"][0], cutoff)
+                self.assertEqual((assets[asset]["pos"]["window"], assets[asset]["val"]["window"]), ("近5年", "近5年"))
+            macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
+            self.assertEqual((macro["cpi"]["window"], macro["dxy"]["window"]), ("近5年", "近5年"))
+            self.assertIn("近 5 年", browser.get("/api/industry").json()["method"])
 
     def test_unfillable_hole_is_probed_once_a_day(self):
         self.database_url = self.database_url.replace("business.sqlite3", "gapped.sqlite3")
