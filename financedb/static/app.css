@@ -224,6 +224,23 @@ tr:nth-child(even) td { background: #f9fbff; }
 .table-schedule-filter { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem 1rem; padding: .9rem 1.15rem; }
 .table-schedule-filter label { flex: 0 1 14rem; }
 .table-schedule-filter p { margin: 0 0 .45rem auto; }
+.table-schedule-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem 1rem; padding: 0 1.15rem .9rem; }
+.table-schedule-states { display: flex; flex-wrap: wrap; gap: .4rem; }
+.table-state-chip { display: inline-flex; align-items: center; gap: .4rem; min-height: 34px; padding: .25rem .65rem; border: 1px solid #dcdde2; border-radius: 999px; color: var(--ink); background: white; font-size: .875rem; font-weight: 600; white-space: nowrap; }
+.table-state-chip:hover { background: #f6f7f9; }
+.table-state-count { min-width: 1.3rem; padding: 0 .35rem; border-radius: 999px; background: #f0f1f3; color: var(--muted); font-variant-numeric: tabular-nums; text-align: center; }
+.table-state-chip[data-tone=ok] .table-state-count { color: #26743c; background: #eff9ef; }
+.table-state-chip[data-tone=warning] .table-state-count { color: #855b1c; background: #fff8e8; }
+.table-state-chip[data-tone=error] .table-state-count { color: #a03c32; background: #fff2f0; }
+.table-state-chip[data-tone=busy] .table-state-count { color: #155cbd; background: #eef6ff; }
+.table-state-chip[aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: var(--accent-light); }
+.table-schedule-feedback { margin: 0 1.15rem .8rem; }
+.confirm-dialog { width: min(34rem, calc(100% - 2rem)); padding: 1.3rem 1.4rem; border: 1px solid var(--faint); border-radius: .78rem; color: var(--ink); box-shadow: 0 18px 50px rgb(20 24 33 / 18%); }
+.confirm-dialog::backdrop { background: rgb(20 24 33 / 35%); }
+.confirm-dialog form { display: grid; gap: .65rem; }
+.confirm-dialog-list { max-height: 12rem; margin: 0; padding-left: 1.2rem; overflow: auto; }
+.confirm-dialog-list code { margin-left: .2rem; color: var(--muted); }
+.confirm-dialog-actions { display: flex; justify-content: flex-end; gap: .6rem; margin-top: .3rem; }
 .table-schedule-scroller { max-height: 36rem; border-top: 1px solid var(--faint); border-radius: 0 0 .78rem .78rem; }
 .table-schedule-table { min-width: 54rem; }
 .table-schedule-table th { position: sticky; top: 0; z-index: 1; }

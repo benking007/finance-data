@@ -161,7 +161,7 @@ class DeadlineExceeded(RequestError):
 
 
 class SourceRows(list):
-    """Rows from a source that skipped some documents.
+    """Rows from a source that skipped some documents or conflicting keys.
 
     The warnings are saved with the partition checkpoint, which still completes.
     """
@@ -1342,6 +1342,29 @@ def _same_key_conflict(keys, identity, previous, row):
     return f"同一分片内有内容不同且业务键相同的记录（{key_text}；不同字段：{', '.join(differing)}）"
 
 
+def _dropped_key_warning(profile, keys, conflicts):
+    """Drop every row of a conflicting key; keeping either one would be a guess.
+
+    The checkpoint message carries key values and column names only. The ops
+    log detail also has the source values, so an admin can tell which two
+    securities the provider put under one code.
+    """
+    summaries = []
+    for identity, rows in conflicts.items():
+        reason = _same_key_conflict(keys, identity, rows[0], rows[1])
+        summary = reason.removeprefix("同一分片内有内容不同且业务键相同的记录")
+        summaries.append(summary)
+        ops_log.emit(
+            "data.key_conflict_dropped", "WARN", kind="data",
+            message=f"{profile.get('id') or profile.get('api_name')} 业务键冲突，{len(rows)} 行都不入库{summary}",
+            detail={"dataset_id": profile.get("id") or profile.get("api_name"),
+                    "key": dict(zip(keys, identity)), "rows": [dict(row) for row in rows]},
+        )
+    shown = "、".join(summaries[:5])
+    more = f" 等 {len(summaries)} 组" if len(summaries) > 5 else ""
+    return f"已丢弃业务键冲突的记录{shown}{more}"
+
+
 def _partition_id(profile: Mapping[str, Any], partition: Partition, scope: str) -> str:
     data = {
         "api_name": partition.api_name or profile["api_name"],
@@ -1357,7 +1380,7 @@ def _partition_id(profile: Mapping[str, Any], partition: Partition, scope: str) 
 
 def _validated_rows(
     profile: Mapping[str, Any], partition: Partition, rows: Iterable[Mapping[str, Any]], *,
-    check_expected_rows: bool = True,
+    check_expected_rows: bool = True, announce: bool = True,
 ) -> list[dict[str, Any]]:
     request = profile.get("request", {})
     date_field = profile.get("date_field")
@@ -1378,6 +1401,8 @@ def _validated_rows(
     optional_keys = nullable_keys.intersection(request.get("optional_response_fields", ()))
     versioned = profile.get("versioned") or profile.get("revision_field")
     retain_conflicts = profile.get("retain_conflicting_rows", False)
+    drop_conflicts = profile.get("drop_conflicting_keys", False)
+    conflicts = {}
     ccass = (profile.get("id") or profile.get("api_name")) == "ccass_hold"
     dimension_names = [*request.get("cap_dimensions", {}), *request.get("cap_observed_dimensions", ())]
     selectors = {name: name for name in dimension_names} | request.get("validate_parameters", {})
@@ -1438,17 +1463,35 @@ def _validated_rows(
                 if previous != row:
                     if ccass and _merge_ccass_names(previous, row):
                         continue
-                    raise IngestError(_same_key_conflict(keys, identity, previous, row))
+                    if not drop_conflicts:
+                        raise IngestError(_same_key_conflict(keys, identity, previous, row))
+                    conflicts.setdefault(identity, [dict(previous)]).append(row)
+                    continue
         result.append(row)
+    warnings = ()
+    if conflicts:
+        result = [row for row in result if tuple(row[name] for name in keys) not in conflicts]
+        if announce:
+            warnings = (_dropped_key_warning(profile, keys, conflicts),)
     if not result and request.get("require_nonempty"):
         raise IngestError("来源返回空名录，无法核验标的范围，请重试")
-    if partition.expected_keys and not partition.expected_keys.issubset(tuple(row[name] for name in keys) for row in result):
+    # A capped sample can hold one row of a key whose other row sits past the
+    # cap. Once the child sees both, that key is dropped and no longer expected.
+    expected_keys = partition.expected_keys.difference(conflicts)
+    if expected_keys and not expected_keys.issubset(tuple(row[name] for name in keys) for row in result):
         raise IngestError("子分片缺少上限响应中已出现的记录，无法核验完整性")
     if check_expected_rows and partition.expected_rows:
         table = business_tables[profile.get("id") or profile["api_name"]]
-        if not partition.expected_rows.issubset(_projected_row(table, row) for row in result):
+        expected_rows = partition.expected_rows
+        if conflicts:
+            columns = list(table.c.keys())
+            positions = [columns.index(name) for name in keys]
+            dropped = {tuple(_projected_row(table, row)[index] for index in positions)
+                       for rows in conflicts.values() for row in rows}
+            expected_rows = {row for row in expected_rows if tuple(row[index] for index in positions) not in dropped}
+        if not expected_rows.issubset(_projected_row(table, row) for row in result):
             raise IngestError("子分片缺少上限响应中已出现的记录，无法核验完整性")
-    return result
+    return SourceRows(result, warnings) if warnings else result
 
 
 def _fetch_partition(
@@ -1580,7 +1623,7 @@ def _verified_explicit_capped_pages(client, profile, partition, first_page, canc
             "initial_offset": offset, "verify_end": True,
         }
         rows = _collect_pages(client, profile, partition.params, options, cancelled, capped_first=initial)
-        _validated_rows(profile, partition, rows)
+        _validated_rows(profile, partition, rows, announce=False)
         markers = _page_fingerprints(rows)
         counts = Counter(markers)
         if Counter(_page_fingerprints(first_page)) - counts:
@@ -1666,7 +1709,7 @@ def _verified_capped_pages(client, profile, partition, first_page, cancelled):
         except PaginationError:
             continue
         try:
-            _validated_rows(profile, partition, rows)
+            _validated_rows(profile, partition, rows, announce=False)
         except IngestError:
             continue
         return rows
@@ -2067,6 +2110,7 @@ def fetch_validated_partition(client, profile, partition, cancelled):
         if not request.get("fallback_report_period"):
             raise
         return _fetch_report_periods(client, request_profile, partition, raw, cancelled)
+    warnings = (*warnings, *getattr(rows, "warnings", ()))
     if partition.control_codes:
         code_field = request.get("partition_code_field", profile.get("code_field"))
         rows = [row for row in rows if row[code_field] not in partition.control_codes]
@@ -2624,6 +2668,8 @@ class _DatasetPull:
 
         state = "complete" if rows else "empty"
         warning = "；".join(result.warnings)
+        # Completed capped days are recognised by this exact message, so the
+        # warning only goes to the run message and the ops log.
         try:
             saved = self._record(partition_id, partition, rows, status=state, source_count=len(raw),
                                  message=PAGINATION_VERIFIED_MESSAGE if result.paginated else warning)
