@@ -23,7 +23,7 @@ PR #1，合并提交 `9f533d7`。
 
 `fred_us_macro` 只收 `CPIAUCSL`、`CPILFESL`、`A191RL1Q225SBEA`、`A191RO1Q156NBEA`、`WALCL`。CPI 与核心 CPI 是同比，两条 GDP 是原值，`WALCL` 取当月最后一次观测并记在月末。不要把别的 FRED 序列加进这张表。
 
-`cn_credit_curve` 是 AA+、AAA（`mtn_aaa`，2026-12-12 为行情看板加入）中短期票据与国开债，以及 AA+ 与国开的同期限利差。加 AAA 时把 `request.version` 改成 2：历史分片 id 变了，工作台对这张表做单表历史回刷时会按天重取三条曲线（每天 3 次请求），AAA 才有历史。不含国债到期收益率，不写入 `yc_cb`。描述写明未获得中债单独授权。
+`cn_credit_curve` 是 AA+、AAA（`mtn_aaa`，2026-12-12 为行情看板加入）中短期票据与国开债，以及 AA+ 与国开的同期限利差。加 AAA 时把 `request.version` 改成 2：历史分片 id 变了，工作台对这张表做单表历史回刷时会按天重取三条曲线（每天 3 次请求），AAA 才有历史。历史起点 2015-01-01，每天 18:30 增量回看 5 天。不含国债到期收益率，不写入 `yc_cb`。描述写明未获得中债单独授权。
 
 `sec_company_facts` 只写入当日 10-K、10-Q、20-F、40-F 及其修订申报公司在该申报日的 us-gaap 事实。采集按公司解析并按业务键覆盖，写完一家就释放；列和业务键不变。SEC 每日索引缓存最多保留 32 个日期。
 
@@ -110,24 +110,24 @@ PR #2，合并提交 `06628736`。
 
 ## 补进的 Tushare 表
 
-下面这六张原先不在目录里。列和业务键按 Tushare 文档，不改已有表。
+下面这六张原先不在目录里。列和业务键按 Tushare 文档，不改已有表。历史起点是 profile 的 `history_probe_start`（探测下界，不代表生产已回补到那里，已入库范围在工作台「单表历史回刷」表单里看）；增量时间是北京时间。
 
-| id | 标题 | 不并进 |
-| --- | --- | --- |
-| `ggt_daily` | 港股通每日成交统计。金额亿元，笔数万笔 | `hsgt_top10` |
-| `ggt_monthly` | 港股通每月成交统计。空月不补零。Tushare 已下线接口，2026-12-09 起停用采集（`offline_enabled: false`），已入库历史可查 | `ggt_daily` |
-| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日。业务键 `trade_date`、`ts_code`（接口只有六列，没有参与者和 `hk_code`）；同日同代码数量不同时上游混了两只证券，该代码当天不入库并记 WARN `data.key_conflict_dropped`（已知 `ETF67.HK` 7 天、`300302.SZ` 20260630） | `hm_detail`、`stock_hsgt` |
-| `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日。整日触顶 6000 行时按当日 `ccass_hold` 的 `ts_code` 逐代码补采；每分钟 300 次 | `ccass_hold` |
-| `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` |
-| `dc_concept_cons` | 东财概念题材成分。整日触顶 3000 行时按当日 `dc_concept` 的 `theme_code` 逐题材补采 | `dc_member` |
+| id | 标题 | 不并进 | 历史起点、增量 |
+| --- | --- | --- | --- |
+| `ggt_daily` | 港股通每日成交统计。金额亿元，笔数万笔 | `hsgt_top10` | 2014-11-17；每天 20:15 |
+| `ggt_monthly` | 港股通每月成交统计。空月不补零。Tushare 已下线接口，2026-12-09 起停用采集（`offline_enabled: false`），已入库历史可查 | `ggt_daily` | 停用，不采 |
+| `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日。业务键 `trade_date`、`ts_code`（接口只有六列，没有参与者和 `hk_code`）；同日同代码数量不同时上游混了两只证券，该代码当天不入库并记 WARN `data.key_conflict_dropped`（已知 `ETF67.HK` 7 天、`300302.SZ` 20260630） | `hm_detail`、`stock_hsgt` | 1990-01-01（官网未给起点）；次日 09:30 采前一交易日 |
+| `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日。整日触顶 6000 行时按当日 `ccass_hold` 的 `ts_code` 逐代码补采；每分钟 300 次 | `ccass_hold` | 同 `ccass_hold`；触顶日约 20 分钟一天，回刷先跑 `ccass_hold` |
+| `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` | 2026-02-03；每天 20:15 |
+| `dc_concept_cons` | 东财概念题材成分。整日触顶 3000 行时按当日 `dc_concept` 的 `theme_code` 逐题材补采 | `dc_member` | 2026-02-03；每天 20:15，回刷先跑 `dc_concept` |
 
 `ccass_hold_detail` 业务键 `trade_date`、`ts_code`、`col_participant_id`。同意披露的投资者户口持有人（个人或公司）在港交所只列名称、没有参与者编号，这类行的 `col_participant_id` 写成 `IP:` 加名称（NFKC、连续空白收成一个、转大写），`col_participant_name` 保留上游原文；编号和名称都为空的行不入库，记 WARN `data.unidentified_row_dropped`。真实参与者编号是一个字母加五位数字，不会以 `IP:` 开头。
 
 自选和产品详情回复（Project 存储 `docs/watchlist-detail-reply.md` 第 6 项）又补了一张：
 
-| id | 标题 | 不并进 |
-| --- | --- | --- |
-| `ggt_top10` | 港股通十大成交股。业务键 `trade_date`、`market_type`、`ts_code`，`market_type` 2 是港股通（沪）、4 是港股通（深），按市场各请求一次。同一只股票同一天可以两市各一行，`rank` 可以为空、按文档是文本。金额单位元。按上交所交易日分片，港股休市日上游返回空就记空分区 | `hsgt_top10`、`ggt_daily`、`ccass_hold` |
+| id | 标题 | 不并进 | 历史起点、增量 |
+| --- | --- | --- | --- |
+| `ggt_top10` | 港股通十大成交股。业务键 `trade_date`、`market_type`、`ts_code`，`market_type` 2 是港股通（沪）、4 是港股通（深），按市场各请求一次。同一只股票同一天可以两市各一行，`rank` 可以为空、按文档是文本。金额单位元。按上交所交易日分片，港股休市日上游返回空就记空分区 | `hsgt_top10`、`ggt_daily`、`ccass_hold` | 2014-11-17；每天 20:15 |
 
 `ggt_top10` 的文档 `doc_id=49` 已经不在 Tushare 目录侧栏，页面 2026-12-09 返回「文档不存在」，字段按 Web Archive 存的旧页。接口是否还返回近期数据没有用 Token 验证：上线后先在工作台对最近一周做「单表历史回刷」，空表或报权限错误就停用，回来改说明，不要拿 `hsgt_top10` 顶。`ts_code` 原样保存，旧页样例是 `00700` 这种不带 `.HK` 的写法，以实际返回为准。
 
@@ -149,3 +149,5 @@ PR #2，合并提交 `06628736`。
 ## 行情看板读的表
 
 行情看板（SKILL.md「行情看板」）只经公开 API 读表。阶段 C 为它新加的派生表是 `index_ew_pe`、`a_turnover_concentration`（见上文「派生指标」），官方表是 `cn_repo_fixing`、`global_asset_daily`、`sina_flash_news`，`cn_credit_curve` 加了 AAA 曲线，受限实时表加了 `rt_global_quote`、`rt_sector_flow`。它读的表：`index_ew_pe`（三个指数）、`a_turnover_concentration`、`index_daily`（`000001.SH`、`000300.SH`、`399006.SZ`、`H11001.CSI`）、`index_global`（`IXIC`、`SPX`）、`global_asset_daily`（`OIL`、`BTCUSD`）、`fx_daily`（`XAUUSD.FXCM`、`USDCNH.FXCM`）、`usd_index_daily`、`yc_cb`（`1001.CB`、`curve_type=0`，2、3、10 年）、`cn_credit_curve`（AAA 中票 3 年，没有时退回 AA+）、`cn_repo_fixing`（`FDR007`）、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`（行业）、`index_dailybasic`（`pe_ttm`）、`industry_peer_valuation`（申万一级）、`sina_flash_news`（近 7 天标题），实时读 `rt_idx_k`、`rt_global_idx`、`rt_precious`、`rt_global_quote`、`rt_sector_flow`。改这些表的列或代码前先看 `financedb/dashboard_data.py` 的 `series_specs()`。
+
+看板每条序列只读自己最新日往前 5 年（纳指、标普多 3 年预热，共 8 年；资讯约 1 周、资金流约 55 天），见 SKILL.md「行情看板」。所以为看板回刷时，这些表覆盖到近 5 年（`index_global` 近 8 年）就够；表本身的 `history_start` 更早，不用为看板回刷到那里。
