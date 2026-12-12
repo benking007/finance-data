@@ -338,6 +338,46 @@ class IndustryPeerTest(unittest.TestCase):
         self.assertEqual(by_key[("20240102", "801045.SI")]["pb_count"], 0)
 
 
+class IndexEqualWeightPeTest(unittest.TestCase):
+    def test_harmonic_mean_of_positive_pe_over_point_in_time_members(self):
+        daily = {
+            "2020-07-22": {"600000.SH": 10.0, "600001.SH": None, "688001.SH": 50.0, "300750.SZ": 20.0,
+                           "300001.SZ": -5.0, "000001.SZ": 8.0},
+            "2020-07-23": {"600000.SH": 10.0, "688001.SH": 40.0, "300750.SZ": 30.0},
+        }
+        snapshots = computed._ew_snapshots([
+            {"index_code": "399006.SZ", "con_code": code, "_date": "2020-06-30"} for code in ("300750.SZ", "300001.SZ")
+        ] + [{"index_code": "000300.SH", "con_code": "600000.SH", "_date": "2020-03-31"}])
+        rows = computed.index_ew_pe_rows(daily, snapshots, first="2020-07-01", last="2020-07-31")
+        by_key = {(row["trade_date"], row["ts_code"]): row for row in rows}
+        # 000300.SH's snapshot is more than 62 days old, so it writes nothing.
+        self.assertEqual(sorted(by_key), [("20200722", "000001.SH"), ("20200722", "399006.SZ"),
+                                          ("20200723", "000001.SH"), ("20200723", "399006.SZ")])
+        sse = by_key[("20200722", "000001.SH")]
+        self.assertEqual((sse["method"], sse["member_date"], sse["n_members"], sse["pe_count"], sse["loss_count"]),
+                         ("exchange", None, 2, 1, 1))
+        self.assertEqual(sse["pe_ttm_ew"], 10.0)
+        star = by_key[("20200723", "000001.SH")]
+        self.assertEqual((star["n_members"], star["pe_ttm_median"]), (2, 25.0))
+        self.assertAlmostEqual(star["pe_ttm_ew"], 2 / (1 / 10 + 1 / 40))
+        cyb = by_key[("20200722", "399006.SZ")]
+        self.assertEqual((cyb["member_date"], cyb["n_members"], cyb["pe_count"], cyb["pe_ttm_ew"]),
+                         ("20200630", 2, 1, 20.0))
+        self.assertEqual(by_key[("20200723", "399006.SZ")]["n_members"], 1)
+
+
+class TurnoverConcentrationTest(unittest.TestCase):
+    def test_top_five_percent_rounds_up_and_skips_suspended(self):
+        amounts = {f"{i:06d}.SZ": float(i) for i in range(1, 42)}
+        amounts.update({"600000.SH": 0.0, "600001.SH": None})
+        (row,) = computed.turnover_concentration_rows({"2024-01-02": amounts, "2024-02-01": {"600000.SH": 1.0}},
+                                                      first="2024-01-01", last="2024-01-31")
+        self.assertEqual((row["trade_date"], row["n_stocks"], row["top_n"]), ("20240102", 41, 3))
+        total = sum(range(1, 42))
+        self.assertAlmostEqual(row["top_share"], round((41 + 40 + 39) / total * 100, 10))
+        self.assertAlmostEqual(row["total_amount"], total / 1e5)
+
+
 class ComputedIngestTest(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -352,7 +392,8 @@ class ComputedIngestTest(unittest.TestCase):
 
     def test_profiles_are_computed_and_do_not_need_tushare(self):
         for dataset_id in ("equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
-                           "usd_index_daily", "eps_consensus", "industry_peer_valuation"):
+                           "usd_index_daily", "eps_consensus", "industry_peer_valuation", "index_ew_pe",
+                           "a_turnover_concentration"):
             profile = self.profiles[dataset_id]
             self.assertEqual(profile["category"], "派生指标")
             self.assertFalse(needs_tushare(profile))
@@ -526,6 +567,49 @@ class ComputedIngestTest(unittest.TestCase):
         self.assertEqual(float(row["pe_median"]), 5.5)
         self.assertEqual(float(row["roe_median"]), 11.0)
         self.assertEqual(self.store.row_count("industry_peer_valuation"), 2)
+
+    def test_equal_weight_pe_and_concentration_read_local_tables_in_code_batches(self):
+        days = ["20240102", "20240103"]
+        codes = {"600000.SH": 10.0, "600036.SH": 5.0, "601398.SH": None, "300750.SZ": 20.0, "300059.SZ": 40.0}
+        self.seed("daily_basic", [{"ts_code": code, "trade_date": day, "pe_ttm": pe}
+                                  for day in days for code, pe in codes.items()])
+        self.seed("index_weight", [
+            {"index_code": "399006.SZ", "con_code": code, "trade_date": "20231229", "weight": 50.0}
+            for code in ("300750.SZ", "300059.SZ")
+        ] + [{"index_code": "000300.SH", "con_code": code, "trade_date": "20231229", "weight": 25.0}
+             for code in ("600000.SH", "600036.SH", "601398.SH", "300750.SZ")])
+        self.seed("daily", [{"ts_code": f"{n:06d}.SZ", "trade_date": day, "open": 1, "high": 1, "low": 1, "close": 1,
+                             "pre_close": 1, "change": 0, "pct_chg": 0, "vol": 1, "amount": float(n)}
+                            for day in days for n in range(1, 21)])
+        scans = []
+        original = self.store.scan_rows
+
+        def recording_scan(dataset_id, fields, **kwargs):
+            scans.append((dataset_id, len(kwargs["codes"]) if kwargs.get("codes") else None))
+            return original(dataset_id, fields, **kwargs)
+
+        class NoUpstream:
+            def query(self, *_args, **_kwargs):
+                raise AssertionError("computed datasets must not call an upstream")
+
+        with patch.object(self.store, "scan_rows", recording_scan), patch.object(computed, "EW_CODE_BATCH", 2):
+            result = run_ingestion(self.store, self.profiles, ["index_ew_pe", "a_turnover_concentration"],
+                                   client=NoUpstream(), mode="history", start="2024-01-01", end="2024-01-31",
+                                   today="2024-03-01")
+        self.assertEqual({item["dataset_id"]: item["status"] for item in result["datasets"]},
+                         {"index_ew_pe": "complete", "a_turnover_concentration": "complete"}, result)
+        self.assertEqual(sorted(size for table, size in scans if table == "daily_basic"), [1, 2, 2])
+        self.assertEqual(sorted(size for table, size in scans if table == "daily"), [2] * 10)
+        hs300 = self.store.query_rows(self.profiles["index_ew_pe"], code="000300.SH", limit=1)["rows"][0]
+        self.assertEqual((hs300["trade_date"], hs300["n_members"], hs300["pe_count"], hs300["loss_count"]),
+                         ("20240103", 4, 3, 1))
+        self.assertAlmostEqual(float(hs300["pe_ttm_ew"]), 3 / (1 / 10 + 1 / 5 + 1 / 20))
+        sse = self.store.query_rows(self.profiles["index_ew_pe"], code="000001.SH", limit=1)["rows"][0]
+        self.assertEqual((sse["method"], sse["n_members"]), ("exchange", 3))
+        self.assertEqual(self.store.row_count("index_ew_pe"), 6)
+        top = self.store.query_rows(self.profiles["a_turnover_concentration"], limit=1)["rows"][0]
+        self.assertEqual((top["n_stocks"], top["top_n"]), (20, 1))
+        self.assertAlmostEqual(float(top["top_share"]), 20 / 210 * 100)
 
 
 if __name__ == "__main__":

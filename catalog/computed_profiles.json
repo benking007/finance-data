@@ -825,6 +825,162 @@
       "date_field": "trade_date",
       "history_start": "2010-01-01",
       "code_field": "ind_code"
+    },
+    {
+      "id": "index_ew_pe",
+      "title": "指数等权市盈率",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "上证指数、沪深300、创业板指成分股的等权 PE(TTM)。等权 PE 是每只成分股等额持有时组合的市盈率，等于正 PE(TTM) 的调和平均；Tushare 对亏损股不给 PE(TTM)，这些股票不参与计算、计入 loss_count。沪深300 和创业板指的成分取 index_weight 当天或之前最近一期快照（快照超过 62 天就不写那天）；上证指数不在 index_weight 里，取 daily_basic 当天全部沪市 A 股（60 开头，科创板 2020-07-23 纳入指数后计入），没有扣除风险警示股和上市未满一年的新股，是近似口径。PE 取 daily_basic 当天的值，daily_basic 当天没有数据就不写那天。",
+      "api_name": "index_ew_pe",
+      "key": [
+        "trade_date",
+        "ts_code"
+      ],
+      "fields": [
+        "trade_date",
+        "ts_code",
+        "name",
+        "method",
+        "member_date",
+        "n_members",
+        "pe_count",
+        "loss_count",
+        "pe_ttm_ew",
+        "pe_ttm_median"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日（daily_basic 日期）"
+        },
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "指数代码：000001.SH 上证指数、000300.SH 沪深300、399006.SZ 创业板指"
+        },
+        "name": {
+          "type": "str",
+          "default": true,
+          "description": "指数名称"
+        },
+        "method": {
+          "type": "str",
+          "default": true,
+          "description": "成分来源：index_weight 为 Tushare 指数成分快照；exchange 为沪市全部 A 股（上证指数）"
+        },
+        "member_date": {
+          "type": "str",
+          "default": true,
+          "description": "所用成分快照的日期（index_weight），exchange 为空"
+        },
+        "n_members": {
+          "type": "int",
+          "default": true,
+          "description": "当天在成分内且有 daily_basic 的股票数"
+        },
+        "pe_count": {
+          "type": "int",
+          "default": true,
+          "description": "PE(TTM) 大于 0、参与计算的股票数"
+        },
+        "loss_count": {
+          "type": "int",
+          "default": true,
+          "description": "PE(TTM) 为空或不大于 0 的成分股数（Tushare 对亏损股不给 PE）"
+        },
+        "pe_ttm_ew": {
+          "type": "float",
+          "default": true,
+          "description": "等权 PE(TTM)：每只正 PE 成分股等额持有时组合的市盈率，即正 PE 的调和平均"
+        },
+        "pe_ttm_median": {
+          "type": "float",
+          "default": true,
+          "description": "正 PE(TTM) 的中位数"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 31,
+        "date_format": "%Y%m%d",
+        "incremental_days": 10,
+        "sample_days": 3,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "18:30"
+      },
+      "date_field": "trade_date",
+      "history_start": "2015-01-01",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "a_turnover_concentration",
+      "title": "A 股成交额集中度",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "每个交易日成交额前 5% 的 A 股占全部 A 股成交额的比例，用来看交易拥挤度。取 daily 当天沪深北全部成交额大于 0 的股票，前 5% 的只数向上取整。daily 当天没有数据就不写那天。",
+      "api_name": "a_turnover_concentration",
+      "key": [
+        "trade_date"
+      ],
+      "fields": [
+        "trade_date",
+        "n_stocks",
+        "top_n",
+        "total_amount",
+        "top_amount",
+        "top_share"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日（daily 日期）"
+        },
+        "n_stocks": {
+          "type": "int",
+          "default": true,
+          "description": "当天成交额大于 0 的 A 股数（沪深北，不含停牌）"
+        },
+        "top_n": {
+          "type": "int",
+          "default": true,
+          "description": "成交额前 5% 的股票数，向上取整"
+        },
+        "total_amount": {
+          "type": "float",
+          "default": true,
+          "description": "全部 A 股成交额合计（亿元）"
+        },
+        "top_amount": {
+          "type": "float",
+          "default": true,
+          "description": "成交额前 5% 股票的成交额合计（亿元）"
+        },
+        "top_share": {
+          "type": "float",
+          "default": true,
+          "description": "成交额前 5% 股票的成交额占全部 A 股的比例（%），越高越拥挤"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 31,
+        "date_format": "%Y%m%d",
+        "incremental_days": 10,
+        "sample_days": 3,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "18:30"
+      },
+      "date_field": "trade_date",
+      "history_start": "2015-01-01"
     }
   ]
 }

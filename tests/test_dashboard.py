@@ -167,7 +167,14 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertIsNotNone(sse["pos"]["pct"])
             self.assertEqual(by_id["nasdaq"]["val"]["type"], "dev")
             self.assertEqual(by_id["gold"]["val"]["type"], "exp")
-            self.assertTrue(by_id["hs300"]["top5"]["placeholder"])
+            self.assertEqual((sse["val"]["source"], sse["val"]["label"]), ("index_ew_pe", "等权市盈率 · TTM"))
+            self.assertEqual(by_id["cyb"]["val"]["source"], "index_dailybasic")
+            top5 = by_id["hs300"]["top5"]
+            self.assertEqual(top5["date"], self.days[-1].isoformat())
+            self.assertEqual(top5["window"], f"{self.days[0].year}年以来")
+            self.assertIsNotNone(top5["pct"])
+            self.assertIsNotNone(top5["chg20"])
+            self.assertNotIn("top5", by_id["sse"])
             bond = by_id["bond"]["val"]
             self.assertEqual(bond["type"], "bondsuite")
             self.assertAlmostEqual(bond["temp"], 100 - bond["yieldPct"], places=1)

@@ -26,7 +26,7 @@ from .storage import normalize_date
 
 COMPUTED_DATASET_IDS = frozenset({
     "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
-    "usd_index_daily", "eps_consensus", "industry_peer_valuation",
+    "usd_index_daily", "eps_consensus", "industry_peer_valuation", "index_ew_pe", "a_turnover_concentration",
 })
 NAN = float("nan")
 
@@ -1056,8 +1056,139 @@ def _bullion_rows(store, profile, params, cancelled):
     return bullion_change_rows(rows, first=_iso(first), last=_iso(last))
 
 
+# --- index_ew_pe -----------------------------------------------------------
+
+# Members come from index_weight snapshots, except the SSE Composite, which Tushare does not list there:
+# it is every SSE A share in daily_basic (STAR shares from 2020-07-23, when the index took them in).
+EW_INDEXES = {
+    "000001.SH": ("上证指数", "exchange"),
+    "000300.SH": ("沪深300", "index_weight"),
+    "399006.SZ": ("创业板指", "index_weight"),
+}
+EW_SNAPSHOT_DAYS = 62
+EW_CODE_BATCH = 400
+SSE_STAR_FROM = "2020-07-23"
+
+
+def _sse_member(code, day):
+    if not code.endswith(".SH"):
+        return False
+    return code.startswith("60") or (code.startswith("68") and day >= SSE_STAR_FROM)
+
+
+def _ew_snapshots(rows):
+    """{index code: (snapshot ISO dates ascending, [member sets])} from index_weight."""
+    grouped = {}
+    for row in rows:
+        if row["_date"] and row.get("con_code"):
+            grouped.setdefault(row["index_code"], {}).setdefault(row["_date"], set()).add(row["con_code"])
+    return {code: (sorted(days), [days[day] for day in sorted(days)]) for code, days in grouped.items()}
+
+
+def index_ew_pe_rows(daily, snapshots, *, first, last):
+    """Equal-weight PE-TTM per index and day from ``daily`` = {ISO date: {ts_code: pe_ttm or None}}.
+
+    The value is the PE of a portfolio holding the same amount of every member with a positive PE-TTM,
+    i.e. their harmonic mean. Tushare leaves pe_ttm empty for loss makers; those count in loss_count.
+    """
+    output = []
+    for day in sorted(daily):
+        if not first <= day <= last:
+            continue
+        values = daily[day]
+        for index_code, (name, method) in EW_INDEXES.items():
+            member_date = None
+            if method == "exchange":
+                members = [code for code in values if _sse_member(code, day)]
+            else:
+                days, sets = snapshots.get(index_code, ((), ()))
+                position = bisect_right(days, day)
+                if not position:
+                    continue
+                member_date = days[position - 1]
+                if (date.fromisoformat(day) - date.fromisoformat(member_date)).days > EW_SNAPSHOT_DAYS:
+                    continue
+                members = [code for code in sets[position - 1] if code in values]
+            positive = sorted(pe for code in members if (pe := _float(values[code])) is not None and pe > 0)
+            if not positive:
+                continue
+            output.append({
+                "trade_date": _compact(day), "ts_code": index_code, "name": name, "method": method,
+                "member_date": member_date and _compact(member_date), "n_members": len(members),
+                "pe_count": len(positive), "loss_count": len(members) - len(positive),
+                "pe_ttm_ew": _out(len(positive) / sum(1 / pe for pe in positive)),
+                "pe_ttm_median": _out(_quantile(positive, 0.5)),
+            })
+    return output
+
+
+def _daily_by_code_batches(store, dataset_id, field, *, first, last, cancelled, keep=None):
+    """{ISO date: {ts_code: value}} read in code batches so each query stays on the (code, date) index."""
+    codes = [code for code in store.instrument_values(dataset_id) if keep is None or keep(code)]
+    daily = {}
+    for offset in range(0, len(codes), EW_CODE_BATCH):
+        _check_cancelled(cancelled)
+        for row in list(store.scan_rows(dataset_id, ("ts_code", "trade_date", field), start=first, end=last,
+                                        codes=codes[offset:offset + EW_CODE_BATCH])):
+            if row["_date"]:
+                daily.setdefault(row["_date"], {})[row["ts_code"]] = row.get(field)
+    return daily
+
+
+def _index_ew_pe_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    weighted = tuple(code for code, (_name, method) in EW_INDEXES.items() if method == "index_weight")
+    snapshots = _ew_snapshots(store.scan_rows("index_weight", ("index_code", "con_code", "trade_date"),
+                                              start=first - timedelta(days=EW_SNAPSHOT_DAYS), end=last,
+                                              codes=weighted))
+    _check_cancelled(cancelled)
+    daily = _daily_by_code_batches(store, "daily_basic", "pe_ttm", first=first, last=last, cancelled=cancelled)
+    return index_ew_pe_rows(daily, snapshots, first=_iso(first), last=_iso(last))
+
+
+# --- a_turnover_concentration ----------------------------------------------
+
+TOP_SHARE = 0.05
+
+
+def turnover_concentration_rows(daily, *, first, last):
+    """Share of the day's A-share turnover taken by the top 5% of stocks by turnover.
+
+    ``daily`` = {ISO date: {ts_code: amount}}; stocks with no positive amount (suspended) are left out,
+    and the top count rounds up.
+    """
+    output = []
+    for day in sorted(daily):
+        if not first <= day <= last:
+            continue
+        amounts = sorted((value for raw in daily[day].values() if (value := _float(raw)) is not None and value > 0),
+                         reverse=True)
+        if not amounts:
+            continue
+        top_n = math.ceil(len(amounts) * TOP_SHARE)
+        total, top = sum(amounts), sum(amounts[:top_n])
+        output.append({
+            "trade_date": _compact(day), "n_stocks": len(amounts), "top_n": top_n,
+            "total_amount": _out(total / 1e5), "top_amount": _out(top / 1e5), "top_share": _out(top / total * 100),
+        })
+    return output
+
+
+def _is_a_share(code):
+    return code.endswith((".SH", ".SZ", ".BJ"))
+
+
+def _turnover_concentration_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    daily = _daily_by_code_batches(store, "daily", "amount", first=first, last=last, cancelled=cancelled,
+                                   keep=_is_a_share)
+    return turnover_concentration_rows(daily, first=_iso(first), last=_iso(last))
+
+
 HANDLERS = {
     "equity_tech_indicator": _equity_rows,
+    "index_ew_pe": _index_ew_pe_rows,
+    "a_turnover_concentration": _turnover_concentration_rows,
     "metal_indicator_daily": _metal_rows,
     "gold_factor_daily": _gold_factor_rows,
     "bullion_holding_change": _bullion_rows,

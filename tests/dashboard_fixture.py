@@ -65,6 +65,12 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
         for seed, code, start in ((9, "000001.SH", 13), (10, "000300.SH", 12), (11, "399006.SZ", 30)):
             put("index_dailybasic", [{"ts_code": code, "trade_date": compact(day), "pe_ttm": f"{value:.2f}"}
                                      for day, value in walk(seed, start, days, 0, 0.008)], code)
+        # 399006.SZ has no equal-weight rows, so its card falls back to index_dailybasic.
+        for seed, code, start in ((31, "000001.SH", 30), (32, "000300.SH", 18)):
+            put("index_ew_pe", [{"trade_date": compact(day), "ts_code": code, "pe_ttm_ew": f"{value:.2f}"}
+                                for day, value in walk(seed, start, days, 0, 0.008)], code)
+        put("a_turnover_concentration", [{"trade_date": compact(day), "top_share": f"{min(80, value):.2f}"}
+                                         for day, value in walk(33, 35, days, 0, 0.01)])
         put("usd_index_daily", [{"trade_date": compact(day), "dxy": f"{value:.4f}", "dxy_pct_chg": "0.12"}
                                 for day, value in walk(12, 100, days, 0, 0.003)])
         recent = [day for day in days if day >= end - timedelta(days=curve_days)]
