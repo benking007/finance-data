@@ -1175,6 +1175,11 @@ def _split(
                         values = list(dict.fromkeys([*values, *universe(source)]))
                 else:
                     values = dated_universe(date_source, day, field)
+                if not values:
+                    # An empty checkpoint passes the completeness check but lists
+                    # nothing, so every sampled code would look like an outsider.
+                    raise IngestError(f"{date_source} 的 {day.isoformat()} 标的目录为空，无法核验拆分覆盖范围，"
+                                      f"请先重新采集该日 {date_source}")
             elif sources:
                 values = list(dict.fromkeys(code for source_id in sources for code in universe(source_id)))
             elif source:
@@ -2296,7 +2301,11 @@ class _DatasetPull:
             done = bool(receipt and datetime.fromisoformat(receipt[1]) >= self.snapshot_release)
         if done and self.profile["request"].get("require_nonempty") and self.profile.get("code_field"):
             # A restored checkpoint cannot supply a directory whose rows are missing.
-            codes = self._stored(self.store.instrument_codes, self.meter.dataset_id)
+            if self.profile["request"].get("strategy") == "date" and partition.start:
+                codes = self._stored(self.store.instrument_values, self.meter.dataset_id,
+                                     event_date=partition.start.date())
+            else:
+                codes = self._stored(self.store.instrument_codes, self.meter.dataset_id)
             done = any(code.strip() for code in codes)
             if not done:
                 self._stored(self.store.commit_partition, self.profile, partition_id, partition.params, [],
