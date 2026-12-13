@@ -335,6 +335,57 @@ class CcassHoldSameKeyTest(unittest.TestCase):
                 self.assertIn("不同字段：hold_nums, hold_ratio, name, shareholding", saved[0]["message"])
                 self.assertNotIn(ETF_OTHER_SHARES[stamp], saved[0]["message"])
 
+    def block_mislabel(self, count):
+        """20260630: ETF rows came back under a run of consecutive A-share codes."""
+        rows = [holding("600000.SH", "浦發銀行", day="20260630", shares="7", nums="1", ratio="0.10")]
+        for index in range(count):
+            code = f"{603000 + index}.SH"
+            rows.append(holding(code, f"股票{index}", day="20260630", shares=str(1000 + index), nums="12", ratio="0.50"))
+            rows.append(holding(code, f"ETF{index}", day="20260630", shares=str(9000 + index), nums="7", ratio="0.30"))
+        # Only the ETF row came back for this code, so it does not conflict.
+        rows.append(holding(f"{603000 + count}.SH", "成段错配ETF", day="20260630", shares="5", nums="3", ratio="0.01"))
+        return rows
+
+    def test_many_conflicts_in_one_response_reject_the_whole_day(self):
+        self.assertEqual(self.profile["max_conflicting_keys"], 5)
+        events = []
+        with patch("financedb.ingest.ops_log.emit",
+                   side_effect=lambda event, *args, **fields: events.append((event, args, fields))):
+            report = self.collect(FixedClient(self.block_mislabel(6)), start="2026-06-30", end="2026-06-30")
+        self.assertEqual(report["status"], "failed", report)
+        self.assertEqual(self.store.row_count("ccass_hold"), 0)
+        checkpoint = self.store.list_partitions("ccass_hold")[0]
+        self.assertEqual(checkpoint["status"], "failed")
+        self.assertIn("业务键冲突 6 组，超过 5 组", checkpoint["message"])
+        self.assertIn("trade_date=20260630, ts_code=603000.SH", checkpoint["message"])
+        self.assertNotIn("9000", checkpoint["message"])
+        rejected = [(args, fields) for event, args, fields in events if event == "data.key_conflicts_rejected"]
+        self.assertEqual(len(rejected), 1)
+        args, fields = rejected[0]
+        self.assertEqual(args, ("WARN",))
+        self.assertEqual(fields["detail"]["count"], 6)
+        self.assertEqual(fields["detail"]["conflicts"][0]["key"], {"trade_date": "20260630", "ts_code": "603000.SH"})
+        self.assertEqual([row["name"] for row in fields["detail"]["conflicts"][0]["rows"]], ["股票0", "ETF0"])
+        self.assertNotIn("data.key_conflict_dropped", [event for event, _, _ in events])
+
+    def test_conflicts_up_to_the_limit_are_still_dropped(self):
+        report = self.collect(FixedClient(self.block_mislabel(5)), start="2026-06-30", end="2026-06-30")
+        self.assertEqual(report["status"], "complete", report)
+        self.assertCountEqual([row["ts_code"] for row in self.stored()], ["600000.SH", "603005.SH"])
+
+    def test_a_capped_sample_over_the_limit_fails_before_the_split(self):
+        rows = self.block_mislabel(6)
+        profile = self.profile | {"row_limit": len(rows) - 1}
+        profiles = {"hk_basic": self.profiles["hk_basic"], "ccass_hold": profile}
+        client = CappedNameClient(rows)
+        report = self.collect(client, datasets=("hk_basic", "ccass_hold"), profiles=profiles,
+                              start="2026-06-30", end="2026-06-30")
+        self.assertEqual(report["status"], "failed", report)
+        self.assertIn("超过 5 组", report["message"])
+        self.assertEqual(self.store.row_count("ccass_hold"), 0)
+        self.assertFalse([params for dataset, params in client.calls
+                          if dataset == "ccass_hold" and "ts_code" in params])
+
     def test_only_conflicting_codes_are_listed_once_the_day_completes(self):
         rows = [
             holding("00120.HK", "COSMOPOL INT'L", shares="1000"),
