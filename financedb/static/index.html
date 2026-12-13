@@ -364,8 +364,23 @@
               <label>开始日期<input id="history-backfill-start" name="start" type="date" required></label>
               <label>结束日期<input id="history-backfill-end" name="end" type="date" required></label>
               <button class="primary" id="history-backfill-submit" type="submit" disabled>启动回刷</button>
+              <button class="button danger" id="date-reset-open" type="button" disabled>清除这些日期的数据…</button>
             </div>
           </form>
+          <dialog id="date-reset-confirm" class="confirm-dialog" aria-labelledby="date-reset-confirm-heading">
+            <form method="dialog" id="date-reset-form">
+              <h3 id="date-reset-confirm-heading">清除日期数据</h3>
+              <p id="date-reset-summary"></p>
+              <p id="date-reset-partitions" class="muted fine"></p>
+              <p class="muted fine">会删除业务库里这张表这些日期的全部行，并删掉覆盖这些日期的分片记录（含按代码拆分的子分片），之后用同一日期启动「单表历史回刷」就会重新采集。修订记录不删。删除不能撤销。</p>
+              <label><span>输入 <code id="date-reset-phrase"></code> 确认</span><input id="date-reset-input" type="text" autocomplete="off" spellcheck="false" required></label>
+              <p id="date-reset-feedback" class="feedback" role="status"></p>
+              <div class="confirm-dialog-actions">
+                <button class="button" value="cancel" type="submit" formnovalidate>取消</button>
+                <button id="date-reset-submit" class="primary danger" value="confirm" type="submit" disabled>删除并重置分片</button>
+              </div>
+            </form>
+          </dialog>
           <p id="history-backfill-blocked" class="feedback" role="status"></p>
           <p id="history-backfill-feedback" class="feedback" role="status"></p>
           <div id="history-backfill-report" class="history-backfill-report" hidden>

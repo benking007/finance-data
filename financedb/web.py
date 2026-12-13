@@ -149,6 +149,17 @@ class CodeMigrationInput(BaseModel):
     preview_id: str = Field(min_length=1, max_length=64)
 
 
+class DateResetPreviewInput(BaseModel):
+    dataset_id: str = Field(min_length=1, max_length=128)
+    start: str = Field(min_length=1, max_length=10)
+    end: str = Field(min_length=1, max_length=10)
+
+
+class DateResetInput(DateResetPreviewInput):
+    fingerprint: str = Field(min_length=1, max_length=64)
+    confirm: str = Field(min_length=1, max_length=300)
+
+
 class SettingsInput(BaseModel):
     values: dict[Annotated[str, Field(max_length=64)], StrictInt | None] = Field(min_length=1, max_length=32)
     confirm: bool = Field(default=False, strict=True)
@@ -1021,6 +1032,17 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             run_operation(editable_operations(request).start_code_migration, migration=migration_id,
                           preview_id=input_data.preview_id)
             return ops_state(request)
+
+        @app.post("/ops/date-resets/preview", include_in_schema=False)
+        def ops_date_reset_preview(input_data: DateResetPreviewInput, request: Request):
+            return run_operation(editable_operations(request).preview_date_reset, **input_data.model_dump())
+
+        @app.post("/ops/date-resets", include_in_schema=False)
+        def ops_date_reset(input_data: DateResetInput, request: Request):
+            jobs = editable_operations(request)
+            user = require_user(request, admin=True)
+            result = run_operation(jobs.reset_dates, **input_data.model_dump(), user=user["username"])
+            return ops_state(request) | {"date_reset": result}
 
         @app.post("/ops/code-migrations/{migration_id}/stop", include_in_schema=False)
         def ops_code_migration_stop(migration_id: str, request: Request):

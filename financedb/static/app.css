@@ -116,6 +116,9 @@ select { appearance: none; padding-right: 2rem; background-image: linear-gradien
 .button:hover:not(:disabled) { background: #f6f7f9; }
 .primary { border-color: var(--accent); color: white; background: var(--accent); }
 .primary:hover:not(:disabled) { background: #114fae; }
+.button.danger { border-color: #e2b6b2; color: #a03832; }
+.primary.danger { border-color: #a03832; background: #a03832; }
+.primary.danger:hover:not(:disabled) { background: #85291f; }
 .link-button { padding: .3rem 0; border: 0; background: transparent; color: var(--accent); font-size: .875rem; }
 .link-button:hover:not(:disabled) { text-decoration: underline; }
 .feedback { margin: .65rem 0; color: #285687; font-size: .94rem; }
