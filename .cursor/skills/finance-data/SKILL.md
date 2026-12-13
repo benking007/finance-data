@@ -287,7 +287,9 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 
 `ccass_hold` 触顶后续页同样用原来的 `offset`/`limit`。未分页响应已经多于 `row_limit`，且带结尾校验的续页只复现这批记录时，整天直接完成，不再按代码拆分。只复现恰好等于上限的样本时，仍不能据此结案，改为按 `hk_basic` 逐代码补采。样本里不在港股名录中的代码会一起补采，但不计入必须覆盖。不为此改列、业务键或 `row_limit`。
 
-`ccass_hold` 的名称里 `\'` 一律收成 `'`（`INT'L` 与 `INT\'L`，`00120.HK` COSMOPOL INT'L、`00345.HK` VITASOY INT'L）。同一 `trade_date` 和 `ts_code` 上，持股量、参与者数目、占比和其他列都相同、只有 `name` 不同时（用户 2026-12-09 定：大小写、空白、全半角，或者改名），合并成一行（`ingest._merge_ccass_names`）。名称先做 NFKC 并把连续空白收成一个空格，再取字符顺序较小的那个（大写排在小写前），和行的先后无关，所以触顶样本和按代码补采的子分片取到同一个名称。每次合并记一条 INFO `data.name_merged`（`kind=data`，不影响连续失败告警），信息和 `detail` 里有代码、日期、两个原始名称和保留的名称，在工作台「运行日志」里查。只有合并时才改写名称，没有冲突的行原样入库。持股量、参与者数目或占比任何一个不同的，见下一段，该代码当天的几行都不入库。例外：触顶样本里只出现了其中一种写法，而它不是字符顺序较小的那个时，子分片的名称和样本对不上，那一天记为 partial，需要人工看。
+`ccass_hold` 的名称里 `\'` 一律收成 `'`（`INT'L` 与 `INT\'L`，`00120.HK` COSMOPOL INT'L、`00345.HK` VITASOY INT'L）。同一 `trade_date` 和 `ts_code` 上，持股量、参与者数目、占比和其他列都相同、只有 `name` 不同时（用户 2026-12-09 定：大小写、空白、全半角，或者改名），合并成一行（`ingest._merge_name_variants`）。名称先做 NFKC 并把连续空白收成一个空格，再取字符顺序较小的那个（大写排在小写前），和行的先后无关，所以触顶样本和按代码补采的子分片取到同一个名称。每次合并记一条 INFO `data.name_merged`（`kind=data`，不影响连续失败告警），信息和 `detail` 里有表名、业务键（`key`）、代码、日期、合并的列（`field`）、两个原始名称（`names`）和保留的名称（`kept`），在工作台「运行日志」里查。
+
+哪些列按名称处理写在 profile 顶层 `merge_name_variants`（2026-12-13 起，不再在代码里认表名）：`ccass_hold` 是 `["name"]`，`ccass_hold_detail` 是 `["name", "col_participant_name"]`。这些列先做 `\'` → `'` 还原；同一业务键两行除这些列外完全相同时合并，每个不同的列各记一条 `data.name_merged`，两列都不同就记两条。别的表没有这个字段，行为不变；新表要开先问用户。只有合并时才改写名称，没有冲突的行原样入库。持股量、参与者数目或占比任何一个不同的，见下一段，该代码当天的几行都不入库。例外：触顶样本里只出现了其中一种写法，而它不是字符顺序较小的那个时，子分片的名称和样本对不上，那一天记为 partial，需要人工看。
 
 2026-12-09 上线 #36 后，20260807 的冲突是 `00511.HK`，只差 `name`，按上面的规则合并。
 
@@ -299,7 +301,7 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 - 只有 `ccass_hold` 开了这个开关。其他表同一分片内业务键相同、内容不同仍整片失败（报错格式见下一段），新表要开先问用户。
 - `ccass_hold_detail`：被丢掉的代码不在当天汇总里，明细触顶样本里出现它时仍按「触顶样本含名录外 ts_code …」整天失败（明细里这个代码同样混了两只证券，不能当成完整的一天）；样本里没出现就照常按汇总代码补采完成，这个代码当天没有明细。
 
-同一分片内业务键相同但内容不同时（除开了 `drop_conflicting_keys` 的 `ccass_hold`，所有表通用，在 `ingest._validated_rows`），报错写成「同一分片内有内容不同且业务键相同的记录（trade_date=…, ts_code=…；不同字段：…）」，只写业务键的值和不同的列名，不写列的值。`ccass_hold` 只差 `name` 是名称写法问题，会合并；`shareholding`、`hold_nums`、`hold_ratio` 也不同就是同一代码下有两只证券，按上一段丢掉。在工作台「运行日志」或表的失败分片里直接看这条信息，不登录服务器。
+同一分片内业务键相同但内容不同时（除开了 `drop_conflicting_keys` 的 `ccass_hold`，所有表通用，在 `ingest._validated_rows`），报错写成「同一分片内有内容不同且业务键相同的记录（trade_date=…, ts_code=…；不同字段：…）」，只写业务键的值和不同的列名，不写列的值。`ccass_hold` 只差 `name`、`ccass_hold_detail` 只差 `name` 或 `col_participant_name` 是名称写法问题，会合并（`merge_name_variants`）；`shareholding`、`hold_nums`、`hold_ratio` 也不同就是同一代码下有两只证券，按上一段丢掉。在工作台「运行日志」或表的失败分片里直接看这条信息，不登录服务器。
 
 `report_rc` 用同一预设：触顶后先用 `offset`/`limit` 核验续页。未分页响应已经多于 `row_limit`，且续页只复现这批记录时，整天直接完成。只复现恰好等于上限的样本时，仍按 `stock_basic` 逐代码补采。`report_rc` 没有业务键，子分片按整行核对样本记录都重现（`cap_verify_observed_rows`），缺一条就保留触顶样本、整日记为 partial。样本里不在名录中的代码（例如 `900932.BJ`）会一起补采，但不计入必须覆盖，不能让这一天一直失败。不为此改 `stock_basic` 的列或业务键，也不给 `report_rc` 加业务键。
 
@@ -319,6 +321,15 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 - 编号和名称都为空的行无法识别，不入库，同分片其余行照常入库；每行记一条 WARN `data.unidentified_row_dropped`（`kind=data`），`detail.row` 带整行原始值。
 - 同一分片里两行合成后键相同、内容不同（例如两个同名投资者），仍按通用规则整片失败，报「同一分片内有内容不同且业务键相同的记录（…col_participant_id=IP:…）」，需要人工看。
 - 用这张表算机构持股时，`col_participant_id` 以 `IP:` 开头的是投资者户口持有人，不是券商或托管行席位，按需要筛掉。
+
+`ccass_hold_detail` 的名称写法（2026-12-13 起，`merge_name_variants: ["name", "col_participant_name"]`）：2026-12-12 的全量离线 `3943427f` 里，按 `ts_code` 拆出的子分片报「同一分片内有内容不同且业务键相同的记录（…col_participant_id=B01927；不同字段：col_participant_name）」16769 次（83 个参与者、666 只代码、20251127 起 72 个交易日，B01661、B01923、B01714 最多），只差 `name` 的 78 次是 `00120.HK`（B01345）、`00345.HK`（C00019、A00004）的 `INT'L` / `INT\'L`。同一天同一代码同一参与者，上游给了两行，持股量和占比都一样、只有名称写法不同（日志只有列名，没有原值）。现在和 `ccass_hold` 一样处理：
+
+- 两个名称列都先做 `\'` → `'` 还原，而且在合成 `IP:` 键之前做，所以 `CHAN TAI MAN\'S` 和 `Chan Tai Man's` 得到同一个 `IP:CHAN TAI MAN'S`，再按只差名称合并。
+- 除 `name`、`col_participant_name` 外其余列（`col_shareholding`、`col_shareholding_percent`）完全相同才合并；两列可以同时不同。保留的写法按上文规则（NFKC、空白收成一个、字符顺序较小的）取，和行序无关。
+- 持股量或占比任何一个不同仍是真冲突：这张表没开 `drop_conflicting_keys`，照通用规则整个子分片失败，报错只写业务键和列名。
+- 触顶核验只比业务键（`expected_keys`），所以样本里只出现一种写法、子分片看到两种时也能完成，不会像 `ccass_hold` 那样 partial。
+- 以前已完成的子分片里，带 `\'` 的名称和由它合成的 `IP:` 键保持原样，不迁移；回刷只重跑失败的子分片，那些子分片以前一行也没写，所以不会出现新旧两种键并存。
+- 部署后在工作台对 `ccass_hold_detail` 做「单表历史回刷」，区间 2025-11-27 至今（覆盖 `3943427f` 的 2025-11-27 ～ 2026-11-26 和之后的增量）。已完成的子分片跳过，只补失败的；当前那轮全量离线不用停，跑完或停下后再提交回刷都行。测试见 `tests/test_ccass_hold_detail_names.py`。
 
 `cn_annual_release` 的四个索引在 `ANNUAL_INDEXES`。外汇局 `https://www.safe.gov.cn/safe/whfx/index.html` 运行时返回 404，以前会让整表停止。某个索引不存在时跳过该来源：其余来源里带官方稿 URL 的行照常入库；这一窗没有这样的行，就记成空分区并完成。不把没有官方稿 URL 的行写入。表保持公开。
 

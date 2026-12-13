@@ -1266,41 +1266,52 @@ def _projected_row(table, row):
         raise IngestError(str(exc)) from exc
 
 
-def _collapse_ccass_escaped_apostrophe(row):
+def _collapse_escaped_apostrophes(row, fields):
     """CCASS names sometimes repeat with a backslash before the apostrophe.
 
     INT'L and INT\\'L are the same name. Quantity fields are left untouched,
     so a real second security on the same code still fails the shard.
     """
-    name = row.get("name")
-    if isinstance(name, str) and "\\'" in name:
-        row["name"] = name.replace("\\'", "'")
+    for field in fields:
+        name = row.get(field)
+        if isinstance(name, str) and "\\'" in name:
+            row[field] = name.replace("\\'", "'")
 
 
 def _ccass_name(value):
     return " ".join(unicodedata.normalize("NFKC", value).split())
 
 
-def _merge_ccass_names(kept, row):
-    """Keep one row when two rows for a code and day differ only in the name.
+def _merge_name_variants(profile, kept, row, fields):
+    """Keep one row when two rows with one key differ only in name columns.
 
-    The chosen name does not depend on row order, so a capped sample and its
-    per-code child agree on it. Every other column must match exactly.
+    The chosen spelling does not depend on row order, so a capped sample and
+    its per-code child agree on it. Every other column must match exactly.
     """
-    if set(kept) != set(row) or any(kept[name] != row[name] for name in kept if name != "name"):
+    if set(kept) != set(row) or any(kept[name] != row[name] for name in kept if name not in fields):
         return False
-    names = [value for value in (kept.get("name"), row.get("name")) if isinstance(value, str) and value.strip()]
-    if not names:
+    chosen = {}
+    for field in fields:
+        if kept.get(field) == row.get(field):
+            continue
+        names = [value for value in (kept.get(field), row.get(field)) if isinstance(value, str) and value.strip()]
+        if not names:
+            return False
+        chosen[field] = min(_ccass_name(value) for value in names)
+    if not chosen:
         return False
-    chosen = min(_ccass_name(value) for value in names)
-    ops_log.emit(
-        "data.name_merged", "INFO", kind="data",
-        message=f"{kept.get('ts_code')} 在 {kept.get('trade_date')} 有两个名称，数量相同，合并为一行："
-                f"{kept.get('name')!r} / {row.get('name')!r}，保留 {chosen!r}",
-        detail={"ts_code": kept.get("ts_code"), "trade_date": kept.get("trade_date"),
-                "names": [kept.get("name"), row.get("name")], "kept": chosen},
-    )
-    kept["name"] = chosen
+    dataset = profile.get("id") or profile.get("api_name")
+    key = {name: kept.get(name) for name in profile.get("key", ())}
+    key_text = ", ".join(f"{name}={value}" for name, value in key.items())
+    for field, value in chosen.items():
+        ops_log.emit(
+            "data.name_merged", "INFO", kind="data",
+            message=f"{dataset}（{key_text}）的 {field} 有两种写法，其余列相同，合并为一行："
+                    f"{kept.get(field)!r} / {row.get(field)!r}，保留 {value!r}",
+            detail={"dataset_id": dataset, "ts_code": kept.get("ts_code"), "trade_date": kept.get("trade_date"),
+                    "key": key, "field": field, "names": [kept.get(field), row.get(field)], "kept": value},
+        )
+    kept.update(chosen)
     return True
 
 
@@ -1403,7 +1414,7 @@ def _validated_rows(
     retain_conflicts = profile.get("retain_conflicting_rows", False)
     drop_conflicts = profile.get("drop_conflicting_keys", False)
     conflicts = {}
-    ccass = (profile.get("id") or profile.get("api_name")) == "ccass_hold"
+    name_fields = tuple(profile.get("merge_name_variants", ()))
     dimension_names = [*request.get("cap_dimensions", {}), *request.get("cap_observed_dimensions", ())]
     selectors = {name: name for name in dimension_names} | request.get("validate_parameters", {})
     if request.get("cap_category_values"):
@@ -1424,6 +1435,9 @@ def _validated_rows(
             value = row.get(name)
             if value is None or (isinstance(value, str) and not value.strip()):
                 row[name] = None
+        if name_fields:
+            # Before the key fallback, so an IP: key does not depend on the escaping.
+            _collapse_escaped_apostrophes(row, name_fields)
         if key_fallbacks and not _fill_key_fallbacks(profile, key_fallbacks, row):
             continue
         missing_keys = [name for name in keys if name not in row or (
@@ -1452,8 +1466,6 @@ def _validated_rows(
                 if request.get("clip_out_of_window"):
                     continue
                 raise PartitionDateMismatch(f"来源返回了分片日期以外的记录（{date_field}）")
-        if ccass:
-            _collapse_ccass_escaped_apostrophe(row)
         if keys and (not versioned or retain_conflicts):
             identity = tuple(row[name] for name in keys)
             if any(isinstance(value, (dict, list)) for value in identity):
@@ -1461,7 +1473,7 @@ def _validated_rows(
             if not retain_conflicts and all(value not in (None, "") for value in identity):
                 previous = by_identity.setdefault(identity, row)
                 if previous != row:
-                    if ccass and _merge_ccass_names(previous, row):
+                    if name_fields and _merge_name_variants(profile, previous, row, name_fields):
                         continue
                     if not drop_conflicts:
                         raise IngestError(_same_key_conflict(keys, identity, previous, row))
