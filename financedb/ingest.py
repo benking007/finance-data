@@ -1365,6 +1365,27 @@ def _dropped_key_warning(profile, keys, conflicts):
     return f"已丢弃业务键冲突的记录{shown}{more}"
 
 
+def _too_many_conflicts(profile, keys, conflicts, limit):
+    """Many conflicting keys in one response mean the provider mislabeled a block of codes.
+
+    Codes in that block that came back with only the wrong security's row
+    look normal, so dropping the conflicts would still store bad rows and mark
+    the day complete. The shard fails instead and is retried on the next run.
+    """
+    dataset = profile.get("id") or profile.get("api_name")
+    summaries = [_same_key_conflict(keys, identity, rows[0], rows[1]).removeprefix("同一分片内有内容不同且业务键相同的记录")
+                 for identity, rows in conflicts.items()]
+    ops_log.emit(
+        "data.key_conflicts_rejected", "WARN", kind="data",
+        message=f"{dataset} 同一分片有 {len(conflicts)} 组业务键冲突，超过 {limit} 组，整片不入库",
+        detail={"dataset_id": dataset, "limit": limit, "count": len(conflicts),
+                "conflicts": [{"key": dict(zip(keys, identity)), "rows": [dict(row) for row in rows]}
+                              for identity, rows in conflicts.items()]},
+    )
+    return (f"业务键冲突 {len(conflicts)} 组，超过 {limit} 组，疑似上游成段错配代码，整片不入库"
+            f"{'、'.join(summaries[:3])} 等")
+
+
 def _partition_id(profile: Mapping[str, Any], partition: Partition, scope: str) -> str:
     data = {
         "api_name": partition.api_name or profile["api_name"],
@@ -1469,6 +1490,9 @@ def _validated_rows(
                     continue
         result.append(row)
     warnings = ()
+    conflict_limit = profile.get("max_conflicting_keys")
+    if conflict_limit is not None and len(conflicts) > conflict_limit:
+        raise IngestError(_too_many_conflicts(profile, keys, conflicts, conflict_limit))
     if conflicts:
         result = [row for row in result if tuple(row[name] for name in keys) not in conflicts]
         if announce:
