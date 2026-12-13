@@ -2504,7 +2504,9 @@ class JobManager:
                 self.ops_log.emit(f"realtime.dataset_{item['status']}", "WARN", kind="realtime", run_id=cycle,
                                   trigger=trigger, dataset_id=item.get("id"), status=item["status"],
                                   rows_written=item.get("rows"),
-                                  message=f"{item.get('title') or item.get('id')}：{item.get('message') or item['status']}")
+                                  message=f"{item.get('title') or item.get('id')}：{item.get('message') or item['status']}",
+                                  detail={"failed_segments": item["failed_segments"]}
+                                  if item.get("failed_segments") else None)
 
     def _check_schedule(self):
         with self._lock:
