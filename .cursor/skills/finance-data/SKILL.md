@@ -320,6 +320,15 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 - 同一分片里两行合成后键相同、内容不同（例如两个同名投资者），仍按通用规则整片失败，报「同一分片内有内容不同且业务键相同的记录（…col_participant_id=IP:…）」，需要人工看。
 - 用这张表算机构持股时，`col_participant_id` 以 `IP:` 开头的是投资者户口持有人，不是券商或托管行席位，按需要筛掉。
 
+`ths_member`（同花顺板块成分，`retention: current_membership`）按板块整份替换名单。2026-12-13 起（用户同意放宽，分诊见 Project 存储 `docs/ops-log-triage-20261213.md` 第 3 项）不再要求实收数等于 `ths_index.count`：12-09 至 12-12 每轮 2517 个板块里约 1315 个对不上（差值 −1454 ～ +500），12-11 刷新 `ths_index` 后照旧，说明目录的 `count` 和成分接口本来就不同步，旧规则让一半板块一直停在第一次成功的名单上，新鲜度永远是「暂无覆盖全部配置分片的完整同步记录」。规则在 `_DatasetPull._fetch`，开关仍是 profile 的 `request.recheck_membership_count`：
+
+- 实收和标注一致：直接替换，只请求一次。
+- 不一致：立即再取一次这个板块（不再复查 `ths_index` 目录），两次都没触顶、没有重复代码、成分代码集合完全相同就接受，按实收替换，记 WARN `data.membership_count_mismatch`（`kind=data`，不进连续失败告警），`detail` 有 `ts_code`、`expected_count`（目录标注）、`actual_count`（实收），检查点 `message` 也写「板块名录标注 N 只成分，两次采集一致为 M 只，已按实收更新」。两次不同就失败「…两次采集不一致，保留上一批名单」，下一轮再试。每个不一致的板块每轮多 1 次请求（约 1300 次，`ths_member` 限 200 次/分钟）。
+- 空响应：仍然失败「来源返回空的板块成分（板块名录标注 N 只成分），保留上一批名单」，不重取。唯一例外是目录标注 `count == 0`：再取一次也为空才接受，清空这个板块的名单并记水位（检查点 `empty`），记 WARN `data.membership_empty_confirmed`。只看「连续两次为空」不够：上游整体出错时所有板块都会连着返回空，按这个规则会把 2517 个板块全部清空；目录标注 0 是唯一独立的旁证。目录没有这个板块、或同一板块有多个不同 `count` 时按未知处理，空响应照样失败。50101「指定数据不存在」（`MissingSourceData`）也照样失败。
+- 12-09 至 12-12 每轮 150 个空板块：不知道目录是否标 0，部署后看运行日志，仍报「来源返回空的板块成分（板块名录标注 N 只成分）」的就是目录标注非 0 的，要不要当作停用板块处理先问用户。
+- 测试：`tests/test_ths_membership_ingestion.py`、`tests/test_membership_storage.py`（`Store._replace_membership` 只在 `status == "empty"` 且没有行时清空板块，`complete` 必须有行）。
+- 部署后：在工作台对 `ths_member` 跑一次增量（「数据表定时增量」这一行的「立即更新」，它会先刷新 `ths_index`），之后运行日志里的 `partition.failed` 应只剩空板块和两次不一致的，新鲜度变成「已核验全部配置分片」要等所有板块都有水位，有空板块失败时仍是 stale。
+
 `cn_annual_release` 的四个索引在 `ANNUAL_INDEXES`。外汇局 `https://www.safe.gov.cn/safe/whfx/index.html` 运行时返回 404，以前会让整表停止。某个索引不存在时跳过该来源：其余来源里带官方稿 URL 的行照常入库；这一窗没有这样的行，就记成空分区并完成。不把没有官方稿 URL 的行写入。表保持公开。
 
 `official_remaining` 里索引列出的单篇稿返回 404 时（`_articles` 管的 `cn_sf_flow`、`cn_budget_rev`、`cn_gov_fund`、`cn_house_sales`，以及 `cn_annual_release` 的年度稿、`cn_cb_assets` 的货币当局资产负债表），只跳过那一篇，其余稿照常入库，分区记成 complete（没有行就是 empty）。采集函数返回 `SourceRows`，`warnings` 里写「…不存在，已跳过：URL」，`_apply` 把它写进分区检查点的 `message` 和本次结果的 `message`，不计入 failed。已完成的分区不会因为这条警告重跑。索引页本身 404 的处理不变：`_index_pages` 首页 404 仍停表，`cn_annual_release` 缺索引仍跳过该来源。外汇局现栏目是 `https://www.safe.gov.cn/safe/whcb/index.html`，稿名是「官方储备资产」，年末数字在表格附件里，这次不从附件造行。

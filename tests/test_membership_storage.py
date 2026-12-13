@@ -60,7 +60,8 @@ class MembershipStorageTest(unittest.TestCase):
     def test_rejects_empty_partial_or_foreign_board_replacement(self):
         self.commit("original", "885800.TI", [self.row("885800.TI", "600001.SH")], 4)
         cases = (
-            ("empty", [], "empty"),
+            ("complete-without-rows", [], "complete"),
+            ("empty-with-rows", [self.row("885800.TI", "600002.SH")], "empty"),
             ("partial", [self.row("885800.TI", "600002.SH")], "partial"),
             ("wrong-board", [self.row("885801.TI", "600002.SH")], "complete"),
             ("conflicting-member", [self.row("885800.TI", "600002.SH", name="A"),
@@ -71,6 +72,22 @@ class MembershipStorageTest(unittest.TestCase):
                 self.commit(partition, "885800.TI", rows, 5, status=status)
             self.assertFalse(self.store.partition_done("ths_member", partition))
         self.assertEqual(self.members("885800.TI"), {"600001.SH": "样本"})
+
+    def test_confirmed_empty_board_clears_only_that_board_and_records_the_observation(self):
+        self.commit("original", "885800.TI", [self.row("885800.TI", "600001.SH", "20250101"),
+                                              self.row("885800.TI", "600002.SH", "20250102")], 4)
+        self.commit("other-board", "885801.TI", [self.row("885801.TI", "600003.SH", "20260201")], 4)
+
+        saved = self.commit("cleared", "885800.TI", [], 5, status="empty")
+
+        self.assertEqual(saved["status"], "empty")
+        self.assertTrue(self.store.partition_done("ths_member", "cleared"))
+        self.assertEqual(self.members("885800.TI"), {})
+        self.assertEqual(self.members("885801.TI"), {"600003.SH": "样本"})
+        stats = self.store.dataset_stats("ths_member")
+        self.assertEqual((stats["row_count"], stats["min_date"], stats["max_date"]), (1, "2026-02-01", "2026-02-01"))
+        self.assertEqual(self.store.current_membership_observations("ths_member", ["885800.TI"]),
+                         {"885800.TI": "2026-12-03T05:00:00.000000Z"})
 
     def test_existing_board_rows_without_summary_are_counted(self):
         rows = [self.row("885800.TI", "600001.SH", "20250101"),
