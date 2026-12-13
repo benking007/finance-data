@@ -1,5 +1,6 @@
 import unittest
 from datetime import date
+from unittest.mock import patch
 
 from financedb.catalog import load_profiles
 from financedb.ingest import MissingSourceData, Partition, RequestError, _partition_id, run_ingestion, snapshot_scope_for
@@ -26,19 +27,13 @@ class MembershipClient:
         self.counts = {FIRST_BOARD: 1, SECOND_BOARD: 1}
         self.directory_requests = 0
         self.membership_requests = []
-        self.directory_rechecks = {}
         self.member_responses = {}
 
     def query(self, profile, params, *, cancelled=None):
         if profile["id"] == "ths_index":
             self.directory_requests += 1
-            if not params:
-                return [board_entry(board, self.counts.get(board)) for board in self.results]
-            board = params["ts_code"]
-            result = self.directory_rechecks.get(board, [board_entry(board, self.counts.get(board))])
-            if isinstance(result, Exception):
-                raise result
-            return result
+            assert not params
+            return [board_entry(board, self.counts.get(board)) for board in self.results]
         board = params["ts_code"]
         self.membership_requests.append(board)
         responses = self.member_responses.get(board)
@@ -85,19 +80,61 @@ class THSMembershipIngestionTest(unittest.TestCase):
         self.assertEqual(self.stored_codes(FIRST_BOARD), ["600002.SH"])
         self.assertEqual(self.client.membership_requests, [FIRST_BOARD, SECOND_BOARD, FIRST_BOARD])
 
-    def test_empty_capped_misrouted_or_short_responses_preserve_the_board(self):
+    def test_empty_capped_misrouted_or_unstable_responses_preserve_the_board(self):
         self.profiles["ths_member"] = self.profile | {"row_limit": 2}
         self.client.counts[FIRST_BOARD] = 2
-        cases = [([], "空"), ([member(SECOND_BOARD, "600002.SH")], "分片标的以外"),
-                 ([member(FIRST_BOARD, "600002.SH"), member(FIRST_BOARD, "600015.SH")], "上限"),
-                 ([member(FIRST_BOARD, "600002.SH")], "标注 2 只成分")]
-        for rows, message in cases:
+        cases = [([[]], "来源返回空的板块成分（板块名录标注 2 只成分）"),
+                 ([[member(SECOND_BOARD, "600002.SH")]], "分片标的以外"),
+                 ([[member(FIRST_BOARD, "600002.SH"), member(FIRST_BOARD, "600015.SH")]], "上限"),
+                 ([[member(FIRST_BOARD, "600002.SH")], [member(FIRST_BOARD, "600004.SH")]],
+                  "标注 2 只成分，实收 1 只，两次采集不一致")]
+        for responses, message in cases:
             with self.subTest(message=message):
-                self.client.results[FIRST_BOARD] = rows
+                self.client.member_responses[FIRST_BOARD] = list(responses)
+                self.client.membership_requests.clear()
                 report = self.run_membership()
                 self.assertEqual(report["status"], "partial", report)
                 self.assertIn(message, report["message"])
                 self.assertEqual(self.stored_codes(FIRST_BOARD), ["600001.SH"])
+                self.assertEqual(self.client.membership_requests.count(FIRST_BOARD), len(responses))
+
+    def test_empty_board_is_rejected_without_refetch_unless_the_directory_lists_no_members(self):
+        for count in (None, 3):
+            with self.subTest(count=count):
+                self.client.counts[FIRST_BOARD] = count
+                self.client.results[FIRST_BOARD] = []
+                self.client.membership_requests.clear()
+                report = self.run_membership()
+                self.assertEqual(report["status"], "partial", report)
+                self.assertIn("来源返回空的板块成分", report["message"])
+                self.assertEqual(self.client.membership_requests.count(FIRST_BOARD), 1)
+                self.assertEqual(self.stored_codes(FIRST_BOARD), ["600001.SH"])
+
+    def test_empty_board_listed_with_zero_members_is_cleared_after_two_empty_fetches(self):
+        self.client.counts[FIRST_BOARD] = 0
+        self.client.results[FIRST_BOARD] = []
+        events = []
+        with patch("financedb.ingest.ops_log.emit",
+                   side_effect=lambda event, *args, **fields: events.append((event, args, fields))):
+            report = self.run_membership()
+
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(self.client.membership_requests, [FIRST_BOARD, FIRST_BOARD, SECOND_BOARD])
+        self.assertEqual(self.stored_codes(FIRST_BOARD), [])
+        self.assertEqual(self.stored_codes(SECOND_BOARD), ["600003.SH"])
+        confirmed = [fields for event, args, fields in events if event == "data.membership_empty_confirmed"]
+        self.assertEqual(len(confirmed), 1)
+        self.assertEqual(confirmed[0]["detail"]["ts_code"], FIRST_BOARD)
+        self.assertEqual(self.store.current_membership_observations("ths_member", [FIRST_BOARD]).keys(),
+                         {FIRST_BOARD})
+
+    def test_zero_member_board_keeps_its_list_when_the_refetch_is_not_empty(self):
+        self.client.counts[FIRST_BOARD] = 0
+        self.client.member_responses[FIRST_BOARD] = [[], [member(FIRST_BOARD, "600002.SH")]]
+        report = self.run_membership()
+        self.assertEqual(report["status"], "partial", report)
+        self.assertIn("来源返回空的板块成分", report["message"])
+        self.assertEqual(self.stored_codes(FIRST_BOARD), ["600001.SH"])
 
     def test_filtered_and_sample_runs_do_not_change_business_data_or_receipts(self):
         for options in ({"mode": "sample"}, {"codes": [FIRST_BOARD]}, {"mode": "history", "start": "2026-01-01"},
@@ -118,43 +155,45 @@ class THSMembershipIngestionTest(unittest.TestCase):
         self.assertEqual(self.client.directory_requests, 2)
         self.assertEqual(self.stored_codes(FIRST_BOARD), ["600005.SH", "600006.SH"])
 
-    def test_stale_count_is_corrected_only_if_fresh_directory_and_both_lists_agree(self):
+    def test_count_mismatch_is_accepted_when_two_consecutive_fetches_agree(self):
         codes = ["600002.SH", "600004.SH", "600006.SH"]
         rows = [member(FIRST_BOARD, code) for code in codes]
-        self.client.directory_rechecks[FIRST_BOARD] = [board_entry(FIRST_BOARD, len(codes))]
         self.client.member_responses[FIRST_BOARD] = [rows, list(reversed(rows))]
-
-        report = self.run_membership()
+        events = []
+        with patch("financedb.ingest.ops_log.emit",
+                   side_effect=lambda event, *args, **fields: events.append((event, args, fields))):
+            report = self.run_membership()
 
         self.assertEqual(report["status"], "complete", report)
-        self.assertEqual(self.client.directory_requests, 2)
+        self.assertEqual(self.client.directory_requests, 1)
         self.assertEqual(self.client.membership_requests, [FIRST_BOARD, FIRST_BOARD, SECOND_BOARD])
         self.assertEqual(self.stored_codes(FIRST_BOARD), codes)
+        mismatches = [(args, fields) for event, args, fields in events if event == "data.membership_count_mismatch"]
+        self.assertEqual(len(mismatches), 1)
+        args, fields = mismatches[0]
+        self.assertEqual(args, ("WARN",))
+        self.assertEqual(fields["kind"], "data")
+        self.assertEqual(fields["detail"], {"dataset_id": "ths_member", "ts_code": FIRST_BOARD,
+                                            "expected_count": 1, "actual_count": 3})
+        self.assertIn("标注 1 只成分，两次采集一致为 3 只", fields["message"])
+        checkpoint = next(item for item in self.store.list_partitions("ths_member")
+                          if item["params"] == {"ts_code": FIRST_BOARD} and item["status"] == "complete"
+                          and "两次采集一致" in item["message"])
+        self.assertIn("标注 1 只成分", checkpoint["message"])
 
-    def test_mismatch_with_missing_wrong_board_or_conflicting_directory_retains_prior_list(self):
-        self.client.results[FIRST_BOARD] = [member(FIRST_BOARD, "600002.SH"), member(FIRST_BOARD, "600004.SH")]
-        cases = (
-            [],
-            [board_entry(FIRST_BOARD, None)],
-            [board_entry(FIRST_BOARD, 1)],
-            [board_entry(SECOND_BOARD, 2)],
-            [board_entry(FIRST_BOARD, 2), board_entry(FIRST_BOARD, 1) | {"exchange": "HK"}],
-            RequestError("复核名录失败"),
-        )
-        for directory in cases:
-            with self.subTest(directory=directory):
-                self.client.directory_rechecks[FIRST_BOARD] = directory
-                self.client.membership_requests.clear()
-                report = self.run_membership()
-                self.assertEqual(report["status"], "partial", report)
-                self.assertEqual(self.client.membership_requests.count(FIRST_BOARD), 1)
-                self.assertEqual(self.stored_codes(FIRST_BOARD), ["600001.SH"])
+    def test_matching_count_needs_no_refetch_and_no_warning(self):
+        events = []
+        with patch("financedb.ingest.ops_log.emit",
+                   side_effect=lambda event, *args, **fields: events.append((event, args, fields))):
+            report = self.run_membership()
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual(self.client.membership_requests, [FIRST_BOARD, SECOND_BOARD])
+        self.assertNotIn("data.membership_count_mismatch", [event for event, _, _ in events])
 
     def test_mismatch_with_nonrepeatable_duplicate_or_capped_list_retains_prior_list(self):
         first, second = member(FIRST_BOARD, "600002.SH"), member(FIRST_BOARD, "600004.SH")
         other = member(FIRST_BOARD, "600006.SH")
         self.profiles["ths_member"] = self.profile | {"row_limit": 4}
-        self.client.directory_rechecks[FIRST_BOARD] = [board_entry(FIRST_BOARD, 2)]
         cases = (
             ([first, first, second], [first, second]),
             ([first, second], [first, other]),

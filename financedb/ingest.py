@@ -1271,41 +1271,52 @@ def _projected_row(table, row):
         raise IngestError(str(exc)) from exc
 
 
-def _collapse_ccass_escaped_apostrophe(row):
+def _collapse_escaped_apostrophes(row, fields):
     """CCASS names sometimes repeat with a backslash before the apostrophe.
 
     INT'L and INT\\'L are the same name. Quantity fields are left untouched,
     so a real second security on the same code still fails the shard.
     """
-    name = row.get("name")
-    if isinstance(name, str) and "\\'" in name:
-        row["name"] = name.replace("\\'", "'")
+    for field in fields:
+        name = row.get(field)
+        if isinstance(name, str) and "\\'" in name:
+            row[field] = name.replace("\\'", "'")
 
 
 def _ccass_name(value):
     return " ".join(unicodedata.normalize("NFKC", value).split())
 
 
-def _merge_ccass_names(kept, row):
-    """Keep one row when two rows for a code and day differ only in the name.
+def _merge_name_variants(profile, kept, row, fields):
+    """Keep one row when two rows with one key differ only in name columns.
 
-    The chosen name does not depend on row order, so a capped sample and its
-    per-code child agree on it. Every other column must match exactly.
+    The chosen spelling does not depend on row order, so a capped sample and
+    its per-code child agree on it. Every other column must match exactly.
     """
-    if set(kept) != set(row) or any(kept[name] != row[name] for name in kept if name != "name"):
+    if set(kept) != set(row) or any(kept[name] != row[name] for name in kept if name not in fields):
         return False
-    names = [value for value in (kept.get("name"), row.get("name")) if isinstance(value, str) and value.strip()]
-    if not names:
+    chosen = {}
+    for field in fields:
+        if kept.get(field) == row.get(field):
+            continue
+        names = [value for value in (kept.get(field), row.get(field)) if isinstance(value, str) and value.strip()]
+        if not names:
+            return False
+        chosen[field] = min(_ccass_name(value) for value in names)
+    if not chosen:
         return False
-    chosen = min(_ccass_name(value) for value in names)
-    ops_log.emit(
-        "data.name_merged", "INFO", kind="data",
-        message=f"{kept.get('ts_code')} 在 {kept.get('trade_date')} 有两个名称，数量相同，合并为一行："
-                f"{kept.get('name')!r} / {row.get('name')!r}，保留 {chosen!r}",
-        detail={"ts_code": kept.get("ts_code"), "trade_date": kept.get("trade_date"),
-                "names": [kept.get("name"), row.get("name")], "kept": chosen},
-    )
-    kept["name"] = chosen
+    dataset = profile.get("id") or profile.get("api_name")
+    key = {name: kept.get(name) for name in profile.get("key", ())}
+    key_text = ", ".join(f"{name}={value}" for name, value in key.items())
+    for field, value in chosen.items():
+        ops_log.emit(
+            "data.name_merged", "INFO", kind="data",
+            message=f"{dataset}（{key_text}）的 {field} 有两种写法，其余列相同，合并为一行："
+                    f"{kept.get(field)!r} / {row.get(field)!r}，保留 {value!r}",
+            detail={"dataset_id": dataset, "ts_code": kept.get("ts_code"), "trade_date": kept.get("trade_date"),
+                    "key": key, "field": field, "names": [kept.get(field), row.get(field)], "kept": value},
+        )
+    kept.update(chosen)
     return True
 
 
@@ -1370,6 +1381,27 @@ def _dropped_key_warning(profile, keys, conflicts):
     return f"已丢弃业务键冲突的记录{shown}{more}"
 
 
+def _too_many_conflicts(profile, keys, conflicts, limit):
+    """Many conflicting keys in one response mean the provider mislabeled a block of codes.
+
+    Codes in that block that came back with only the wrong security's row
+    look normal, so dropping the conflicts would still store bad rows and mark
+    the day complete. The shard fails instead and is retried on the next run.
+    """
+    dataset = profile.get("id") or profile.get("api_name")
+    summaries = [_same_key_conflict(keys, identity, rows[0], rows[1]).removeprefix("同一分片内有内容不同且业务键相同的记录")
+                 for identity, rows in conflicts.items()]
+    ops_log.emit(
+        "data.key_conflicts_rejected", "WARN", kind="data",
+        message=f"{dataset} 同一分片有 {len(conflicts)} 组业务键冲突，超过 {limit} 组，整片不入库",
+        detail={"dataset_id": dataset, "limit": limit, "count": len(conflicts),
+                "conflicts": [{"key": dict(zip(keys, identity)), "rows": [dict(row) for row in rows]}
+                              for identity, rows in conflicts.items()]},
+    )
+    return (f"业务键冲突 {len(conflicts)} 组，超过 {limit} 组，疑似上游成段错配代码，整片不入库"
+            f"{'、'.join(summaries[:3])} 等")
+
+
 def _partition_id(profile: Mapping[str, Any], partition: Partition, scope: str) -> str:
     data = {
         "api_name": partition.api_name or profile["api_name"],
@@ -1408,7 +1440,7 @@ def _validated_rows(
     retain_conflicts = profile.get("retain_conflicting_rows", False)
     drop_conflicts = profile.get("drop_conflicting_keys", False)
     conflicts = {}
-    ccass = (profile.get("id") or profile.get("api_name")) == "ccass_hold"
+    name_fields = tuple(profile.get("merge_name_variants", ()))
     dimension_names = [*request.get("cap_dimensions", {}), *request.get("cap_observed_dimensions", ())]
     selectors = {name: name for name in dimension_names} | request.get("validate_parameters", {})
     if request.get("cap_category_values"):
@@ -1429,6 +1461,9 @@ def _validated_rows(
             value = row.get(name)
             if value is None or (isinstance(value, str) and not value.strip()):
                 row[name] = None
+        if name_fields:
+            # Before the key fallback, so an IP: key does not depend on the escaping.
+            _collapse_escaped_apostrophes(row, name_fields)
         if key_fallbacks and not _fill_key_fallbacks(profile, key_fallbacks, row):
             continue
         missing_keys = [name for name in keys if name not in row or (
@@ -1457,8 +1492,6 @@ def _validated_rows(
                 if request.get("clip_out_of_window"):
                     continue
                 raise PartitionDateMismatch(f"来源返回了分片日期以外的记录（{date_field}）")
-        if ccass:
-            _collapse_ccass_escaped_apostrophe(row)
         if keys and (not versioned or retain_conflicts):
             identity = tuple(row[name] for name in keys)
             if any(isinstance(value, (dict, list)) for value in identity):
@@ -1466,7 +1499,7 @@ def _validated_rows(
             if not retain_conflicts and all(value not in (None, "") for value in identity):
                 previous = by_identity.setdefault(identity, row)
                 if previous != row:
-                    if ccass and _merge_ccass_names(previous, row):
+                    if name_fields and _merge_name_variants(profile, previous, row, name_fields):
                         continue
                     if not drop_conflicts:
                         raise IngestError(_same_key_conflict(keys, identity, previous, row))
@@ -1474,6 +1507,9 @@ def _validated_rows(
                     continue
         result.append(row)
     warnings = ()
+    conflict_limit = profile.get("max_conflicting_keys")
+    if conflict_limit is not None and len(conflicts) > conflict_limit:
+        raise IngestError(_too_many_conflicts(profile, keys, conflicts, conflict_limit))
     if conflicts:
         result = [row for row in result if tuple(row[name] for name in keys) not in conflicts]
         if announce:
@@ -1835,6 +1871,7 @@ class _FetchedPartition:
     written_row_count: int | None = None
     warnings: tuple[str, ...] = ()
     audit_batches: list[dict[str, Any]] | None = None
+    confirmed_empty: bool = False
 
 
 def _verified_fund_history(client, profile, selectors, cancelled):
@@ -2150,7 +2187,7 @@ class _DatasetPull:
         snapshot_observed_at=None,
         current_membership_observed_at=None,
         current_membership_counts=None,
-        membership_count_source=None,
+        membership_recheck=False,
     ) -> None:
         self.store = store
         self.client = client
@@ -2168,7 +2205,7 @@ class _DatasetPull:
         self.current_membership = retention_policy(profile) == "current_membership"
         self.current_membership_observed_at = current_membership_observed_at
         self.current_membership_counts = current_membership_counts or {}
-        self.membership_count_source = membership_count_source
+        self.membership_recheck = membership_recheck
         self.membership_preview = self.current_membership and not current_membership_observed_at and auditor is None
         self._executor = None
         self._workers = 1
@@ -2408,28 +2445,72 @@ class _DatasetPull:
                 raise
             return _FetchedPartition([], [], False, False)
         expected_count = self.current_membership_counts.get(partition.code)
-        if expected_count is not None and result.rows and not result.capped:
+        if (not self.current_membership or result.capped or result.incomplete_reason
+                or result.verification_error):
+            return result
+        if not result.raw:
+            confirmed = self._confirm_empty_membership(partition, expected_count)
+            if confirmed is not None:
+                return confirmed
+            listed = "" if expected_count is None else f"（板块名录标注 {expected_count} 只成分）"
+            raise IngestError(f"来源返回空的板块成分{listed}，保留上一批名单")
+        if expected_count is not None and result.rows:
             codes = {row["con_code"] for row in result.rows}
             if len(codes) != expected_count:
-                confirmed = self._confirm_membership_change(partition, codes, len(result.rows))
+                confirmed = self._confirm_membership_change(partition, codes, len(result.rows), expected_count)
                 if confirmed is not None:
                     return confirmed
-                raise IngestError(f"板块名录标注 {expected_count} 只成分，实收 {len(codes)} 只，复核未通过，保留上一批名单")
+                raise IngestError(f"板块名录标注 {expected_count} 只成分，实收 {len(codes)} 只，"
+                                  "两次采集不一致，保留上一批名单")
         return result
 
-    def _confirm_membership_change(self, partition, codes, row_count):
-        if self.membership_count_source is None or len(codes) != row_count:
-            return None
-        # The board directory and component list can publish at different times.
-        board = Partition({"ts_code": partition.code}, code=partition.code)
-        directory = fetch_validated_partition(self.client, self.membership_count_source, board, self._network_cancelled)
-        if not directory.rows or any(type(row.get("count")) is not int or row["count"] != row_count
-                                     for row in directory.rows):
-            return None
+    def _refetch_membership(self, partition):
         confirmed = fetch_validated_partition(self.client, self.profile, partition, self._network_cancelled)
-        if len(confirmed.rows) == row_count and {row["con_code"] for row in confirmed.rows} == codes:
-            return confirmed
-        return None
+        if confirmed.capped or confirmed.incomplete_reason or confirmed.verification_error:
+            return None
+        return confirmed
+
+    def _confirm_membership_change(self, partition, codes, row_count, expected_count):
+        """Accept a list that disagrees with ths_index.count when an immediate refetch returns the same codes.
+
+        ths_index.count is not maintained in step with ths_member upstream:
+        about half of the boards disagree every day, even right after the
+        directory is refreshed. Two identical answers rule out a truncated or
+        half-published response; the WARN keeps both counts for review.
+        """
+        if not self.membership_recheck or len(codes) != row_count:
+            return None
+        confirmed = self._refetch_membership(partition)
+        if (confirmed is None or len(confirmed.rows) != row_count
+                or {row["con_code"] for row in confirmed.rows} != codes):
+            return None
+        warning = f"板块名录标注 {expected_count} 只成分，两次采集一致为 {row_count} 只，已按实收更新"
+        ops_log.emit(
+            "data.membership_count_mismatch", "WARN", kind="data",
+            message=f"{self.meter.dataset_id} {partition.code} {warning}",
+            detail={"dataset_id": self.meter.dataset_id, "ts_code": partition.code,
+                    "expected_count": expected_count, "actual_count": row_count},
+        )
+        return replace(confirmed, warnings=(*confirmed.warnings, warning))
+
+    def _confirm_empty_membership(self, partition, expected_count):
+        """Clear a board only when the directory lists no members and two fetches return nothing.
+
+        An empty response is also what an upstream glitch looks like, and it
+        would delete the whole list, so a repeat alone is not enough.
+        """
+        if not self.membership_recheck or expected_count != 0:
+            return None
+        confirmed = self._refetch_membership(partition)
+        if confirmed is None or confirmed.raw:
+            return None
+        ops_log.emit(
+            "data.membership_empty_confirmed", "WARN", kind="data",
+            message=f"{self.meter.dataset_id} {partition.code} 板块名录标注 0 只成分，两次采集都为空，已清空该板块名单",
+            detail={"dataset_id": self.meter.dataset_id, "ts_code": partition.code,
+                    "expected_count": expected_count, "actual_count": 0},
+        )
+        return replace(confirmed, confirmed_empty=True)
 
     def _verified_empty_code_window(self, partition):
         request = self.profile["request"]
@@ -2531,7 +2612,8 @@ class _DatasetPull:
 
         raw, rows = result.raw, result.rows
         error = result.verification_error
-        if self.current_membership and (result.capped or error or result.incomplete_reason or not rows):
+        if self.current_membership and (result.capped or error or result.incomplete_reason
+                                        or (not rows and not result.confirmed_empty)):
             failure = error or IngestError(result.incomplete_reason or (
                 f"板块成分达到单次行数上限 {cap}，无法核验名单完整性" if result.capped
                 else "来源返回空的板块成分，保留上一批名单"
@@ -3142,11 +3224,10 @@ def run_ingestion(
                 snapshot_observed_at = None
                 current_membership_observed_at = None
                 current_membership_counts = None
-                membership_count_source = None
+                membership_recheck = False
                 if membership_refresh and retention_policy(profile) == "current_membership":
                     current_membership_counts = membership_counts(request["code_source"])
-                    if request.get("recheck_membership_count"):
-                        membership_count_source = profiles[request["code_source"]]
+                    membership_recheck = bool(request.get("recheck_membership_count"))
                     current_membership_observed_at = datetime.now(timezone.utc).isoformat(
                         timespec="microseconds",
                     ).replace("+00:00", "Z")
@@ -3168,7 +3249,7 @@ def run_ingestion(
                     snapshot_observed_at=snapshot_observed_at,
                     current_membership_observed_at=current_membership_observed_at,
                     current_membership_counts=current_membership_counts,
-                    membership_count_source=membership_count_source,
+                    membership_recheck=membership_recheck,
                 )
                 planning_day = today
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):
