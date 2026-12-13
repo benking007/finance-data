@@ -14,7 +14,7 @@ from sqlalchemy import event, inspect, select
 
 from financedb.catalog import catalog_snapshot, load_profiles
 from financedb.ingest import plan_partitions, run_ingestion
-from financedb.ops import JobManager, runnable
+from financedb.ops import JobManager, full_offline_member, runnable
 from financedb.storage import Store, business_tables, revisions
 from financedb.transfer import build_release, migrate
 import financedb.web
@@ -427,7 +427,9 @@ class WorkflowTest(unittest.TestCase):
                 sleep(0.01)
             self.assertTrue(calls)
             datasets, mode, start, end = calls[0]
-            self.assertEqual(set(datasets), {name for name, profile in self.manager.profiles.items() if runnable(profile)})
+            self.assertEqual(set(datasets), {name for name, profile in self.manager.profiles.items()
+                                             if full_offline_member(profile)})
+            self.assertNotIn("ccass_hold_detail", datasets)
             self.assertEqual((mode, start, end), ("history", date.fromisoformat(job["start"]), date.fromisoformat(job["end"])))
             self.assertTrue(job["recent_history"])
 

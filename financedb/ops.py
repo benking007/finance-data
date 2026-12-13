@@ -106,6 +106,10 @@ def runnable(profile, mode=None):
                 and profile.get("mode") not in INACTIVE_MODES)
 
 
+def full_offline_member(profile):
+    return runnable(profile, "history") and profile.get("full_offline_enabled", True)
+
+
 def historical_table(profile):
     return (
         retention_policy(profile) == "history" and runnable(profile, "history") and bool(profile.get("date_field"))
@@ -521,7 +525,7 @@ class JobManager:
     def _full_history_categories(self):
         categories = defaultdict(list)
         for key, profile in self.profiles.items():
-            if runnable(profile, "history"):
+            if full_offline_member(profile):
                 categories[profile.get("category", "其他")].append(key)
         return categories
 
@@ -619,6 +623,8 @@ class JobManager:
             raise ValueError("开始日期必须早于或等于结束日期")
         with self._lock:
             selected = self._selected(datasets, mode)
+            if mode == "history" and datasets is None:
+                selected = [key for key in selected if full_offline_member(self.profiles[key])]
             if mode == "history" and datasets is not None and (first or last):
                 current = [key for key in selected if tracks_snapshot(self.profiles[key])]
                 if current:

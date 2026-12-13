@@ -155,11 +155,13 @@ def database_command(args, parser):
         )
         from .catalog import needs_tushare as tushare_profile
         from .official_sources import RoutingClient
-        from .ops import dataset_order, runnable
+        from .ops import dataset_order, full_offline_member, runnable
         token = os.getenv("TUSHARE_TOKEN")
         available = [key for key, profile in profiles.items() if runnable(profile, args.mode)]
         defaults = [key for key in ("trade_cal", "stock_basic", "daily", "daily_basic", "adj_factor", "income") if key in available]
-        selected = dataset_order(args.datasets or (defaults if args.mode == "sample" else available))
+        if args.mode == "history":
+            defaults = [key for key in available if full_offline_member(profiles[key])]
+        selected = dataset_order(args.datasets or (defaults if args.mode in {"sample", "history"} else available))
         excluded = [key for key in selected if not profiles.get(key, {}).get("offline_enabled", True)]
         if excluded:
             parser.error(f"以下数据集已停止离线采集：{', '.join(excluded)}")

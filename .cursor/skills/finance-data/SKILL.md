@@ -326,7 +326,7 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 - 续页仍核验不过时，按触顶样本里出现过的 `ts_code` 逐代码补采（`cap_observed_dimensions: ["ts_code"]`，和 `ths_hot` 一样）。单个代码一天只有几十行，不会触顶；子分片核对回来的行都是请求的代码和日期。样本里没出现的代码证明不了，所以这一天仍是 partial，信息里写「触顶样本只能确认已出现的 ts_code 范围」，工作台照常记 WARN `partition.partial`。不按 `stock_basic`、`hk_basic`、`us_basic` 全名录逐代码拆：每个触顶分片要几千到上万次请求，热榜里港股、美股的代码格式也没核对过；要改先问用户。
 - 分片 id 不变，修复上线后在工作台对 `dc_hot` 做「单表历史回刷」覆盖触顶的日期就会重试这些分片，已完成的跳过。
 
-`ccass_hold_detail` 每次最多 6000 行（`row_limit`），一天的明细远超这个数，2026-12-10 之前每天都失败，一天也没有入库。做法照 `dc_concept_cons`：先按 `trade_date` 整日请求一次，没触顶就整天完成；触顶时按当天 `ccass_hold` 的 `ts_code` 逐代码各请求一次（`cap_split: ["ts_code"]`、`date_cap_code_source: "ccass_hold"`），每个子分片核对回来的行都是请求的代码，触顶样本里的记录必须在对应子分片里重现。拆分维度以接口为准：Tushare 文档（`doc_id=274`，现在页面「文档不存在」，按 Web Archive 2026-08-15 的存档）的输入参数只有 `ts_code`、`hk_code`、`trade_date`、`start_date`、`end_date`，没有参与者参数，所以不能按 `col_participant_id` 拆；`hk_code` 和 `ts_code` 是同一证券的两种写法。名录不用 `hk_basic`：明细里有北向 A 股（文档示例 `605009.SH`、`hk_code` 95009），`hk_basic` 不含这些代码，也不含 `ETF67.HK` 这类代码。当天的持股汇总列出了当天中央结算系统里的每只证券，是唯一能证明覆盖全部代码的名录。不用 `offset`/`limit` 续页（文档写了「可以分页提取」，但没有核验过），也不保留触顶样本。安全规则不放宽：当天 `ccass_hold` 没有完整采集（complete 或 empty 之外，包括 partial）、为空，或触顶样本里有不在当天汇总里的代码，整天失败（「ccass_hold 的 … 标的目录尚未完整采集」「触顶样本含名录外 ts_code …」）；单个代码也触顶时那个子分片失败（「达到单次行数上限 6000（trade_date=…, ts_code=…）」），整天不算完成。`ETF67.HK` 的 7 天和 20260630（`300302.SZ`）的汇总以前整片失败，`ccass_hold_detail` 那几天也跟着失败；2026-12-12 起汇总那几天丢掉冲突代码后能完成，明细再回刷，触顶样本里出现被丢掉的代码时仍失败（见上文 `drop_conflicting_keys`）。工作台的按表任务和单表回刷会自动先跑 `ccass_hold`（它再依赖 `hk_tradecal`、`hk_basic`），汇总已完成的日子跳过。文档写明每分钟 300 次，profile 带 `quota.per_minute: 300`，限速器实际放行 270 次/分钟。每个触顶日请求数约为 1 + 当天汇总的代码数（约 5000–6000，以库里 `ccass_hold` 当天行数为准），约 20 分钟一天。分片 id 不变，回刷同一日期范围就会重试以前失败的日子。
+`ccass_hold_detail` 每次最多 6000 行（`row_limit`），一天的明细远超这个数，2026-12-10 之前每天都失败，一天也没有入库。做法照 `dc_concept_cons`：先按 `trade_date` 整日请求一次，没触顶就整天完成；触顶时按当天 `ccass_hold` 的 `ts_code` 逐代码各请求一次（`cap_split: ["ts_code"]`、`date_cap_code_source: "ccass_hold"`），每个子分片核对回来的行都是请求的代码，触顶样本里的记录必须在对应子分片里重现。拆分维度以接口为准：Tushare 文档（`doc_id=274`，现在页面「文档不存在」，按 Web Archive 2026-08-15 的存档）的输入参数只有 `ts_code`、`hk_code`、`trade_date`、`start_date`、`end_date`，没有参与者参数，所以不能按 `col_participant_id` 拆；`hk_code` 和 `ts_code` 是同一证券的两种写法。名录不用 `hk_basic`：明细里有北向 A 股（文档示例 `605009.SH`、`hk_code` 95009），`hk_basic` 不含这些代码，也不含 `ETF67.HK` 这类代码。当天的持股汇总列出了当天中央结算系统里的每只证券，是唯一能证明覆盖全部代码的名录。不用 `offset`/`limit` 续页（文档写了「可以分页提取」，但没有核验过），也不保留触顶样本。安全规则不放宽：当天 `ccass_hold` 没有完整采集（complete 或 empty 之外，包括 partial）、为空，或触顶样本里有不在当天汇总里的代码，整天失败（「ccass_hold 的 … 标的目录尚未完整采集」「触顶样本含名录外 ts_code …」）；单个代码也触顶时那个子分片失败（「达到单次行数上限 6000（trade_date=…, ts_code=…）」），整天不算完成。`ETF67.HK` 的 7 天和 20260630（`300302.SZ`）的汇总以前整片失败，`ccass_hold_detail` 那几天也跟着失败；2026-12-12 起汇总那几天丢掉冲突代码后能完成，明细要这几天时再按需回刷，触顶样本里出现被丢掉的代码时仍失败（见上文 `drop_conflicting_keys`）。工作台的按表任务和单表回刷会自动先跑 `ccass_hold`（它再依赖 `hk_tradecal`、`hk_basic`），汇总已完成的日子跳过。文档写明每分钟 300 次，profile 带 `quota.per_minute: 300`，限速器实际放行 270 次/分钟。每个触顶日请求数约为 1 + 当天汇总的代码数（约 5000–6000，以库里 `ccass_hold` 当天行数为准），约 20 分钟一天。分片 id 不变，回刷同一日期范围就会重试以前失败的日子。2026-12-13 起这张表不进全库离线、不补历史，见下文「`ccass_hold_detail` 不进全库离线」。
 
 `ccass_hold_detail` 的参与者编号（2026-12-12 起，profile 顶层 `key_fallbacks`，在 `ingest._fill_key_fallbacks`）：以前遇到 `col_participant_id` 为空的行就报「来源记录缺少业务键 col_participant_id」，整片失败。这些行是港交所 CCASS 的「同意披露的投资者户口持有人」（Consenting Investor Participants）：个人或公司以投资者户口直接持股、同意公开，港交所只列名称、地址和持股，不列参与者编号（HKEX《Operating Guide for Investor Participants》4.4；webbsite.hk 的 CCASS 名录里这类参与者也没有编号）。不同意披露的投资者户口只在汇总里合并显示，不进明细。Tushare 文档（`doc_id=274`，Web Archive 2023-01-01 的存档）没有说明这种行，示例里都是 `B0xxxx` 券商席位。这些行是真实持股，不是脏数据，所以不丢，改用合成键：
 
@@ -343,7 +343,15 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 - 持股量或占比任何一个不同仍是真冲突：这张表没开 `drop_conflicting_keys`，照通用规则整个子分片失败，报错只写业务键和列名。
 - 触顶核验只比业务键（`expected_keys`），所以样本里只出现一种写法、子分片看到两种时也能完成，不会像 `ccass_hold` 那样 partial。
 - 以前已完成的子分片里，带 `\'` 的名称和由它合成的 `IP:` 键保持原样，不迁移；回刷只重跑失败的子分片，那些子分片以前一行也没写，所以不会出现新旧两种键并存。
-- 部署后在工作台对 `ccass_hold_detail` 做「单表历史回刷」，区间 2025-11-27 至今（覆盖 `3943427f` 的 2025-11-27 ～ 2026-11-26 和之后的增量）。已完成的子分片跳过，只补失败的；当前那轮全量离线不用停，跑完或停下后再提交回刷都行。测试见 `tests/test_ccass_hold_detail_names.py`。
+- 以前计划的 2025-11-27 至今整段回刷已取消，见下一段。测试见 `tests/test_ccass_hold_detail_names.py`。
+
+`ccass_hold_detail` 不进全库离线（2026-12-13 起，用户定：不需要历史数据）。profile 顶层 `full_offline_enabled: false`，由 `ops.full_offline_member` 判断：
+
+- 只影响全库离线：工作台 `POST /ops/jobs {mode: "history"}` 不带 `datasets` 时（`JobManager.start_job`）跳过它，`_full_history_categories`（分类是否已初始化）也不算它；命令行 `ingest history` 不带 `--dataset` 时同样跳过。
+- 不影响别的：每日增量（「按表定时增量」、分类增量、「立即更新」）照常；「单表历史回刷」入口保留，用户要某几天的明细时按需提交，它会先跑 `ccass_hold`。其他表把它当依赖时仍会带上。
+- 和 `offline_enabled: false` 不同：那个开关让 `runnable()` 为假，增量、单表回刷、全库离线、新鲜度检测全停（`ggt_monthly`、`hb_labor_ss`）。只想停全库离线时用 `full_offline_enabled: false`，新表要开先问用户。
+- 已在运行的全库离线按启动时的表清单跑，部署前启动的那一轮仍会采它，要停就在工作台停掉那一轮再重新提交。
+- 测试见 `tests/test_full_offline_exclusion.py`。
 
 `ths_member`（同花顺板块成分，`retention: current_membership`）按板块整份替换名单。2026-12-13 起（用户同意放宽，分诊见 Project 存储 `docs/ops-log-triage-20261213.md` 第 3 项）不再要求实收数等于 `ths_index.count`：12-09 至 12-12 每轮 2517 个板块里约 1315 个对不上（差值 −1454 ～ +500），12-11 刷新 `ths_index` 后照旧，说明目录的 `count` 和成分接口本来就不同步，旧规则让一半板块一直停在第一次成功的名单上，新鲜度永远是「暂无覆盖全部配置分片的完整同步记录」。规则在 `_DatasetPull._fetch`，开关仍是 profile 的 `request.recheck_membership_count`：
 
@@ -391,6 +399,7 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 - 仍然可查：`/v1/datasets/{id}` 和 `/rows` 照常返回已入库的行，详情多带 `retired`；公开 API 的授权不变。
 - 工作台：`/ops/state` 的 `retired_datasets` 列出这类表，「数据表定时增量」下面的「已停用的数据表」显示停用日期、原因、已入库行数和日期范围；数据集详情显示「已停用」。
 - `retired` 只给真正停用的表。`ggt_monthly`、`stk_account_old` 等只写了 `offline_enabled: false` 的表不显示在这个列表里；要显示先问用户。恢复采集时删掉这两个字段，再在工作台补回刷。
+- 只停全库离线、保留增量和单表回刷的表写 `full_offline_enabled: false`，不算停用，见上文「`ccass_hold_detail` 不进全库离线」。
 
 ## 代码迁移
 
@@ -424,7 +433,7 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 1. 打开 `/operations`，找到「单表历史回刷」卡片，依次选「股票数据」→「特色数据」→「中央结算系统持股汇总 (ccass_hold)」，开始日期、结束日期都填 2026-06-30。
 2. 点「清除这些日期的数据…」，看弹窗里的行数和分片记录数（行数应是这一天入库的几千行；分片记录包括整日分片和按代码拆分的几千个子分片）。在输入框里输入 `ccass_hold 20260630`，点「删除并重置分片」。卡片下方提示「已删除 N 行，重置 M 个分片记录」。
 3. 同一卡片、同一表和日期，点「启动回刷」。上游已经修正时这一天会 complete；上游仍然错配时这一天 failed，报「业务键冲突 N 组，超过 5 组，疑似上游成段错配代码，整片不入库」（上次整日样本里有 78 组），库里这一天保持为空。以后要重试，就再用同一日期启动回刷。
-4. 明细：把第 1 步的表换成「中央结算系统持股明细 (ccass_hold_detail)」、同一日期，点「清除这些日期的数据…」看预览。行数为 0 就不用清（明细这一天还没采到，或者已经按「名录外」失败）。行数不为 0 就照第 2 步输入 `ccass_hold_detail 20260630` 清除。明细正被全库离线采集时会提示等任务结束，等它跑完再清。汇总回刷 complete 之后，再对明细同一日期启动回刷；汇总还是 failed 时，明细会报「ccass_hold 的 … 标的目录尚未完整采集」，这是预期行为。
+4. 明细：把第 1 步的表换成「中央结算系统持股明细 (ccass_hold_detail)」、同一日期，点「清除这些日期的数据…」看预览。行数为 0 就不用清（明细这一天还没采到，或者已经按「名录外」失败）。行数不为 0 就照第 2 步输入 `ccass_hold_detail 20260630` 清除。明细正被采集时会提示等任务结束，等它跑完再清。明细不需要历史（2026-12-13 起），清除后不用再回刷；用户要这一天时，等汇总回刷 complete 再对明细同一日期回刷，汇总还是 failed 时明细会报「ccass_hold 的 … 标的目录尚未完整采集」，这是预期行为。
 5. 在「运行日志」里按事件名 `data.dates_cleared` 核对两次清除的 `rows_deleted` 和操作人，回刷后再查 `data.key_conflicts_rejected` 看上游是否仍然错配。
 
 ## 经验
@@ -495,7 +504,7 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 
 1. 部署 main，在部署配置里加新的环境开关（实时表开关默认关，例如 `FINANCEDB_GLOBAL_QUOTE_REALTIME`、`FINANCEDB_SECTOR_FLOW_REALTIME`），一次重启所有受影响的进程。
 2. 工作台实时面板手动刷新一次，确认新实时表 complete。
-3. 修复类回刷：在「单表历史回刷」里先回上游、再回依赖（`ccass_hold` → `ccass_hold_detail`），回刷后在「运行日志」按新事件名核对。
+3. 修复类回刷：在「单表历史回刷」里先回上游、再回依赖（例如 `dc_concept` → `dc_concept_cons`），回刷后在「运行日志」按新事件名核对。用户说不要历史的表（`ccass_hold_detail`）不列回刷，只写「可选：按需单表回刷」。
 4. 新表回刷：上游表 → 派生表；`index_weight`、`index_daily` 这类贵的表先在工作台核对已入库范围，缺了再回刷。
 5. 「按表定时增量」里启用新表。
 6. 开放站点 `/admin/users` 给对应账号勾选新表（`lingwu`、看板账号），整体替换，保留已勾的表。
