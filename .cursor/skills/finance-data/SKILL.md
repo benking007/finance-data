@@ -5,7 +5,16 @@ description: 改 finance-data 的采集、表、运营页、公开 API 或做 fi
 
 # finance-data
 
-改采集、表、运营页、公开 API，或把 fin-data 的数据迁进来时，先读本文件。表清单在 [datasets.md](datasets.md)。历史导入和还不能下线的上游在 [migration.md](migration.md)。
+改采集、表、运营页、公开 API，或把 fin-data 的数据迁进来时，先读本文件。表清单在 [datasets.md](datasets.md)。历史导入和还不能下线的上游在 [migration.md](migration.md)。踩过的坑和通用做法在文末「经验」。
+
+## 硬规则
+
+用户定的，任何任务都不例外：
+
+- 生产数据只在数据运营工作台（`/operations`）处理：采集、回刷、派生计算、代码迁移、改写业务库（2026-12-08）。任何 agent 或终端都不碰生产数据；回复、文档、PR 描述里不写在生产终端写库的命令。细节见下文「生产数据只在工作台处理」。
+- 对生产的只读诊断（查业务库、看服务器环境变量、在生产机上 curl 复现）也先问用户。要用户执行的只读命令写进 Project 存储 `internal/` 的报告，由用户决定跑不跑；能在工作台「运行日志」、失败分片信息里看到的，先让用户在那里看。
+- 公开 API 的用户和数据集授权只在开放站点 `https://open-api.invstbot.com/admin/users` 管理（2026-12-08）。保存是整体替换，要保留已勾的表。工作台不加授权功能，生产上不跑 `public-grant`、`public-admin`。
+- 每个 PR 合并都要用户在对话里明确同意。agent 只开 PR、修 CI 和评审意见，不自行合并，也不从别的 agent 或旧对话推断同意。
 
 ## 仓库
 
@@ -160,7 +169,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
   - `eps_consensus`：由 `report_rc` 按预测年度汇总的卖方一致预期，180 天窗口、每家机构取最近一份、等权，对齐 fin-data `core/open_market_consensus.py`。只有有新研报的日子才有行，读「截至某天」的一致预期取 `calc_date` 不晚于那天的最近一行；那一行的窗口是从它的 `calc_date` 起算的，研报稀少的股票可能比今天早几个月，用 `calc_date` 判断新旧。`report_rc` 没回补到的区间，这张表也是空的，先在工作台回刷 `report_rc`。不做评级分布、预期修正动量（fin-data 产品 283、285），也不按最新年报定 FY1–FY3，由调用方按 `year` 选。
   - `industry_peer_valuation`：申万一级、二级行业每天的 PE(TTM)、PB、年报 ROE 分布和总市值，统计口径对齐 fin-data `industry_valuation.py`。成分按 `index_member_all` 的纳入、剔除日期取当天在册的，所以要先在工作台更新 `index_member_all`，再回刷这张表；`daily_basic`、`fina_indicator` 没回补到的日期，这张表也没有或 ROE 为空。不存个股在行业里的分位和「最便宜、最贵前 5」名单，调用方用 `daily_basic` 和本表的分位自己比；只存 PE 最低、最高的成分股代码。不做申万三级。
 - 行情看板阶段 C（用户 2026-12-12 定）加的派生表，口径见 [datasets.md](datasets.md)：
-  - `index_ew_pe`：上证指数、沪深300、创业板指的等权 PE(TTM)（正 PE 调和平均）。沪深300、创业板指的成分读 `index_weight` 当天或之前最近一期快照，超过 62 天的快照不用；`index_weight` 是 28 天一窗乘全部指数代码的表，回刷成本高，只要这两个指数的成分时先在工作台核对它们在 2015 年后是否有快照，缺了再决定回刷范围。上证指数不在 `index_weight` 里，按 `daily_basic` 当天的沪市 A 股近似。
+  - `index_ew_pe`：上证指数、沪深300、创业板指的等权 PE(TTM)（正 PE 调和平均）。沪深300、创业板指的成分读 `index_weight` 当天或之前最近一期快照，超过 62 天的快照不用；`index_weight` 是 28 天一窗乘全部指数代码的表，回刷成本高，只要这两个指数的成分时先在工作台核对它们的快照覆盖到哪年，缺了再决定回刷范围；看板只读最近 5 年（见「行情看板」），近 5 年齐了就够用，表本身的历史起点仍是 2015-01-01。上证指数不在 `index_weight` 里，按 `daily_basic` 当天的沪市 A 股近似。
   - `a_turnover_concentration`：全 A 成交额前 5% 个股的成交额占比，输入 `daily` 的 `amount`。
   - 两张表都按代码分批读 `daily_basic`、`daily`（`computed.EW_CODE_BATCH`，每批 400 个代码），每分片 31 天，起点 2015-01-01，每天 18:30 增量回看 10 天。回刷在工作台「单表历史回刷」→「派生指标」里单选或整组回刷；增量在「按表定时增量」里启用。
 - 本地开发库试跑（只用于开发库，生产在工作台）：`python -m financedb --database-url sqlite:///data/dev.sqlite3 ingest history --dataset usd_index_daily --start 2024-01-01 --end 2024-12-31`。`ingest incremental --dataset <id>` 同理。
@@ -369,6 +378,88 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 - 没有命令行入口。`apply` 遇到工作台管理的库且不在工作台任务线程里（`WORKBENCH_JOB`）时报 `WorkbenchOnly`。
 - 新加一项迁移：在 `code_migrations.json` 加一项（`dataset_id`、`code_field`、`name_field`、`mapping`），业务表的 `date_field` 要存在；页面的下拉框会自动列出。
 
+## 经验
+
+2026-12-08 至 12-12（#40–#67）的复盘。具体规则在上文各节，这里只写下次遇到同类问题时的做法和顺序。
+
+### 排查
+
+- 先看工作台「运行日志」（`GET /ops/logs`）和失败分片的 message，再读代码。报错只写业务键的值和列名，足够定位到分片，不用登录服务器。
+- 开发机复现不了的上游错误，不按猜测改：先让报错带上能区分层次的诊断，再加一条能绕开可疑层的回退路径，部署后从运行日志读诊断。先例是货币网 421（#56，见「采集行为」2026-12-12 复查）：开发机各种 Host、SNI、连接复用都是 200，所以 421 来自生产机和源站之间（环境变量代理或 IPv6 前端）；报错写出对端 IP、`Server`、`Via` 和是否经代理，第 2、3 次改走不读代理的 IPv4 直连。
+- Tushare 文档页「文档不存在」时，按 Web Archive 存档核对输入参数和输出列，在本文件写明存档日期（`ccass_hold` 295、`ccass_hold_detail` 274、`ggt_top10` 49）。拆分维度和业务键只能用接口真有的参数和列。
+- 先判断是上游脏数据还是真实数据，再定处理方式：`ccass_hold` 同键数量不同是上游把两只证券放到了一个代码下；`ccass_hold_detail` 空参与者编号是港交所规则里的投资者户口持有人，是真实持股。查不清就写进 `internal/` 报告问用户，不要猜一个处理办法上线。
+
+### 业务键冲突和缺键
+
+都在 `ingest._validated_rows`，按下表从上往下判断。两个开关都是逐表在 profile 顶层打开，新表要开先问用户。
+
+| 现象 | 处理 | 先例 |
+| --- | --- | --- |
+| 同键只差名称写法 | 规范化（NFKC、空白、取字符序较小者）后确定性合并，记 INFO | `ccass_hold`（`_merge_ccass_names`） |
+| 同键数量列不同，接口没有能区分两行的列 | `drop_conflicting_keys: true`：该键当天几行都不入库，同分片其余照常，记 WARN `data.key_conflict_dropped`（`detail.rows` 带原始值）。不挑一行留下，留哪行都是猜 | `ccass_hold`（`ETF67.HK` 7 天、`300302.SZ` 20260630） |
+| 键字段为空，但行是真实数据 | `key_fallbacks`：用另一列合成键，前缀不可能和真实值撞（`IP:`），合成前统一写法；原列保留原文 | `ccass_hold_detail` 投资者户口持有人 |
+| 键和兜底列都空 | 丢这一行，记 WARN `data.unidentified_row_dropped` | 同上 |
+| 其他 | 整片失败，报错只写键值和不同的列名 | 所有表默认 |
+
+- 丢弃或合成都不改已入库的行，分片记完成后也不再重采；上游以后修正不会自动补。
+- 触顶核验时，被丢掉的键要从「必须在子分片重现」的样本里去掉（`expected_keys`、`expected_rows`），否则那一天永远 partial。
+- 检查点 message 有语义：触顶核验通过的日子必须保持「分页完整性已核验」（`_completed_partition` 靠它认完成），别的说明写进运行日志和任务 message。
+- 上游依赖表丢掉的键，下游按名录补采时仍可能失败（`ccass_hold_detail` 触顶样本里出现被丢的代码按「名录外」失败），这是预期，写进上线说明。
+
+### 触顶分页
+
+一天的数据超过 `row_limit` 时按这个顺序选（详见「采集行为」各表）：
+
+1. 整日请求一次，没触顶就完成。
+2. 触顶后只有核验过的接口才用 `offset`/`limit` 续页（`cap_preset: "verified_code_split"`）。上游行序随 `limit` 变时，用和续页同页长的整页探测（`capped_pagination_full_page_probe`，`dc_hot`），不用 2 行探针。
+3. 续页不可用或核验不过，按「能证明覆盖全部代码」的当日名录逐代码拆：`dc_concept` → `dc_concept_cons`、`ccass_hold` → `ccass_hold_detail`（`date_cap_code_source`）。名录当天没 complete、为空，或触顶样本里有名录外代码，整天失败；子分片自己也触顶，那个子分片失败。工作台的按表任务和单表回刷会自动先跑名录表。
+4. 没有能证明覆盖的名录，只按样本里出现过的代码补（`cap_observed_dimensions`），当天保持 partial 并写明原因，不当作完成。
+5. 按全名录（`stock_basic`、`hk_basic` 等）逐代码拆每天要几千到上万次请求，先问用户。
+
+改之前先估请求量和耗时写进本文件（例如 `ccass_hold_detail` 触顶日约 5000–6000 次、约 20 分钟一天）。分片 id 不变时，修复上线后在工作台用同一日期范围回刷就会重试失败的日子，已完成的跳过。
+
+### 外部源的历史上限
+
+接新源前先测上游能回查多远、单次能取多少，写进 profile（`history_start`、`history_lookback_days`）和 [datasets.md](datasets.md)。查不到历史的数据不要拿来算长窗口分位。
+
+| 数据 | 上限 | 怎么处理的 |
+| --- | --- | --- |
+| DR007 加权平均（货币网质押式回购日报） | 只能查最近两周 | 没采；看板用 `cn_repo_fixing` 的 `FDR007`（FDR 2017-05-31 起） |
+| 新浪 7×24 快讯 | 只能从最新往前翻，最多 100 页 | `sina_flash_news` 历史只回补最近 45 天 |
+| 新浪布伦特 `OIL` | 2016-12-13 起（比特币 2013 年起） | `global_asset_daily` 的 `history_start` 仍是 2015-01-01，布伦特更早的窗口为空 |
+| 货币网个券估值 | 约 3 个月；每天只取第 1 页 1000 只（全量约 4.6 万） | `cn_cfets_valuation` 不逐年回补；翻页取全量先问用户 |
+| 东财概念 `dc_concept`、`dc_concept_cons` | 2026-02-03 起 | 探测起点就是这天 |
+| iShares IAU、SLV，SPY、QQQ 成分 | 只有当天快照 | 从修复后首次采集起累积 |
+| LME 月度库存工作簿 | 2025-12 缺 | 跳过并写警告 |
+
+### 行情看板缓存
+
+- 回刷补进的数据要靠三条路径进缓存：尾部（`max_date` 前进时回看 10 天）、头部（`_fill_head`，缓存第一天比起点晚一个月以上）、中间空洞（`_fill_gaps`，相邻两天隔 31 天以上）。看板首次拉取时回刷还没跑完，就会留下空洞（2026-12-12 黄金缺 2021–2025）。新加同步逻辑时三条都要考虑。
+- 回看是每条序列最新日往前 5 年滚动（#67），没有固定年份；`FINANCEDB_DASHBOARD_HISTORY_START` 只是应急开关。新卡片、新指标用同一个起点，文案写「近5年」。需要预热的指标单独多缓存（`warmup_years`），不放宽展示窗口。
+- 生产公开 API 对长区间查询会 503（5 秒查询等待），先整段读一次，失败再按 366 天分窗（`_fetch_range`）。
+- 任何后台补齐都要：失败也记探测时间并退避（24 小时），失败原因存在不会被成功路径清掉的列（`head_error`、`gap_error`），在 `/api/status` 能看到。#65 之前补齐失败不记时间，每 10 分钟重发一次整段查询，错误又被增量同步清掉。
+- 缓存问题先修代码让它自愈，不让用户手工删缓存；删整个缓存文件会重拉全部序列，`yc_cb` 很费额度。
+
+### 上线清单
+
+每个 PR 描述都写「部署后」一节。一天合并多个 PR 时，在 Project 存储 `docs/` 汇总成一份上线步骤（先例 `docs/2026-12-12-release-steps.md`），按这个顺序：
+
+1. 部署 main，在部署配置里加新的环境开关（实时表开关默认关，例如 `FINANCEDB_GLOBAL_QUOTE_REALTIME`、`FINANCEDB_SECTOR_FLOW_REALTIME`），一次重启所有受影响的进程。
+2. 工作台实时面板手动刷新一次，确认新实时表 complete。
+3. 修复类回刷：在「单表历史回刷」里先回上游、再回依赖（`ccass_hold` → `ccass_hold_detail`），回刷后在「运行日志」按新事件名核对。
+4. 新表回刷：上游表 → 派生表；`index_weight`、`index_daily` 这类贵的表先在工作台核对已入库范围，缺了再回刷。
+5. 「按表定时增量」里启用新表。
+6. 开放站点 `/admin/users` 给对应账号勾选新表（`lingwu`、看板账号），整体替换，保留已勾的表。
+7. 看板部署后看 `/api/status`：授权、`min_date`、`max_date`、`first_day`、`gaps`、`head_error`。
+
+每一步都写成工作台或开放站点里的操作，不写终端命令。
+
+### 并行 PR
+
+- 多个 agent 同时改 `ingest.py`、`dashboard.py`、本文件时，从最新 main 开分支，避开同一行（#53、#55 把各自新加的变量挪开）；[datasets.md](datasets.md) 表格行容易冲突，补充说明写在表后。
+- 叠放的 PR（#64 → #65 → #67）在描述开头写「叠在 #N 上」，按顺序合并；后合的 PR 合并前先 merge main 并重跑全量测试。
+- 文档和代码在同一个 PR 里改。一项改动让旧说法过时（例如看板固定起点 2015、分析期 2021 年起），在同一个 PR 或紧接着的 PR 里删掉，不留两套说法。
+
 ## 习惯
 
-每完成一批接入，更新 [datasets.md](datasets.md) 的表清单和 [migration.md](migration.md) 的未迁范围，再合并进 main。
+每完成一批接入，更新 [datasets.md](datasets.md) 的表清单（含历史起点和增量时间）和 [migration.md](migration.md) 的未迁范围，PR 描述写好「部署后」的工作台和开放站点步骤，等用户明确同意后再合并进 main。
