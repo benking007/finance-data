@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import ops_alerts, ops_log, ops_settings
-from . import code_migrations
+from . import code_migrations, date_reset
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
 from .catalog import needs_tushare as needs_tushare_profile
@@ -28,7 +28,7 @@ from .ingest import (
     incremental_release_times, limit_history_days, profile_for_mode, recent_history_range, request_dependencies,
     run_ingestion, table_size, wide_table,
 )
-from .realtime import REALTIME_INTERVAL, initialize_realtime, realtime_request_settings, update_realtime
+from .realtime import REALTIME_DATASETS, REALTIME_INTERVAL, RESTRICTED_REALTIME, initialize_realtime, realtime_request_settings, update_realtime
 from .realtime_precious import precious_enabled, precious_open, update_precious
 from .realtime_sector_flow import sector_flow_enabled, sector_flow_open, update_sector_flow
 from .realtime_sina import global_quote_enabled, update_global_quote
@@ -58,6 +58,7 @@ DATA_AUDIT_OPERATION = "latest_data_audit"
 CODE_MIGRATION_OPERATION = "latest_code_migrations"
 CODE_MIGRATION = "code_migration"
 MIGRATION_ACTIVE = {"starting", "running", "stopping"}
+DATE_RESET = "date_reset"
 HISTORY_BACKFILL = "backfill"
 HISTORY_BACKFILL_GROUPS = {"computed"}
 TABLE_REFRESH = "table_refresh"
@@ -878,7 +879,7 @@ class JobManager:
     def _job_label(self, job):
         title = job.get("title") or job.get("category") or job.get("dataset_id")
         lane = {HISTORY_BACKFILL: "单表历史回刷", TABLE_REFRESH: "新鲜度刷新", FAST_INCREMENTAL: "快速增量",
-                SLOW_INCREMENTAL: "增量", CODE_MIGRATION: "代码迁移"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
+                SLOW_INCREMENTAL: "增量", CODE_MIGRATION: "代码迁移", DATE_RESET: "清除日期数据"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
         return f"{lane} · {title}" if title else lane
 
     def stop_job(self, *, expected_job_id=None):
@@ -1150,6 +1151,81 @@ class JobManager:
                                                                     "dropped_differing")}
                 | {"samples": (progress or {}).get("samples", [])[:20],
                    "unmapped": [item["code"] for item in (after or {}).get("unmapped", [])][:40]})
+
+    def _date_reset_profile(self, dataset_id):
+        if dataset_id in REALTIME_DATASETS or dataset_id in RESTRICTED_REALTIME:
+            raise ValueError("实时表没有日期分片，不能按日期清除")
+        profile = self.profiles.get(dataset_id)
+        if profile is None:
+            raise ValueError("未知的数据表")
+        if not historical_table(profile):
+            raise ValueError("该数据表不支持单表历史回刷，不能按日期清除")
+        return profile
+
+    def preview_date_reset(self, *, dataset_id, start, end):
+        """Count what clearing a date range would remove. Writes nothing."""
+        profile = self._date_reset_profile(dataset_id)
+        first, last = date_reset.parse_range(start, end)
+        with self.borrow_store() as store:
+            plan = date_reset.preview(store, profile, first, last)
+        return {key: value for key, value in plan.items() if not key.startswith("_")}
+
+    def reset_dates(self, *, dataset_id, start, end, fingerprint, confirm, user):
+        """Delete a date range's rows and checkpoints so the next single-table backfill fetches it again."""
+        profile = self._date_reset_profile(dataset_id)
+        first, last = date_reset.parse_range(start, end)
+        phrase = date_reset.confirm_phrase(dataset_id, first, last)
+        if confirm != phrase:
+            raise ValueError(f"请输入「{phrase}」确认清除")
+        job = {"id": uuid4().hex, "mode": DATE_RESET, "lane": DATE_RESET, "trigger": DATE_RESET,
+               "title": f"{dataset_id} {first.isoformat()}～{last.isoformat()}", "dataset_id": dataset_id}
+        owner = _CollectionRun(job=job, datasets={dataset_id: {"dataset_id": dataset_id, "dependency": False}})
+        with self._lock:
+            store = self.query_store()
+            if self._shutdown.is_set():
+                raise RuntimeError("采集服务正在关闭")
+            if self._repair_active():
+                raise RuntimeError("请等待当前补齐结束再清除")
+            # A long full-offline job lists every table; one it already finished can be cleared.
+            busy = self._dataset_owners.get(dataset_id) or next(
+                (run for run in self._active_runs()
+                 if (run.datasets.get(dataset_id) or {}).get("status") in {"queued", "running"}), None)
+            if busy is not None:
+                raise RuntimeError(f"{dataset_id} 在「{self._job_label(busy.job)}」里，请等任务结束再清除")
+            self._dataset_owners[dataset_id] = owner
+        fields = self._job_log_fields(job)
+        token = WORKBENCH_JOB.set(True)
+        try:
+            plan = date_reset.preview(store, profile, first, last)
+            if plan["fingerprint"] != fingerprint:
+                raise RuntimeError("预览之后表里的数据或分片记录有变化，没有清除。请重新预览。")
+            result = date_reset.clear(store, profile, plan)
+        except RuntimeError:
+            raise
+        except Exception as error:
+            LOGGER.warning("Date reset failed (%s)", type(error).__name__, extra=QUIET)
+            self.ops_log.exception("data.dates_clear_failed", error, **fields,
+                                   message=f"{user} 清除 {dataset_id} {phrase.split(' ', 1)[1]} 失败："
+                                           f"{type(error).__name__}；已删除的分片记录不恢复，重新预览后可再清除")
+            raise RuntimeError(f"清除失败（{type(error).__name__}），重新预览后可再清除") from None
+        finally:
+            WORKBENCH_JOB.reset(token)
+            with self._slots:
+                if self._dataset_owners.get(dataset_id) is owner:
+                    del self._dataset_owners[dataset_id]
+                self._slots.notify_all()
+            with self._lock:
+                self._stats_at = float("-inf")
+        self.ops_log.emit(
+            "data.dates_cleared", "WARN", **fields, status="complete",
+            message=(f"{user} 清除了 {dataset_id} {first.isoformat()}～{last.isoformat()} 的数据：删除 "
+                     f"{result['rows_deleted']} 行，重置 {result['partitions_reset']} 个分片记录。"
+                     "单表历史回刷同一日期会重新采集"),
+            detail={"user": user, "dataset_id": dataset_id, "start": first.isoformat(), "end": last.isoformat(),
+                    "rows_previewed": plan["rows"], "partitions_previewed": plan["partitions"],
+                    "partition_statuses": plan["partition_statuses"], **result},
+        )
+        return {key: value for key, value in plan.items() if not key.startswith("_")} | result
 
     def _retired_datasets(self):
         return [{"dataset_id": key, "title": profile.get("title", key), "category": profile.get("category", "其他"),

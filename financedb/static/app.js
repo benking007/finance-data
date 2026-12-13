@@ -53,6 +53,8 @@ const statuses = {
   unstarted: "待开始", done: "已完成", empty: "无新增", idle: "待开始",
 };
 
+const DATE_RESET_MAX_DAYS = 31;
+
 function node(tag, content, className) {
   const result = document.createElement(tag);
   if (content !== undefined) result.textContent = content;
@@ -1140,10 +1142,60 @@ function updateHistoryBackfillControls() {
   const submit = element("history-backfill-submit");
   submit.disabled = !app.ops || Boolean(blocked || invalidRange) || !app.historyTable || !dates;
   submit.title = blocked;
+  const reset = element("date-reset-open");
+  const days = dates ? (Date.parse(end.value) - Date.parse(start.value)) / 86400000 + 1 : 0;
+  reset.hidden = Boolean(app.config?.demo);
+  reset.disabled = !app.ops || !databaseReady(app.ops) || !app.historyTable?.dataset_id || !dates
+    || invalidRange || days > DATE_RESET_MAX_DAYS;
+  reset.title = days > DATE_RESET_MAX_DAYS ? `一次最多清除 ${DATE_RESET_MAX_DAYS} 天` : "";
   const active = jobActive(app.ops?.history_backfill?.status);
   const rangeMessage = start.value > end.value ? "结束日期需晚于或等于开始日期。" : "结束日期不能晚于北京时间今天。";
   element("history-backfill-blocked").textContent = active || !app.historyTree?.length ? ""
     : invalidRange ? rangeMessage : blocked;
+}
+
+async function openDateReset() {
+  const button = element("date-reset-open");
+  const datasetId = app.historyTable?.dataset_id;
+  if (button.disabled || !datasetId || app.opsBusy) return;
+  const target = {dataset_id: datasetId, start: element("history-backfill-start").value,
+    end: element("history-backfill-end").value};
+  feedback("history-backfill-feedback", "正在统计要清除的数据…");
+  let plan;
+  try {
+    plan = await request("/ops/date-resets/preview", {method: "POST", body: JSON.stringify(target)});
+  } catch (error) {
+    feedback("history-backfill-feedback", `统计失败（${error.message}）`, true);
+    return;
+  }
+  feedback("history-backfill-feedback");
+  const dialog = element("date-reset-confirm");
+  dialog.plan = plan;
+  const range = plan.start === plan.end ? plan.start : `${plan.start} 至 ${plan.end}`;
+  element("date-reset-summary").textContent =
+    `将删除 ${historyTableLabel(app.historyTable) || datasetId} ${range} 的 ${number.format(plan.rows)} 行数据。`;
+  const statuses = Object.entries(plan.partition_statuses || {})
+    .map(([status, count]) => `${jobLabel(status)} ${number.format(count)}`).join("、");
+  element("date-reset-partitions").textContent = `同时重置 ${number.format(plan.partitions)} 个分片记录`
+    + (statuses ? `（${statuses}）。` : "。");
+  element("date-reset-phrase").textContent = plan.confirm_phrase;
+  const input = element("date-reset-input");
+  input.value = "";
+  element("date-reset-submit").disabled = true;
+  feedback("date-reset-feedback");
+  dialog.returnValue = "";
+  dialog.showModal();
+  input.focus();
+}
+
+function submitDateReset(plan) {
+  const body = {dataset_id: plan.dataset_id, start: plan.start, end: plan.end,
+    fingerprint: plan.fingerprint, confirm: element("date-reset-input").value};
+  return performOperation("/ops/date-resets", "POST", body, (result) => {
+    const done = result.date_reset;
+    return `已删除 ${number.format(done.rows_deleted)} 行，重置 ${number.format(done.partitions_reset)} 个分片记录。`
+      + "用同一日期点「启动回刷」即可重新采集。";
+  }, "history-backfill-feedback").then(() => loadHistoryTableCoverage());
 }
 
 function renderHistoryBackfill(state) {
@@ -2825,6 +2877,17 @@ element("history-backfill-form").addEventListener("submit", async (event) => {
   const target = group ? {group} : {dataset_id};
   await performOperation("/ops/jobs/history-backfill", "POST", {...target, start, end},
     group ? "整组历史回刷任务已提交。" : "单表历史回刷任务已提交。", "history-backfill-feedback");
+});
+element("date-reset-open").addEventListener("click", () => void openDateReset());
+element("date-reset-input").addEventListener("input", () => {
+  const plan = element("date-reset-confirm").plan;
+  element("date-reset-submit").disabled = !plan || element("date-reset-input").value !== plan.confirm_phrase;
+});
+element("date-reset-confirm").addEventListener("close", () => {
+  const dialog = element("date-reset-confirm");
+  if (dialog.returnValue === "confirm" && dialog.plan
+      && element("date-reset-input").value === dialog.plan.confirm_phrase) void submitDateReset(dialog.plan);
+  dialog.plan = null;
 });
 element("history-backfill-stop").addEventListener("click", () => {
   const job = app.ops?.history_backfill;

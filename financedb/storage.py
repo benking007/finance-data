@@ -1026,6 +1026,63 @@ class Store:
                 self._upsert(conn, dataset_counts, [totals], ["row_count", "min_date", "max_date"])
         return result
 
+    def _rows_between(self, table, start, end):
+        profile = table.info["profile"]
+        event_date = event_date_column(table, profile, self.backend)
+        filters = [event_date >= start, event_date <= end]
+        candidates = indexed_date_filter(table, profile, start, end)
+        return filters if candidates is None else [candidates, *filters]
+
+    def count_rows_between(self, dataset_id, start, end):
+        """Count business rows whose normalized date is in ``start``–``end`` (ISO dates, inclusive)."""
+        table = business_tables[dataset_id]
+        with self._read_connection() as conn:
+            return conn.scalar(select(func.count()).select_from(table).where(*self._rows_between(table, start, end)))
+
+    def delete_rows_between(self, dataset_id, start, end):
+        """Delete business rows of a date range and keep ``dataset_counts`` in step. Revisions stay."""
+        table = business_tables[dataset_id]
+        with self._write_transaction() as conn:
+            totals = self._lock_totals(conn, table.name)
+            deleted = conn.execute(table.delete().where(*self._rows_between(table, start, end))).rowcount
+            if deleted:
+                edges = {totals["min_date"], totals["max_date"]}
+                if any(value and start <= value <= end for value in edges) or deleted > totals["row_count"]:
+                    totals.update(conn.execute(self.business_summary(table)).mappings().one())
+                else:
+                    totals["row_count"] -= deleted
+                self._upsert(conn, dataset_counts, [totals], ["row_count", "min_date", "max_date"])
+        return deleted
+
+    def partitions_between(self, dataset_id, span, start, end, *, stamps=None):
+        """Checkpoints whose ``span(params)`` overlaps ``start``–``end`` (dates).
+
+        ``stamps`` narrows the scan to checkpoints whose params text contains one
+        of the values; the span check still decides.
+        """
+        query = select(partitions.c.partition_id, partitions.c.params, partitions.c.status).where(
+            partitions.c.dataset_id == dataset_id)
+        if stamps:
+            query = query.where(or_(*(partitions.c.params.contains(json.dumps(stamp), autoescape=True)
+                                      for stamp in stamps)))
+        matched = []
+        with self._read_connection() as conn:
+            for partition_id, params, status in conn.execute(query.execution_options(yield_per=5000)):
+                covered = span(json.loads(params))
+                if covered is not None and covered[0] <= end and covered[1] >= start:
+                    matched.append({"partition_id": partition_id, "status": status})
+        return matched
+
+    def delete_partitions(self, dataset_id, partition_ids):
+        deleted = 0
+        ids = list(partition_ids)
+        with self._write_transaction() as conn:
+            for offset in range(0, len(ids), 500):
+                deleted += conn.execute(partitions.delete().where(
+                    partitions.c.dataset_id == dataset_id, partitions.c.partition_id.in_(ids[offset:offset + 500]),
+                )).rowcount
+        return deleted
+
     def commit_tick_batch(self, profile, partition_id, params, rows):
         table = business_tables[_profile_id(profile)]
         first, last = params["first_row"], params["last_row"]

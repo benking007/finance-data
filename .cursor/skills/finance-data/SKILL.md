@@ -45,7 +45,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 用户 2026-12-08 定的硬规则：生产上的采集、历史回刷、派生指标计算都只在数据运营工作台（`/operations`）做，工作台里看得到、停得了、能从检查点续跑。任何 agent 或终端都不处理生产数据。回复和文档里不写在生产终端跑 `ingest`、`init`、`import-*`、`migrate`、`build-release`、`public-grant`、`public-admin` 的步骤，也不在终端直接调用 `run_ingestion`。命令行只用于本地开发库。
 
 - 生产部署：`FINANCEDB_DATABASE_URL` 指向本机私有库 `sqlite:////var/lib/finance-data/private-v2.sqlite3`，里面只有运营账号、加密凭据和已保存的目标库设置。业务库是工作台保存的 MySQL（`targets.DatabaseTargets`），密码用私有库旁的 `<库文件>.credentials.key` 解密，只有 finance-data 用户读得到。命令行默认就连这个私有库，从来不会代入工作台保存的 MySQL。
-- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`POST /ops/table-jobs/batch`（「全部立即更新」，见下文「按状态筛选和批量立即更新」）、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`；代码迁移 `POST /ops/code-migrations/{id}/preview|start|stop`（见下文「代码迁移」）。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
+- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`POST /ops/table-jobs/batch`（「全部立即更新」，见下文「按状态筛选和批量立即更新」）、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`；代码迁移 `POST /ops/code-migrations/{id}/preview|start|stop`（见下文「代码迁移」）；按日期清除一张表的数据并重置分片 `POST /ops/date-resets/preview`、`POST /ops/date-resets`（见下文「按日期清除数据」）。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
 - 防护（不要拆）：`targets.workbench_owner(url)` 判断一个库归不归工作台管。判断依据有三条：SQLite 文件旁有 `.credentials.key`；`operation_state` 里存了 `database_target`；或者有 `tushare_token`、`job_history`、`schedule` 记录。`__main__.WRITE_COMMANDS`（`init`、`demo`、`ingest`、`import-tick`、`import-fin-data-history`、`migrate`、`build-release`）碰到这种库，或 `--target-url` 指向这种库，都报 `WorkbenchOnly` 并退出 1。`status` 对这种库只读，不建表。`run_ingestion` 入口也会检查：只有 `JobManager` 的任务线程和实时线程设置了 `targets.WORKBENCH_JOB`，其他调用者写这种库都会被拒。测试要往工作台库里预置数据时，先写数据再保存 Token，或者在 `WORKBENCH_JOB` 上下文里写。
 - 本地开发：用 `--database-url` 指向一个单独的开发库，例如 `sqlite:///data/dev.sqlite3`。和本地 `serve` 共用的库一旦有工作台记录，命令行也会拒绝写入。
 - 库结构升级（`init`）、跨库复制（`migrate`）、发布库（`build-release`）、fin-data 历史导入（`import-fin-data-history`）在工作台里还没有入口，生产上要做时先问用户，不要在终端绕过。
@@ -400,6 +400,30 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 - 工作台流程（`JobManager.preview_code_migration`、`start_code_migration`、`stop_code_migration`）：先「预览」，「开始迁移」必须带最新一次预览的 `fingerprint`；任务线程里再算一次，表里数据变了（例如这期间新采了行）就不动数据、记 failed，提示重新预览。迁移时占住这张表（`_dataset_owners`），同表的采集任务按「该表正在『代码迁移 · …』中采集」跳过，30 分钟后重试；这张表正在采集时不能启动迁移。补齐、切换目标库和迁移互斥。「停止迁移」在两个代码之间生效，已迁完的代码保留；重新预览再启动就从剩下的代码继续。迁完再跑一遍，预览里待迁移为 0，「开始迁移」不可点。服务重启时正在运行的迁移记为 interrupted。状态存在 `operations` 表的 `latest_code_migrations`，`/ops/state` 的 `code_migrations` 给出映射表、最新预览和上次运行；运行日志事件是 `migration.previewed`、`migration.started`、`migration.stop_requested`、`migration.finished`、`migration.crashed`。
 - 没有命令行入口。`apply` 遇到工作台管理的库且不在工作台任务线程里（`WORKBENCH_JOB`）时报 `WorkbenchOnly`。
 - 新加一项迁移：在 `code_migrations.json` 加一项（`dataset_id`、`code_field`、`name_field`、`mapping`），业务表的 `date_field` 要存在；页面的下拉框会自动列出。
+
+## 按日期清除数据（工作台）
+
+用户 2026-12-13 定的（起因是 ccass_hold 20260630 上游成段错配，见 Project 存储 `internal/ccass-hold-20260630-etf.md`）：某张表某几天的数据已经记了完成、但不可信时，在工作台删掉这几天的行并重置分片记录，再用单表历史回刷重新采集。不在生产终端删行或改检查点。
+
+- 位置：`/operations`「单表历史回刷」卡片，选好数据表和起止日期后点「清除这些日期的数据…」。先调 `POST /ops/date-resets/preview`（只读）统计要删的行数和分片记录数（按状态分），弹窗显示；要在输入框里照抄确认词才能点「删除并重置分片」，确认词是「表 id 空格 日期」，例如 `ccass_hold 20260630`，跨多天是 `ccass_hold 20260629-20260702`。确认后调 `POST /ops/date-resets`，body `{dataset_id, start, end, fingerprint, confirm}`。
+- 权限同其他会改数据的操作（`editable_operations`）：管理员、同源 `Origin`、非演示库。
+- 范围：只开放给能「单表历史回刷」的表（`historical_table`），所以快照、当前名录、停用和不采集的表都不行；实时表（`REALTIME_DATASETS`、`RESTRICTED_REALTIME`）直接拒绝。一次最多 31 天（`date_reset.MAX_RESET_DAYS`）。
+- 删哪些行：业务表里 `date_field` 按入库规则归一化后（`event_date_column`）落在起止日期内的所有行，按天各一个事务删，`dataset_counts` 同步扣减，删到最早或最新日期时重算范围。`dataset_revisions` 修订记录不删。
+- 重置哪些分片：这张表的检查点里，参数中的日期（`date_param`、`start_param`、`end_param`，按 `date_format` 解析）和起止日期有重叠的都删，不管状态，也不管是增量还是回刷写的，包括按代码拆分的子分片（参数里带同一个日期）。按窗口分片的表，跨过这几天的整个窗口记录都会删，以后回刷到这个窗口会整窗重下，按业务键覆盖写入，不会重复。参数里没有日期的检查点不动。
+- 顺序：先删分片记录，再删行。中途失败时分片记录已经没了，下次回刷会重下整段并覆盖写入，不会出现「行没了、分片还记着完成」。
+- 防护：预览带 `fingerprint`，执行时重新统计，行数或分片记录变了就不删，报「请重新预览」（409）。执行期间占住这张表（`_dataset_owners`，名称「清除日期数据 · …」），采集任务遇到会跳过或等待。这张表正被采集，或者在某个运行或排队的任务里还没轮到（状态是 `queued`、`running`）时不能清除；全库离线里已经采完的表可以清。补齐进行中不能清除。
+- 日志：成功记 WARN `data.dates_cleared`（`lane=date_reset`），`detail` 有 `user`、`dataset_id`、`start`、`end`、`rows_deleted`、`partitions_reset`、预览时的行数和分片状态；失败记 ERROR `data.dates_clear_failed`。在「运行日志」里按事件名查。
+- 测试见 `tests/test_date_reset.py`。
+
+### ccass_hold 20260630 的操作步骤
+
+先确认生产已部署含 [#70](https://github.com/benking007/finance-data/pull/70) 的版本（同一次响应冲突超过 5 组整天不入库）。否则上游没修时回刷会照旧丢掉 81 个代码、把只有 ETF 行的代码写进去，又记成完成。
+
+1. 打开 `/operations`，找到「单表历史回刷」卡片，依次选「股票数据」→「特色数据」→「中央结算系统持股汇总 (ccass_hold)」，开始日期、结束日期都填 2026-06-30。
+2. 点「清除这些日期的数据…」，看弹窗里的行数和分片记录数（行数应是这一天入库的几千行；分片记录包括整日分片和按代码拆分的几千个子分片）。在输入框里输入 `ccass_hold 20260630`，点「删除并重置分片」。卡片下方提示「已删除 N 行，重置 M 个分片记录」。
+3. 同一卡片、同一表和日期，点「启动回刷」。上游已经修正时这一天会 complete；上游仍然错配时这一天 failed，报「业务键冲突 N 组，超过 5 组，疑似上游成段错配代码，整片不入库」（上次整日样本里有 78 组），库里这一天保持为空。以后要重试，就再用同一日期启动回刷。
+4. 明细：把第 1 步的表换成「中央结算系统持股明细 (ccass_hold_detail)」、同一日期，点「清除这些日期的数据…」看预览。行数为 0 就不用清（明细这一天还没采到，或者已经按「名录外」失败）。行数不为 0 就照第 2 步输入 `ccass_hold_detail 20260630` 清除。明细正被全库离线采集时会提示等任务结束，等它跑完再清。汇总回刷 complete 之后，再对明细同一日期启动回刷；汇总还是 failed 时，明细会报「ccass_hold 的 … 标的目录尚未完整采集」，这是预期行为。
+5. 在「运行日志」里按事件名 `data.dates_cleared` 核对两次清除的 `rows_deleted` 和操作人，回刷后再查 `data.key_conflicts_rejected` 看上游是否仍然错配。
 
 ## 经验
 
