@@ -32771,6 +32771,7 @@
         "exchange": "SSE",
         "date_param": "trade_date",
         "code_param": "theme_code",
+        "require_nonempty": true,
         "incremental_include_today": true,
         "incremental_release_time": "20:15"
       },
