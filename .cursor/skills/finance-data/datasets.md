@@ -118,7 +118,7 @@ PR #2，合并提交 `06628736`。
 | `ggt_monthly` | 港股通每月成交统计。空月不补零。Tushare 已下线接口，2026-12-09 起停用采集（`offline_enabled: false`），已入库历史可查 | `ggt_daily` | 停用，不采 |
 | `ccass_hold` | 中央结算系统持股汇总。数量和占比保持文本。按 `hk_tradecal` 分日。业务键 `trade_date`、`ts_code`（接口只有六列，没有参与者和 `hk_code`）；同日同代码数量不同时上游混了两只证券，该代码当天不入库并记 WARN `data.key_conflict_dropped`（已知 `ETF67.HK` 7 天）；同一次响应冲突超过 5 个代码（`max_conflicting_keys`）时整天不入库并记 WARN `data.key_conflicts_rejected`（已知 20260630，81 个 A 股代码混进 ETF 行） | `hm_detail`、`stock_hsgt` | 1990-01-01（官网未给起点）；次日 09:30 采前一交易日 |
 | `ccass_hold_detail` | 中央结算系统持股明细。按 `hk_tradecal` 分日。整日触顶 6000 行时按当日 `ccass_hold` 的 `ts_code` 逐代码补采；每分钟 300 次 | `ccass_hold` | 同 `ccass_hold`；触顶日约 20 分钟一天，回刷先跑 `ccass_hold` |
-| `dc_concept` | 东财概念题材。历史从 2026-02-03 起。未获得东方财富单独商业授权 | `dc_index` | 2026-02-03；每天 20:15 |
+| `dc_concept` | 东财概念题材。历史从 2026-02-03 起。上游某个交易日返回空时记失败，不记空分区。未获得东方财富单独商业授权 | `dc_index` | 2026-02-03；每天 20:15 |
 | `dc_concept_cons` | 东财概念题材成分。整日触顶 3000 行时按当日 `dc_concept` 的 `theme_code` 逐题材补采 | `dc_member` | 2026-02-03；每天 20:15，回刷先跑 `dc_concept` |
 
 `ccass_hold_detail` 业务键 `trade_date`、`ts_code`、`col_participant_id`。同意披露的投资者户口持有人（个人或公司）在港交所只列名称、没有参与者编号，这类行的 `col_participant_id` 写成 `IP:` 加名称（NFKC、连续空白收成一个、转大写），`col_participant_name` 保留上游原文；编号和名称都为空的行不入库，记 WARN `data.unidentified_row_dropped`。真实参与者编号是一个字母加五位数字，不会以 `IP:` 开头。`name`、`col_participant_name` 里的 `\'` 收成 `'`（在合成 `IP:` 键之前）；同一业务键两行只差这两个名称的写法时合并成一行，持股量或占比不同仍整片失败，见 SKILL.md「`ccass_hold_detail` 的名称写法」。

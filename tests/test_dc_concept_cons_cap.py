@@ -126,6 +126,54 @@ class DcConceptConsCapTest(unittest.TestCase):
         self.assertNotEqual(self.parent()["status"], "complete")
         self.assertEqual(self.stored(), [])
 
+    def test_empty_upstream_concept_day_is_not_checkpointed_as_empty(self):
+        self.assertTrue(load_profiles()["dc_concept"]["request"]["require_nonempty"])
+        self.collect(ThemeClient(self.members, [], cap=3))
+        concept_day = next(checkpoint for checkpoint in self.store.list_partitions("dc_concept")
+                           if checkpoint["params"] == {"trade_date": STAMP})
+        self.assertEqual(concept_day["status"], "failed")
+        self.assertIn("dc_concept 的 2026-12-09 标的目录尚未完整采集", self.parent()["message"])
+
+    def legacy_empty_concept_day(self):
+        # Checkpoints written before dc_concept required rows could record an empty day.
+        legacy = dict(self.profiles)
+        legacy["dc_concept"] = self.profiles["dc_concept"] | {
+            "request": {key: value for key, value in self.profiles["dc_concept"]["request"].items()
+                        if key != "require_nonempty"},
+        }
+        run_ingestion(self.store, legacy, ["dc_concept"], client=ThemeClient([], [], cap=3), mode="history",
+                      start=DAY, end=DAY, today="2026-12-10")
+        statuses = [checkpoint["status"] for checkpoint in self.store.list_partitions("dc_concept")]
+        self.assertEqual(statuses, ["empty"])
+        # Later days hold themes, so the table as a whole is not empty.
+        self.store.apply_business_rows(self.profiles["dc_concept"], [concept("000053.DC", "20261210")])
+        return legacy
+
+    def test_empty_concept_checkpoint_names_the_empty_directory(self):
+        legacy = self.legacy_empty_concept_day()
+        result = run_ingestion(self.store, legacy, [DATASET], client=ThemeClient(self.members, [], cap=3),
+                               mode="history", start=DAY, end=DAY, today="2026-12-10")
+        report = next(item for item in result["datasets"] if item["dataset_id"] == DATASET)
+        self.assertNotEqual(report["status"], "complete", report)
+        message = self.parent()["message"]
+        self.assertIn("dc_concept 的 2026-12-09 标的目录为空", message)
+        self.assertNotIn("名录外", message)
+        self.assertEqual(self.stored(), [])
+
+    def test_backfill_refetches_a_legacy_empty_concept_day(self):
+        self.legacy_empty_concept_day()
+        client = ThemeClient(self.members, self.themes, cap=3)
+        report = self.collect(client)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertIn(("dc_concept", {"trade_date": STAMP}), client.calls)
+        self.assertEqual(self.stored(), sorted((row["ts_code"], row["theme_code"]) for row in self.members))
+
+    def test_concept_day_with_rows_is_not_refetched(self):
+        self.collect(ThemeClient(self.members, self.themes, cap=3))
+        client = ThemeClient(self.members, self.themes, cap=3)
+        self.collect(client)
+        self.assertNotIn("dc_concept", [dataset for dataset, _ in client.calls])
+
 
 if __name__ == "__main__":
     unittest.main()
