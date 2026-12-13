@@ -32520,6 +32520,7 @@
       "api_name": "ccass_hold",
       "mode": "history",
       "drop_conflicting_keys": true,
+      "merge_name_variants": ["name"],
       "max_conflicting_keys": 5,
       "key": [
         "trade_date",
@@ -32591,9 +32592,10 @@
       "category": "股票数据",
       "doc_id": 274,
       "doc_url": "https://tushare.pro/document/2?doc_id=274",
-      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。整日触顶时按当日中央结算系统持股汇总里的代码逐个补采。同意披露的投资者户口持有人在港交所只列名称、没有参与者编号，这类行的参与者编号写成「IP:」加统一写法的大写名称；编号和名称都为空的行不入库。",
+      "description": "按官方接口采集中央结算系统机构席位持股明细。不并进持股汇总。整日触顶时按当日中央结算系统持股汇总里的代码逐个补采。同意披露的投资者户口持有人在港交所只列名称、没有参与者编号，这类行的参与者编号写成「IP:」加统一写法的大写名称；编号和名称都为空的行不入库。证券名称和机构名称里撇号前的反斜杠一律去掉；同一日、同一代码、同一参与者的两行持股量和占比都相同、只有这两个名称写法不同时留一行，名称取统一写法后按字符顺序较小的一个。持股量或占比不同的仍整片失败。",
       "api_name": "ccass_hold_detail",
       "mode": "history",
+      "merge_name_variants": ["name", "col_participant_name"],
       "key_fallbacks": {
         "col_participant_id": {
           "field": "col_participant_name",
