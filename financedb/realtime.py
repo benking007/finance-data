@@ -38,6 +38,8 @@ QUOTE_FIELDS = ("pre_close", "open", "high", "low", "close", "vol", "amount")
 BAR_FIELDS = ("open", "high", "low", "close", "vol", "amount")
 LEVEL_ONE_FIELDS = ("ask_price1", "ask_volume1", "bid_price1", "bid_volume1")
 RESPONSE_CAP_WARNING = "达到单次返回上限，覆盖范围待验证"
+SEGMENT_SAMPLE_CODES = 20
+FAILED_SEGMENT_LIMIT = 20
 
 
 @dataclass(frozen=True)
@@ -435,6 +437,34 @@ def _hk_code_limit(error):
     return message.startswith("Tushare 业务状态 50101，") and "单次获取数量过多" in message
 
 
+def _hk_no_query(error):
+    message = str(error)
+    return message.startswith("Tushare 业务状态 50101，") and "无法拼凑出合格的查询条件" in message
+
+
+def _segment(params):
+    selector = params.get("ts_code") or ""
+    codes = [code for code in selector.split(",") if code]
+    if len(codes) <= 1:
+        label = selector or "全部"
+        return label, {"segment": label}
+    label = f"{len(codes)} 个代码 {codes[0]}…{codes[-1]}"
+    return label, {"segment": label, "count": len(codes), "first": codes[0], "last": codes[-1],
+                   "codes": codes[:SEGMENT_SAMPLE_CODES]}
+
+
+def _hk_prefix_known(store, pattern, listed):
+    """Whether the snapshot or hk_basic holds a code under pattern; None when hk_basic is not synced."""
+    prefix = pattern.partition("*")[0]
+    table = realtime_tables["rt_hk_k"]
+    with store._read_connection() as conn:
+        if conn.scalar(select(table.c.ts_code).where(table.c.ts_code.startswith(prefix)).limit(1)) is not None:
+            return True
+    if not listed:
+        return None
+    return any(code.startswith(prefix) for code in listed)
+
+
 def _reserve_bond_market(store, market_count):
     with store._write_transaction() as conn:
         key = operations.c.name == CB_REALTIME_QUOTA_STATE
@@ -455,6 +485,9 @@ def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=No
     result = {"id": dataset_id, "title": dataset.title}
     rows = {}
     warnings = []
+    failed_segments = []
+    empty_segments = []
+    hk_listed = None
     session_ended = False
     bond_market = None
     try:
@@ -524,8 +557,22 @@ def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=No
                 if dataset_id == "rt_hk_k" and _hk_code_limit(exc):
                     if not _narrow_hk_plan(queue, params["ts_code"]):
                         warnings.append(f"{params['ts_code']} · {exc}")
+                        failed_segments.append(_segment(params)[1] | {"error": str(exc)[:200]})
                     continue
-                warnings.append(str(exc))
+                if (dataset_id == "rt_hk_k" and _hk_no_query(exc)
+                        and re.fullmatch(r"[0-9]{1,2}\*\.HK", params["ts_code"])):
+                    try:
+                        if hk_listed is None:
+                            hk_listed = store.instrument_values("hk_basic")
+                        known = _hk_prefix_known(store, params["ts_code"], hk_listed)
+                    except SQLAlchemyError:
+                        known = None
+                    if known is False:
+                        empty_segments.append(params["ts_code"])
+                        continue
+                label, segment = _segment(params)
+                warnings.append(f"{label} · {exc}")
+                failed_segments.append(segment | {"error": str(exc)[:200]})
                 # A slow selector says nothing about the next one; the cycle deadline still bounds the loop.
                 if exc.status == "blocked" or exc.network_unavailable or exc.invalid_token or (
                         exc.stop_dataset and not exc.timed_out):
@@ -553,6 +600,10 @@ def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=No
             status, detail = ("complete", None) if rows else ("empty", "上游暂无行情")
             if bond_market is not None:
                 detail = f"{bond_market}已更新，沪深按每小时 1 次轮换" if rows else f"{bond_market}暂无行情"
+        if empty_segments and status in ("complete", "empty"):
+            detail = f"{'、'.join(empty_segments)} 上游和 hk_basic 都没有代码，按空段处理"
+        if failed_segments:
+            result["failed_segments"] = failed_segments[:FAILED_SEGMENT_LIMIT]
     except IngestCancelled:
         status, detail, rows = "interrupted", "实时采集已停止", {}
     except IngestError as exc:
