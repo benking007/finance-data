@@ -838,9 +838,11 @@ class Store:
         selector = profile["request"].get("code_param", "ts_code")
         code = params.get(selector)
         rows = [values for _, values in current.values()]
-        if (retention_policy(profile) != "current_membership" or status != "complete"
+        # "empty" is only written after the board directory lists no members
+        # and two fetches came back empty; it clears the board.
+        if (retention_policy(profile) != "current_membership" or status not in {"complete", "empty"}
                 or set(params) != {selector} or not isinstance(code, str) or not code.strip()
-                or not rows or any(row.get(code_field) != code for row in rows)):
+                or bool(rows) != (status == "complete") or any(row.get(code_field) != code for row in rows)):
             raise BusinessFieldError("板块成分替换需要已核验的单板块完整响应")
         members = {row.get("con_code") for row in rows}
         if len(members) != len(rows) or any(not member or not member.strip() for member in members):
