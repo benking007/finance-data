@@ -41,6 +41,8 @@ python -m financedb --database-url sqlite:///data/dev.sqlite3 import-fin-data-hi
 
 下线动作在 fin-data / ai-agent-platform 侧由人执行。本仓库的 agent 不关生产任务，不连生产库。
 
+公募基金补差不恢复 `ifund_base_sync`，不迁 `fund_market_snapshot`。`fund_premium_daily` 只读本库 `fund_basic`、`fund_daily`、`fund_nav`，不导入 ifund 或 fin-data 的业务行，也不依赖其服务。口径见 [datasets.md](datasets.md)。
+
 下面 8 个上游以前写在「还不能下线」里，当时本库没有采集器。现在改为不迁，不再加采集器。
 
 | 上游 | fin-data 侧 | 本库 |

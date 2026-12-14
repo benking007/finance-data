@@ -524,6 +524,13 @@ _OFFICIAL_SAMPLES = {
             "top_amount": "2650.3", "top_share": "36.91",
         },
     },
+    "fund_premium_daily": {
+        "query": {"code": "510300.SH", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "ts_code": "510300.SH", "trade_date": "20240102", "close": "4.01", "unit_nav": "4",
+            "nav_ann_date": "20240103", "premium_pct": "0.25",
+        },
+    },
 }
 
 

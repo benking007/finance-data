@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import math
 import unittest
 from unittest.mock import patch
@@ -13,7 +14,8 @@ from financedb.computed import (
     rolling_percentile, tech_indicators, usd_index_rows, eps_consensus_rows, industry_peer_rows,
 )
 from financedb.ingest import run_ingestion
-from financedb.ops import history_backfill_tree
+from financedb.ops import backfill_code_param, history_backfill_tree
+from financedb.public_query import PublicQuery, PublicQueryError
 from financedb.storage import Store
 
 
@@ -393,7 +395,7 @@ class ComputedIngestTest(unittest.TestCase):
     def test_profiles_are_computed_and_do_not_need_tushare(self):
         for dataset_id in ("equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
                            "usd_index_daily", "eps_consensus", "industry_peer_valuation", "index_ew_pe",
-                           "a_turnover_concentration"):
+                           "a_turnover_concentration", "fund_premium_daily"):
             profile = self.profiles[dataset_id]
             self.assertEqual(profile["category"], "派生指标")
             self.assertFalse(needs_tushare(profile))
@@ -465,6 +467,64 @@ class ComputedIngestTest(unittest.TestCase):
         self.assertEqual(rows, whole)
         self.assertEqual(sorted({row["ts_code"] for row in rows}), [*codes[:2], *codes[3:]])
         self.assertEqual(len(rows), 4 * 20)
+
+    def test_fund_premium_scoped_history_incremental_and_public_grant(self):
+        dataset = "fund_premium_daily"
+        self.assertEqual(backfill_code_param(self.profiles[dataset]), "ts_code")
+        a, b = "510300.SH", "159919.SZ"
+        self.seed("fund_basic", [{"ts_code": code, "market": "E", "fund_type": "股票型"} for code in (a, b)])
+        self.seed("fund_daily", [{"ts_code": code, "trade_date": day, "close": close}
+                                 for code, day, close in [(a, "20240102", 4.01), (b, "20240102", 3.98),
+                                                          (a, "20240103", 4)]])
+        self.seed("fund_nav", [
+            {"ts_code": a, "nav_date": "20240102", "ann_date": "20240104", "unit_nav": 4, "adj_nav": 5},
+            {"ts_code": a, "nav_date": "20240102", "ann_date": "20240103", "unit_nav": 3},
+            {"ts_code": b, "nav_date": "20240102", "ann_date": None, "unit_nav": 4},
+        ])
+        client = SimpleNamespace(query=lambda *args, **kwargs: self.fail("unexpected upstream"))
+        history = dict(mode="history", start="2024-01-02", end="2024-01-03", today="2024-01-05",
+                       dataset_codes={dataset: [a]}, client=client)
+        for _ in range(2):
+            run_ingestion(self.store, self.profiles, [dataset], **history)
+            self.assertEqual(self.store.row_count(dataset), 1)
+        self.seed("fund_nav", [{"ts_code": a, "nav_date": "20240103", "ann_date": "20240105", "unit_nav": 4}])
+        run_ingestion(self.store, self.profiles, [dataset], mode="incremental", today="2024-01-06", client=client)
+        service = PublicQuery(self.store, self.profiles, b"x" * 32)
+        self.addCleanup(service.close)
+        with self.assertRaises(PublicQueryError) as error:
+            service.rows(dataset, SimpleNamespace(scopes={"fund_daily": None}, csv=False))
+        self.assertEqual(error.exception.status, 403)
+        allowed = SimpleNamespace(scopes={dataset: None}, csv=False)
+        self.assertEqual(service.dataset(dataset, allowed)["row_count"], 3)
+        self.assertEqual(service.rows(dataset, allowed, code=a, end="20240102")["rows"], [{
+            "ts_code": a, "trade_date": "20240102", "nav_ann_date": "20240104",
+            "close": "4.01", "unit_nav": "4", "premium_pct": "0.25",
+        }])
+        self.assertEqual(service.rows(dataset, allowed, code=a, start="20240103")["rows"][0]["premium_pct"], "0")
+        discount, = service.rows(dataset, allowed, code=b)["rows"]
+        self.assertIsNone(discount["nav_ann_date"])
+        self.assertEqual(discount["premium_pct"], "-0.5")
+
+    def test_fund_premium_excludes_non_unit_and_unmatched_or_invalid_observations(self):
+        day = "20240102"
+        codes = ["510001.SH", "510002.SH", "510003.SH", "510004.SH", "510005.OF", "510006.SZ", "510007.SH"]
+        self.seed("fund_basic", [
+            {"ts_code": code, "market": "O" if i == 5 else "E",
+             "fund_type": {2: "货币市场型", 3: None}.get(i, "债券型")}
+            for i, code in enumerate(codes)
+        ])
+        self.seed("fund_daily", [{"ts_code": code, "trade_date": day, "close": 0 if i == 1 else 2}
+                                 for i, code in enumerate(codes)])
+        self.seed("fund_nav", [{"ts_code": code, "nav_date": day, "ann_date": day, "unit_nav": 2}
+                               for code in codes[:-1]] + [
+            {"ts_code": codes[0], "nav_date": day, "ann_date": "20240103", "unit_nav": 0, "accum_nav": 2},
+            {"ts_code": codes[-1], "nav_date": "20240101", "ann_date": day, "unit_nav": 2},
+            {"ts_code": "510007.OF", "nav_date": day, "ann_date": day, "unit_nav": 2},
+        ])
+        with patch.object(computed, "TECH_CODE_BATCH", 1):
+            rows = computed.ComputedClient(self.store).query(
+                self.profiles["fund_premium_daily"], {"start_date": "20240101", "end_date": day})
+        self.assertEqual(rows, [])
 
     def test_gold_factors_read_local_inputs(self):
         days = trading_days(date(2024, 1, 2), 3)

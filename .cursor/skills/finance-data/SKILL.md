@@ -179,6 +179,12 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 自选和产品详情新加的表（`usd_index_daily`、`ggt_top10`、`eps_consensus`、`industry_peer_valuation`）上线后要另外勾给 `lingwu`，同样保留已勾的表。
 - 行情看板的派生表（`index_ew_pe`、`a_turnover_concentration`）勾给看板专用账号，见「行情看板」。
 
+### 公募基金：场内日折溢价
+
+- `fund_premium_daily` 复用 ifund 272 的同日公式（`product_calculations.premium_rows`），不调用 ifund。保留完整 `ts_code`，用 `fund_basic.market=E` 和沪深后缀识别场内角色，不按今天是否在市排除过去的日线；不保证全是 ETF。`fund_type` 只认 ifund `product_nav_types.NAV_UNIT_TYPES` 里的明确类型，不按名称猜，不把货币万份收益当成单位净值。主档是当前快照，不能证明历史分类。
+- 同一净值日多版沿用 `gold_factor_daily` 的最新公告规则，有公告胜过无公告；选中版本无效不回退。只对同日有效交集写行，不是 ifund 的整窗完整性承诺，也不是时点回测数据。每 31 天一窗、每批最多 200 个代码，一次主档筛选加每批至多两次本库读取，无外部请求。单表支持指定代码，整组不支持。
+- 部署后在工作台先核对 `fund_basic`、`fund_daily`、`fund_nav`；缺主档先更新，缺日期先回刷两张日表。派生表不自动拉取输入。再在「单表历史回刷」→「派生指标」选该表，先验证少量完整代码与短窗口，核对公告日、分母和正负方向后再扩大范围。「数据表定时增量」默认时间 22:00（北京时间），回看 10 天。已完成（含空）分片会跳过，增量窗口外的补数可用指定代码的独立分片；上游撤回或变无效不会自动删除旧派生行，需在工作台核查。开放站点按需单独授权，保留原勾选。测试见 `tests/test_computed.py`、`tests/test_workbench_only.py`。
+
 ## 贵金属实时
 
 用户 2026-12-08 同意照 fin-data 接这几个来源，条件是两张表不进说明书、只按用户授权给 invstbot（公开站点账号 `lingwu`）。代码在 `financedb/realtime_precious.py`，表结构登记在 `financedb/realtime.py` 的 `RESTRICTED_REALTIME`（不在 `REALTIME_DATASETS`，所以不进 `realtime_catalog()` 和说明书 `/realtime`）。

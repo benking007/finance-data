@@ -27,6 +27,7 @@ from .storage import normalize_date
 COMPUTED_DATASET_IDS = frozenset({
     "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
     "usd_index_daily", "eps_consensus", "industry_peer_valuation", "index_ew_pe", "a_turnover_concentration",
+    "fund_premium_daily",
 })
 NAN = float("nan")
 
@@ -1185,8 +1186,60 @@ def _turnover_concentration_rows(store, profile, params, cancelled):
     return turnover_concentration_rows(daily, first=_iso(first), last=_iso(last))
 
 
+# --- fund_premium_daily ---------------------------------------------------
+
+# Exact matches only, following ifund's unit-NAV eligibility list. Unknown
+# types and money-market income per 10,000 shares cannot be priced as NAV.
+UNIT_NAV_TYPES = (
+    "股票型", "混合型", "混合型-偏股", "混合型-偏债", "混合型-灵活", "混合型-股债平衡",
+    "债券型", "债券型-长债", "债券型-中短债", "债券型-利率债", "债券型-信用债",
+    "债券型-混合一级", "债券型-混合二级", "指数型-股票", "指数型-固收",
+    "FOF-稳健型", "FOF-均衡型", "FOF-进取型", "REITs", "QDII", "保本型",
+    "QDII-混合偏股", "QDII-普通股票", "QDII-纯债", "QDII-混合灵活", "QDII-混合债",
+    "QDII-商品", "QDII-FOF", "QDII-混合平衡", "QDII-REITs",
+)
+
+
+def _fund_premium_rows(store, profile, params, cancelled):
+    first, last = _window(profile, params)
+    filters = {"market": ("E",), "fund_type": UNIT_NAV_TYPES}
+    if params.get("ts_code"):
+        filters["ts_code"] = (params["ts_code"],)
+    codes = [code for code in store.instrument_values("fund_basic", filters=filters)
+             if re.fullmatch(r"[0-9]{6}\.(SH|SZ)", code)]
+    output = []
+    for offset in range(0, len(codes), TECH_CODE_BATCH):
+        _check_cancelled(cancelled)
+        batch = codes[offset:offset + TECH_CODE_BATCH]
+        prices = {(row["ts_code"], row["_date"]): row["close"]
+                  for row in store.scan_rows("fund_daily", ("ts_code", "close"), start=first, end=last, codes=batch)}
+        if not prices:
+            continue
+        _check_cancelled(cancelled)
+        # As for gold_factor_daily, select the latest announcement BEFORE
+        # checking the value: a bad correction must not revive an older NAV.
+        navs = {}
+        for row in store.scan_rows("fund_nav", ("ts_code", "ann_date", "unit_nav"),
+                                   start=first, end=last, codes=batch):
+            key = row["ts_code"], row["_date"]
+            announced = row["ann_date"] or ""
+            if key in prices and (key not in navs or announced > navs[key][0]):
+                navs[key] = announced, row["unit_nav"]
+        for (code, day), (announced, value) in navs.items():
+            close, nav = _decimal(prices[code, day]), _decimal(value)
+            if close is None or close <= 0 or nav is None or nav <= 0:
+                continue
+            output.append({
+                "ts_code": code, "trade_date": _compact(day), "close": _decimal_text(close),
+                "unit_nav": _decimal_text(nav), "nav_ann_date": announced or None,
+                "premium_pct": _decimal_text(round((close / nav - 1) * 100, 10)),
+            })
+    return output
+
+
 HANDLERS = {
     "equity_tech_indicator": _equity_rows,
+    "fund_premium_daily": _fund_premium_rows,
     "index_ew_pe": _index_ew_pe_rows,
     "a_turnover_concentration": _turnover_concentration_rows,
     "metal_indicator_daily": _metal_rows,

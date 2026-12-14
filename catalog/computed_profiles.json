@@ -981,6 +981,64 @@
       },
       "date_field": "trade_date",
       "history_start": "2015-01-01"
+    },
+    {
+      "id": "fund_premium_daily",
+      "title": "场内基金日折溢价率",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "仅取 fund_basic 市场 E、沪深代码、已确认单位净值类型的基金。按完整代码和同一日期匹配 fund_daily 未复权收盘价与 fund_nav 单位净值，折溢价率 = (收盘价 / 单位净值 - 1) × 100%。同日多版按库内最新公告计算，不代表当日收盘时已知。缺值或非正不计算，不用旧净值、复权净值或盘中 IOPV 替代。",
+      "api_name": "fund_premium_daily",
+      "key": ["ts_code", "trade_date"],
+      "fields": ["ts_code", "trade_date", "close", "unit_nav", "nav_ann_date", "premium_pct"],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "场内基金完整代码（.SH 或 .SZ）"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日，也是净值日"
+        },
+        "close": {
+          "type": "float",
+          "default": true,
+          "description": "未复权收盘价（元）"
+        },
+        "unit_nav": {
+          "type": "float",
+          "default": true,
+          "description": "同日单位净值（元）"
+        },
+        "nav_ann_date": {
+          "type": "str",
+          "default": true,
+          "description": "所用净值的公告日，源未提供时为空"
+        },
+        "premium_pct": {
+          "type": "float",
+          "default": true,
+          "description": "收盘折溢价率（%，正为溢价、负为折价）"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "code_param": "ts_code",
+        "window_days": 31,
+        "date_format": "%Y%m%d",
+        "incremental_days": 10,
+        "sample_days": 3,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "22:00"
+      },
+      "date_field": "trade_date",
+      "code_field": "ts_code",
+      "history_start": "2000-01-03"
     }
   ]
 }
