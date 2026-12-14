@@ -291,6 +291,13 @@ def _membership_watermark_key(dataset_id, code):
     return f"membership:{_digest(json_text([dataset_id, code]))}"
 
 
+MEMBERSHIP_EMPTY_PREFIX = "board_empty:"  # 12 + 64 hex fits operation_state.name (80)
+
+
+def _membership_empty_key(dataset_id, code):
+    return f"{MEMBERSHIP_EMPTY_PREFIX}{_digest(json_text([dataset_id, code]))}"
+
+
 def _revision_key(profile, row, content_hash):
     keys = _key_fields(profile)
     if keys and all(row.get(key) not in (None, "") for key in keys):
@@ -800,7 +807,12 @@ class Store:
             "message": message[:1024], "updated_at": checkpoint_observed_at or observed_at,
         }
         with self._write_transaction() as conn:
-            if current_membership_observed_at is not None:
+            if current_membership_observed_at is not None and status == "retired":
+                # The board keeps its last list; only its observation advances.
+                latest = self._retire_membership(conn, table, profile, params, current,
+                                                 current_membership_observed_at)
+                batch["updated_at"] = latest
+            elif current_membership_observed_at is not None:
                 latest = self._replace_membership(conn, table, profile, params, current, status,
                                                   current_membership_observed_at)
                 batch["updated_at"] = latest
@@ -854,14 +866,9 @@ class Store:
             totals.update(conn.execute(self.business_summary(table)).mappings().one())
             if totals["row_count"]:
                 self._upsert(conn, dataset_counts, [totals], ["row_count", "min_date", "max_date"])
-        # History and incremental lanes can query the same board concurrently.
-        # The dataset's write lock protects its per-board observation watermark.
-        name = _membership_watermark_key(table.name, code)
-        previous = conn.scalar(select(operations.c.payload).where(operations.c.name == name).with_for_update())
-        if previous is not None:
-            previous = json.loads(previous)
-            if previous > observed_at:
-                return previous
+        newer = self._newer_membership_watermark(conn, table, code, observed_at)
+        if newer is not None:
+            return newer
 
         column = table.c[code_field]
         filters = [column == code]
@@ -875,8 +882,52 @@ class Store:
             changes = [(normalize_date(row.get(date_field)), "") for row in old]
             changes.extend(("", normalize_date(row.get(date_field))) for row in rows)
             self._update_totals(conn, table, totals, len(rows) - len(old), changes)
-        self._upsert(conn, operations, [{"name": name, "payload": json_text(observed_at)}], ["payload"])
+        self._upsert(conn, operations, [{"name": _membership_watermark_key(table.name, code),
+                                         "payload": json_text(observed_at)}], ["payload"])
         return observed_at
+
+    @staticmethod
+    def _newer_membership_watermark(conn, table, code, observed_at):
+        # History and incremental lanes can query the same board concurrently.
+        # The dataset's write lock protects its per-board observation watermark.
+        name = _membership_watermark_key(table.name, code)
+        previous = conn.scalar(select(operations.c.payload).where(operations.c.name == name).with_for_update())
+        if previous is not None:
+            previous = json.loads(previous)
+            if previous > observed_at:
+                return previous
+        return None
+
+    def _retire_membership(self, conn, table, profile, params, current, observed_at):
+        selector = profile["request"].get("code_param", "ts_code")
+        code = params.get(selector)
+        if (retention_policy(profile) != "current_membership" or current or set(params) != {selector}
+                or not isinstance(code, str) or not code.strip()):
+            raise BusinessFieldError("停用板块只记录观察时间，不能写入成分")
+        self._lock_totals(conn, table.name)
+        newer = self._newer_membership_watermark(conn, table, code, observed_at)
+        if newer is not None:
+            return newer
+        self._upsert(conn, operations, [{"name": _membership_watermark_key(table.name, code),
+                                         "payload": json_text(observed_at)}], ["payload"])
+        return observed_at
+
+    def membership_empty_streaks(self, dataset_id):
+        """Return each board's run of consecutive empty responses, keyed by board code."""
+        query = select(operations.c.payload).where(operations.c.name.startswith(MEMBERSHIP_EMPTY_PREFIX, autoescape=True))
+        with self._read_connection() as conn:
+            payloads = [json.loads(payload) for payload in conn.scalars(query)]
+        return {item["ts_code"]: item for item in payloads if item.get("dataset_id") == dataset_id}
+
+    def save_membership_empty_streak(self, dataset_id, code, streak):
+        payload = {**streak, "dataset_id": dataset_id, "ts_code": code}
+        with self._write_transaction() as conn:
+            self._upsert(conn, operations, [{"name": _membership_empty_key(dataset_id, code),
+                                             "payload": json_text(payload)}], ["payload"])
+
+    def clear_membership_empty_streak(self, dataset_id, code):
+        with self._write_transaction() as conn:
+            conn.execute(operations.delete().where(operations.c.name == _membership_empty_key(dataset_id, code)))
 
     def apply_business_rows(self, profile, rows):
         """Apply verified changes in one transaction without advancing ingest checkpoints."""
@@ -1148,7 +1199,7 @@ class Store:
                 if status in {"complete", "empty"}:
                     item["complete_partitions"] += row["count"]
                     item["last_sync"] = max(item["last_sync"] or "", row["last_sync"])
-                elif status != "split":
+                elif status not in {"split", "retired"}:
                     item["pending_partitions"] += row["count"]
                 item["partition_statuses"][status] = row["count"]
         return [summaries[key] for key in sorted(summaries)]
@@ -1194,7 +1245,7 @@ class Store:
                 if status in {"complete", "empty"}:
                     item["complete_partitions"] += count
                     item["last_sync"] = max(item["last_sync"] or "", updated_at)
-                elif status != "split":
+                elif status not in {"split", "retired"}:
                     item["pending_partitions"] += count
         return item
 

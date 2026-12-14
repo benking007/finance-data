@@ -358,9 +358,17 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 - 实收和标注一致：直接替换，只请求一次。
 - 不一致：立即再取一次这个板块（不再复查 `ths_index` 目录），两次都没触顶、没有重复代码、成分代码集合完全相同就接受，按实收替换，记 WARN `data.membership_count_mismatch`（`kind=data`，不进连续失败告警），`detail` 有 `ts_code`、`expected_count`（目录标注）、`actual_count`（实收），检查点 `message` 也写「板块名录标注 N 只成分，两次采集一致为 M 只，已按实收更新」。两次不同就失败「…两次采集不一致，保留上一批名单」，下一轮再试。每个不一致的板块每轮多 1 次请求（约 1300 次，`ths_member` 限 200 次/分钟）。
 - 空响应：仍然失败「来源返回空的板块成分（板块名录标注 N 只成分），保留上一批名单」，不重取。唯一例外是目录标注 `count == 0`：再取一次也为空才接受，清空这个板块的名单并记水位（检查点 `empty`），记 WARN `data.membership_empty_confirmed`。只看「连续两次为空」不够：上游整体出错时所有板块都会连着返回空，按这个规则会把 2517 个板块全部清空；目录标注 0 是唯一独立的旁证。目录没有这个板块、或同一板块有多个不同 `count` 时按未知处理，空响应照样失败。50101「指定数据不存在」（`MissingSourceData`）也照样失败。
-- 12-09 至 12-12 每轮 150 个空板块：不知道目录是否标 0，部署后看运行日志，仍报「来源返回空的板块成分（板块名录标注 N 只成分）」的就是目录标注非 0 的，要不要当作停用板块处理先问用户。
+- 12-09 至 12-12 每轮同一批 150 个空板块（清单见 Project 存储 `internal/ths-member-dc-concept-partial-20261213.md`）。工作台这一行的 message 只是本轮最后一个失败分片的（`_mark_issue` 覆盖 `meter.message`），「板块名录标注 101 只成分」不代表只有一个板块。
+- 连续返回空的板块自动停用（2026-12-14 起，用户定；`request.retire_empty_membership_days`，`ths_member` 是 7）：
+  - 计数：目录标注非 0 或未知的板块返回空时，照旧失败「来源返回空的板块成分…」，同时在业务库 `operation_state` 记一条 `board_empty:<摘要>`（`Store.membership_empty_streaks`、`save_membership_empty_streak`），按运行日（`run_ingestion` 的 `today`）计**不同的天数**，同一天的 30 分钟重试不多算。中间只要有一次非空响应（不管后面校验过没过）就清零（`_reset_empty_membership`）。
+  - 停用：第 N 天仍为空时不再记失败，分片检查点记 `retired`（不算完成，所以每轮照常请求这个板块），不改业务行，只推进板块的观察水位（`Store._retire_membership`），所以新鲜度不再因它 stale；本轮按 complete 计（`metrics.retired_partitions`），整轮没有别的失败时状态是 complete，message 写「N 个板块连续 7 天返回空成分，按停用处理，保留上一批名单」。第一次停用时记 WARN `data.board_retired`（`kind=data`，不进连续失败告警），`detail` 有 `ts_code`、`expected_count`、`first_empty_day`、`empty_days`、`retire_after_days`；之后每轮只有 DEBUG `partition.retired`。
+  - 恢复：停用的板块哪天返回非空，就清掉计数、记 INFO `data.board_restored`（`detail.retired_on`），并照常走替换和数量校验；再变空就从 1 天重新数。
+  - 不变：目录标注 `count == 0` 的板块仍是两次为空就清空（`data.membership_empty_confirmed`）；50101「指定数据不存在」、触顶、两次不一致仍失败；样本、按代码、历史等不带成分快照的运行不计数。
+  - 风险：上游整体返回空连续 7 天也会把所有板块记成停用，但名单不删，恢复后自动恢复；看运行日志里 `data.board_retired` 的数量，远多于 150 就是上游问题。
+  - 部署后计数从 0 开始，那 150 个板块要再过 7 个运行日才停用，这之前每天仍是「部分完成」。改天数在 `catalog/profiles.json` 的 `ths_member.request.retire_empty_membership_days`，删掉这个键就关闭。
+  - 测试见 `tests/test_ths_member_board_retire.py`。
 - 测试：`tests/test_ths_membership_ingestion.py`、`tests/test_membership_storage.py`（`Store._replace_membership` 只在 `status == "empty"` 且没有行时清空板块，`complete` 必须有行）。
-- 部署后：在工作台对 `ths_member` 跑一次增量（「数据表定时增量」这一行的「立即更新」，它会先刷新 `ths_index`），之后运行日志里的 `partition.failed` 应只剩空板块和两次不一致的，新鲜度变成「已核验全部配置分片」要等所有板块都有水位，有空板块失败时仍是 stale。
+- 部署后：在工作台对 `ths_member` 跑一次增量（「数据表定时增量」这一行的「立即更新」，它会先刷新 `ths_index`），之后运行日志里的 `partition.failed` 应只剩空板块和两次不一致的，新鲜度变成「已核验全部配置分片」要等所有板块都有水位，有空板块失败时仍是 stale，直到这些板块按上一条停用。
 
 `cn_annual_release` 的四个索引在 `ANNUAL_INDEXES`。外汇局 `https://www.safe.gov.cn/safe/whfx/index.html` 运行时返回 404，以前会让整表停止。某个索引不存在时跳过该来源：其余来源里带官方稿 URL 的行照常入库；这一窗没有这样的行，就记成空分区并完成。不把没有官方稿 URL 的行写入。表保持公开。
 

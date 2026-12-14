@@ -25847,6 +25847,7 @@
         "code_param": "ts_code",
         "code_source": "ths_index",
         "recheck_membership_count": true,
+        "retire_empty_membership_days": 7,
         "optional_response_fields": [
           "weight",
           "in_date",

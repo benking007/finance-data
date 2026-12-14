@@ -1786,6 +1786,7 @@ class DatasetProgress:
     message: str | None = None
     empty_partitions: int = 0
     split_partitions: int = 0
+    retired_partitions: int = 0
     storage_seconds: float = 0.0
     client_metrics: Mapping[str, int | float] = field(default_factory=dict, repr=False)
     _baseline: dict[str, int | float] = field(default_factory=dict, init=False, repr=False)
@@ -1833,6 +1834,7 @@ class DatasetProgress:
                 "elapsed_seconds": round(time.monotonic() - self._started, 3),
                 "storage_seconds": round(self.storage_seconds, 3),
                 "empty_partitions": self.empty_partitions, "split_partitions": self.split_partitions,
+                "retired_partitions": self.retired_partitions,
             },
         }
 
@@ -1872,6 +1874,7 @@ class _FetchedPartition:
     warnings: tuple[str, ...] = ()
     audit_batches: list[dict[str, Any]] | None = None
     confirmed_empty: bool = False
+    retired_board: bool = False
 
 
 def _verified_fund_history(client, profile, selectors, cancelled):
@@ -2188,6 +2191,7 @@ class _DatasetPull:
         current_membership_observed_at=None,
         current_membership_counts=None,
         membership_recheck=False,
+        membership_day=None,
     ) -> None:
         self.store = store
         self.client = client
@@ -2207,6 +2211,10 @@ class _DatasetPull:
         self.current_membership_counts = current_membership_counts or {}
         self.membership_recheck = membership_recheck
         self.membership_preview = self.current_membership and not current_membership_observed_at and auditor is None
+        self.membership_day = membership_day
+        self.retire_empty_days = int(profile["request"].get("retire_empty_membership_days") or 0)
+        self._empty_streaks = None
+        self._empty_lock = Lock()
         self._executor = None
         self._workers = 1
         self._network_stopped = Event()
@@ -2445,6 +2453,8 @@ class _DatasetPull:
                 raise
             return _FetchedPartition([], [], False, False)
         expected_count = self.current_membership_counts.get(partition.code)
+        if self.current_membership and result.raw:
+            self._reset_empty_membership(partition)
         if (not self.current_membership or result.capped or result.incomplete_reason
                 or result.verification_error):
             return result
@@ -2452,6 +2462,9 @@ class _DatasetPull:
             confirmed = self._confirm_empty_membership(partition, expected_count)
             if confirmed is not None:
                 return confirmed
+            retired = self._note_empty_membership(partition, expected_count)
+            if retired is not None:
+                return retired
             listed = "" if expected_count is None else f"（板块名录标注 {expected_count} 只成分）"
             raise IngestError(f"来源返回空的板块成分{listed}，保留上一批名单")
         if expected_count is not None and result.rows:
@@ -2511,6 +2524,70 @@ class _DatasetPull:
                     "expected_count": expected_count, "actual_count": 0},
         )
         return replace(confirmed, confirmed_empty=True)
+
+    def _tracks_empty_boards(self):
+        return (self.retire_empty_days > 0 and bool(self.current_membership_observed_at)
+                and self.auditor is None and self.membership_day is not None)
+
+    def _empty_streak(self, code):
+        with self._empty_lock:
+            if self._empty_streaks is None:
+                self._empty_streaks = self._stored(self.store.membership_empty_streaks, self.meter.dataset_id)
+            return self._empty_streaks.get(code)
+
+    def _note_empty_membership(self, partition, expected_count):
+        """Retire a board after it has answered empty on N separate run days with no list in between.
+
+        Days are counted, not runs, so the same-day retry does not shorten the
+        wait. A retired board keeps its last list and is still requested every
+        run; its first non-empty answer restores it (_reset_empty_membership).
+        """
+        if not self._tracks_empty_boards() or not partition.code:
+            return None
+        code, day = partition.code, self.membership_day.isoformat()
+        previous = self._empty_streak(code)
+        streak = dict(previous or {"first_day": day, "days": 0})
+        if streak.get("last_day") != day:
+            streak.update(days=int(streak.get("days", 0)) + 1, last_day=day)
+        streak["expected_count"] = expected_count
+        newly_retired = streak["days"] >= self.retire_empty_days and not streak.get("retired_on")
+        if newly_retired:
+            streak["retired_on"] = day
+        if streak != previous:
+            self._stored(self.store.save_membership_empty_streak, self.meter.dataset_id, code, streak)
+            with self._empty_lock:
+                self._empty_streaks[code] = streak
+        if not streak.get("retired_on"):
+            return None
+        listed = "" if expected_count is None else f"，板块名录标注 {expected_count} 只成分"
+        message = (f"板块自 {streak['first_day']} 起连续 {streak['days']} 天返回空成分{listed}，"
+                   "按停用处理，保留上一批名单")
+        if newly_retired:
+            ops_log.emit(
+                "data.board_retired", "WARN", kind="data", message=f"{self.meter.dataset_id} {code} {message}",
+                detail={"dataset_id": self.meter.dataset_id, "ts_code": code, "expected_count": expected_count,
+                        "first_empty_day": streak["first_day"], "empty_days": streak["days"],
+                        "retire_after_days": self.retire_empty_days},
+            )
+        return _FetchedPartition([], [], False, False, retired_board=True, warnings=(message,))
+
+    def _reset_empty_membership(self, partition):
+        if not self._tracks_empty_boards() or not partition.code:
+            return
+        code = partition.code
+        streak = self._empty_streak(code)
+        if streak is None:
+            return
+        self._stored(self.store.clear_membership_empty_streak, self.meter.dataset_id, code)
+        with self._empty_lock:
+            self._empty_streaks.pop(code, None)
+        if streak.get("retired_on"):
+            ops_log.emit(
+                "data.board_restored", "INFO", kind="data",
+                message=f"{self.meter.dataset_id} {code} 板块重新返回成分，已恢复（{streak['retired_on']} 起按停用处理）",
+                detail={"dataset_id": self.meter.dataset_id, "ts_code": code, "retired_on": streak["retired_on"],
+                        "first_empty_day": streak.get("first_day"), "empty_days": streak.get("days")},
+            )
 
     def _verified_empty_code_window(self, partition):
         request = self.profile["request"]
@@ -2609,6 +2686,21 @@ class _DatasetPull:
             if self._stop_after_error(exc):
                 raise
             return False
+
+        if result.retired_board:
+            message = result.warnings[0]
+            try:
+                saved = self._record(partition_id, partition, [], status="retired", source_count=0, message=message)
+            except BusinessFieldError as exc:
+                self._failure(partition_id, partition, IngestError(str(exc)))
+                return False
+            if saved is None:
+                return False
+            self.meter.completed += 1
+            self.meter.retired_partitions += 1
+            self.meter.emit("partition_progress", partition_status="retired", row_count=0, message=message,
+                            **details, _trace=self._trace(partition_id))
+            return True
 
         raw, rows = result.raw, result.rows
         error = result.verification_error
@@ -3250,6 +3342,7 @@ def run_ingestion(
                     current_membership_observed_at=current_membership_observed_at,
                     current_membership_counts=current_membership_counts,
                     membership_recheck=membership_recheck,
+                    membership_day=today,
                 )
                 planning_day = today
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):
@@ -3268,6 +3361,9 @@ def run_ingestion(
                     meter.status = "partial" if meter.completed or meter.skipped or meter.rows else "failed"
                 elif planned or request.get("date_code_source"):
                     meter.status = "complete"
+                    if meter.retired_partitions and not meter.message:
+                        meter.message = (f"{meter.retired_partitions} 个板块连续 {runner.retire_empty_days} 天"
+                                         "返回空成分，按停用处理，保留上一批名单")
                 else:
                     meter.status = "complete" if recent_history else "unsupported"
                     meter.message = "指定时间内没有可请求的交易日或已完成报告期"

@@ -50,7 +50,7 @@ const statuses = {
   stopping: "正在停止", cancelling: "正在停止", stopped: "已停止", cancelled: "已停止",
   completed: "已完成", complete: "已完成", initialized: "已初始化", success: "成功", failed: "失败",
   partial: "部分完成", skipped: "已跳过", blocked: "受阻", interrupted: "已中断", unsupported: "未适配",
-  unstarted: "待开始", done: "已完成", empty: "无新增", idle: "待开始",
+  unstarted: "待开始", done: "已完成", empty: "无新增", idle: "待开始", retired: "已停用",
 };
 
 const DATE_RESET_MAX_DAYS = 31;
