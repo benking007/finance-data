@@ -526,6 +526,21 @@ class ComputedIngestTest(unittest.TestCase):
                 self.profiles["fund_premium_daily"], {"start_date": "20240101", "end_date": day})
         self.assertEqual(rows, [])
 
+    def test_fund_premium_ambiguous_undated_nav_requires_a_newer_announcement(self):
+        code, day = "510300.SH", "20240102"
+        self.seed("fund_basic", [{"ts_code": code, "market": "E", "fund_type": "股票型"}])
+        self.seed("fund_daily", [{"ts_code": code, "trade_date": day, "close": 4}])
+        nav = {"ts_code": code, "nav_date": day, "ann_date": None}
+        self.seed("fund_nav", [{**nav, "unit_nav": 2}, {**nav, "unit_nav": 3}])
+        self.assertEqual(self.store.row_count("fund_nav"), 2)
+        client = computed.ComputedClient(self.store)
+        profile = self.profiles["fund_premium_daily"]
+        params = {"start_date": day, "end_date": day}
+        self.assertEqual(client.query(profile, params), [])
+        self.seed("fund_nav", [{**nav, "ann_date": "20240103", "unit_nav": 4}])
+        row, = client.query(profile, params)
+        self.assertEqual((row["premium_pct"], row["nav_ann_date"]), ("0", "20240103"))
+
     def test_gold_factors_read_local_inputs(self):
         days = trading_days(date(2024, 1, 2), 3)
         compact = [day.strftime("%Y%m%d") for day in days]

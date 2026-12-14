@@ -1222,11 +1222,19 @@ def _fund_premium_rows(store, profile, params, cancelled):
         for row in store.scan_rows("fund_nav", ("ts_code", "ann_date", "unit_nav"),
                                    start=first, end=last, codes=batch):
             key = row["ts_code"], row["_date"]
-            announced = row["ann_date"] or ""
-            if key in prices and (key not in navs or announced > navs[key][0]):
-                navs[key] = announced, row["unit_nav"]
-        for (code, day), (announced, value) in navs.items():
-            close, nav = _decimal(prices[code, day]), _decimal(value)
+            if key not in prices:
+                continue
+            announced = _compact(normalize_date(row["ann_date"]))
+            nav = _decimal(row["unit_nav"])
+            previous = navs.get(key)
+            if previous is None or announced > previous[0]:
+                navs[key] = announced, nav
+            elif announced == previous[0] and nav != previous[1]:
+                # A nullable announcement key allows distinct undated rows.
+                # Only a strictly newer announcement can resolve this tie.
+                navs[key] = announced, None
+        for (code, day), (announced, nav) in navs.items():
+            close = _decimal(prices[code, day])
             if close is None or close <= 0 or nav is None or nav <= 0:
                 continue
             output.append({

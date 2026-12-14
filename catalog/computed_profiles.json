@@ -989,7 +989,7 @@
       "provider": "computed",
       "mode": "history",
       "offline_enabled": true,
-      "description": "仅取 fund_basic 市场 E、沪深代码、已确认单位净值类型的基金。按完整代码和同一日期匹配 fund_daily 未复权收盘价与 fund_nav 单位净值，折溢价率 = (收盘价 / 单位净值 - 1) × 100%。同日多版按库内最新公告计算，不代表当日收盘时已知。缺值或非正不计算，不用旧净值、复权净值或盘中 IOPV 替代。",
+      "description": "仅取 fund_basic 市场 E、沪深代码、已确认单位净值类型的基金。按完整代码和同一日期匹配 fund_daily 未复权收盘价与 fund_nav 单位净值，折溢价率 = (收盘价 / 单位净值 - 1) × 100%。同日多版按库内最新公告计算，不代表当日收盘时已知。最新候选净值冲突（含均无公告日）、缺值或非正不计算，不用旧净值、复权净值或盘中 IOPV 替代。",
       "api_name": "fund_premium_daily",
       "key": ["ts_code", "trade_date"],
       "fields": ["ts_code", "trade_date", "close", "unit_nav", "nav_ann_date", "premium_pct"],
