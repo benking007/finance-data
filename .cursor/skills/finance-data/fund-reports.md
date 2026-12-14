@@ -4,7 +4,7 @@
 
 ## 表和版本
 
-七表都是 `code_window`，`code_source=fund_basic`。工作台填完整 `ts_code`，历史规划下界 2000-01-01，每窗 366 天，增量含当天回看 10 天，按**北京时间公告日** `ann_date` 切分，不按报告期末 `end_date`。`fund_basic` 名录用于核对身份，不按上市/退市日裁剪公告窗口。以下时间为北京时间的计划值，不代表已启用。
+七表都是 `code_window`，`code_source=fund_basic`。工作台填完整 `ts_code`，历史规划下界 2000-01-01，每窗 366 天，增量含当天回看 10 天，按**北京时间公告日** `ann_date` 切分，不按报告期末 `end_date`。`fund_basic` 名录用于核对身份，不按上市/退市日裁剪公告窗口。以下时间是北京时间的计划值。逐表定时默认未打开，在工作台打开后按这个时间跑。
 
 | 表 | 时间 | 口径（业务键均以 `ts_code,ann_id` 起头） |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ ifund 对 234、266、260 只取最新季报，本库按公告版本保留各期
 
 ## 集成与验收
 
-由共享入口合入 `catalog/fund_reports_profiles.json`，按 `profile["id"]` 调用 `financedb.fund_reports.query(client, profile, params, cancelled)`；开关和主档隔离统一处理。获准启用后只在工作台先检查 `fund_basic`，再在单表回刷用少量完整代码和短**公告日**窗口先核索引，再核明细及日志，特别是多级份额、修订、非标准版式和总额证据，按需启用增量。已完成或空窗会跳过，不能当作历史齐全。公开读取权限只在开放站点用户管理按需勾选，保留既有授权。
+由共享入口合入 `catalog/fund_reports_profiles.json`，按 `profile["id"]` 调用 `financedb.fund_reports.query(client, profile, params, cancelled)`；主档核验在共享入口。表默认可采集。在工作台先检查 `fund_basic`，再在单表回刷用少量完整代码和短**公告日**窗口先核索引，再核明细及日志，特别是多级份额、修订、非标准版式和总额证据，再打开增量。已完成或空窗会跳过，不能当作历史齐全。公开读取仍在开放站点按用户勾选，保留既有授权。
 
 工作台操作边界：
 

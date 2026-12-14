@@ -1,17 +1,16 @@
 """Offline synthetic workbench, permissions and local computation contracts."""
 
-import os
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import httpx
 
 from financedb.api_reference import _fund_samples
-from financedb.catalog import load_profiles, public_profiles
+from financedb.catalog import catalog_snapshot, load_profiles, public_profiles
 from financedb.computed import ComputedClient
 from financedb.fund_identity import master_roles, require_role
 from financedb.fund_migration import preview_export
@@ -35,10 +34,8 @@ class FundIntegrationTest(unittest.TestCase):
         self.store = Store(f"sqlite:///{Path(tmp.name) / 'fund.sqlite'}")
         self.addCleanup(self.store.close)
         self.store.initialize()
-        self.catalog = load_profiles()
-        self.review = {key for key, p in self.catalog.items() if p.get("fund_review")}
-        with patch.dict(os.environ, FINANCEDB_FUND_COLLECTION_DATASETS=",".join(self.review)):
-            self.profiles = load_profiles()
+        self.profiles = load_profiles()
+        self.review = {key for key, p in self.profiles.items() if p.get("fund_review")}
 
     def seed(self, key, rows):
         self.store.apply_business_rows(self.profiles[key], rows)
@@ -63,20 +60,22 @@ class FundIntegrationTest(unittest.TestCase):
         return run_ingestion(self.store, self.profiles, [key], client=client, today=kwargs.pop("today", DAY),
                              mode=kwargs.pop("mode", "incremental"), **kwargs)
 
-    def test_disabled_even_for_stale_grants(self):
+    def test_reviewed_tables_collect_by_default_and_still_require_a_grant(self):
         self.assertIn(OTC, self.review)
-        self.assertTrue(all(not self.catalog[key]["offline_enabled"] for key in self.review))
-        self.assertFalse(self.review.intersection(public_profiles(self.profiles)))
-        self.assertFalse(self.review.intersection(row["id"] for row in grantable_datasets(self.profiles)))
+        self.assertTrue(all(self.profiles[key].get("offline_enabled", True) for key in self.review))
+        self.assertEqual(self.review, self.review.intersection(public_profiles(self.profiles)))
+        self.assertTrue(self.review <= {row["id"] for row in grantable_datasets(self.profiles)})
         self.assertTrue(all(not full_offline_member(self.profiles[key]) for key in self.review))
+        self.assertTrue(all(self.profiles[key].get("full_offline_enabled") is False for key in self.review))
         service = PublicQuery(self.store, self.profiles, b"x" * 32)
         self.addCleanup(service.close)
-        for scopes in [None, {OTC: None}]:
-            with self.assertRaises(PublicQueryError) as exc:
+        for scopes in ({}, {"daily": None}):
+            with self.assertRaises(PublicQueryError) as caught:
                 service.rows(OTC, SimpleNamespace(scopes=scopes, csv=False))
-            self.assertEqual(exc.exception.status, 404)
-        with patch.dict(os.environ, FINANCEDB_FUND_PUBLIC_DATASETS="*,fund_share_otc"):
-            self.assertEqual(self.review.intersection(public_profiles(load_profiles())), {OTC})
+            self.assertEqual(caught.exception.status, 403)
+        granted = service.rows(OTC, SimpleNamespace(scopes={OTC: None}, csv=False))
+        self.assertEqual(granted["dataset_id"], OTC)
+        self.assertEqual(granted["rows"], [])
 
     def test_every_reviewed_table_has_documented_keys_fields_and_scoped_example(self):
         examples = _fund_samples()
@@ -98,38 +97,53 @@ class FundIntegrationTest(unittest.TestCase):
         self.assertIn("持有人只收单一份额", page)
         self.assertIn("is_complete", page)
         self.assertIn("不回退旧版", page)
+        self.assertIn("默认可采集", page)
+        for name in ("FINANCEDB_FUND_COLLECTION_DATASETS", "FINANCEDB_FUND_TRIAL_CODES", "FINANCEDB_FUND_PUBLIC_DATASETS"):
+            self.assertNotIn(name, page)
 
-    def test_workbench_trial_scope_keeps_master_unfiltered_and_requires_explicit_schedule(self):
+    def test_workbench_uses_master_codes_and_keeps_an_explicit_schedule(self):
         key = "fund_money_income"
-        with patch.dict(os.environ, FINANCEDB_FUND_COLLECTION_DATASETS=f"{key},fund_manager_tenure",
-                        FINANCEDB_FUND_TRIAL_CODES=CODE, TUSHARE_TOKEN=""):
-            with TemporaryDirectory() as tmp:
-                manager = JobManager(f"sqlite:///{Path(tmp) / 'jobs.sqlite'}", realtime_enabled=False)
-                try:
-                    state = manager.state()
-                    sources = {row["dataset_id"]: row for row in state["fund_sources"]}
-                    self.assertEqual({k for k, row in sources.items() if row["enabled"]},
-                                     {key, "fund_manager_tenure"})
-                    self.assertEqual(sources[key]["trial_codes"], [CODE])
-                    self.assertTrue(sources[key]["backfill"])
-                    self.assertFalse(sources["fund_manager_tenure"]["backfill"])
-                    self.assertEqual(set(manager._with_dependencies([key])), {key, "fund_basic"})
-                    self.assertFalse(manager._table_schedule_config(key)["enabled"])
-                    self.assertNotIn("code_source_filters", manager.profiles["fund_basic"]["request"])
-                    with self.assertRaises(ValueError):
-                        parse_backfill_codes(manager.profiles[key], ["000002.OF"])
-                    self.profiles = manager.profiles
-                finally:
-                    manager.close()
+
+        def dataset_ids(nodes):
+            for node in nodes:
+                if "dataset_id" in node:
+                    yield node["dataset_id"]
+                else:
+                    yield from dataset_ids(node.get("children") or ())
+
+        with TemporaryDirectory() as tmp:
+            manager = JobManager(f"sqlite:///{Path(tmp) / 'jobs.sqlite'}", realtime_enabled=False)
+            try:
+                state = manager.state()
+                sources = {row["dataset_id"]: row for row in state["fund_sources"]}
+                self.assertEqual(set(sources), self.review)
+                self.assertTrue(all(row["enabled"] and not row["trial_codes"] for row in sources.values()))
+                self.assertTrue(sources[key]["backfill"])
+                self.assertFalse(sources["fund_manager_tenure"]["backfill"])
+                self.assertIn(key, manager._category_datasets["公募基金（第三方）"])
+                self.assertIn(OTC, manager._category_datasets["公募基金"])
+                self.assertIn("fund_return_snapshot", manager._category_datasets["派生指标"])
+                scheduled = {row["dataset_id"] for row in state["table_schedules"]}
+                self.assertTrue({key, OTC, "fund_return_snapshot"} <= scheduled)
+                listed = set(dataset_ids(history_backfill_tree(manager.profiles, catalog_snapshot(manager.profiles))))
+                self.assertIn(key, listed)
+                self.assertIn(OTC, listed)
+                self.assertEqual(set(manager._with_dependencies([key])), {key, "fund_basic"})
+                self.assertFalse(manager._table_schedule_config(key)["enabled"])
+                self.assertNotIn("code_source_filters", manager.profiles["fund_basic"]["request"])
+                self.assertEqual(parse_backfill_codes(manager.profiles[key], ["000002.OF"]), ["000002.OF"])
+                self.profiles = manager.profiles
+            finally:
+                manager.close()
         self.master([dict(ts_code=code, market="O", fund_type="货币型") for code in (CODE, "000002.OF")])
         query = Mock(return_value=[])
+        result = self.pull(key, query, mode="history", start="20240301", end="20240303", codes=["000002.OF"])
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual([call.args[1]["ts_code"] for call in query.call_args_list], ["000002.OF"])
+        query.reset_mock()
         result = self.pull(key, query, mode="history", start="20240301", end="20240303")
         self.assertEqual(result["status"], "complete", result)
-        query.assert_called_once()
-        self.assertEqual(query.call_args.args[1]["ts_code"], CODE)
-        result = self.pull(key, query, mode="history", start="20240301", end="20240303", codes=["000002.OF"])
-        self.assertEqual(result["status"], "failed")
-        query.assert_called_once()
+        self.assertEqual([call.args[1]["ts_code"] for call in query.call_args_list], [CODE])
 
     def test_ifund_migration_preview_never_writes_or_trusts_unknown_roles_or_units(self):
         self.master([dict(ts_code=CODE, market="O")])

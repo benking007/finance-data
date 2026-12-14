@@ -2208,7 +2208,7 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     pagination_error = None
     if profile.get("fund_module"):
         from .fund_identity import map_subjects, require_role
-        if not profile.get("_fund_roles") or not profile.get("offline_enabled"):
+        if not profile.get("_fund_roles") or not profile.get("offline_enabled", True):
             raise IngestError("基金采集未启用或主档未核验")
         if request["strategy"] != "snapshot":
             code = partition.params.get("ts_code")

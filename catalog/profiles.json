@@ -12005,7 +12005,6 @@
       "api_name": "fund_share",
       "mode": "history",
       "fund_review": true,
-      "offline_enabled": false,
       "key": ["ts_code", "trade_date"],
       "fields": ["ts_code", "trade_date", "fd_share"],
       "field_info": {

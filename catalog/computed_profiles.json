@@ -1049,8 +1049,6 @@
       "retention": "current_entity",
       "replace_snapshot": true,
       "fund_review": true,
-      "offline_enabled": false,
-      "public_enabled": false,
       "description": "本库 fund_basic 的当前 benchmark，仅接受显式加权求和且总权重为 100%，按原顺序保留，不推断代码或历史生效日期。",
       "api_name": "fund_benchmark_component",
       "key": [
@@ -1114,8 +1112,6 @@
       "retention": "current_entity",
       "replace_snapshot": true,
       "fund_review": true,
-      "offline_enabled": false,
-      "public_enabled": false,
       "description": "本库 fund_nav 最新公告版有效复权净值，按自然月末截齐或元旦前实际基日，锚点及终点最多滞后 10 天。只算明确单位净值类型，不用累计净值补缺。当前观察，非历史时点。",
       "api_name": "fund_return_snapshot",
       "key": [
@@ -1244,8 +1240,6 @@
       "retention": "current_entity",
       "replace_snapshot": true,
       "fund_review": true,
-      "offline_enabled": false,
-      "public_enabled": false,
       "description": "本库 fund_nav 复权净值；基准由完整代码和基准原文明确绑定到 index_daily，否则仅算绝对指标。共同日期先对齐再计算，年化 365.25 自然日、波动年化 252、无风险 0，不足 20 个收益只给收益与回撤。",
       "api_name": "fund_risk_snapshot",
       "key": [
@@ -1412,8 +1406,6 @@
       "retention": "current_entity",
       "replace_snapshot": true,
       "fund_review": true,
-      "offline_enabled": false,
-      "public_enabled": false,
       "description": "本库 fund_portfolio 已公告最近一期（上年至今，最多 100 只），按完整证券代码匹配 daily、hk_daily 原始收盘价。缺年初基价时仅提供有同日 daily_basic 的 A 股总市值；仅已匹配行，非持仓贡献。",
       "api_name": "fund_holding_stock_return",
       "key": [
@@ -1495,8 +1487,6 @@
       "retention": "current_entity",
       "replace_snapshot": true,
       "fund_review": true,
-      "offline_enabled": false,
-      "public_enabled": false,
       "description": "本库最新公告索引匹配完整境内持股，仅 ETF 年报按总资产计算申万一级；年或中报按净值计算同花顺 N 类。只用当前分类，非历史时点。未通过核验的报告只给原因，不给权重。",
       "api_name": "fund_exposure",
       "key": [
@@ -1594,8 +1584,6 @@
       "retention": "current_entity",
       "replace_snapshot": true,
       "fund_review": true,
-      "offline_enabled": false,
-      "public_enabled": false,
       "description": "本库同日 fund_exposure 与同日已刷新东财行业配置观察样本，按分类原代码反查。请按 taxonomy 区分不同体系，仅 matched 表示已匹配，不代表全市场，空值不表示零。",
       "api_name": "fund_exposure_reverse",
       "key": [
