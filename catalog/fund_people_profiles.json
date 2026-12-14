@@ -1,0 +1,176 @@
+{
+  "profiles": [
+    {
+      "id": "fund_manager_tenure",
+      "title": "基金经理团队任期与任职回报",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://fundf10.eastmoney.com/",
+      "doc_url": "https://fundf10.eastmoney.com/",
+      "description": "东方财富 F10 基金经理表，按观察日保留当次披露的整份团队任期列表。按完整代码、观察日和版本号一起读取，联合管理回报不归因给个人；任期起止不是公告日期。不代表单独获授权。",
+      "api_name": "fund_manager_tenure",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "key": ["ts_code", "observed_date", "snapshot_id", "seq"],
+      "fields": [
+        "ts_code", "observed_date", "snapshot_id", "seq", "begin_date", "end_date",
+        "manager_team", "tenure_text", "is_incumbent", "return_pct"
+      ],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "基金完整代码，保留市场后缀"},
+        "observed_date": {"type": "str", "default": true, "description": "页面观察日（北京时间，YYYY-MM-DD）"},
+        "snapshot_id": {"type": "str", "default": true, "description": "该基金整组任期观测行的 SHA-256，同日多版不得混用"},
+        "seq": {"type": "int", "default": true, "description": "版本内行序号，从 1 开始，不是经理编号"},
+        "begin_date": {"type": "str", "default": true, "description": "团队任期起始日（YYYY-MM-DD）"},
+        "end_date": {"type": "str", "default": true, "description": "团队任期截止日（YYYY-MM-DD），至今为空"},
+        "manager_team": {"type": "str", "default": true, "description": "基金经理团队原文，不拆分或按姓名认人"},
+        "tenure_text": {"type": "str", "default": true, "description": "任职期间原文"},
+        "is_incumbent": {"type": "int", "default": true, "description": "该版本明确标注至今为 1，否则为 0"},
+        "return_pct": {"type": "float", "default": true, "description": "源披露的团队任职回报（%），缺失不补零"}
+      },
+      "request": {
+        "strategy": "code_snapshot",
+        "code_source": "fund_basic",
+        "code_source_field": "ts_code",
+        "code_source_filters": {"status": ["L"]},
+        "code_param": "ts_code",
+        "code_pattern": "[0-9]{6}\\.(?:OF|SH|SZ)"
+      },
+      "date_field": "observed_date",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "fund_fee_tier",
+      "title": "基金认购、申购和赎回原费率阶梯",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://fundf10.eastmoney.com/",
+      "doc_url": "https://fundf10.eastmoney.com/",
+      "description": "东方财富 F10 当前费率表，按完整代码、观察日和版本号保留申认赎条件与原费率。金额与比例分单位，不采用渠道优惠；无法结构化的条件只保留原文。观察日不是费率执行日，不代表单独获授权。",
+      "api_name": "fund_fee_tier",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "key": ["ts_code", "observed_date", "snapshot_id", "seq"],
+      "fields": [
+        "ts_code", "observed_date", "snapshot_id", "seq", "fee_type", "fee_value", "fee_unit",
+        "criterion1_label", "criterion1", "criterion1_unit", "criterion1_min", "criterion1_min_inclusive",
+        "criterion1_max", "criterion1_max_inclusive", "criterion2_label", "criterion2", "criterion2_unit",
+        "criterion2_min", "criterion2_min_inclusive", "criterion2_max", "criterion2_max_inclusive"
+      ],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "基金完整代码，保留市场后缀"},
+        "observed_date": {"type": "str", "default": true, "description": "页面观察日（北京时间，YYYY-MM-DD），不是公告日或执行日"},
+        "snapshot_id": {"type": "str", "default": true, "description": "该基金整组阶梯行的 SHA-256，同日多版不得混用"},
+        "seq": {"type": "int", "default": true, "description": "版本内行序号，从 1 开始"},
+        "fee_type": {"type": "str", "default": true, "description": "费用种类，保留前端、后端标注"},
+        "fee_value": {"type": "float", "default": true, "description": "原费率或每笔固定费用，明确不收取记 0"},
+        "fee_unit": {"type": "str", "default": true, "description": "原费率为 %，固定费用为元"},
+        "criterion1_label": {"type": "str", "default": true, "description": "第一条件列名"},
+        "criterion1": {"type": "str", "default": true, "description": "第一条件原文"},
+        "criterion1_unit": {"type": "str", "default": true, "description": "第一条件区间单位（万元、元、天、月、年）"},
+        "criterion1_min": {"type": "float", "default": true, "description": "第一条件下界（原单位）"},
+        "criterion1_min_inclusive": {"type": "int", "default": true, "description": "第一条件下界含等号为 1，不含为 0，未明确为空"},
+        "criterion1_max": {"type": "float", "default": true, "description": "第一条件上界（原单位）"},
+        "criterion1_max_inclusive": {"type": "int", "default": true, "description": "第一条件上界含等号为 1，不含为 0，未明确为空"},
+        "criterion2_label": {"type": "str", "default": true, "description": "第二条件列名（如持有期限）"},
+        "criterion2": {"type": "str", "default": true, "description": "第二条件原文"},
+        "criterion2_unit": {"type": "str", "default": true, "description": "第二条件区间单位（万元、元、天、月、年）"},
+        "criterion2_min": {"type": "float", "default": true, "description": "第二条件下界（原单位）"},
+        "criterion2_min_inclusive": {"type": "int", "default": true, "description": "第二条件下界含等号为 1，不含为 0，未明确为空"},
+        "criterion2_max": {"type": "float", "default": true, "description": "第二条件上界（原单位）"},
+        "criterion2_max_inclusive": {"type": "int", "default": true, "description": "第二条件上界含等号为 1，不含为 0，未明确为空"}
+      },
+      "request": {
+        "strategy": "code_snapshot",
+        "code_source": "fund_basic",
+        "code_source_field": "ts_code",
+        "code_source_filters": {"status": ["L", "I"]},
+        "code_param": "ts_code",
+        "code_pattern": "[0-9]{6}\\.(?:OF|SH|SZ)"
+      },
+      "date_field": "observed_date",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "fund_fee_change",
+      "title": "基金管理费与托管费变更公告",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://fundf10.eastmoney.com/",
+      "doc_url": "https://fundf10.eastmoney.com/",
+      "description": "按东方财富基金公告索引的公告日检索费率调整候选，核对管理人原始 PDF 的基金全称、执行日及调整前后年费率。仅覆盖可核验六列表格，不是全量费率历史，不含渠道优惠，不代表单独获授权。",
+      "api_name": "fund_fee_change",
+      "mode": "history",
+      "key": ["ts_code", "ann_id", "fee_type"],
+      "fields": [
+        "ts_code", "ann_id", "ann_date", "execute_date", "fund_name", "fee_type",
+        "old_rate_pct", "new_rate_pct", "pdf_sha256"
+      ],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "基金完整代码，保留市场后缀"},
+        "ann_id": {"type": "str", "default": true, "description": "东方财富公告编号，不合并同日不同公告"},
+        "ann_date": {"type": "str", "default": true, "description": "公告发布日期（北京时间，YYYY-MM-DD）"},
+        "execute_date": {"type": "str", "default": true, "description": "原件明确的费率执行日（YYYY-MM-DD）"},
+        "fund_name": {"type": "str", "default": true, "description": "基金概况和公告行一致的基金全称（去空白）"},
+        "fee_type": {"type": "str", "default": true, "description": "管理费率或托管费率"},
+        "old_rate_pct": {"type": "float", "default": true, "description": "调整前年费率（%）"},
+        "new_rate_pct": {"type": "float", "default": true, "description": "调整后年费率（%）"},
+        "pdf_sha256": {"type": "str", "default": true, "description": "公告原件 SHA-256 摘要"}
+      },
+      "request": {
+        "strategy": "code_window",
+        "code_source": "fund_basic",
+        "code_param": "ts_code",
+        "code_pattern": "[0-9]{6}\\.(?:OF|SH|SZ)",
+        "window_days": 36525,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30"
+      },
+      "date_field": "ann_date",
+      "code_field": "ts_code",
+      "history_probe_start": "2000-01-01",
+      "history_probe_basis": "与支持解析的执行日期年份范围对应；公告索引按代码全量读取后筛选，不保证上游覆盖起点。"
+    },
+    {
+      "id": "fund_peer_return",
+      "title": "基金与同类平均区间收益",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://fund.eastmoney.com/",
+      "doc_url": "https://fund.eastmoney.com/",
+      "description": "东方财富基金累计收益曲线和同类平均曲线，以相同截止日、实际共同基日计算区间涨幅。只存当次可覆盖区间，按完整代码、观察日和版本号读取；不推断同类成员、分母或排名，不代表单独获授权。",
+      "api_name": "fund_peer_return",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "key": ["ts_code", "observed_date", "snapshot_id", "period"],
+      "fields": [
+        "ts_code", "observed_date", "snapshot_id", "seq", "period", "base_date",
+        "end_date", "fund_return_pct", "peer_return_pct"
+      ],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "基金完整代码，保留市场后缀"},
+        "observed_date": {"type": "str", "default": true, "description": "曲线观察日（北京时间，YYYY-MM-DD）"},
+        "snapshot_id": {"type": "str", "default": true, "description": "该基金整组区间行的 SHA-256，同日多版不得混用"},
+        "seq": {"type": "int", "default": true, "description": "版本内行序号，从 1 开始"},
+        "period": {"type": "str", "default": true, "description": "窗口：1w、ytd、1m、3m、6m、1y、3y 或 5y"},
+        "base_date": {"type": "str", "default": true, "description": "两条曲线共同基日（北京时间），不晚于目标锚点且相差不超过 7 天"},
+        "end_date": {"type": "str", "default": true, "description": "两条曲线相同的最后观测日（北京时间）"},
+        "fund_return_pct": {"type": "float", "default": true, "description": "基金曲线区间收益（%）"},
+        "peer_return_pct": {"type": "float", "default": true, "description": "来源定义的同类平均曲线区间收益（%），非本库自行平均"}
+      },
+      "request": {
+        "strategy": "code_snapshot",
+        "code_source": "fund_basic",
+        "code_source_field": "ts_code",
+        "code_source_filters": {"status": ["L"]},
+        "code_param": "ts_code",
+        "code_pattern": "[0-9]{6}\\.(?:OF|SH|SZ)"
+      },
+      "date_field": "observed_date",
+      "code_field": "ts_code"
+    }
+  ]
+}
