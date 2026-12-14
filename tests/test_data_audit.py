@@ -41,7 +41,9 @@ class FixtureClient:
 class DataAuditTest(unittest.TestCase):
     def setUp(self):
         source = load_profiles()["daily"]
-        self.profile = source | {"request": source["request"] | {"incremental_days": 1, "incremental_include_today": False}}
+        # The fixtures use the real yesterday, which may be an unsynced weekend.
+        self.profile = source | {"request": source["request"] | {"incremental_days": 1, "incremental_include_today": False,
+                                                                 "trading_days": False}}
         self.profiles = {"daily": self.profile}
         self.targets = ["daily"]
 
