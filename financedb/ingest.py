@@ -816,6 +816,20 @@ def _bounds(partition: Partition, request: Mapping[str, Any]) -> Partition:
     )
 
 
+WEEKEND_CLOSED_CALENDARS = frozenset({"trade_cal"})
+
+
+def presumed_closed(calendar_dataset: str | None, day: date) -> bool:
+    """Treat a weekend the calendar has not synced yet as closed in incremental runs.
+
+    trade_cal is only synced through yesterday, so the same-day slot of an
+    incremental is always missing from it. The SSE and SZSE never open on
+    Saturday or Sunday (weekend make-up workdays are closed too). History
+    plans still exclude only confirmed closures.
+    """
+    return calendar_dataset in WEEKEND_CLOSED_CALENDARS and day.weekday() >= 5
+
+
 def _dates(
     store: Any,
     request: Mapping[str, Any],
@@ -827,6 +841,7 @@ def _dates(
     exchange = request.get("exchange")
     calendar_covers = getattr(store, "calendar_covers", None)
     sessions = {}
+    calendar_dataset = None
     if unit == "day" and request.get("trading_days"):
         calendar_dataset = request.get("calendar_dataset", "trade_cal")
         calendar_sessions = getattr(store, "calendar_sessions", None)
@@ -847,7 +862,10 @@ def _dates(
     while cursor <= end:
         following = _next_period(cursor, unit)
         period_end = following - DAY
-        if sessions.get(cursor, True) and (unit in ("day", "week") or period_end <= end or request.get("partial_period")):
+        is_open = sessions.get(cursor)
+        if is_open is None:
+            is_open = mode != "incremental" or not presumed_closed(calendar_dataset, cursor)
+        if is_open and (unit in ("day", "week") or period_end <= end or request.get("partial_period")):
             yield cursor, period_end
         cursor = following
 
