@@ -111,7 +111,7 @@ class FundPeopleTest(unittest.TestCase):
         self.assertEqual(set(PROFILES), set(fund_people.DATASET_IDS))
         for dataset_id, profile in PROFILES.items():
             self.assertEqual(profile["provider"], "official")
-            self.assertEqual(profile["category"], "官方公开数据")
+            self.assertEqual(profile["category"], "公募基金（第三方）")
             self.assertEqual(profile["fields"], list(profile["field_info"]))
             self.assertTrue(set(profile["key"]) <= set(profile["fields"]))
             self.assertEqual(profile["request"]["code_source"], "fund_basic")

@@ -10,12 +10,14 @@ from unittest.mock import Mock, patch
 
 import httpx
 
+from financedb.api_reference import _fund_samples
 from financedb.catalog import load_profiles, public_profiles
 from financedb.computed import ComputedClient
 from financedb.fund_identity import master_roles, require_role
+from financedb.fund_migration import preview_export
 from financedb.ingest import IngestError, Partition, _grid, _partition_id, run_ingestion, snapshot_scope_for
 from financedb.official_sources import OfficialClient, RoutingClient
-from financedb.ops import full_offline_member, historical_table, history_backfill_tree, parse_backfill_codes
+from financedb.ops import JobManager, full_offline_member, historical_table, history_backfill_tree, parse_backfill_codes
 from financedb.public_query import PublicQuery, PublicQueryError
 from financedb.storage import Store
 from financedb.web import grantable_datasets
@@ -49,6 +51,13 @@ class FundIntegrationTest(unittest.TestCase):
             self.store.commit_partition(p, _partition_id(p, Partition(params), scope), params, items,
                                         status="complete" if items else "empty")
 
+    def directory(self, name, row):
+        p = self.profiles[name]
+        for params in _grid(p["request"]):
+            values = [row] if all(row.get(k) == v for k, v in params.items()) else []
+            partition = _partition_id(p, Partition(params), snapshot_scope_for(p, DAY))
+            self.store.commit_partition(p, partition, params, values, status="complete" if values else "empty")
+
     def pull(self, key, query=None, **kwargs):
         client = SimpleNamespace(query=query or self.fail)
         return run_ingestion(self.store, self.profiles, [key], client=client, today=kwargs.pop("today", DAY),
@@ -68,6 +77,81 @@ class FundIntegrationTest(unittest.TestCase):
             self.assertEqual(exc.exception.status, 404)
         with patch.dict(os.environ, FINANCEDB_FUND_PUBLIC_DATASETS="*,fund_share_otc"):
             self.assertEqual(self.review.intersection(public_profiles(load_profiles())), {OTC})
+
+    def test_every_reviewed_table_has_documented_keys_fields_and_scoped_example(self):
+        examples = _fund_samples()
+        self.assertEqual(set(examples), self.review)
+        for key, example in examples.items():
+            profile = self.profiles[key]
+            self.assertEqual(set(profile["fields"]), set(profile["field_info"]), key)
+            self.assertLessEqual(set(profile["key"]), example["row"].keys(), key)
+            self.assertLessEqual(set(example["row"]), profile["field_info"].keys(), key)
+            self.assertEqual(example["query"]["code"], example["row"][profile["code_field"]])
+            if profile.get("fund_module"):
+                self.assertEqual(profile["category"], "公募基金（第三方）")
+                self.assertEqual(profile["request"]["code_source"], "fund_basic")
+
+    def test_workbench_trial_scope_keeps_master_unfiltered_and_requires_explicit_schedule(self):
+        key = "fund_money_income"
+        with patch.dict(os.environ, FINANCEDB_FUND_COLLECTION_DATASETS=f"{key},fund_manager_tenure",
+                        FINANCEDB_FUND_TRIAL_CODES=CODE, TUSHARE_TOKEN=""):
+            with TemporaryDirectory() as tmp:
+                manager = JobManager(f"sqlite:///{Path(tmp) / 'jobs.sqlite'}", realtime_enabled=False)
+                try:
+                    state = manager.state()
+                    sources = {row["dataset_id"]: row for row in state["fund_sources"]}
+                    self.assertEqual({k for k, row in sources.items() if row["enabled"]},
+                                     {key, "fund_manager_tenure"})
+                    self.assertEqual(sources[key]["trial_codes"], [CODE])
+                    self.assertTrue(sources[key]["backfill"])
+                    self.assertFalse(sources["fund_manager_tenure"]["backfill"])
+                    self.assertEqual(set(manager._with_dependencies([key])), {key, "fund_basic"})
+                    self.assertFalse(manager._table_schedule_config(key)["enabled"])
+                    self.assertNotIn("code_source_filters", manager.profiles["fund_basic"]["request"])
+                    with self.assertRaises(ValueError):
+                        parse_backfill_codes(manager.profiles[key], ["000002.OF"])
+                    self.profiles = manager.profiles
+                finally:
+                    manager.close()
+        self.master([dict(ts_code=code, market="O", fund_type="货币型") for code in (CODE, "000002.OF")])
+        query = Mock(return_value=[])
+        result = self.pull(key, query, mode="history", start="20240301", end="20240303")
+        self.assertEqual(result["status"], "complete", result)
+        query.assert_called_once()
+        self.assertEqual(query.call_args.args[1]["ts_code"], CODE)
+        result = self.pull(key, query, mode="history", start="20240301", end="20240303", codes=["000002.OF"])
+        self.assertEqual(result["status"], "failed")
+        query.assert_called_once()
+
+    def test_ifund_migration_preview_never_writes_or_trusts_unknown_roles_or_units(self):
+        self.master([dict(ts_code=CODE, market="O")])
+
+        def preview(source, *rows):
+            return preview_export(self.store, self.profiles, source, rows, today=DAY)
+
+        share = dict(fund_code="000001", ts_code=CODE, source="tushare", trade_date="2024-01-05",
+                     share_type="fund_total", share_unit="10k_shares", source_field="fd_share", share_value=12)
+        target, row = preview("fund_share", share)[0]
+        self.assertEqual((target, row["trade_date"], row["fd_share"]), (OTC, "20240105", "12"))
+        holding = dict(fund_code="000001", holding_type="stock", quarter="2024Q1", asset_code="00002",
+                       hold_market_value=5, hold_ratio=2.5, hold_amount=1, raw_data="不可透传")
+        target, row = preview("fund_holdings", holding)[0]
+        self.assertEqual((target, row["end_date"], row["symbol"], row["shares_10k"]),
+                         ("fund_stock_holdings", "2024-03-31", "00002", "1"))
+        self.assertNotIn("raw_data", row)
+        event = dict(fund_code="000001", event_type="split", source="eastmoney:explicit-split-table",
+                     ex_date="2024-01-02", split_ratio=1.2)
+        self.assertIsNone(preview("fund_div_split", event)[0][1]["ratio_text"])
+        for source, rows in [
+            ("fund_share", [dict(share, share_unit="shares")]), ("fund_share", [share, share]),
+            ("fund_holdings", [dict(holding, fund_code="999999")]), ("fund_div_split", [dict(event, event_type="div")]),
+            ("fund_details", [share]),
+        ]:
+            with self.assertRaises(IngestError):
+                preview(source, *rows)
+        for key in (OTC, "fund_stock_holdings", "fund_split"):
+            self.assertEqual(self.store.row_count(key), 0)
+            self.assertFalse(self.store.list_partitions(key))
 
     def test_master_requires_current_receipts_and_all_roles_before_type_filter(self):
         p = self.profiles["fund_basic"]
@@ -276,3 +360,39 @@ class FundIntegrationTest(unittest.TestCase):
         rows = {r["symbol"]: r for r in self.store.scan_rows(key, self.profiles[key]["fields"])}
         self.assertEqual(rows["600001.SH"]["market_cap"], "150000")
         self.assertEqual(rows["00002.HK"]["return_ytd"], "10")
+
+    def test_report_exposures_require_evidence_and_do_not_revive_older_reports(self):
+        key = "fund_exposure"
+        etf, stock, theme = "510123.SH", "600001.SH", "880001.TI"
+        self.directory("stock_basic", dict(ts_code=stock, symbol="600001", exchange="SSE", list_status="L"))
+        self.directory("etf_basic", dict(ts_code=etf, exchange="SH", list_status="L"))
+        self.directory("ths_index", dict(ts_code=theme, type="N", name="主题", exchange="A", count=1))
+        self.store.commit_partition(self.profiles["ths_member"], "member", {"ts_code": theme},
+                                    [dict(ts_code=theme, con_code=stock, in_date="20230101")],
+                                    current_membership_observed_at="2024-03-31T01:00:00Z")
+        profile = self.profiles["index_member_all"]
+        selector = dict(ts_code=stock, is_new="Y")
+        partition = _partition_id(profile, Partition(selector), snapshot_scope_for(profile, DAY))
+        self.store.commit_partition(profile, partition, selector, [
+            dict(selector, l1_code="801001.SI", l1_name="行业", in_date="20230101")])
+        index = dict(ts_code=etf, ann_id="A", ann_date="2024-03-01", end_date="2023-12-31", report_type="FY")
+        self.seed("fund_report_index", [index])
+        detail = dict(index, stock_code="600001", market=None, stock_total=40, gross_assets=200,
+                      pdf_sha256="a" * 64, value_unit="人民币元", is_complete=1)
+        self.seed("fund_report_stock", [dict(detail, strategy=s, market_value=20, nav_ratio=15)
+                                         for s in ("index", "active")])
+        result = self.pull(key)
+        self.assertEqual(result["status"], "complete", result)
+        rows = {row["taxonomy"]: row["weight_pct"] for row in self.store.scan_rows(key, ("taxonomy", "weight_pct"))}
+        self.assertEqual(rows, {"SW1": "20", "THS_N": "30"})
+        reverse = "fund_exposure_reverse"
+        self.assertEqual(self.pull(reverse)["status"], "complete")
+        self.assertEqual(self.store.instrument_codes(reverse), ["801001.SI", theme])
+        self.seed("stock_basic", [dict(ts_code="600001.BJ", symbol="600001")])
+        for correction, reason in ((None, "ambiguous_stock"), ("B", "missing_detail"), ("C", "ambiguous_version")):
+            if correction:
+                self.seed("fund_report_index", [dict(index, ann_id=correction, ann_date="2024-03-02")])
+            result = self.pull(key, refresh_dataset=key)
+            self.assertEqual(result["status"], "complete", result)
+            rows = list(self.store.scan_rows(key, ("status", "weight_pct")))
+            self.assertEqual([(r["status"], r["weight_pct"]) for r in rows], [(reason, None)] * 2)

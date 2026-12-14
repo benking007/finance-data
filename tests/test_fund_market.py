@@ -64,7 +64,7 @@ class FundMarketTests(unittest.TestCase):
         self.assertEqual(set(PROFILES), {"fund_purchase_status", "fund_classification", "fund_money_income", "fund_split"})
         for name, profile in PROFILES.items():
             self.assertEqual((profile["api_name"], profile["provider"], profile["category"]),
-                             (name, "official", "官方公开数据"))
+                             (name, "official", "公募基金（第三方）"))
             self.assertEqual(set(profile["fields"]), set(profile["field_info"]))
             self.assertTrue(set(profile["key"]) <= set(profile["fields"]))
             self.assertEqual(profile["request"]["code_source"], "fund_basic")

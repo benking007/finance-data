@@ -1,6 +1,6 @@
 # 公募基金：东财披露
 
-对照 [ifund ba9c384](https://github.com/benking007/ifund/tree/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data) 的 `product_eastmoney`、`product_additional`、`product_base._holdings`、`product_collectors` 和 `product_reports.report_index`。持仓、公告同时核对 AkShare [持仓](https://github.com/akfamily/akshare/blob/main/akshare/fund/fund_portfolio_em.py)与[公告](https://github.com/akfamily/akshare/blob/main/akshare/fund/fund_announcement_em.py)的原始请求。仅迁移采集能力，不导入 ifund 库，不依赖 ifund 或 AkShare 运行。`official` /「官方公开数据」指本库采集通道，东方财富不是发行人，未确认采集或再分发授权。
+对照 [ifund ba9c384](https://github.com/benking007/ifund/tree/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data) 的 `product_eastmoney`、`product_additional`、`product_base._holdings`、`product_collectors` 和 `product_reports.report_index`。持仓、公告同时核对 AkShare [持仓](https://github.com/akfamily/akshare/blob/main/akshare/fund/fund_portfolio_em.py)与[公告](https://github.com/akfamily/akshare/blob/main/akshare/fund/fund_announcement_em.py)的原始请求。仅迁移采集能力，不导入 ifund 库，不依赖 ifund 或 AkShare 运行。`provider=official`指本库采集通道，东方财富不是发行人，未确认采集或再分发授权。
 
 ## 范围和业务键
 
@@ -14,7 +14,7 @@
 | `fund_stock_holdings`（258）、`fund_bond_holdings`（261） | 各自 `ts_code,end_date,symbol`，`FundArchivesDatas.aspx` 的 `jjcc` / `zqcc`；季度标签转季末，证券代码保留原文。占基金净值比例（%），**不是** `fund_portfolio.stk_mkv_ratio`。保留原始万元、万股；债券不推数量。股票 `topline=100`，两表都只收网页列示项，不能声称全持仓。 | 各 366 天一窗，按窗内季末所在年份各 1 次，增量回看 185 天。无季末不用请求；无明细或重复证券报错，非空年表也不证明每季都披露。 |
 | `fund_announcements`（223） | `ts_code,ann_id`，`JJGG` 仅分红配送 2、定期报告 3、人事调整 4。以北京时间公告日截窗；保留 `AN` 加 18 位数字的 ID，其他格式待核验。基金名仅保留明确的 `FUNDNAME`。不同编号不推断修订关系；同编号跨类同内容合并类别，冲突失败。 | 14610 天一窗，增量回看 10 天。每窗均读完三类索引，100 条/页，每类最多 20 页，总计 3–60 次；校验页号、总数稳定、编号唯一、基金代码，缺页或超限整片失败。 |
 
-两张快照用 `code_snapshot`，只存当前结果，不按采集日伪造历史。其余四张用 `code_window`，`history_probe_start=1990-01-01` 仅沿用本库基金持仓探测下界，不是最早覆盖日。规划器还会按主档上市、退市日期裁剪（上市前、退市后公告可能不在窗口内）。所有表默认增量时间 22:00（北京时间），不表示来源在此时发布。`end_date` 是报告期末，不是公告日、复核日或当时可见日。历史表按业务键覆盖，撤回行不自动删除，不能用于还原逐次修订前状态。`--` 等缺数保留空，明确的 0 才写 0。
+两张快照用 `code_snapshot`，只存当前结果，不按采集日伪造历史。其余四张用 `code_window`，`history_probe_start=1990-01-01` 仅沿用本库基金持仓探测下界，不是最早覆盖日。主档的上市、退市日不是基金存续期，不用于裁剪窗口。所有表默认增量时间 22:00（北京时间），不表示来源在此时发布。`end_date` 是报告期末，不是公告日、复核日或当时可见日。历史表按业务键覆盖，撤回行不自动删除，不能用于还原逐次修订前状态。`--` 等缺数保留空，明确的 0 才写 0。
 
 ## 验收与限制
 

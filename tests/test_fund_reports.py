@@ -157,7 +157,7 @@ class FundReportTests(unittest.TestCase):
         self.assertEqual(set(PROFILES), set(reports.PARSERS) | {"fund_report_index"})
         for p in PROFILES.values():
             self.assertEqual(p["id"], p["api_name"])
-            self.assertEqual((p["provider"], p["category"]), ("official", "官方公开数据"))
+            self.assertEqual((p["provider"], p["category"]), ("official", "公募基金（第三方）"))
             self.assertEqual(set(p["fields"]), set(p["field_info"]))
             self.assertTrue(all(info["description"] for info in p["field_info"].values()))
             self.assertTrue(set(p["key"]).issubset(p["fields"]))

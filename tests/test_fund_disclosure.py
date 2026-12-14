@@ -127,7 +127,7 @@ class DisclosureTest(unittest.TestCase):
         self.assertEqual(set(PROFILES), {ASSETS, FINANCIAL, STOCK, BOND, INDUSTRY, NEWS})
         for dataset, profile in PROFILES.items():
             with self.subTest(dataset=dataset):
-                self.assertEqual((profile["provider"], profile["category"]), ("official", "官方公开数据"))
+                self.assertEqual((profile["provider"], profile["category"]), ("official", "公募基金（第三方）"))
                 self.assertEqual(profile["api_name"], dataset)
                 self.assertEqual(list(profile["field_info"]), profile["fields"])
                 self.assertTrue(all(field["description"] and field["type"] for field in profile["field_info"].values()))

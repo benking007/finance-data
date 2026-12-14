@@ -448,6 +448,7 @@
         <details class="panel table-schedule-panel" id="fund-source-panel" hidden>
           <summary id="fund-source-heading">公募基金补差 · 采集范围</summary>
           <p class="muted fine">默认关闭，不随全库离线采集。核实来源使用范围后，在运营站部署配置 FINANCEDB_FUND_COLLECTION_DATASETS 中逐表指定。启用后先核对基金列表，再在单表历史回刷或按表增量中验证。采集开关不授予公开读取权限。</p>
+          <p class="muted fine">第三方逐代码表可用 FINANCEDB_FUND_TRIAL_CODES 限定试采，未限制会遍历主档。申赎、分类始终整批核验。报告七表独立请求索引和原件，请先用少量代码、短公告日窗口核对索引，按需分批取明细。</p>
           <div id="fund-sources" class="table-scroller" tabindex="0" aria-labelledby="fund-source-heading"></div>
         </details>
         <div class="panel table-schedule-panel" id="retired-panel" hidden>

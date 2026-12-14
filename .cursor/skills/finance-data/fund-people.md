@@ -1,6 +1,6 @@
 # 公募基金：团队任期、费用与同类平均
 
-对照 [ifund `ba9c384` 的采集器](https://github.com/benking007/ifund/tree/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data)。`catalog/fund_people_profiles.json` 定义四张独立表，`financedb/fund_people.py` 只通过 `OfficialClient` 访问固定 HTTPS 地址，禁跟随重定向。不请求 ifund 服务，不导入其业务行，不修改已有 `fund_manager`、`fund_basic`。东方财富是公开网站，「官方公开数据」仅指采集通道，不表示已获得单独授权。
+对照 [ifund `ba9c384` 的采集器](https://github.com/benking007/ifund/tree/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data)。`catalog/fund_people_profiles.json` 定义四张独立表，`financedb/fund_people.py` 只通过 `OfficialClient` 访问固定 HTTPS 地址，禁跟随重定向。不请求 ifund 服务，不导入其业务行，不修改已有 `fund_manager`、`fund_basic`。东方财富是公开网站，`provider=official`仅指采集通道，不表示已获得单独授权。
 
 ## 身份与版本
 

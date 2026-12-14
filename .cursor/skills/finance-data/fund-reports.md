@@ -1,10 +1,10 @@
 # 公募基金发行人定期报告
 
-对照 ifund 的 [发行人报告解析](https://github.com/benking007/ifund/blob/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data/product_reports.py)、[PDF 原件地址](https://github.com/benking007/ifund/blob/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data/product_report_cache.py)及[分策略股票表](https://github.com/benking007/ifund/blob/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data/product_etf_mapping.py)。不读 ifund 业务数据，不恢复 fin-data 任务。只用合成 PDF 和模拟 HTTP 离线测试，没有验证真实版式、最早可得日期、上游可用性或授权。来源是东方财富转载的发行人报告，「官方公开数据」只是采集通道，不代表单独的采集或再分发授权。
+对照 ifund 的 [发行人报告解析](https://github.com/benking007/ifund/blob/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data/product_reports.py)、[PDF 原件地址](https://github.com/benking007/ifund/blob/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data/product_report_cache.py)及[分策略股票表](https://github.com/benking007/ifund/blob/ba9c384c217623f3bd19e03b046f9944fde1ef44/backend/app/open_data/product_etf_mapping.py)。不读 ifund 业务数据，不恢复 fin-data 任务。只用合成 PDF 和模拟 HTTP 离线测试，没有验证真实版式、最早可得日期、上游可用性或授权。来源是东方财富转载的发行人报告，`provider=official`只是采集通道，不代表单独的采集或再分发授权。
 
 ## 表和版本
 
-七表都是 `code_window`，`code_source=fund_basic`。工作台填完整 `ts_code`，历史规划下界 2000-01-01，每窗 366 天，增量含当天回看 10 天，按**北京时间公告日** `ann_date` 切分，不按报告期末 `end_date`。`fund_basic` 名录及规划器使用的上市/退市日期也会限制窗口，退市后披露可能不覆盖。以下时间为北京时间的计划值，不代表已启用。
+七表都是 `code_window`，`code_source=fund_basic`。工作台填完整 `ts_code`，历史规划下界 2000-01-01，每窗 366 天，增量含当天回看 10 天，按**北京时间公告日** `ann_date` 切分，不按报告期末 `end_date`。`fund_basic` 名录用于核对身份，不按上市/退市日裁剪公告窗口。以下时间为北京时间的计划值，不代表已启用。
 
 | 表 | 时间 | 口径（业务键均以 `ts_code,ann_id` 起头） |
 | --- | --- | --- |

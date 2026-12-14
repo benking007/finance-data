@@ -991,18 +991,8 @@
       "offline_enabled": true,
       "description": "仅取 fund_basic 市场 E、沪深代码、已确认单位净值类型的基金。按完整代码和同一日期匹配 fund_daily 未复权收盘价与 fund_nav 单位净值，折溢价率 = (收盘价 / 单位净值 - 1) × 100%。同日多版按库内最新公告计算，不代表当日收盘时已知。最新候选净值冲突（含均无公告日）、缺值或非正不计算，不用旧净值、复权净值或盘中 IOPV 替代。",
       "api_name": "fund_premium_daily",
-      "key": [
-        "ts_code",
-        "trade_date"
-      ],
-      "fields": [
-        "ts_code",
-        "trade_date",
-        "close",
-        "unit_nav",
-        "nav_ann_date",
-        "premium_pct"
-      ],
+      "key": ["ts_code", "trade_date"],
+      "fields": ["ts_code", "trade_date", "close", "unit_nav", "nav_ann_date", "premium_pct"],
       "field_info": {
         "ts_code": {
           "type": "str",
@@ -1495,6 +1485,204 @@
       },
       "date_field": "observed_date",
       "code_field": "ts_code"
+    },
+    {
+      "id": "fund_exposure",
+      "title": "公募基金最新完整报告分类暴露",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "replace_snapshot": true,
+      "fund_review": true,
+      "offline_enabled": false,
+      "public_enabled": false,
+      "description": "本库最新公告索引匹配完整境内持股，仅 ETF 年报按总资产计算申万一级；年或中报按净值计算同花顺 N 类。只用当前分类，非历史时点。未通过核验的报告只给原因，不给权重。",
+      "api_name": "fund_exposure",
+      "key": [
+        "ts_code",
+        "taxonomy",
+        "class_code"
+      ],
+      "fields": [
+        "ts_code",
+        "observed_date",
+        "taxonomy",
+        "class_code",
+        "class_name",
+        "status",
+        "weight_pct",
+        "end_date",
+        "ann_date",
+        "ann_id",
+        "pdf_sha256"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "基金完整代码"
+        },
+        "observed_date": {
+          "type": "str",
+          "default": true,
+          "description": "本库计算观察日（北京时间，不是生效日）"
+        },
+        "taxonomy": {
+          "type": "str",
+          "default": true,
+          "description": "SW1 申万一级（ETF 年报，分母总资产）、THS_N 同花顺概念（年或中报，分母净值）；反查另有 EM 东财原行业净值比"
+        },
+        "class_code": {
+          "type": "str",
+          "default": true,
+          "description": "分类原代码；未核实原因行为空"
+        },
+        "class_name": {
+          "type": "str",
+          "default": true,
+          "description": "分类原名"
+        },
+        "status": {
+          "type": "str",
+          "default": true,
+          "description": "matched 才有有效映射，其余为当次未能匹配的原因，不是零仓"
+        },
+        "weight_pct": {
+          "type": "float",
+          "default": true,
+          "description": "总资产或净值占比（%，分母见 taxonomy），同一股票可归多个概念，概念间不可相加"
+        },
+        "end_date": {
+          "type": "str",
+          "default": true,
+          "description": "报告期末"
+        },
+        "ann_date": {
+          "type": "str",
+          "default": true,
+          "description": "报告公告日"
+        },
+        "ann_id": {
+          "type": "str",
+          "default": true,
+          "description": "发行人报告版本"
+        },
+        "pdf_sha256": {
+          "type": "str",
+          "default": true,
+          "description": "报告原件 SHA-256"
+        }
+      },
+      "request": {
+        "strategy": "snapshot",
+        "incremental_include_today": true,
+        "incremental_release_time": "22:30"
+      },
+      "date_field": "observed_date",
+      "code_field": "ts_code",
+      "nullable_keys": [
+        "class_code"
+      ]
+    },
+    {
+      "id": "fund_exposure_reverse",
+      "title": "公募基金分类暴露反查",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "replace_snapshot": true,
+      "fund_review": true,
+      "offline_enabled": false,
+      "public_enabled": false,
+      "description": "本库同日 fund_exposure 与同日已刷新东财行业配置观察样本，按分类原代码反查。请按 taxonomy 区分不同体系，仅 matched 表示已匹配，不代表全市场，空值不表示零。",
+      "api_name": "fund_exposure_reverse",
+      "key": [
+        "ts_code",
+        "taxonomy",
+        "class_code"
+      ],
+      "fields": [
+        "ts_code",
+        "observed_date",
+        "taxonomy",
+        "class_code",
+        "class_name",
+        "status",
+        "weight_pct",
+        "end_date",
+        "ann_date",
+        "ann_id",
+        "pdf_sha256"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "基金完整代码"
+        },
+        "observed_date": {
+          "type": "str",
+          "default": true,
+          "description": "本库计算观察日（北京时间，不是生效日）"
+        },
+        "taxonomy": {
+          "type": "str",
+          "default": true,
+          "description": "SW1 申万一级（ETF 年报，分母总资产）、THS_N 同花顺概念（年或中报，分母净值）；反查另有 EM 东财原行业净值比"
+        },
+        "class_code": {
+          "type": "str",
+          "default": true,
+          "description": "分类原代码；未核实原因行为空"
+        },
+        "class_name": {
+          "type": "str",
+          "default": true,
+          "description": "分类原名"
+        },
+        "status": {
+          "type": "str",
+          "default": true,
+          "description": "matched 才有有效映射，其余为当次未能匹配的原因，不是零仓"
+        },
+        "weight_pct": {
+          "type": "float",
+          "default": true,
+          "description": "总资产或净值占比（%，分母见 taxonomy），同一股票可归多个概念，概念间不可相加"
+        },
+        "end_date": {
+          "type": "str",
+          "default": true,
+          "description": "报告期末"
+        },
+        "ann_date": {
+          "type": "str",
+          "default": true,
+          "description": "报告公告日"
+        },
+        "ann_id": {
+          "type": "str",
+          "default": true,
+          "description": "发行人报告版本"
+        },
+        "pdf_sha256": {
+          "type": "str",
+          "default": true,
+          "description": "报告原件 SHA-256"
+        }
+      },
+      "request": {
+        "strategy": "snapshot",
+        "incremental_include_today": true,
+        "incremental_release_time": "23:00"
+      },
+      "date_field": "observed_date",
+      "code_field": "class_code",
+      "nullable_keys": [
+        "class_code"
+      ]
     }
   ]
 }

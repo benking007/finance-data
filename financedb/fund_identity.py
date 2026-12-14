@@ -13,8 +13,9 @@ def master_roles(store, master, day):
     scope = snapshot_scope_for(master, day)
     expected = {(market, status) for market in "EO" for status in "DIL"}
     ids = [_partition_id(master, Partition(params), scope) for params in selectors]
+    receipts = store.completed_partition_receipts("fund_basic", ids, row_limit=master.get("row_limit"))
     if ({(p.get("market"), p.get("status")) for p in selectors} != expected
-            or len(store.completed_partition_receipts("fund_basic", ids, row_limit=master.get("row_limit"))) != 6):
+            or len(receipts) != 6 or not any(state == "complete" for state, _ in receipts.values())):
         raise IngestError("请先在工作台完成本日 fund_basic 全部市场和状态分片")
     roles = {}
     for row in store.scan_rows("fund_basic", ("ts_code", "market", "fund_type")):
@@ -37,6 +38,9 @@ def require_role(profile, code, *, short=False):
     role = roles.get(raw) if isinstance(raw, str) else None
     if not role or (not short and role[0] != code):
         raise IngestError(f"fund_basic 缺少唯一基金身份或市场不符：{raw}")
+    trial = profile.get("request", {}).get("code_source_filters", {}).get("ts_code")
+    if trial and role[0] not in trial:
+        raise IngestError("基金代码不在已核定的试采范围内")
     if profile["id"] == "fund_money_income" and role[1] not in ("货币型", "货币市场型"):
         raise IngestError(f"fund_basic 未确认货币基金类型：{raw}")
     return role[0]

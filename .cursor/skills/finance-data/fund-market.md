@@ -1,6 +1,6 @@
 # 东财基金：申赎、分类、货基收益与拆分
 
-只复用 ifund 的来源和口径，不依赖 ifund 服务、AkShare、浏览器或 JS 运行时。`fund_market.query` 按 profile 的 `id` 分派；请求走 `OfficialClient._send`，固定 HTTPS 地址，禁止重定向。分类「官方公开数据」指采集通道，不表示东财是监管机构或已授权。只做了源码核对和离线合成样本测试，未验证真实覆盖、可查年限、限流、现行响应或采集、再分发权限。
+只复用 ifund 的来源和口径，不依赖 ifund 服务、AkShare、浏览器或 JS 运行时。`fund_market.query` 按 profile 的 `id` 分派；请求走 `OfficialClient._send`，固定 HTTPS 地址，禁止重定向。`provider=official`指采集通道，不表示东财是监管机构或已授权。只做了源码核对和离线合成样本测试，未验证真实覆盖、可查年限、限流、现行响应或采集、再分发权限。
 
 ## 身份契约
 

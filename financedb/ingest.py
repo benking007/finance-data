@@ -246,7 +246,7 @@ def wide_table(profile, limits=None):
 def table_fetch_workers(profile, workers, limits=None):
     """Wide pages are fetched one at a time; official and computed sources keep the history limit."""
     limits = limits or ops_settings.resolve()
-    if wide_table(profile, limits):
+    if profile.get("fund_module") or wide_table(profile, limits):
         return 1
     if not needs_tushare(profile):
         return min(workers, fetch_worker_count("history", limits))
@@ -2223,7 +2223,8 @@ def fetch_validated_partition(client, profile, partition, cancelled):
         versions = {(r.get("observed_date"), r.get("snapshot_id")) for r in raw}
         if len(versions) != 1 or not all(next(iter(versions))):
             raise IngestError("单基金快照缺少完整的同日同版本观测组")
-    if (profile.get("replace_snapshot") or (profile.get("fund_module") and request["strategy"] == "code_snapshot")) and not raw:
+    is_fund_snapshot = profile.get("fund_module") and request["strategy"] == "code_snapshot"
+    if (profile.get("replace_snapshot") or is_fund_snapshot) and not raw:
         raise IngestError("基金快照没有可核验的完整结果，保留上一批")
     warnings = getattr(raw, "warnings", ())
     capped = bool(cap and len(raw) >= cap and not paginated)
@@ -2259,6 +2260,8 @@ def fetch_validated_partition(client, profile, partition, cancelled):
             # Filter only after checking the complete cross-market page walk.
             if any(not re.fullmatch(r"[0-9]{6}\.(OF|SH|SZ)", str(row["ts_code"])) for row in rows):
                 raise IngestError("份额响应含无法核实市场的基金代码")
+            if len({row["ts_code"] for row in rows}) != len(rows):
+                raise IngestError("份额日分片中出现重复基金，无法核实分页完整性")
             rows = [row for row in rows if re.fullmatch(r"[0-9]{6}\.OF", row["ts_code"])]
             if any(not _valid_share(row.get("fd_share")) for row in rows):
                 raise IngestError("场外份额不是非负有限万份数")

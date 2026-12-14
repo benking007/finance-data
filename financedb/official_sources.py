@@ -1695,6 +1695,9 @@ class OfficialClient:
         if dataset_id in FUND_ADAPTERS:
             if not profile.get("offline_enabled") or not profile.get("_fund_roles"):
                 raise IngestError("基金数据源未启用或尚未核验完整主档")
+            if profile["request"]["strategy"] != "snapshot":
+                from .fund_identity import require_role
+                require_role(profile, params.get("ts_code"))
             adapter = import_module(f".fund_{FUND_ADAPTERS[dataset_id]}", __package__)
             return adapter.query(self, profile, params, cancelled)
         from .official_next import query_batch
