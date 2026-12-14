@@ -258,7 +258,9 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH=data/dev-public-accounts.sqlite3
 
 ### 行情看板子站点
 
-`serve-public dashboard` 是独立的行情看板，默认端口 8773。它不连接业务库，只用一个专用公开账号的 API Key 经公开 API 读数据，离线序列缓存在本地 SQLite，实时报价全站共用、每 60 秒刷新。生产用 `FINANCEDB_PUBLIC_DASHBOARD_URL`、`FINANCEDB_PUBLIC_API_URL` 指定两个 HTTPS 源地址，`FINANCEDB_DASHBOARD_API_KEY` 设为专用账号的密钥。专用账号的数据集授权和每日额度由官网管理员在「管理用户」里设置。Nginx、systemd 和环境文件示例在 `deploy/dashboard/`，所需数据集和部署步骤见 `.cursor/skills/finance-data/SKILL.md`「行情看板」。
+`serve-public dashboard` 是独立的行情看板，默认端口 8773。全球市场页可见时，浏览器每秒尝试直连腾讯行情（A 股三指数、纳斯达克综合、标普500）和黄金价格网 `jin.js`（伦敦金、ICE 布伦特）。源数据更新可能慢于页面请求。比特币美元指数、中证全债和组合只展示日线。原 `/api/live` 兼容端点保留，页面不再调用。
+
+看板服务不连接业务库，经公开 API 读历史、指标、资讯和板块资金流，离线序列缓存在本地 SQLite。生产用 `FINANCEDB_PUBLIC_DASHBOARD_URL`、`FINANCEDB_PUBLIC_API_URL` 指定两个 HTTPS 源地址，`FINANCEDB_DASHBOARD_API_KEY` 设为专用账号的密钥，仅在服务端使用。专用账号的数据集授权和每日额度由官网管理员在「管理用户」里设置。Nginx、systemd 和环境文件示例在 `deploy/dashboard/`，所需数据集和部署步骤见 `.cursor/skills/finance-data/SKILL.md`「行情看板」。
 
 ```sh
 FINANCEDB_DASHBOARD_API_KEY=<本地预览账号的 API Key> .venv/bin/python -m financedb serve-public dashboard --preview

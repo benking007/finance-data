@@ -1,8 +1,7 @@
 """Public market dashboard (serve-public dashboard).
 
-Reads only through the public data API with a dedicated account. Offline slices are cached in a
-local SQLite file and refreshed incrementally when ``/v1/datasets`` reports a newer ``max_date``;
-realtime quotes are fetched at most once per ``LIVE_SECONDS`` however many browsers poll.
+The browser reads market prices directly. The server uses a dedicated public API account for
+incrementally cached offline slices, sector flows and the legacy ``/api/live`` endpoint.
 """
 
 from contextlib import asynccontextmanager
@@ -747,13 +746,19 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
                                     status_code=405)
         else:
             response = await call_next(request)
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-            "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        path = request.url.path
+        if path == "/assets/jin-frame.html":
+            response.headers["Content-Security-Policy"] = (
+                "sandbox allow-scripts; default-src 'none'; script-src 'self' https://res.huangjinjiage.com.cn/jin.js; "
+                "frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
+        else:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self' https://qt.gtimg.cn; frame-src 'self'; object-src 'none'; base-uri 'none'; "
+                "frame-ancestors 'none'; form-action 'none'")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Request-ID"] = uuid4().hex
-        path = request.url.path
         response.headers.setdefault("Cache-Control", "public, max-age=300" if path.startswith("/assets/")
                                     else "no-store" if path.startswith("/api/") else "no-cache")
         return response
@@ -768,7 +773,8 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
 
     @app.get("/assets/{name}", include_in_schema=False)
     def asset(name: str):
-        types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript"}
+        types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript", "quotes.js": "text/javascript",
+                 "jin-frame.html": "text/html", "jin-frame.js": "text/javascript"}
         if name not in types:
             return JSONResponse({"error_code": "not_found", "message": "资源不存在"}, status_code=404)
         return FileResponse(ASSETS / name, media_type=types[name])

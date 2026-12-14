@@ -150,6 +150,8 @@ PR #2，合并提交 `06628736`。
 
 ## 行情看板读的表
 
-行情看板（SKILL.md「行情看板」）只经公开 API 读表。阶段 C 为它新加的派生表是 `index_ew_pe`、`a_turnover_concentration`（见上文「派生指标」），官方表是 `cn_repo_fixing`、`global_asset_daily`、`sina_flash_news`，`cn_credit_curve` 加了 AAA 曲线，受限实时表加了 `rt_global_quote`、`rt_sector_flow`。它读的表：`index_ew_pe`（三个指数）、`a_turnover_concentration`、`index_daily`（`000001.SH`、`000300.SH`、`399006.SZ`、`H11001.CSI`）、`index_global`（`IXIC`、`SPX`）、`global_asset_daily`（`OIL`、`BTCUSD`）、`fx_daily`（`XAUUSD.FXCM`、`USDCNH.FXCM`）、`usd_index_daily`、`yc_cb`（`1001.CB`、`curve_type=0`，2、3、10 年）、`cn_credit_curve`（AAA 中票 3 年，没有时退回 AA+）、`cn_repo_fixing`（`FDR007`）、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`（行业）、`index_dailybasic`（`pe_ttm`）、`industry_peer_valuation`（申万一级）、`sina_flash_news`（近 7 天标题），实时读 `rt_idx_k`、`rt_global_idx`、`rt_precious`、`rt_global_quote`、`rt_sector_flow`。改这些表的列或代码前先看 `financedb/dashboard_data.py` 的 `series_specs()`。
+行情看板（SKILL.md「行情看板」）经公开 API 读历史和非报价数据：`index_ew_pe`（三个指数）、`a_turnover_concentration`、`index_daily`（`000001.SH`、`000300.SH`、`399006.SZ`、`H11001.CSI`）、`index_global`（`IXIC`、`SPX`）、`global_asset_daily`（`OIL`、`BTCUSD`）、`fx_daily`（`XAUUSD.FXCM`、`USDCNH.FXCM`）、`usd_index_daily`、`yc_cb`（`1001.CB`、`curve_type=0`，2、3、10 年）、`cn_credit_curve`（AAA 中票 3 年，没有时退回 AA+）、`cn_repo_fixing`（`FDR007`）、`cn_cpi`、`cn_ppi`、`cn_pmi`、`cn_m`、`moneyflow_ind_dc`（行业）、`index_dailybasic`（`pe_ttm`）、`industry_peer_valuation`（申万一级）、`sina_flash_news`（近 7 天标题），盘中板块资金流仍读 `rt_sector_flow`。改这些表的列或代码前先看 `financedb/dashboard_data.py` 的 `series_specs()`。
+
+2026-12-14 起，全球市场页实时报价不读表，浏览器直连腾讯 `sh000001`、`sh000300`、`sz399006`、`usIXIC`、`usINX` 和黄金价格网 `jin.js` 的 `hf_XAU`、`hf_OIL`。比特币只显示 `global_asset_daily.BTCUSD` 的新浪指数日线，不混用交易所现货；中证全债和组合也只显示日线。`rt_idx_k`、`rt_global_idx`、`rt_precious`、`rt_global_quote` 仍供旧 `/api/live` 兼容端点使用，原表和授权不变。
 
 看板每条序列只读自己最新日往前 5 年（纳指、标普多 3 年预热，共 8 年；资讯约 1 周、资金流约 55 天），见 SKILL.md「行情看板」。所以为看板回刷时，这些表覆盖到近 5 年（`index_global` 近 8 年）就够；表本身的 `history_start` 更早，不用为看板回刷到那里。
