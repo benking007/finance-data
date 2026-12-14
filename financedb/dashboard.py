@@ -589,20 +589,25 @@ class DashboardService:
             try:
                 body = self.client.realtime(FLOW_LIVE_DATASET, list(codes[offset:offset + FLOW_LIVE_BATCH]))
             except UpstreamError as exc:
-                if exc.status == 503:
+                if exc.status == 503 and exc.code == "realtime_unavailable":
                     continue
                 reason = "看板账号未授权 rt_sector_flow" if exc.status == 403 else f"读取失败：{exc}"
                 return {"placeholder": True, "reason": reason}
             except httpx.HTTPError as exc:
                 return {"placeholder": True, "reason": f"读取失败：{type(exc).__name__}"}
             rows += body.get("rows", [])
+        # Each successful collection has one stamp. Old codes can outlive a roster change,
+        # and the platform can publish a new snapshot between two API batches.
+        latest = max((row["collected_at"] for row in rows), default=None)
+        rows = [row for row in rows if row["collected_at"] == latest]
         entries = [{"code": row.get("ts_code"), "name": row.get("name"), "net": net,
                     "pct": _round(_number(row.get("net_amount_rate")))}
                    for row in rows if (net := _number(row.get("net_amount"))) is not None]
         if not entries:
-            return {"placeholder": True, "reason": "盘中快照暂无数据（运营站未开启采集或上游不可用）"}
-        stamps = sorted(str(row.get("source_time") or row.get("collected_at") or "") for row in rows)
-        return flow_block(entries, asOf=_local_clock(stamps[-1]), stale=all(row.get("stale") for row in rows),
+            return {"placeholder": True, "reason": f"盘后名单中 {len(codes)} 个行业均未读到盘中主力净流入快照"}
+        source_times = [row["source_time"] for row in rows if row.get("source_time")]
+        return flow_block(entries, asOf=_local_clock(max(source_times, default=latest)),
+                          timeIsCollection=not source_times, stale=any(row.get("stale") for row in rows),
                           missing=len(codes) - len(entries))
 
     def live(self):

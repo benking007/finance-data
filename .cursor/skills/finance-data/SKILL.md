@@ -220,11 +220,13 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 行情看板阶段 C 加的受限实时表 `rt_sector_flow`，代码在 `financedb/realtime_sector_flow.py`，条件同 `rt_precious`：不进说明书，只按用户授权。开关 `FINANCEDB_SECTOR_FLOW_REALTIME=1`，只有运营站进程要设，默认不请求。
 
-- 来源：东方财富 push2 `clist`（`fs=m:90+t:2` 行业板块，`fid=f62`，每页 100 条翻页到 `total`，带 `data.eastmoney.com` 的 Referer，`ut` 同 `rt_precious` 可用 `FINANCEDB_EASTMONEY_UT` 覆盖）。和盘后的 `moneyflow_ind_dc`（`content_type=行业`）是同一套板块，代码按 Tushare 写成 `BK1032.DC`。
+- 来源：东方财富 push2 `clist`（`fs=m:90+t:2` 行业板块，`fid=f12` 请求按板块代码排序，每页 100 条翻页到 `total`，带 `data.eastmoney.com` 的 Referer，`ut` 同 `rt_precious` 可用 `FINANCEDB_EASTMONEY_UT` 覆盖）。和盘后的 `moneyflow_ind_dc`（`content_type=行业`）是同一套板块，代码按 Tushare 写成 `BK1032.DC`。
 - 列：`name`、`net_amount`（主力净流入，元，`f62`）、`net_amount_rate`（净占比 %，`f184`）、`pct_change`（`f3`）、`close`（板块指数，`f2`）、`flow_rank`（本轮按净流入从大到小的名次）、`source`、`source_time`（`f124`）、`collected_at`。
 - 运营站实时循环在工作日北京时间 09:25–15:05 每 120 秒请求一次，手动刷新也带上。不看交易日历，节假日东财重复上一交易日的数，`source_time` 旧，按 240 秒规则标 stale。只要有一页失败或总数对不上，这一轮整张不写，保留上一轮，避免名次按残缺名单排。
-- 开发机连不上 push2（2026-12-12 起 502），字段位置按 fin-data 和公开的东财板块资金流页面核对，解析只用夹具测过；上线后先在工作台手动刷新一次，看实时面板这张表是否 complete。
-- 本地验证：`.venv/bin/python -m unittest tests.test_realtime_sector_flow`。
+- 2026-12-14 本地合成 415 个板块复现：按 `f62` 排序翻页时，第二页有一个板块跳到第一页，重复一个、漏一个，只取到 414/415，整轮不写。改为按代码请求，收齐后仍按 `f62` 排名。`total` 缺失、非正、超过 1000、翻页间变化、板块重复或有效数量不符均失败，不以涨跌幅、成交额补缺，不覆盖上次快照。开发机 2026-12-12 访问 push2 曾返回 502；本次只用夹具验证，不能据此断定生产的上游可用性或缺数原因。
+- 验收：工作台「实时数据同步」看开关和本次连接的上次完整更新时间。未开启时在运营站部署配置启用并重启；开关开启仍要连接目标库、配置 Tushare Token，才能启动实时循环。点「刷新数据」，核对 `rt_sector_flow` 状态「已更新」（complete）及快照数。失败看「运行日志」的 `realtime.dataset_failed`、`realtime.source_failed`（页码、已收数量、已知总数、HTTP 状态）。若采集已完成，看板仍无数据，核对公开 API 实时读库 `FINANCEDB_REALTIME_DATABASE_URL`（未设走业务库）与目标库一致、盘后行业名单代码与快照一致。未授权是独立的 403 提示。
+- 看板只合计盘后名单中**同一轮**（最新 `collected_at`）返回的板块，标出缺数和过期，不混入更早快照。没有上游时间时标「采集于」。参考站公开说明为东财行业超大单＋大单净流入，今日合计只算流入、流出 TOP100；本库不截断，不请求参考站接口。下文看板额度中约 5 次/轮按约 100 个行业估算，实际是盘后行业数除以 20 向上取整（415 个则 21 次/轮），不是采集端每页 100 条。
+- 本地验证：`.venv/bin/python -m unittest tests.test_realtime_sector_flow tests.test_realtime_schedule tests.test_dashboard`。
 - 授权：在 `/admin/users` 给行情看板专用账号勾选「实时行情（按用户授权）」下的 `rt_sector_flow`。
 
 `rt_k`、`rt_etf_k`、`rt_hk_k` 仍留在 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不走按用户授权。

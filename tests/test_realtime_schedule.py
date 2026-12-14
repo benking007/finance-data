@@ -8,6 +8,36 @@ from financedb.ops import REALTIME_INTERVAL, JobManager
 
 
 class RealtimeScheduleTest(unittest.TestCase):
+    def test_manual_sector_refresh_obeys_the_reported_switch_outside_trading_hours(self):
+        for enabled in (False, True):
+            checks = []
+
+            def calendar(store, now):
+                checks.append(now)
+                return {}, ()
+
+            with (self.subTest(enabled=enabled),
+                  patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token", "FINANCEDB_PRECIOUS_REALTIME": "",
+                                          "FINANCEDB_TENCENT_REALTIME": "", "FINANCEDB_GLOBAL_QUOTE_REALTIME": "",
+                                          "FINANCEDB_SECTOR_FLOW_REALTIME": "1" if enabled else ""}),
+                  patch("financedb.ops.REALTIME_INTERVAL", 0.05),
+                  patch("financedb.ops.realtime_schedule", side_effect=calendar),
+                  patch("financedb.ops.sector_flow_open", return_value=False),
+                  patch("financedb.ops.update_realtime", return_value=[]),
+                  patch("financedb.ops.update_sector_flow",
+                        return_value={"id": "rt_sector_flow", "status": "complete", "rows": 12}) as collect):
+                manager = JobManager("sqlite://", client_factory=lambda token: token, realtime_enabled=True)
+                try:
+                    state = self.wait_for_closed(manager, checks, 1)
+                    self.assertEqual(state["sector_flow_enabled"], enabled)
+                    collect.assert_not_called()
+                    manager.refresh_realtime()
+                    state = self.wait_for_closed(manager, checks, len(checks) + 2)
+                    self.assertEqual("rt_sector_flow" in state["completed_at"], enabled)
+                    self.assertEqual(collect.call_count, int(enabled))
+                finally:
+                    manager.close()
+
     def test_two_minute_worker_waits_for_credentials_then_repeats(self):
         self.assertEqual(REALTIME_INTERVAL, 120)
         refreshed = Event()

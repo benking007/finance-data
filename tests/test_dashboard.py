@@ -1,10 +1,11 @@
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from financedb.accounts import Accounts
@@ -16,6 +17,7 @@ from financedb.dashboard_data import (
 )
 from financedb.public_api import create_public_api
 from financedb.public_cli import ROLE_PORTS
+from financedb.realtime_sector_flow import update_sector_flow
 from financedb.storage import Store
 from financedb.web import grantable_datasets
 from tests.dashboard_fixture import DASHBOARD_GRANTS, compact, seed_dashboard
@@ -550,6 +552,35 @@ class DashboardServiceTest(unittest.TestCase):
             browser.app.state.service.refresh()
             self.assertEqual(browser.get("/api/flow").json()["live"],
                              {"placeholder": True, "reason": "看板账号未授权 rt_sector_flow"})
+
+    def test_live_flow_uses_only_one_persisted_round_not_old_boards_or_their_price_change(self):
+        now = datetime.now(timezone.utc)
+        items = [{"f12": "BK0428", "f14": "电力", "f62": -1e8, "f184": -2, "f3": 8,
+                  "f124": int(now.timestamp())},
+                 {"f12": "BK0427", "f14": "板块甲", "f62": 3e8, "f184": 5, "f3": -4,
+                  "f124": int(now.timestamp())}]
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"rc": 0, "data": {
+            "total": 2, "diff": items}}))
+        with closing(Store(self.database_url)) as store:
+            self.assertEqual(update_sector_flow(store, transport=transport, now=now)["rows"], 2)
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.refresh()
+            live = browser.get("/api/flow").json()["live"]
+            self.assertEqual((live["total"], live["missing"], live["totalNet"]), (2, 8, 2e8))
+            self.assertEqual(live["inflow"][0]["pct"], 5)
+            self.assertEqual(live["outflow"][0]["net"], -1e8)
+            self.assertFalse(live["timeIsCollection"])
+            self.assertFalse(live["stale"])
+
+    def test_missing_snapshots_and_other_503s_have_distinct_messages(self):
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service._flow_codes = ("BK9999.DC",)
+            missing = service._read_flow_live()
+            self.assertIn("1 个行业均未读到", missing["reason"])
+            with patch.object(service.client, "realtime", side_effect=UpstreamError(503, "query_busy", "服务繁忙")):
+                self.assertIn("服务繁忙", service._read_flow_live()["reason"])
 
     def test_pages_headers_and_transport(self):
         with self.dashboard() as browser:

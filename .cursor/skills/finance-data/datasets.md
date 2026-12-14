@@ -145,7 +145,7 @@ PR #2，合并提交 `06628736`。
 | `gold_cross_spread` | `AU9999-XAU` | 同一轮 `rt_precious`，汇率腾讯 `whUSDCNY`，回退 `fx_daily` | 同上 |
 | `rt_global_idx` | `HSI`、`HSTECH`、`HSCEI`、`NDX`、`SPX`、`DJI`、`IXIC`（固定名单）；别名 `DJIA`、`INDU`→`DJI`，`COMP`→`IXIC`，`GSPC`、`INX`→`SPX`，读同一行 | 腾讯 `qt.gtimg.cn`，`hkHSI` 等，`SPX` 读 `usINX`；时间按香港、纽约本地时间换成 UTC；港股指数晚约 15 分钟，`source_time` 超过 20 分钟才算 stale，美股指数仍是 240 秒 | 运营站实时循环，北京时间周一 06:00 至周六 08:00 每 120 秒；`FINANCEDB_TENCENT_REALTIME=1` |
 | `rt_us_k` | 同 `us_daily`，例如 `AAPL`、`BRK.B`，按请求 | 腾讯 `us{代码}`；不落库 | 公开 API 收到请求时直连，每个代码缓存 30 秒；`FINANCEDB_TENCENT_REALTIME=1` |
-| `rt_sector_flow` | 东财行业板块，代码同 `moneyflow_ind_dc`（`BK1032.DC`），一轮全部板块 | 东方财富 push2 `clist`（`fs=m:90+t:2`），翻页取全；缺页整轮不写 | 运营站实时循环，工作日北京时间 09:25–15:05 每 120 秒；`FINANCEDB_SECTOR_FLOW_REALTIME=1` |
+| `rt_sector_flow` | 东财行业板块，代码同 `moneyflow_ind_dc`（`BK1032.DC`），一轮全部板块 | 东方财富 push2 `clist`（`fs=m:90+t:2`），按 `f12` 代码翻页，收齐后按 `f62` 主力净流入（元）排名；缺页、重复、总数异常整轮不写 | 运营站实时循环，工作日北京时间 09:25–15:05 每 120 秒；`FINANCEDB_SECTOR_FLOW_REALTIME=1`，工作台「实时数据同步」查看开关及手动刷新 |
 | `rt_global_quote` | `OIL`（ICE 布伦特）、`BTCUSD`（比特币美元指数） | 新浪 `hq.sinajs.cn` 的 `hf_OIL`、`btc_btcbtcusd`（带 `Referer`）；布伦特回退 `jin.js` `hf_OIL` | 运营站实时循环每 120 秒，比特币全天交易所以不分时段；`FINANCEDB_GLOBAL_QUOTE_REALTIME=1` |
 
 ## 行情看板读的表

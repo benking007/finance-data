@@ -84,8 +84,50 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual({code: row["flow_rank"] for code, row in rows.items()},
                          {"BK0428.DC": 1, "BK1201.DC": 2, "BK1036.DC": 3})
 
+    def test_live_rank_change_does_not_skip_a_board_at_the_page_boundary(self):
+        pages = []
+
+        def moving(request):
+            page = int(request.url.params["pn"])
+            pages.append(page)
+            items = [board(f"BK{1001+i}", f"板块{i}", -i) for i in range(415)]
+            if page > 1:
+                # This board was outside the first page by net inflow, then jumped to first.
+                items[200]["f62"] = 1e9
+            items.sort(key=lambda item: item[request.url.params["fid"]], reverse=True)
+            return httpx.Response(200, json=clist(items[(page-1)*100:page*100], total=len(items)))
+
+        report, rows = self.run_update(moving)
+        self.assertEqual((report["status"], report["rows"]), ("complete", 415))
+        self.assertEqual(pages, [1, 2, 3, 4, 5])
+        self.assertEqual(rows["BK1201.DC"]["flow_rank"], 1)
+        self.assertEqual(rows["BK1036.DC"]["net_amount"], -35)
+
+    def test_invalid_counts_duplicates_and_missing_net_keep_previous_snapshot(self):
+        good = board("BK0428", "电力", 123)
+        _, previous = self.run_update(lambda request: httpx.Response(200, json=clist([good])))
+        changed = good | {"f62": 999}
+        other = board("BK1036", "半导体", -99)
+        for pages in (
+            [{"rc": 0, "data": {"diff": [changed]}}],
+            [{"rc": 0, "data": None}],
+            [clist([changed], True)],
+            [clist([changed, other], 1)],
+            [clist([changed, changed])],
+            [clist([changed], 2), clist([changed, other], 2)],
+            [clist([changed], 3), clist([other], 2)],
+            [clist([changed, other | {"f62": "-", "f3": 100, "f6": 42}]), clist([], 2)],
+        ):
+            with self.subTest(pages=pages):
+                report, rows = self.run_update(
+                    lambda request: httpx.Response(200, json=pages[int(request.url.params["pn"]) - 1]))
+                self.assertEqual((report["status"], report["rows"]), ("failed", 0))
+                self.assertEqual(rows, previous)
+
     def test_failed_or_short_answers_keep_the_last_snapshot(self):
-        report, rows = self.run_update(lambda request: httpx.Response(502))
+        with patch("financedb.realtime_sector_flow.ops_log.emit") as emit:
+            report, rows = self.run_update(lambda request: httpx.Response(502))
+        self.assertEqual(emit.call_args.kwargs["detail"], {"page": 1, "received": 0, "total": None})
         self.assertEqual((report["status"], report["rows"], report["message"]), ("failed", 0, "东方财富 HTTP 502"))
         self.assertEqual(rows, {})
 
