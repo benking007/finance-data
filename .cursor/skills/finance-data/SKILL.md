@@ -185,6 +185,18 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 同一净值日多版沿用 `gold_factor_daily` 的最新公告规则，有公告胜过无公告；选中版本无效不回退。`fund_nav` 可保留多条公告日为空且数值不同的行，最新候选同日（含均无公告）净值冲突不计算，不能根据返回顺序选值。只对同日有效交集写行，不是 ifund 的整窗完整性承诺，也不是时点回测数据。每 31 天一窗、每批最多 200 个代码，一次主档筛选加每批至多两次本库读取，无外部请求。单表支持指定代码，整组不支持。
 - 部署后在工作台先核对 `fund_basic`、`fund_daily`、`fund_nav`；缺主档先更新，缺日期先回刷两张日表。派生表不自动拉取输入。再在「单表历史回刷」→「派生指标」选该表，先验证少量完整代码与短窗口，核对公告日、分母和正负方向后再扩大范围。「数据表定时增量」默认时间 22:00（北京时间），回看 10 天。已完成（含空）分片会跳过，增量窗口外的补数可用指定代码的独立分片；上游撤回或变无效不会自动删除旧派生行，需在工作台核查。开放站点按需单独授权，保留原勾选。测试见 `tests/test_computed.py`、`tests/test_workbench_only.py`。
 
+### 公募基金补差：同源、派生和东财适配
+
+2026-12-14 按 ifund `ba9c384` 的口径接入，不调用 ifund，不导入其业务库，不恢复 `ifund_base_sync`。东财、天天基金是第三方网站；`provider=official` 只表示走 `OfficialClient`，目录分类是「公募基金（第三方）」，不能写成监管或发行人官方披露。字段、分页和请求量见 [fund-market.md](fund-market.md)、[fund-people.md](fund-people.md)、[fund-disclosure.md](fund-disclosure.md)、[fund-reports.md](fund-reports.md)，表清单见 [datasets.md](datasets.md)。
+
+- 默认全部关闭，也不进全库离线。`FINANCEDB_FUND_COLLECTION_DATASETS` 和 `FINANCEDB_FUND_PUBLIC_DATASETS` 用逗号写精确表名，分别打开采集和公开读取；没有通配符，采集开关不授予公开权限。未点名的表对公开查询、说明书和授权目录都不可见，旧授权也不能读到。`FINANCEDB_FUND_TRIAL_CODES` 可选，只接受完整的 `.OF/.SH/.SZ`，限制第三方逐代码表的自动规划和手填代码；两张东财全量快照仍是整批。
+- 凡是东财六位主体，发请求前都用**当天** `fund_basic` 的 E/O × D/I/L 六片完整回执核验六位唯一、市场和后缀。缺片、冲突、市场不符或货币类型不在「货币型」「货币市场型」都不发请求、不记完成。`fund_money_income` 的自动规划同样只取这两类，显式代码也要再验。`O` 对应 `.OF`，`E` 对应 `.SH` 或 `.SZ`。同级份额、被投基金和持仓证券保持原码，不拼成主体。
+- 申赎和分类按整张表的一个北京时间 `observed_at`（ISO 微秒，带 `+08:00`）替换；空批、身份缺失或混批次保留上一批，消失的基金不沿用。经理任期、费率阶梯和同类收益按 `ts_code + observed_date + snapshot_id` 保留同日整组，摘要相同则幂等，同日两版都留，不取并集。行业配置按基金整组替换，名录没有行业个数，空结果不写成零持仓。
+- `fund_share_otc` 仍用 Tushare `fund_share`，不改原 `fund_share`。按自然日、不传 `market` 走完分页后再只留 `.OF`，单位万份。近 5 个自然日没有记录不记空完成。历史下界 1990-01-01 只是探测，不是已验证覆盖。
+- 报告七表按公告日 `code_window`，每表每代码每窗各自重读索引。索引 P 页、季报 Q 份、年/中报 L 份时，七表合计约 `7P+4Q+2L` 次请求，没有跨表缓存。第三方基金请求强制串行。先用试采代码和短公告日窗口核索引，再取明细。全持股只有 `is_complete=1` 且市值勾稽通过才算完整章节；持有人只接受单一份额。缺市场时用当日完整 `stock_basic` 的六位唯一结果，冲突就停。最新报告缺失不回退旧版。
+- 本地派生在 `financedb/fund_metrics.py`、`financedb/fund_exposure.py`，仍由 `ComputedClient` 只读本库。区间收益、风险、基准分量、持仓股表现和分类暴露都是当前观察，不是时点历史。风险基准默认不绑定；只有完整代码和基准原文都对上 `benchmark_bindings` 才读 `index_daily`。CLS 没有来源，不做。`fund_migration.preview_export` 只预览带有来源证据的份额、持仓和拆分样本，不写库、不生成采集回执。
+- 启用后的验收只在工作台：先刷新当天 `fund_basic`，在「公募基金补差」看开关和试采范围；历史表走单表回刷，当前快照走按表更新。公开读取另在开放站点按表勾选，并保留原勾选。真实历史覆盖、限流和再分发授权都还没验证，不能因为离线测试通过就默认打开。
+
 ## 贵金属实时
 
 用户 2026-12-08 同意照 fin-data 接这几个来源，条件是两张表不进说明书、只按用户授权给 invstbot（公开站点账号 `lingwu`）。代码在 `financedb/realtime_precious.py`，表结构登记在 `financedb/realtime.py` 的 `RESTRICTED_REALTIME`（不在 `REALTIME_DATASETS`，所以不进 `realtime_catalog()` 和说明书 `/realtime`）。
