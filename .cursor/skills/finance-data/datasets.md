@@ -154,4 +154,4 @@ PR #2，合并提交 `06628736`。
 
 2026-12-14 起，全球市场页实时报价不读表，浏览器直连腾讯 `sh000001`、`sh000300`、`sz399006`、`usIXIC`、`usINX` 和黄金价格网 `jin.js` 的 `hf_XAU`、`hf_OIL`。比特币只显示 `global_asset_daily.BTCUSD` 的新浪指数日线，不混用交易所现货；中证全债和组合也只显示日线。`rt_idx_k`、`rt_global_idx`、`rt_precious`、`rt_global_quote` 仍供旧 `/api/live` 兼容端点使用，原表和授权不变。
 
-看板每条序列只读自己最新日往前 5 年（纳指、标普多 3 年预热，共 8 年；资讯约 1 周、资金流约 55 天），见 SKILL.md「行情看板」。所以为看板回刷时，这些表覆盖到近 5 年（`index_global` 近 8 年）就够；表本身的 `history_start` 更早，不用为看板回刷到那里。
+看板各序列的缓存长度见 SKILL.md「行情看板」（2026-12-14 起）：收盘价、等权 PE、整体法 PE、成交额集中度、行业 PE 用表里的全部历史，位置分位要近 10 年；国债曲线和信用利差 24 个月；FDR007 3 个月；美元指数、离岸人民币和月度宏观 60 个月。所以为看板回刷时，`index_daily`、`index_global`、`global_asset_daily`、`fx_daily`（`XAUUSD.FXCM`）至少补到最新日往前 10 年，能更早就更早（波动、动量分位用全部历史）；`index_ew_pe`、`a_turnover_concentration`、`industry_peer_valuation` 补到表的 `history_start`；`yc_cb`、`cn_credit_curve` 只要近 2 年，不用为看板回刷更早。

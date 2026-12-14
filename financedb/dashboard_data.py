@@ -5,6 +5,7 @@ dedicated account, so dataset access is governed by the grants on the public web
 """
 
 from bisect import bisect_left, bisect_right
+import calendar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -24,9 +25,12 @@ from .api_reference import API_KEY_HEADER
 ANNUAL_DAYS = 244
 DAILY_FIELDS = "ts_code,trade_date,close"
 MAX_RETRY_AFTER_SECONDS = 60
-# Charts, percentile windows and the cache reach back at most this far from each series' latest day.
-LOOKBACK_YEARS = 5
-# The US valuation proxy compares the close with its 3-year mean, so those indices cache 3 more years.
+# Windows in months before each series' latest day; ``None`` is every cached day (the series' full history).
+CHART_MONTHS = 60
+POSITION_MONTHS = 120
+BOND_MONTHS = 24
+REPO_MONTHS = 3
+MACRO_MONTHS = 60
 DEVIATION_YEARS = 3
 
 
@@ -41,9 +45,11 @@ class UpstreamError(RuntimeError):
 class SeriesSpec:
     """One cached slice of a public dataset.
 
-    The cache starts at the dashboard's history start unless ``years`` gives a rolling window
-    instead. ``keep`` drops rows the dashboard never reads (for example other curve terms) before
-    they are stored.
+    ``years`` keeps a short window rolling back from today (news, sector flow). Otherwise the cache
+    keeps ``keep_months`` before the series' latest day, or the table's whole history when that is
+    ``None``. ``keep`` drops rows the dashboard never reads (for example other curve terms) before
+    they are stored. Raising ``version`` makes existing caches drop the series and read it again,
+    for example after ``fields`` gained a column.
     """
 
     key: str
@@ -55,8 +61,10 @@ class SeriesSpec:
     keep: Callable[[dict], bool] | None = field(default=None, compare=False)
     date_field: str = "trade_date"
     lookback_days: int = 10
-    # Extra years cached before the display window, read only by indicators that need a warm-up.
-    warmup_years: int = 0
+    keep_months: int | None = None
+    # Days per request when reading history; wide tables need short ranges to answer within the API's wait.
+    window_days: int | None = None
+    version: int = 1
 
 
 def _number(value):
@@ -95,8 +103,12 @@ GLOBAL_ASSET_CODES = {"oil": "OIL", "btc": "BTCUSD"}
 # Preferred first: AA+ stands in until the AAA curve has been backfilled.
 CREDIT_CURVES = (("credit:aaa", "mtn_aaa", "AAA"), ("credit:aaplus", "mtn_aaplus", "AA+"))
 REPO_CODE = "FDR007"
-# Sector flow only shows the last 30 sessions, so it keeps a short rolling cache.
+# Sector flow shows the last 30 sessions and their price change from the close before them.
 FLOW_YEARS = 0.15
+FLOW_FIELDS = "trade_date,content_type,ts_code,name,pct_change,close,net_amount,net_amount_rate"
+# yc_cb carries hundreds of curve terms a day and the API can only filter by ts_code, so a page sorts
+# the whole requested range; a month answers within the API's query wait where a year does not.
+CURVE_WINDOW_DAYS = 31
 # News only shows the latest headlines per asset, so the cache keeps about a week.
 NEWS_YEARS = 0.02
 NEWS_FIELDS = "news_id,pub_date,pub_time,title,url"
@@ -120,29 +132,36 @@ NEWS_NOISE = ("上证报", "上证e互动", "黄金周", "黄金时段", "黄金
 def series_specs():
     specs = [SeriesSpec(f"close:{asset}", "index_daily", None, DAILY_FIELDS, code=code)
              for asset, code in INDEX_CODES.items()]
-    specs += [SeriesSpec(f"close:{asset}", "index_global", None, DAILY_FIELDS, code=code, warmup_years=DEVIATION_YEARS)
+    specs += [SeriesSpec(f"close:{asset}", "index_global", None, DAILY_FIELDS, code=code)
               for asset, code in GLOBAL_CODES.items()]
     specs += [SeriesSpec(f"close:{asset}", "global_asset_daily", None, "ts_code,trade_date,close", code=code)
               for asset, code in GLOBAL_ASSET_CODES.items()]
     specs += [
         SeriesSpec("close:gold", "fx_daily", None, "ts_code,trade_date,bid_close", code=GOLD_CODE),
-        SeriesSpec("fx:usdcnh", "fx_daily", None, "ts_code,trade_date,bid_close", code=USDCNH_CODE),
-        SeriesSpec("dxy", "usd_index_daily", None, "trade_date,dxy,dxy_pct_chg"),
+        SeriesSpec("fx:usdcnh", "fx_daily", None, "ts_code,trade_date,bid_close", code=USDCNH_CODE,
+                   keep_months=MACRO_MONTHS),
+        SeriesSpec("dxy", "usd_index_daily", None, "trade_date,dxy,dxy_pct_chg", keep_months=MACRO_MONTHS),
         SeriesSpec("yield:cn", "yc_cb", None, "trade_date,ts_code,curve_type,curve_term,yield", code="1001.CB",
-                   ident=("curve_type", "curve_term"), keep=_curve_rows(2, 3, 10)),
+                   ident=("curve_type", "curve_term"), keep=_curve_rows(2, 3, 10), keep_months=BOND_MONTHS,
+                   window_days=CURVE_WINDOW_DAYS),
         *(SeriesSpec(key, "cn_credit_curve", None, "curve_id,trade_date,term,yield_pct", code=curve,
-                     ident=("term",), keep=lambda row: _same_term(row.get("term"), 3))
+                     ident=("term",), keep=lambda row: _same_term(row.get("term"), 3), keep_months=BOND_MONTHS)
           for key, curve, _label in CREDIT_CURVES),
-        SeriesSpec("repo", "cn_repo_fixing", None, "rate_code,trade_date,rate_pct", code=REPO_CODE),
-        SeriesSpec("macro:cpi", "cn_cpi", None, "month,nt_yoy", date_field="month", lookback_days=200),
-        SeriesSpec("macro:ppi", "cn_ppi", None, "month,ppi_yoy", date_field="month", lookback_days=200),
-        SeriesSpec("macro:pmi", "cn_pmi", None, "month,pmi010000", date_field="month", lookback_days=200),
-        SeriesSpec("macro:m2", "cn_m", None, "month,m2_yoy", date_field="month", lookback_days=200),
-        SeriesSpec("flow:industry", "moneyflow_ind_dc", FLOW_YEARS,
-                   "trade_date,content_type,ts_code,name,net_amount,net_amount_rate",
-                   ident=("ts_code",), keep=lambda row: row.get("content_type") == "行业", lookback_days=3),
+        SeriesSpec("repo", "cn_repo_fixing", None, "rate_code,trade_date,rate_pct", code=REPO_CODE,
+                   keep_months=REPO_MONTHS),
+        SeriesSpec("macro:cpi", "cn_cpi", None, "month,nt_yoy", date_field="month", lookback_days=200,
+                   keep_months=MACRO_MONTHS),
+        SeriesSpec("macro:ppi", "cn_ppi", None, "month,ppi_yoy", date_field="month", lookback_days=200,
+                   keep_months=MACRO_MONTHS),
+        SeriesSpec("macro:pmi", "cn_pmi", None, "month,pmi010000", date_field="month", lookback_days=200,
+                   keep_months=MACRO_MONTHS),
+        SeriesSpec("macro:m2", "cn_m", None, "month,m2_yoy", date_field="month", lookback_days=200,
+                   keep_months=MACRO_MONTHS),
+        SeriesSpec("flow:industry", "moneyflow_ind_dc", FLOW_YEARS, FLOW_FIELDS, ident=("ts_code",),
+                   keep=lambda row: row.get("content_type") == "行业", lookback_days=3, version=2),
     ]
-    for asset in ("sse", "hs300", "cyb"):
+    # The SSE valuation card shows the CSI 300 equal-weight PE as a proxy, so SSE needs no PE series.
+    for asset in ("hs300", "cyb"):
         specs += [SeriesSpec(f"ewpe:{asset}", "index_ew_pe", None, "ts_code,trade_date,pe_ttm_ew", code=INDEX_CODES[asset]),
                   SeriesSpec(f"pe:{asset}", "index_dailybasic", None, "ts_code,trade_date,pe_ttm", code=INDEX_CODES[asset])]
     specs.append(SeriesSpec("crowding", "a_turnover_concentration", None, "trade_date,top_share"))
@@ -231,7 +250,7 @@ class PublicApiClient:
 
 
 STATE_COLUMNS = {"head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL", "head_error": "TEXT",
-                 "gap_checked_at": "REAL", "gap_row_count": "INTEGER", "gap_error": "TEXT"}
+                 "gap_checked_at": "REAL", "gap_row_count": "INTEGER", "gap_error": "TEXT", "version": "INTEGER"}
 
 
 class SeriesCache:
@@ -275,6 +294,13 @@ class SeriesCache:
             self.db.execute("DELETE FROM series_rows WHERE series = ? AND ((day >= ? AND day <= ?) OR day < ?)",
                             (series, start, end, keep_from))
             self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)", self._encoded(series, rows))
+
+    def reset(self, series, version):
+        """Forget a series whose spec changed shape, so the next sync reads it again from scratch."""
+        with self._lock, self.db:
+            self.db.execute("DELETE FROM series_rows WHERE series = ?", (series,))
+            self.db.execute("DELETE FROM series_state WHERE series = ?", (series,))
+            self.db.execute("INSERT INTO series_state (series, version) VALUES (?, ?)", (series, version))
 
     def prune(self, series, keep_from):
         with self._lock, self.db:
@@ -380,45 +406,61 @@ def annual_vol(values, per_year=ANNUAL_DAYS):
     return math.sqrt(variance) * math.sqrt(per_year) * 100
 
 
-def years_before(day, years=LOOKBACK_YEARS):
+def months_before(day, months):
     value = date.fromisoformat(day)
-    try:
-        return value.replace(year=value.year - years).isoformat()
-    except ValueError:
-        return value.replace(year=value.year - years, day=28).isoformat()
+    year, month = divmod(value.year * 12 + value.month - 1 - months, 12)
+    return date(year, month + 1, min(value.day, calendar.monthrange(year, month + 1)[1])).isoformat()
 
 
-def recent(points, years=LOOKBACK_YEARS):
-    """The points dated within ``years`` of the last one."""
-    if not points:
+def years_before(day, years):
+    return months_before(day, round(years * 12))
+
+
+def within(points, months):
+    """The points dated within ``months`` of the last one; ``None`` keeps them all."""
+    if not points or months is None:
         return points
-    return points[bisect_left([day for day, _ in points], years_before(points[-1][0], years)):]
+    return points[bisect_left([day for day, _ in points], months_before(points[-1][0], months)):]
 
 
-def since_label(points):
-    """Window label for a percentile taken over ``points``: 「近5年」, or 「2023年以来」 for a shorter history."""
+def window_label(points, months=None):
+    """The window a statistic over ``points`` really covers.
+
+    「近10年」「近3月」 when the points reach back to the start of a ``months`` window; otherwise, and
+    for a full-history statistic (``months`` is ``None``), the first day the points have: 「2016年以来」,
+    or 「2026-10-09以来」 for a window shorter than a year.
+    """
     if not points:
         return None
-    full = (date.fromisoformat(years_before(points[-1][0])) + timedelta(days=31)).isoformat()
-    return f"近{LOOKBACK_YEARS}年" if points[0][0] <= full else f"{points[0][0][:4]}年以来"
+    first, last = points[0][0], points[-1][0]
+    if months is not None:
+        grace = 31 if months >= 12 else 10
+        start = date.fromisoformat(months_before(last, months)) + timedelta(days=grace)
+        if first <= start.isoformat():
+            return f"近{months // 12}年" if months % 12 == 0 else f"近{months}月"
+        if months < 12:
+            return f"{first}以来"
+    return f"{first[:4]}年以来"
 
 
-def position_block(points):
+def position_block(points, months=POSITION_MONTHS):
+    """Where the last close sits among the closes of the last ``months`` (the 52-week high is always one year)."""
     last_day, last = points[-1]
-    year = _window(points, 1)
-    high = max(value for _, value in year)
-    return {"pct": pct_rank([value for _, value in points], last), "window": since_label(points),
-            "fromHigh52w": round((last / high - 1) * 100, 1), "high52w": round(high, 4)}
+    shown = within(points, months)
+    high = max(value for _, value in _window(points, 1))
+    return {"pct": pct_rank([value for _, value in shown], last), "window": window_label(shown, months),
+            "start": shown[0][0], "fromHigh52w": round((last / high - 1) * 100, 1), "high52w": round(high, 4)}
 
 
 def volatility_block(points, per_year=ANNUAL_DAYS):
+    """Current 20-day volatility and its percentile among every 20-day window in ``points``."""
     values = [value for _, value in points]
     if len(values) < 22:
         return None
     rolling = [annual_vol(values[i - 20:i + 1], per_year) for i in range(20, len(values))]
     current = rolling[-1]
-    return {"ann20": round(current, 1), "pctAll": pct_rank(rolling, current), "window": since_label(points),
-            "perYear": per_year}
+    return {"ann20": round(current, 1), "pctAll": pct_rank(rolling, current), "window": window_label(points),
+            "start": points[0][0], "perYear": per_year}
 
 
 def change_over(points, days, end_index=None):
@@ -446,13 +488,15 @@ def trend_block(points):
         if position:
             base = points[position - 1][1]
             if base:
-                rolling.append((points[index][1] / base - 1) * 100)
-    return {"r12m": round(r12, 1), "r3m": None if r3 is None else round(r3, 1), "momPct": pct_rank(rolling, r12),
-            "window": since_label(points)}
+                rolling.append((days[index], (points[index][1] / base - 1) * 100))
+    return {"r12m": round(r12, 1), "r3m": None if r3 is None else round(r3, 1),
+            "momPct": pct_rank([value for _, value in rolling], r12), "window": window_label(rolling),
+            "start": rolling[0][0]}
 
 
 def deviation_block(points, years=DEVIATION_YEARS, since=None):
-    """Close versus its ``years`` moving average; the percentile only counts days from ``since`` on."""
+    """Close versus its ``years`` moving average; the percentile counts every day from ``since`` on
+    (by default every day after the warm-up)."""
     values = [value for _, value in points]
     span = round(ANNUAL_DAYS * years)
     if len(values) <= span:
@@ -465,7 +509,8 @@ def deviation_block(points, years=DEVIATION_YEARS, since=None):
     shown = [item for item in history if since is None or item[0] >= since] or history[-1:]
     current = shown[-1][1]
     return {"type": "dev", "label": "估值代理 · 价格偏离度", "dev": round(current, 1),
-            "devPct": pct_rank([value for _, value in shown], current), "window": since_label(shown),
+            "devPct": pct_rank([value for _, value in shown], current), "window": window_label(shown),
+            "start": shown[0][0],
             "note": "美股指数没有免费 PE 源：当前价相对 3 年均线的偏离度及其历史分位"}
 
 
@@ -480,25 +525,45 @@ def holding_block(points):
             "note": "没有市盈率概念：近 1 年任一交易日买入并持有至今的盈利概率"}
 
 
-def pe_block(points, note, *, label, source):
+def pe_block(points, note, *, label, source, proxy=None):
+    """Latest PE and its percentile over every point (the series' full cached history)."""
     if not points:
         return None
     day, value = points[-1]
     return {"type": "pe", "label": label, "pe": round(value, 2),
-            "pePct": pct_rank([item for _, item in points], value), "window": since_label(points),
-            "date": day, "note": note, "source": source}
+            "pePct": pct_rank([item for _, item in points], value), "window": window_label(points),
+            "start": points[0][0], "date": day, "note": note, "source": source, "proxy": proxy}
+
+
+def month_ends(points):
+    """The last point of each calendar month, oldest first."""
+    ends = {}
+    for day, value in points:
+        ends[day[:7]] = (day, value)
+    return [ends[month] for month in sorted(ends)]
 
 
 def crowding_block(points, sessions=20):
-    """Top-5% turnover share now, its percentile since the first point, and the last ``sessions`` average."""
+    """Top-5% turnover share at the end of the latest complete month, with its percentile and mean over
+    every complete month, plus the daily reading and its last ``sessions`` average.
+
+    The month of the latest point counts as still open, so a month is only shown once a later day exists.
+    """
     if not points:
         return None
     day, value = points[-1]
     recent = [item for _, item in points[-sessions:]]
     base = points[-sessions - 1][1] if len(points) > sessions else None
-    return {"share": round(value, 2), "pct": pct_rank([item for _, item in points], value),
-            "window": since_label(points), "avg20": round(sum(recent) / len(recent), 2),
-            "chg20": None if base is None else round(value - base, 2), "date": day}
+    daily = {"share": round(value, 2), "date": day, "avg20": round(sum(recent) / len(recent), 2),
+             "chg20": None if base is None else round(value - base, 2)}
+    months = month_ends(points)[:-1]
+    if not months:
+        return {"share": None, "daily": daily, "reason": "还没有完整月份"}
+    month_day, share = months[-1]
+    values = [item for _, item in months]
+    return {"share": round(share, 2), "month": f"{month_day[:4]}年{int(month_day[5:7])}月", "monthDay": month_day,
+            "pct": pct_rank(values, share), "mean": round(fmean(values), 2), "months": len(values),
+            "window": window_label(months), "start": months[0][0], "daily": daily}
 
 
 def news_matches(rows, keywords, limit=NEWS_PER_ASSET):

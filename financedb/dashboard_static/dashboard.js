@@ -204,8 +204,11 @@
   /* 四张卡 */
   function cardPos(a) {
     const p = a.pos;
+    // pct counts closes at or below today's; below 50 the card says how many closes were higher.
+    const low = num(p.pct) && p.pct < 50;
+    const share = low ? Math.round((100 - p.pct) * 10) / 10 : p.pct;
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">位置 · ${esc(p.window)}分位</span>${band(p.pct)}</div>
-      <div class="mcard-main"><div><div class="big">${show(p.pct)}<small>%</small></div><div class="sub">比${esc(p.window)} ${show(p.pct, '%')} 的交易日都高</div></div>${donut(p.pct, bandOf(p.pct)[1])}</div>
+      <div class="mcard-main"><div><div class="big">${show(p.pct)}<small>%</small></div><div class="sub">比${esc(p.window)} ${show(share, '%')} 的交易日都${low ? '低' : '高'}</div></div>${donut(p.pct, bandOf(p.pct)[1])}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">距52周高点</span><span class="mrow-val ${chgCls(p.fromHigh52w)}">${show(p.fromHigh52w, '%')}</span></div>
       <div class="mrow"><span class="mrow-label">52周高点</span><span class="mrow-val">${fmtPrice(p.high52w, a.dp)}</span></div></div>
       <div class="mcard-foot"><span>窗口：${esc(p.window)}</span><span>收盘 ${esc(a.date)}</span></div></div>`;
@@ -217,7 +220,7 @@
       return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">估值 · ${esc(v.label)}</span>${band(v.pePct)}</div>
         <div class="mcard-main"><div><div class="big">${show(v.pe)}<small>倍</small></div><div class="sub">${esc(v.note)}</div></div>${donut(v.pePct, bandOf(v.pePct)[1])}</div>
         <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(v.pePct, '%')}</span></div></div>
-        <div class="mcard-foot"><span>${esc(v.source)}</span><span>${esc(v.date)}</span></div></div>`;
+        <div class="mcard-foot"><span>${esc(v.source)}${v.proxy ? ` · ${esc(v.proxy)}代理` : ''}</span><span>${esc(v.date)}</span></div></div>`;
     }
     if (v.type === 'dev') {
       return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(v.label)}</span>${band(v.devPct)}</div>
@@ -251,13 +254,14 @@
   function cardCrowd(a) {
     const c = a.top5;
     if (!c || c.placeholder) return pendingCard('拥挤度 · 成交TOP5%（全A）', (c && c.reason) || '暂无数据');
-    const chg = num(c.chg20) ? `${c.chg20 > 0 ? '+' : ''}${show(c.chg20)}` : '—';
+    const d = c.daily || {};
+    if (!num(c.share)) return pendingCard('拥挤度 · 成交TOP5%（全A）', c.reason || '还没有完整月份');
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">拥挤度 · 成交TOP5%（全A）</span>${band(c.pct)}</div>
-      <div class="mcard-main"><div><div class="big">${show(c.share)}<small>%</small></div><div class="sub">成交额前 5% 个股占全 A 成交额，越高越拥挤</div></div>${donut(c.pct, bandOf(c.pct)[1])}</div>
-      <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(c.window)}分位</span><span class="mrow-val">${show(c.pct, '%')}</span></div>
-      <div class="mrow"><span class="mrow-label">近20日均值</span><span class="mrow-val">${show(c.avg20, '%')}</span></div>
-      <div class="mrow"><span class="mrow-label">较20个交易日前</span><span class="mrow-val">${chg} 个百分点</span></div></div>
-      <div class="mcard-foot"><span>a_turnover_concentration</span><span>${esc(c.date)}</span></div></div>`;
+      <div class="mcard-main"><div><div class="big">${show(c.share)}<small>%</small></div><div class="sub">${esc(c.month)}末成交额前 5% 个股占全 A 成交额，越高越拥挤</div></div>${donut(c.pct, bandOf(c.pct)[1])}</div>
+      <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(c.window)}分位（月度）</span><span class="mrow-val">${show(c.pct, '%')}</span></div>
+      <div class="mrow"><span class="mrow-label">${esc(c.window)}均值（月度）</span><span class="mrow-val">${show(c.mean, '%')}</span></div>
+      <div class="mrow"><span class="mrow-label">日频 ${esc(d.date || '')}</span><span class="mrow-val sub">${show(d.share, '%')} · 近20日均 ${show(d.avg20, '%')}</span></div></div>
+      <div class="mcard-foot"><span>a_turnover_concentration · 月末值</span><span>${esc(c.month)}</span></div></div>`;
   }
   function bondCards(a) {
     const v = a.val;
@@ -374,7 +378,7 @@
   function industryCard(it) {
     const [, color] = bandOf(it.pct);
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(it.name)} <span class="sub">${esc(it.count)}只</span></span>${band(it.pct)}</div>
-      <div class="mcard-main"><div><div class="big">${show(it.pe)}<small>倍</small></div><div class="sub">PE-TTM 中位数 · 申万一级</div></div>${donut(it.pct, color)}</div>
+      <div class="mcard-main"><div><div class="big">${show(it.pe)}<small>倍</small></div><div class="sub">PE-TTM 中位数 · 申万一级 · 成分股自算</div></div>${donut(it.pct, color)}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(it.window)}分位</span><span class="mrow-val">${show(it.pct, '%')}</span></div></div>
       <div class="mcard-foot"><span>industry_peer_valuation</span><span>${esc(it.date)}</span></div></div>`;
   }
@@ -390,7 +394,8 @@
   function flowBlock(sfx, d, capOut, capIn, hub) {
     const all = d.inflow.concat(d.outflow);
     const maxAbs = Math.max(1, ...all.map((x) => Math.abs(x.net)));
-    const item = (x, side) => `<div class="flow-item" data-side="${side}" data-net="${x.net}"><div class="fi-name">${esc(x.name)}</div>
+    const change = (x) => (num(x.chg) ? `<span class="fi-change ${chgCls(x.chg)}" title="对应周期板块涨跌幅">${fmtChg(x.chg)}</span>` : '');
+    const item = (x, side) => `<div class="flow-item" data-side="${side}" data-net="${x.net}"><div class="fi-name">${esc(x.name)} ${change(x)}</div>
       <div class="fi-amt ${side === 'in' ? 'up' : 'down'}">${fmtYi(x.net)} 亿</div><div class="fi-pct">${num(x.pct) ? '主力净占比 ' + x.pct + '%' : ''}</div>
       <div class="fi-bar" style="width:${Math.max(5, Math.round(Math.abs(x.net) / maxAbs * 100))}%;background:${side === 'in' ? 'var(--up)' : 'var(--down)'}"></div></div>`;
     return `<div class="flow-wrap" id="flow-wrap-${sfx}"><svg class="flow-svg" id="flow-svg-${sfx}"></svg>
@@ -422,19 +427,19 @@
     let html = L && !L.placeholder
       ? `<div class="flow-head"><span class="flow-title">行业板块主力净流入（盘中快照）</span>
       <span class="flow-meta">东财 ${L.total} 个行业板块${L.missing ? ` · 盘后名单另有 ${L.missing} 个未计入` : ''}
-      · ${L.timeIsCollection ? '采集于' : '截至'} ${esc(L.asOf || '—')}（北京时间） · 每 60 秒刷新${L.stale ? ' · <span class="pending-tag">含过期快照</span>' : ''}</span>${refresh}</div>`
-        + flowBlock('live', L, '流出较大', '流入较大', '盘中主力净流入合计<br>（本轮已覆盖板块）')
+      · ${L.timeIsCollection ? '采集于' : '截至'} ${esc(L.asOf || '—')}（北京时间） · 每 60 秒刷新 · 板块名后为当日涨跌幅${L.stale ? ' · <span class="pending-tag">含过期快照</span>' : ''}</span>${refresh}</div>`
+        + flowBlock('live', L, '流出较大', '流入较大', `今日主力净流入合计<br>（流入/流出各前${L.totalTop}名）`)
       : `<div class="placeholder">行业板块主力净流入（盘中快照）：${esc((L && L.reason) || '待接入')}</div>`;
     if (!d.latest) {
       box.innerHTML = html + `<div class="placeholder" style="margin-top:14px">${esc(d.reason || '板块资金流向暂无数据')}</div>`;
       return;
     }
     html += `<div class="flow-head" style="margin-top:22px"><span class="flow-title">最近交易日板块主力净流入（盘后）</span>
-      <span class="flow-meta">东财 ${d.latest.total} 个行业板块 · ${esc(d.latest.asOf)} · 红＝流入 绿＝流出</span>${L && !L.placeholder ? '' : refresh}</div>`
-      + flowBlock('latest', d.latest, '流出较大', '流入较大', '当日主力净流入合计<br>（全部行业板块）');
+      <span class="flow-meta">东财 ${d.latest.total} 个行业板块 · ${esc(d.latest.asOf)} · 板块名后为当日涨跌幅 · 红＝流入 绿＝流出</span>${L && !L.placeholder ? '' : refresh}</div>`
+      + flowBlock('latest', d.latest, '流出较大', '流入较大', `当日主力净流入合计<br>（流入/流出各前${d.latest.totalTop}名）`);
     html += `<div class="flow-head"><span class="flow-title">近一个月板块主力净流入</span>
-      <span class="flow-meta">东财 ${d.month.total} 个行业板块 · 近${d.month.days}个交易日累计（${esc(d.month.range)}）· 每日收盘后更新</span></div>`
-      + flowBlock('month', d.month, '近一月流出较大', '近一月流入较大', `近${d.month.days}个交易日<br>主力净流入合计`);
+      <span class="flow-meta">东财 ${d.month.total} 个行业板块 · 近${d.month.days}个交易日累计（${esc(d.month.range)}）· 板块名后为同区间涨跌幅（区间前一交易日收盘至期末收盘） · 每日收盘后更新</span></div>`
+      + flowBlock('month', d.month, '近一月流出较大', '近一月流入较大', `近${d.month.days}个交易日<br>主力净流入合计（全部板块）`);
     box.innerHTML = html;
     const btn = document.getElementById('flow-refresh');
     if (btn) btn.onclick = () => { btn.classList.add('spin'); loadFlow(box).finally(() => btn.classList.remove('spin')); };

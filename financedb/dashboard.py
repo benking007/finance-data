@@ -17,10 +17,11 @@ from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
 from .dashboard_data import (
-    ANNUAL_DAYS, CREDIT_CURVES, INDUSTRY_FIELDS, LOOKBACK_YEARS, NEWS_KEYWORDS, OFFLINE_DATASETS, REALTIME_SOURCES,
-    PublicApiClient, SeriesCache, SeriesSpec, UpstreamError, _number, crowding_block, deviation_block, holding_block,
-    iso_day, news_matches, now_text, pct_rank, pe_block, portfolio, position_block, recent, series_specs, since_label, spark,
-    trend_block, volatility_block, years_before,
+    ANNUAL_DAYS, BOND_MONTHS, CHART_MONTHS, CREDIT_CURVES, INDUSTRY_FIELDS, MACRO_MONTHS, NEWS_KEYWORDS,
+    OFFLINE_DATASETS, POSITION_MONTHS, REALTIME_SOURCES, REPO_MONTHS, PublicApiClient, SeriesCache, SeriesSpec,
+    UpstreamError, _number, crowding_block, deviation_block, holding_block, iso_day, months_before, news_matches,
+    now_text, pct_rank, pe_block, portfolio, position_block, series_specs, spark, trend_block, volatility_block,
+    window_label, within,
 )
 from .public_transport import matches_public_origin, public_authority
 from .realtime_sector_flow import sector_flow_open
@@ -36,17 +37,27 @@ HEAD_GRACE_DAYS = 31
 # Cached days further apart than this are a hole (a backfill that landed after the cache was filled).
 GAP_DAYS = 31
 MAX_GAPS_PER_PROBE = 5
-# A one-year read of yc_cb answers within the public API's query wait on production; the full history does not.
+# A range that times out (503) is read again in windows of this many days, halved on each further
+# timeout down to MIN_FETCH_WINDOW_DAYS. On 2026-12-14 production yc_cb timed out even for one year.
 FETCH_WINDOW_DAYS = 366
+MIN_FETCH_WINDOW_DAYS = 7
 OPEN_END = "9999-12-31"
+# Floor for a full-history series when the catalog gives no min_date.
+FULL_HISTORY_FLOOR = "1990-01-01"
+FLOW_TOTAL_TOP = 100
+# Months before each series' latest day that a card's statistic covers; None is the series' full history.
+WINDOW_MONTHS = {"chart": CHART_MONTHS, "position": POSITION_MONTHS, "volatility": None, "momentum": None,
+                 "deviation": None, "index_pe": None, "industry_pe": None, "crowding_monthly": None,
+                 "bond": BOND_MONTHS, "repo": REPO_MONTHS, "macro": MACRO_MONTHS}
 DEFAULT_REFRESH_SECONDS = 600
 FLOW_LIVE_DATASET = "rt_sector_flow"
 FLOW_LIVE_BATCH = 20
 # Outside the A-share session the snapshot does not change, so it is re-read only every 10 minutes.
 FLOW_IDLE_SECONDS = 600
 SHANGHAI = timezone(timedelta(hours=8))
-EW_PE_NOTE = "成分股等额持有的组合 PE（正 PE 调和平均，亏损股不计）"
+EW_PE_NOTE = "成分股自算的等权 PE（正 PE 调和平均，亏损股不计），不是乐咕原值"
 INDEX_PE_NOTE = "等权 PE 暂无数据，先显示指数整体法 PE-TTM"
+SSE_PROXY_NOTE = "上证指数没有可比的等权 PE，以沪深300成分股等权 PE-TTM 代理（与沪深300卡同一数）"
 ASSET_META = [
     {"id": "sse", "name": "上证指数", "cls": "equity-cn", "unit": "", "dp": 2, "sub": None},
     {"id": "hs300", "name": "沪深300", "cls": "equity-cn", "unit": "", "dp": 2, "sub": None},
@@ -66,11 +77,14 @@ ASSET_SOURCES = {
 }
 
 
-def flow_block(entries, **meta):
+def flow_block(entries, *, top=None, **meta):
+    """Largest inflows and outflows; ``totalNet`` adds only the ``top`` largest of each side when given."""
     ordered = sorted(entries, key=lambda item: item["net"])
-    return {**meta, "total": len(entries), "totalNet": sum(item["net"] for item in entries),
-            "inflow": [item for item in reversed(ordered) if item["net"] > 0][:8],
-            "outflow": [item for item in ordered if item["net"] < 0][:8]}
+    inflow = [item for item in reversed(ordered) if item["net"] > 0]
+    outflow = [item for item in ordered if item["net"] < 0]
+    counted = entries if top is None else inflow[:top] + outflow[:top]
+    return {**meta, "total": len(entries), "totalNet": sum(item["net"] for item in counted),
+            "totalTop": top, "inflow": inflow[:8], "outflow": outflow[:8]}
 
 
 def _local_clock(stamp):
@@ -146,8 +160,10 @@ class DashboardService:
         if latest is None:
             self.cache.set_state(spec.key, attempted_at=now, seen_max=None, error="数据集暂无数据")
             return
-        floor = self._floor(spec, latest)
+        if (self.cache.state(spec.key).get("version") or 1) != spec.version:
+            self.cache.reset(spec.key, spec.version)
         catalog_min = iso_day(info.get("min_date"))
+        floor = self._floor(spec, latest, catalog_min)
         self.cache.prune(spec.key, floor)
         last = self.cache.last_day(spec.key)
         if last is None:
@@ -178,15 +194,17 @@ class DashboardService:
         return (state.get("seen_max") == latest and not state.get("error")
                 and now - (state.get("attempted_at") or 0) < RETRY_LAGGING_SECONDS)
 
-    def _floor(self, spec, latest):
-        """First day kept: ``LOOKBACK_YEARS`` (plus the spec's warm-up) before the series' latest day.
-
-        A configured ``history_start`` replaces the rolling rule.
+    def _floor(self, spec, latest, catalog_min):
+        """First day kept: ``keep_months`` before the series' latest day, or the table's ``min_date``
+        for a full-history series. A configured ``history_start`` replaces both.
         """
-        if spec.years is None:
-            return self.history_start or years_before(self.cache.last_day(spec.key) or latest,
-                                                      LOOKBACK_YEARS + spec.warmup_years)
-        return (self.today() - timedelta(days=round(365.25 * spec.years))).isoformat()
+        if spec.years is not None:
+            return (self.today() - timedelta(days=round(365.25 * spec.years))).isoformat()
+        if self.history_start:
+            return self.history_start
+        if spec.keep_months is None:
+            return catalog_min or FULL_HISTORY_FLOOR
+        return months_before(self.cache.last_day(spec.key) or latest, spec.keep_months)
 
     def _read(self, spec, start, end):
         rows = []
@@ -212,13 +230,13 @@ class DashboardService:
             self.cache.merge_rows(spec.key, rows, start=start, end=end, keep_from=floor)
         return rows
 
-    def _windows(self, start, end):
-        """Newest-first ranges of at most ``FETCH_WINDOW_DAYS`` covering ``start``..``end`` (``None`` stays open)."""
+    def _windows(self, start, end, days=FETCH_WINDOW_DAYS):
+        """Newest-first ranges of at most ``days`` covering ``start``..``end`` (``None`` stays open)."""
         last = date.fromisoformat(end) if end else max(self.today(), date.fromisoformat(start))
         first = date.fromisoformat(start)
         windows = []
         while last >= first:
-            begin = max(first, last - timedelta(days=FETCH_WINDOW_DAYS - 1))
+            begin = max(first, last - timedelta(days=days - 1))
             windows.append((begin.isoformat(), last.isoformat()))
             last = begin - timedelta(days=1)
         if end is None:
@@ -228,23 +246,36 @@ class DashboardService:
     def _fetch_range(self, spec, start, end, *, floor):
         """Merge ``start``..``end`` (``None``: up to the latest row) into the cache; raises when a read fails.
 
-        One API query sorts its whole date range before returning the first page, so a long range of a
-        wide table (``yc_cb`` keeps every curve term) can outlast the API's query wait and come back as a
-        503. Such a range is read again in ``FETCH_WINDOW_DAYS`` windows, newest first, each merged as it
-        arrives, so a failed attempt still moves the first cached day back and the next one resumes there.
+        One API query sorts its whole date range before returning each page, so a long range of a wide
+        table (``yc_cb`` keeps every curve term) can outlast the API's query wait and come back as a 503.
+        A spec with ``window_days`` is read in such windows from the start; any other range is tried
+        whole first. A window that times out is split in half, down to ``MIN_FETCH_WINDOW_DAYS``. Windows
+        go newest first and each is merged as it arrives, so a failed attempt still moves the first cached
+        day back and the next one resumes there.
         """
+        if spec.window_days and len(self._windows(start, end, spec.window_days)) > 1:
+            self._fetch_windows(spec, start, end, spec.window_days, floor=floor)
+            return
         try:
             rows = self._read(spec, start, end)
         except UpstreamError as exc:
-            windows = self._windows(start, end)
-            if exc.status != 503 or len(windows) < 2:
+            if exc.status != 503 or len(self._windows(start, end, MIN_FETCH_WINDOW_DAYS)) < 2:
                 raise
-            LOGGER.info("dashboard sync %s: %s, reading %d windows", spec.key, exc, len(windows))
-            for first, last in windows:
-                self.cache.merge_rows(spec.key, self._read(spec, first, last), start=first,
-                                      end=last or OPEN_END, keep_from=floor)
+            LOGGER.info("dashboard sync %s: %s, reading in windows", spec.key, exc)
+            self._fetch_windows(spec, start, end, FETCH_WINDOW_DAYS, floor=floor)
             return
         self.cache.merge_rows(spec.key, rows, start=start, end=end or OPEN_END, keep_from=floor)
+
+    def _fetch_windows(self, spec, start, end, days, *, floor):
+        for first, last in self._windows(start, end, days):
+            try:
+                rows = self._read(spec, first, last)
+            except UpstreamError as exc:
+                if exc.status != 503 or days <= MIN_FETCH_WINDOW_DAYS:
+                    raise
+                self._fetch_windows(spec, first, last, max(MIN_FETCH_WINDOW_DAYS, days // 2), floor=floor)
+                continue
+            self.cache.merge_rows(spec.key, rows, start=first, end=last or OPEN_END, keep_from=floor)
 
     def _fill_head(self, spec, floor, catalog_min, latest, now):
         """Read history older than the cache once the platform has it (for example after a backfill).
@@ -340,16 +371,14 @@ class DashboardService:
 
     # ------------------------------------------------------------ payloads
 
-    def _points(self, key, field, *, window=True):
+    def _points(self, key, field):
+        """Every cached point of a series; each card cuts its own window."""
         points = []
         for day, row in self.cache.rows(key):
             value = _number(row.get(field))
             if value is not None and (not points or points[-1][0] != day):
                 points.append((day, value))
-        return self._window(points) if window else points
-
-    def _window(self, points):
-        return points if self.history_start else recent(points)
+        return points
 
     def _missing_reason(self, key, dataset):
         state = self.cache.state(key)
@@ -366,7 +395,7 @@ class DashboardService:
             for key in terms:
                 if term is not None and value is not None and abs(term - key) < 1e-9:
                     terms[key].append((day, value))
-        return {key: self._window(points) for key, points in terms.items()}
+        return {key: within(points, BOND_MONTHS) for key, points in terms.items()}
 
     def _bond_reads(self):
         terms = self._yields()
@@ -377,8 +406,9 @@ class DashboardService:
         def read(points, **meta):
             if not points:
                 return None
+            points = within(points, BOND_MONTHS)
             return {"v": points[-1][1], "pct": pct_rank([value for _, value in points], points[-1][1]),
-                    "date": points[-1][0], "window": since_label(points), **meta}
+                    "date": points[-1][0], "window": window_label(points, BOND_MONTHS), "start": points[0][0], **meta}
 
         credit = None
         for key, _curve, label in CREDIT_CURVES:
@@ -409,28 +439,32 @@ class DashboardService:
                 assets.append({**meta, "placeholder": True,
                                "reason": self._missing_reason(f"close:{asset}", ASSET_SOURCES[asset])})
                 continue
-            series[asset] = points
+            chart = within(points, CHART_MONTHS)
+            series[asset] = chart
             day, price = points[-1]
             item = {**meta, "price": round(price, 4), "date": day,
                     "chgPct": round((price / points[-2][1] - 1) * 100, 2),
-                    "pos": position_block(points), "vol": volatility_block(points, 365 if asset == "btc" else ANNUAL_DAYS), "trend": trend_block(points),
+                    "pos": position_block(points), "vol": volatility_block(points), "trend": trend_block(points),
                     "source": ASSET_SOURCES[asset]}
-            item["spark"], item["sparkD"] = spark(points)
+            item["spark"], item["sparkD"] = spark(chart)
             item["news"] = {"items": news_matches(headlines, NEWS_KEYWORDS[asset]), "reason": news_reason}
             if asset in ("sse", "hs300", "cyb"):
+                pe_asset = "hs300" if asset == "sse" else asset
+                proxy = "沪深300" if asset == "sse" else None
                 item["val"] = (
-                    pe_block(self._points(f"ewpe:{asset}", "pe_ttm_ew"), EW_PE_NOTE, label="等权市盈率 · TTM",
-                             source="index_ew_pe")
-                    or pe_block(self._points(f"pe:{asset}", "pe_ttm"), INDEX_PE_NOTE, label="整体法市盈率 · TTM",
-                                source="index_dailybasic")
-                    or {"type": "placeholder", "reason": self._missing_reason(f"ewpe:{asset}", "index_ew_pe")})
+                    pe_block(self._points(f"ewpe:{pe_asset}", "pe_ttm_ew"), SSE_PROXY_NOTE if proxy else EW_PE_NOTE,
+                             label=f"等权市盈率 · TTM{'（沪深300代理）' if proxy else ''}", source="index_ew_pe",
+                             proxy=proxy)
+                    or pe_block(self._points(f"pe:{pe_asset}", "pe_ttm"), INDEX_PE_NOTE,
+                                label=f"整体法市盈率 · TTM{'（沪深300代理）' if proxy else ''}",
+                                source="index_dailybasic", proxy=proxy)
+                    or {"type": "placeholder", "reason": self._missing_reason(f"ewpe:{pe_asset}", "index_ew_pe")})
             elif asset in ("nasdaq", "spx"):
-                item["val"] = (deviation_block(self._points(f"close:{asset}", field, window=False), since=points[0][0])
-                               or {"type": "placeholder", "reason": "历史不足 3 年"})
+                item["val"] = deviation_block(points) or {"type": "placeholder", "reason": "历史不足 3 年"}
             elif asset in ("gold", "oil", "btc"):
                 item["val"] = holding_block(points)
             else:
-                item["val"] = {"type": "bondsuite", "window": y10 and y10["window"],
+                item["val"] = {"type": "bondsuite", "window": y10 and y10["window"], "start": y10 and y10["start"],
                                "yield": _round(y10 and y10["v"]), "yieldPct": y10 and y10["pct"],
                                "temp": None if not y10 or y10["pct"] is None else round(100 - y10["pct"], 1),
                                "spread": _round(spread and spread["v"], 1), "spreadPct": spread and spread["pct"],
@@ -449,13 +483,14 @@ class DashboardService:
         return {"asOf": latest, "updatedAt": self.refreshed_at, "banner": banner, "assets": assets,
                 "portfolio": portfolio(series, PORTFOLIO_WEIGHTS)}
 
-    def _macro_card(self, key, field, *, digits=2, **meta):
+    def _macro_card(self, key, field, *, digits=2, months=MACRO_MONTHS, **meta):
         points = self._points(key, field)
         if not points:
             return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
         day, value = points[-1]
-        card = {**meta, "v": round(value, digits), "pct": pct_rank([item for _, item in points], value),
-                "window": since_label(points)}
+        shown = within(points, months)
+        card = {**meta, "v": round(value, digits), "pct": pct_rank([item for _, item in shown], value),
+                "window": window_label(shown, months), "start": shown[0][0]}
         if meta.get("monthly"):
             card["date"] = _month_label(day)
             card["prev"] = round(points[-2][1], 2) if len(points) > 1 else None
@@ -471,7 +506,7 @@ class DashboardService:
             if read is None:
                 return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
             return {**meta, "v": round(read["v"], digits), "pct": read["pct"], "date": read["date"],
-                    "window": read["window"]}
+                    "window": read["window"], "start": read["start"]}
 
         cards.append(bond_card(y10, id="y10", name="10Y国债收益率", unit="%", digits=2, key="yield:cn",
                                dataset="yc_cb", note="收益率越低债市越贵", src="中债国债收益率曲线"))
@@ -482,7 +517,7 @@ class DashboardService:
         cards.append(bond_card(credit, id="credit", name=f"信用利差 3Y {label}中票−国债", unit="bp", digits=1,
                                key=CREDIT_CURVES[0][0], dataset="cn_credit_curve",
                                note=f"越窄＝信用债越贵{fallback}", src="中债官网 · 中债国债曲线"))
-        repo = self._macro_card("repo", "rate_pct", id="dr007", name="资金面 FDR007", unit="%",
+        repo = self._macro_card("repo", "rate_pct", months=REPO_MONTHS, id="dr007", name="资金面 FDR007", unit="%",
                                 dataset="cn_repo_fixing", src="中国货币网",
                                 note="7天银银间回购定盘利率（DR007 定盘口径），越高资金越紧")
         if not repo.get("placeholder"):
@@ -526,13 +561,11 @@ class DashboardService:
             items.append({"code": entry["code"], "name": entry["name"], "count": entry["count"],
                           "pe": round(points[-1][1], 2), "date": points[-1][0],
                           "pct": pct_rank([value for _, value in points], points[-1][1]),
-                          "window": since_label(points)})
+                          "window": window_label(points), "start": points[0][0]})
         items.sort(key=lambda item: -(item["pct"] if item["pct"] is not None else -1))
         return {"asOf": roster["max_date"], "updatedAt": self.refreshed_at, "items": items,
-                "method": f"申万一级成分股 PE-TTM 中位数（industry_peer_valuation）及{self._window_text()}分位"}
-
-    def _window_text(self):
-        return f" {self.history_start[:4]} 年以来" if self.history_start else f"近 {LOOKBACK_YEARS} 年"
+                "method": "申万一级成分股 PE-TTM 中位数（industry_peer_valuation，自算，不是乐咕等权 PE）"
+                          "在该行业已有全部历史中的分位，起始年见各卡"}
 
     def _flow(self):
         days = {}
@@ -541,26 +574,33 @@ class DashboardService:
             if net is not None:
                 days.setdefault(day, {})[row.get("ts_code")] = {
                     "code": row.get("ts_code"), "name": row.get("name"), "net": net,
-                    "pct": _round(_number(row.get("net_amount_rate")))}
+                    "pct": _round(_number(row.get("net_amount_rate"))), "chg": _round(_number(row.get("pct_change"))),
+                    "close": _number(row.get("close"))}
         if not days:
             return {"latest": None, "month": None,
                     "reason": self._missing_reason("flow:industry", "moneyflow_ind_dc")}
-        block = flow_block
         ordered_days = sorted(days)
         latest_day = ordered_days[-1]
         # rt_sector_flow stores Tushare-style codes (BK1032.DC) whatever form the daily rows use.
         self._flow_codes = tuple(sorted({code if code.endswith(".DC") else f"{code}.DC"
                                          for code in days[latest_day] if code}))
         month_days = ordered_days[-30:]
+        # The month's price change runs from the close on the session before the window to the last close.
+        before = days[ordered_days[-31]] if len(ordered_days) > 30 else {}
         totals = {}
         for day in month_days:
             for code, item in days[day].items():
-                entry = totals.setdefault(code, {"code": code, "name": item["name"], "net": 0.0})
+                entry = totals.setdefault(code, {"code": code, "name": item["name"], "net": 0.0, "chg": None})
                 entry["net"] += item["net"]
                 entry["name"] = item["name"] or entry["name"]
-        return {"latest": block(list(days[latest_day].values()), asOf=latest_day),
-                "month": block(list(totals.values()), asOf=latest_day, days=len(month_days),
-                               range=f"{month_days[0]} ~ {month_days[-1]}"),
+        for code, entry in totals.items():
+            base = (before.get(code) or {}).get("close")
+            last = (days[latest_day].get(code) or {}).get("close")
+            entry["chg"] = round((last / base - 1) * 100, 2) if base and last else None
+        latest = [{key: value for key, value in item.items() if key != "close"} for item in days[latest_day].values()]
+        return {"latest": flow_block(latest, top=FLOW_TOTAL_TOP, asOf=latest_day),
+                "month": flow_block(list(totals.values()), asOf=latest_day, days=len(month_days),
+                                    range=f"{month_days[0]} ~ {month_days[-1]}"),
                 "updatedAt": self.refreshed_at}
 
     # ------------------------------------------------------------ realtime
@@ -601,12 +641,12 @@ class DashboardService:
         latest = max((row["collected_at"] for row in rows), default=None)
         rows = [row for row in rows if row["collected_at"] == latest]
         entries = [{"code": row.get("ts_code"), "name": row.get("name"), "net": net,
-                    "pct": _round(_number(row.get("net_amount_rate")))}
+                    "pct": _round(_number(row.get("net_amount_rate"))), "chg": _round(_number(row.get("pct_change")))}
                    for row in rows if (net := _number(row.get("net_amount"))) is not None]
         if not entries:
             return {"placeholder": True, "reason": f"盘后名单中 {len(codes)} 个行业均未读到盘中主力净流入快照"}
         source_times = [row["source_time"] for row in rows if row.get("source_time")]
-        return flow_block(entries, asOf=_local_clock(max(source_times, default=latest)),
+        return flow_block(entries, top=FLOW_TOTAL_TOP, asOf=_local_clock(max(source_times, default=latest)),
                           timeIsCollection=not source_times, stale=any(row.get("stale") for row in rows),
                           missing=len(codes) - len(entries))
 
@@ -647,7 +687,10 @@ class DashboardService:
         series = {}
         for spec in series_specs():
             state = self.cache.state(spec.key)
-            series[spec.key] = {"dataset": spec.dataset, "first_day": self.cache.first_day(spec.key),
+            keeps = (f"rolling {spec.years} years" if spec.years is not None
+                     else "full" if spec.keep_months is None else f"{spec.keep_months} months")
+            series[spec.key] = {"dataset": spec.dataset, "code": spec.code, "keep": keeps,
+                                "first_day": self.cache.first_day(spec.key),
                                 "last_day": self.cache.last_day(spec.key), "error": state.get("error"),
                                 "head_checked_at": state.get("head_checked_at"),
                                 "head_error": state.get("head_error"),
@@ -655,7 +698,7 @@ class DashboardService:
                                 "gap_error": state.get("gap_error"),
                                 "gaps": self.gaps(spec.key)[:MAX_GAPS_PER_PROBE]}
         return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
-                "history_start": self.history_start, "lookback_years": None if self.history_start else LOOKBACK_YEARS,
+                "history_start": self.history_start, "windows": WINDOW_MONTHS,
                 "datasets": {dataset: {"granted": dataset in self.catalog,
                                        "min_date": (self.catalog.get(dataset) or {}).get("min_date"),
                                        "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
