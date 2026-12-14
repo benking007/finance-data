@@ -45,7 +45,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 用户 2026-12-08 定的硬规则：生产上的采集、历史回刷、派生指标计算都只在数据运营工作台（`/operations`）做，工作台里看得到、停得了、能从检查点续跑。任何 agent 或终端都不处理生产数据。回复和文档里不写在生产终端跑 `ingest`、`init`、`import-*`、`migrate`、`build-release`、`public-grant`、`public-admin` 的步骤，也不在终端直接调用 `run_ingestion`。命令行只用于本地开发库。
 
 - 生产部署：`FINANCEDB_DATABASE_URL` 指向本机私有库 `sqlite:////var/lib/finance-data/private-v2.sqlite3`，里面只有运营账号、加密凭据和已保存的目标库设置。业务库是工作台保存的 MySQL（`targets.DatabaseTargets`），密码用私有库旁的 `<库文件>.credentials.key` 解密，只有 finance-data 用户读得到。命令行默认就连这个私有库，从来不会代入工作台保存的 MySQL。
-- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`POST /ops/table-jobs/batch`（「全部立即更新」，见下文「按状态筛选和批量立即更新」）、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`；代码迁移 `POST /ops/code-migrations/{id}/preview|start|stop`（见下文「代码迁移」）；按日期清除一张表的数据并重置分片 `POST /ops/date-resets/preview`、`POST /ops/date-resets`（见下文「按日期清除数据」）。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
+- 工作台入口：全库离线 `POST /ops/jobs {mode: "history"}`；单表历史回刷 `POST /ops/jobs/history-backfill {dataset_id, start, end}`，可选 `codes` 只回刷部分代码（见下文「单表回刷指定代码清单」）；派生指标整组回刷 `POST /ops/jobs/history-backfill {group: "computed", start, end}`（页面上选「派生指标」→「整组回刷」）；分类和按表增量 `POST /ops/category-jobs`、`POST /ops/table-jobs`、`POST /ops/table-jobs/batch`（「全部立即更新」，见下文「按状态筛选和批量立即更新」）、`PUT /ops/table-schedules`；新鲜度刷新 `POST /ops/jobs/table-refresh`；停止 `POST /ops/jobs/stop?job_id=…`；代码迁移 `POST /ops/code-migrations/{id}/preview|start|stop`（见下文「代码迁移」）；按日期清除一张表的数据并重置分片 `POST /ops/date-resets/preview`、`POST /ops/date-resets`（见下文「按日期清除数据」）。停止或中断后用同一日期范围再提交就是续跑，已完成的分片会跳过。
 - 防护（不要拆）：`targets.workbench_owner(url)` 判断一个库归不归工作台管。判断依据有三条：SQLite 文件旁有 `.credentials.key`；`operation_state` 里存了 `database_target`；或者有 `tushare_token`、`job_history`、`schedule` 记录。`__main__.WRITE_COMMANDS`（`init`、`demo`、`ingest`、`import-tick`、`import-fin-data-history`、`migrate`、`build-release`）碰到这种库，或 `--target-url` 指向这种库，都报 `WorkbenchOnly` 并退出 1。`status` 对这种库只读，不建表。`run_ingestion` 入口也会检查：只有 `JobManager` 的任务线程和实时线程设置了 `targets.WORKBENCH_JOB`，其他调用者写这种库都会被拒。测试要往工作台库里预置数据时，先写数据再保存 Token，或者在 `WORKBENCH_JOB` 上下文里写。
 - 本地开发：用 `--database-url` 指向一个单独的开发库，例如 `sqlite:///data/dev.sqlite3`。和本地 `serve` 共用的库一旦有工作台记录，命令行也会拒绝写入。
 - 库结构升级（`init`）、跨库复制（`migrate`）、发布库（`build-release`）、fin-data 历史导入（`import-fin-data-history`）在工作台里还没有入口，生产上要做时先问用户，不要在终端绕过。
@@ -169,7 +169,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
   - `eps_consensus`：由 `report_rc` 按预测年度汇总的卖方一致预期，180 天窗口、每家机构取最近一份、等权，对齐 fin-data `core/open_market_consensus.py`。只有有新研报的日子才有行，读「截至某天」的一致预期取 `calc_date` 不晚于那天的最近一行；那一行的窗口是从它的 `calc_date` 起算的，研报稀少的股票可能比今天早几个月，用 `calc_date` 判断新旧。`report_rc` 没回补到的区间，这张表也是空的，先在工作台回刷 `report_rc`。不做评级分布、预期修正动量（fin-data 产品 283、285），也不按最新年报定 FY1–FY3，由调用方按 `year` 选。
   - `industry_peer_valuation`：申万一级、二级行业每天的 PE(TTM)、PB、年报 ROE 分布和总市值，统计口径对齐 fin-data `industry_valuation.py`。成分按 `index_member_all` 的纳入、剔除日期取当天在册的，所以要先在工作台更新 `index_member_all`，再回刷这张表；`daily_basic`、`fina_indicator` 没回补到的日期，这张表也没有或 ROE 为空。不存个股在行业里的分位和「最便宜、最贵前 5」名单，调用方用 `daily_basic` 和本表的分位自己比；只存 PE 最低、最高的成分股代码。不做申万三级。
 - 行情看板阶段 C（用户 2026-12-12 定）加的派生表，口径见 [datasets.md](datasets.md)：
-  - `index_ew_pe`：上证指数、沪深300、创业板指的等权 PE(TTM)（正 PE 调和平均）。沪深300、创业板指的成分读 `index_weight` 当天或之前最近一期快照，超过 62 天的快照不用；`index_weight` 是 28 天一窗乘全部指数代码的表，回刷成本高，只要这两个指数的成分时先在工作台核对它们的快照覆盖到哪年，缺了再决定回刷范围；看板的 PE 分位用这两个指数在表里的全部历史（见「行情看板」），所以快照能补多早就补多早，表本身的历史起点是 2015-01-01。上证指数不在 `index_weight` 里，按 `daily_basic` 当天的沪市 A 股近似；看板的上证估值卡不读这一行，改用沪深300等权 PE 作代理（与参考站一致）。
+  - `index_ew_pe`：上证指数、沪深300、创业板指的等权 PE(TTM)（正 PE 调和平均）。沪深300、创业板指的成分读 `index_weight` 当天或之前最近一期快照，超过 62 天的快照不用；`index_weight` 是 28 天一窗乘全部指数代码的表，回刷成本高，只要这两个指数的成分时在「单表历史回刷」的代码清单里填 `000300.SH, 399006.SZ`，只跑这两个代码（见「单表回刷指定代码清单」）；看板的 PE 分位用这两个指数在表里的全部历史（见「行情看板」），所以快照能补多早就补多早，表本身的历史起点是 2015-01-01。上证指数不在 `index_weight` 里，按 `daily_basic` 当天的沪市 A 股近似；看板的上证估值卡不读这一行，改用沪深300等权 PE 作代理（与参考站一致）。
   - `a_turnover_concentration`：全 A 成交额前 5% 个股的成交额占比，输入 `daily` 的 `amount`。
   - 两张表都按代码分批读 `daily_basic`、`daily`（`computed.EW_CODE_BATCH`，每批 400 个代码），每分片 31 天，起点 2015-01-01，每天 18:30 增量回看 10 天。回刷在工作台「单表历史回刷」→「派生指标」里单选或整组回刷；增量在「按表定时增量」里启用。
 - 本地开发库试跑（只用于开发库，生产在工作台）：`python -m financedb --database-url sqlite:///data/dev.sqlite3 ingest history --dataset usd_index_daily --start 2024-01-01 --end 2024-12-31`。`ingest incremental --dataset <id>` 同理。
@@ -440,6 +440,7 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 - 位置：`/operations`「单表历史回刷」卡片，选好数据表和起止日期后点「清除这些日期的数据…」。先调 `POST /ops/date-resets/preview`（只读）统计要删的行数和分片记录数（按状态分），弹窗显示；要在输入框里照抄确认词才能点「删除并重置分片」，确认词是「表 id 空格 日期」，例如 `ccass_hold 20260630`，跨多天是 `ccass_hold 20260629-20260702`。确认后调 `POST /ops/date-resets`，body `{dataset_id, start, end, fingerprint, confirm}`。
 - 权限同其他会改数据的操作（`editable_operations`）：管理员、同源 `Origin`、非演示库。
 - 范围：只开放给能「单表历史回刷」的表（`historical_table`），所以快照、当前名录、停用和不采集的表都不行；实时表（`REALTIME_DATASETS`、`RESTRICTED_REALTIME`）直接拒绝。一次最多 31 天（`date_reset.MAX_RESET_DAYS`）。
+- 总是整表清除，不按代码清：卡片里填了代码清单时按钮禁用并提示先清空；两个接口收到非空 `codes` 报 422（`JobManager._reject_reset_codes`）。
 - 删哪些行：业务表里 `date_field` 按入库规则归一化后（`event_date_column`）落在起止日期内的所有行，按天各一个事务删，`dataset_counts` 同步扣减，删到最早或最新日期时重算范围。`dataset_revisions` 修订记录不删。
 - 重置哪些分片：这张表的检查点里，参数中的日期（`date_param`、`start_param`、`end_param`，按 `date_format` 解析）和起止日期有重叠的都删，不管状态，也不管是增量还是回刷写的，包括按代码拆分的子分片（参数里带同一个日期）。按窗口分片的表，跨过这几天的整个窗口记录都会删，以后回刷到这个窗口会整窗重下，按业务键覆盖写入，不会重复。参数里没有日期的检查点不动。
 - 顺序：先删分片记录，再删行。中途失败时分片记录已经没了，下次回刷会重下整段并覆盖写入，不会出现「行没了、分片还记着完成」。
@@ -456,6 +457,18 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 3. 同一卡片、同一表和日期，点「启动回刷」。上游已经修正时这一天会 complete；上游仍然错配时这一天 failed，报「业务键冲突 N 组，超过 5 组，疑似上游成段错配代码，整片不入库」（上次整日样本里有 78 组），库里这一天保持为空。以后要重试，就再用同一日期启动回刷。
 4. 明细：把第 1 步的表换成「中央结算系统持股明细 (ccass_hold_detail)」、同一日期，点「清除这些日期的数据…」看预览。行数为 0 就不用清（明细这一天还没采到，或者已经按「名录外」失败）。行数不为 0 就照第 2 步输入 `ccass_hold_detail 20260630` 清除。明细正被采集时会提示等任务结束，等它跑完再清。明细不需要历史（2026-12-13 起），清除后不用再回刷；用户要这一天时，等汇总回刷 complete 再对明细同一日期回刷，汇总还是 failed 时明细会报「ccass_hold 的 … 标的目录尚未完整采集」，这是预期行为。
 5. 在「运行日志」里按事件名 `data.dates_cleared` 核对两次清除的 `rows_deleted` 和操作人，回刷后再查 `data.key_conflicts_rejected` 看上游是否仍然错配。
+
+## 单表回刷指定代码清单（工作台）
+
+用户 2026-12-14 提的：`index_weight` 是 `code_window`，`code_source` 是 `index_basic`，整表回刷要把几千个指数逐个按 28 天切窗跑，看板只要 `000300.SH`、`399006.SZ`。
+
+- 位置：「单表历史回刷」卡片的「指定代码清单（可选）」，逗号、换行、中文逗号或顿号分隔。不填时行为和以前完全一样。接口是 `POST /ops/jobs/history-backfill` 的可选 `codes`（字符串列表，每项也可以是分隔好的一串）。
+- 哪些表能填（`ops.backfill_code_param`）：能单表回刷，profile 有 `request.code_param` 或 `code_field`，而且请求真的按代码发：`code_window`（不写 `code_param` 时按 `ts_code`），或 `date`、`window` 写了 `request.code_param`（如 `daily` 按 `trade_date`×`ts_code`）。只有 `code_field`、没有 `code_param` 的 `date`、`window` 表（如 `repurchase`）接口按日期整批返回，填了也缩不了范围，所以不支持。`/ops/history-datasets` 每张表带 `code_list`：`{param}` 或 `{reason}`，页面据此启用输入框或写明原因并禁用。整组回刷不能填。
+- 校验（`ops.parse_backfill_codes`，页面同样校验）：去空白、转大写、去重；最多 200 个（`BACKFILL_CODE_LIMIT`）；每个只能是字母、数字和 `. _ -`，32 字以内；profile 有 `fixed_codes` 或 `code_pattern` 的还要落在里面。不核对是否在 `code_source` 名录里（依赖表在同一任务里才同步），名录外的代码在 `empty_verified_code_window` 判定里不算已核验。不支持的表、整组回刷、格式不对都报 422，页面不发请求。
+- 采集：任务记 `job.codes`，`_run_job` 传 `run_ingestion(dataset_codes={表: 代码})`。只有被选的表按这些代码规划分片，依赖表（`index_basic`）照常整表跑。`dataset_codes` 只能用于指定日期的历史采集（增量、`recent_history`、和全局 `codes` 同时用都报错），有它时不做成分名单刷新（`membership_refresh`）。
+- 检查点：分片 id 本来就含代码参数，所以只写这些代码的分片，不会有「整表完成」的标记；之后的整表回刷或增量照样规划全部代码，只跳过这几个代码已完成的窗口。按日期表（`daily`）按代码跑出来的 `{trade_date, ts_code}` 分片和整日分片 `{trade_date}` 是两个 id，整表回刷仍会重下整日。
+- 进度和日志：计划分片数是「代码数 × 窗口数」；卡片多一行「代码清单」；任务名写「单表历史回刷 · 表（仅 A、B）」，超过 3 个写「等 N 个代码」；`job.started` 的 `detail.codes` 是完整清单。停止或中断后 message 多一句「续跑时填同一代码清单」，用同一日期和同一清单再提交就跳过已完成分片。
+- 测试见 `tests/test_backfill_code_list.py`。
 
 ## 经验
 
@@ -527,7 +540,7 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 1. 部署 main，在部署配置里加新的环境开关（实时表开关默认关，例如 `FINANCEDB_GLOBAL_QUOTE_REALTIME`、`FINANCEDB_SECTOR_FLOW_REALTIME`），一次重启所有受影响的进程。
 2. 工作台实时面板手动刷新一次，确认新实时表 complete。
 3. 修复类回刷：在「单表历史回刷」里先回上游、再回依赖（例如 `dc_concept` → `dc_concept_cons`），回刷后在「运行日志」按新事件名核对。用户说不要历史的表（`ccass_hold_detail`）不列回刷，只写「可选：按需单表回刷」。
-4. 新表回刷：上游表 → 派生表；`index_weight`、`index_daily` 这类贵的表先在工作台核对已入库范围，缺了再回刷。
+4. 新表回刷：上游表 → 派生表；`index_weight`、`index_daily` 这类贵的表先在工作台核对已入库范围，缺了再回刷，只需要几个代码时填代码清单。
 5. 「按表定时增量」里启用新表。
 6. 开放站点 `/admin/users` 给对应账号勾选新表（`lingwu`、看板账号），整体替换，保留已勾的表。
 7. 看板部署后看 `/api/status`：授权、`min_date`、`max_date`、`first_day`、`gaps`、`head_error`。

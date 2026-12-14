@@ -366,6 +366,11 @@
               <button class="primary" id="history-backfill-submit" type="submit" disabled>启动回刷</button>
               <button class="button danger" id="date-reset-open" type="button" disabled>清除这些日期的数据…</button>
             </div>
+            <label class="history-backfill-codes">指定代码清单（可选）
+              <textarea id="history-backfill-codes" name="codes" rows="2" autocomplete="off" spellcheck="false" disabled
+                aria-describedby="history-backfill-codes-hint" placeholder="例如 000300.SH, 399006.SZ（逗号或换行分隔）"></textarea>
+            </label>
+            <p id="history-backfill-codes-hint" class="muted fine">先选择数据表。不填时回刷整张表。</p>
           </form>
           <dialog id="date-reset-confirm" class="confirm-dialog" aria-labelledby="date-reset-confirm-heading">
             <form method="dialog" id="date-reset-form">

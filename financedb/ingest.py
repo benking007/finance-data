@@ -3104,12 +3104,14 @@ def run_ingestion(
     scheduled_snapshot_after: Mapping[str, datetime] | None = None,
     dataset_gate: Callable[[str, Cancelled], ContextManager[tuple[str, str] | None]] | None = None,
     settings: Mapping[str, int] | None = None,
+    dataset_codes: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Run ready datasets by category and commit each dataset in plan order.
 
     ``dataset_gate`` wraps each table; it yields ``None`` to run it, or a ``(status, message)``
     pair to record that table without collecting it. ``settings`` is the resolved ``ops_settings``
-    snapshot the job started with.
+    snapshot the job started with. ``dataset_codes`` limits the named history tables to those codes
+    while their dependencies still run in full.
     """
     settings = settings or ops_settings.resolve()
     if mode not in ("sample", "history", "incremental"):
@@ -3122,6 +3124,9 @@ def run_ingestion(
             raise WorkbenchOnly(owner)
     if recent_history and mode != "history":
         raise ValueError("最近一年回补仅支持历史采集")
+    dataset_codes = {key: list(dict.fromkeys(values)) for key, values in (dataset_codes or {}).items() if values}
+    if dataset_codes and (mode != "history" or codes or recent_history):
+        raise ValueError("按表指定代码仅支持指定日期范围的历史采集")
     start_date = _date(start) if start else None
     end_date = _date(end) if end else None
     clock = datetime.now(SHANGHAI)
@@ -3157,7 +3162,8 @@ def run_ingestion(
         profiles = {key: profile_for_mode(profile, mode, codes=unique_codes) for key, profile in profiles.items()}
     scope = f"incremental:{today.isoformat()}" if mode == "incremental" else "history"
     current_data_day = history_policy_today or today
-    membership_refresh = (mode != "sample" and not unique_codes and max_partitions is None and auditor is None
+    membership_refresh = (mode != "sample" and not unique_codes and not dataset_codes
+                          and max_partitions is None and auditor is None
                           and (recent_history or (start_date is None and end_date is None)))
     refresh_profile = profiles.get(refresh_dataset, {}) if refresh_dataset else {}
     membership_refresh_source = None
@@ -3417,7 +3423,7 @@ def run_ingestion(
                     store, profile, mode=mode, today=planning_day,
                     start=None if (recent_history and dataset_id in CALENDAR_DATASETS
                                    or refresh_dataset and dataset_id != refresh_dataset) else start_date,
-                    end=planning_end, codes=unique_codes, current_time=clock.time(),
+                    end=planning_end, codes=dataset_codes.get(dataset_id, unique_codes), current_time=clock.time(),
                     universe=verified_universe, dated_universe=verified_date_universe, report_size=meter.set_planned,
                     allow_range_probes=max_partitions is None,
                 )
