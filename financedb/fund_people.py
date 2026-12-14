@@ -29,6 +29,8 @@ MISSING = {"", "-", "--", "---", "—"}
 
 def _get(client, dataset_id, url, cancelled, *, limit=8_000_000, **kwargs):
     response = client._send(dataset_id, "GET", url, cancelled=cancelled, follow_redirects=False, **kwargs)
+    if response.status_code == 404 and url != INDEX:
+        raise IngestError("该基金页面或公告原件不存在（HTTP 404）")
     _require(response, "东方财富基金")
     if not 0 < len(response.content) <= limit:
         raise IngestError("东方财富基金响应为空或超出大小限制")
@@ -74,6 +76,9 @@ class _FundPage(_Page):
             raise IngestError("基金页面表格不完整")
 
     def handle_starttag(self, tag, attrs):
+        if self.table_start is not None and ((tag == "tr" and self._in_row)
+                                             or (tag in {"td", "th"} and self._in_cell)):
+            raise IngestError("基金页面表格行或单元格未闭合")
         super().handle_starttag(tag, attrs)
         if tag == "h4":
             self.heading = []
@@ -88,6 +93,9 @@ class _FundPage(_Page):
             self.heading.append(data)
 
     def handle_endtag(self, tag):
+        if self.table_start is not None and ((tag == "table" and self._in_row)
+                                             or (tag == "tr" and self._in_cell)):
+            raise IngestError("基金页面表格行或单元格未闭合")
         super().handle_endtag(tag)
         if tag == "h4" and self.heading is not None:
             self.sections.append((_compact("".join(self.heading)), []))
@@ -246,9 +254,8 @@ def _peer_returns(document, code, today):
     if _script_value(document, "fS_code") != code:
         raise IngestError("同类曲线基金代码不符")
     curves = _script_value(document, "Data_grandTotal")
-    if (not isinstance(curves, list) or len(curves) < 2 or not isinstance(curves[1], dict)
-            or curves[1].get("name") != "同类平均" or not isinstance(curves[0], dict)
-            or curves[0].get("name") == "同类平均"):
+    if (not isinstance(curves, list) or not all(isinstance(curve, dict) for curve in curves)
+            or [i for i, curve in enumerate(curves) if curve.get("name") == "同类平均"] != [1]):
         raise IngestError("无法确认同类平均曲线")
     fund, peer = (_curve(curve, today) for curve in curves[:2])
     end = max(fund)
