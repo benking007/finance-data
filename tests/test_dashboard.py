@@ -554,7 +554,9 @@ class DashboardServiceTest(unittest.TestCase):
                              {"placeholder": True, "reason": "看板账号未授权 rt_sector_flow"})
 
     def test_live_flow_uses_only_one_persisted_round_not_old_boards_or_their_price_change(self):
-        now = datetime.now(timezone.utc)
+        # The fixture's quote has microseconds; f124 is in whole seconds. The new
+        # quote must be later even when this test starts in the same second.
+        now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
         items = [{"f12": "BK0428", "f14": "电力", "f62": -1e8, "f184": -2, "f3": 8,
                   "f124": int(now.timestamp())},
                  {"f12": "BK0427", "f14": "板块甲", "f62": 3e8, "f184": 5, "f3": -4,
