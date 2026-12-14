@@ -78,9 +78,10 @@ assert.deepEqual(daily.spark, [90,97]);
     reply(requests.length - 1, stamp, price);
     await promise;
   }
-  await tick('20261214102059', 105);
+  await tick('20261214102059', 105); // A lagging replica: ignored, still live.
   assert.equal(feed.current(daily).price, 101);
-  assert.equal(feed.current(daily).fresh, false);
+  assert.equal(feed.current(daily).fresh, true);
+  assert.deepEqual(events, [['sse', 0]]);
   await tick('20261214102100', 106); // Same minute-resolution stamp, new price: a newer tick.
   assert.equal(feed.current(daily).price, 106);
   assert.equal(feed.current(daily).fresh, true);
@@ -94,6 +95,13 @@ assert.deepEqual(daily.spark, [90,97]);
   await tick('20261214102101', 102);
   assert.equal(feed.current(daily).fresh, false);
   await tick('20261214102502', 105);
+  await tick('20261214102501', 104);
+  assert.equal(feed.current(daily).price, 105);
+  assert.equal(feed.current(daily).fresh, true);
+  Date.now = () => Date.parse('2026-12-14T02:29:10Z');
+  await tick('20261214102501', 104); // Only lagging replies, and the shown quote has aged out.
+  assert.equal(feed.current(daily).price, 105);
+  assert.equal(feed.current(daily).fresh, false);
   // Opened after the last print went stale (lunch break, after the close): shown, not marked live.
   const lunch = createFeed(() => {});
   const lunchPoll = lunch.refresh();

@@ -114,8 +114,11 @@ const marketQuotes = (() => {
 
     function accept(id, q) {
       const old = latest[id], now = Date.now();
-      if (!q || q.time > now + FUTURE_TOLERANCE || (old && q.time < old.time)) {
-        if (old?.fresh) {
+      // Tencent answers from replicas that can lag one tick behind. An older reply is ignored rather than
+      // taken as a lost feed; the shown quote only stops being live once it is itself too old.
+      const older = q && old && q.time < old.time;
+      if (!q || q.time > now + FUTURE_TOLERANCE || older) {
+        if (old?.fresh && (!older || now - old.time > MAX_AGE)) {
           old.fresh = false;
           update(id, 0);
         }
