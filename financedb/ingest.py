@@ -983,7 +983,7 @@ def plan_partitions(
         periods = _dates(store, request, start, end, mode)
         date_source = request.get("date_code_source")
         selected = codes
-        if request.get("code_source") and not date_source:
+        if (request.get("code_source") or (selected and request.get("code_pattern"))) and not date_source:
             selected = _codes(store, request, codes, mode, universe)
         if use_probes and unit == "day" and not date_source:
             daily = (Partition({date_param: _format_date(datetime.combine(day, time_of_day.min), fmt)},
@@ -1044,7 +1044,8 @@ def plan_partitions(
         else (list(codes) if codes and request.get("code_param") else [None])
     )
     lifetimes = {}
-    if strategy == "code_window" and request.get("code_source"):
+    # Listing dates do not bound a fund's life, especially late announcements.
+    if strategy == "code_window" and request.get("code_source") and not profile.get("fund_module"):
         lookup = getattr(store, "instrument_lifetimes", None)
         if lookup:
             lifetimes = lookup(request["code_source"])
@@ -2218,7 +2219,11 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     _check_cancelled(cancelled)
     if profile.get("fund_module"):
         map_subjects(profile, raw)
-    if profile.get("replace_snapshot") and not raw:
+    if profile.get("versioned_snapshot"):
+        versions = {(r.get("observed_date"), r.get("snapshot_id")) for r in raw}
+        if len(versions) != 1 or not all(next(iter(versions))):
+            raise IngestError("单基金快照缺少完整的同日同版本观测组")
+    if (profile.get("replace_snapshot") or (profile.get("fund_module") and request["strategy"] == "code_snapshot")) and not raw:
         raise IngestError("基金快照没有可核验的完整结果，保留上一批")
     warnings = getattr(raw, "warnings", ())
     capped = bool(cap and len(raw) >= cap and not paginated)
@@ -2448,7 +2453,7 @@ class _DatasetPull:
             else:
                 codes = self._stored(self.store.instrument_codes, self.meter.dataset_id)
             done = any(code.strip() for code in codes)
-            if not done:
+            if not done and not self.profile.get("replace_snapshot"):
                 self._stored(self.store.commit_partition, self.profile, partition_id, partition.params, [],
                              status="failed", message="名录检查点缺少可用标的，需重新同步")
         known_data = False
@@ -3350,6 +3355,9 @@ def run_ingestion(
     def membership_counts(source):
         source_profile = profiles[source]
         verified_universe(source)
+        if "count" not in source_profile["fields"]:
+            # A fund directory does not specify the number of disclosed industries.
+            return {}
         counts = defaultdict(set)
         page_size = source_profile.get("row_limit") or 5000
         cursor = None

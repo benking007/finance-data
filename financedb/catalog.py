@@ -107,13 +107,15 @@ def load_profiles() -> dict[str, dict]:
             for profile in json.loads(path.read_text(encoding="utf-8"))["profiles"]:
                 if profile.get("provider") != "official":
                     raise ValueError(f"基金第三方数据集必须走 OfficialClient：{profile['id']}")
-                profile.update(fund_review=True, fund_module=module)
+                profile.update(fund_review=True, fund_module=module, category="公募基金（第三方）")
                 request = profile["request"]
                 request["code_source"] = "fund_basic"
                 if profile["id"] == "fund_money_income":
                     request["code_source_filters"] = {"fund_type": ["货币型", "货币市场型"]}
-                if request["strategy"] in ("snapshot", "code_snapshot"):
-                    profile["replace_snapshot"] = True
+                if request["strategy"] == "snapshot":
+                    profile.update(replace_snapshot=True, retention="current_entity")
+                elif request["strategy"] == "code_snapshot" and "snapshot_id" in profile["key"]:
+                    profile["versioned_snapshot"] = True
                 payload["profiles"].append(profile)
     _fund_settings(payload["profiles"])
     profiles = {}

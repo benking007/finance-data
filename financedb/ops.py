@@ -189,11 +189,12 @@ def history_backfill_tree(profiles, inventory):
                     yield {"title": node["title"], "children": children}
 
     tree = list(available(inventory["tree"]))
-    for provider in ("official", "computed"):
+    for provider in ("official", "computed", "fund_module"):
         group = [
             leaf(dataset_id)
             for dataset_id in dataset_order(profiles)
-            if profiles[dataset_id].get("provider") == provider and historical_table(profiles[dataset_id])
+            if ("fund_module" if profiles[dataset_id].get("fund_module") else profiles[dataset_id].get("provider"))
+            == provider and historical_table(profiles[dataset_id])
         ]
         if group:
             node = {"title": profiles[group[0]["dataset_id"]]["category"], "children": group}
@@ -207,7 +208,8 @@ def history_group_datasets(profiles, group):
     if group not in HISTORY_BACKFILL_GROUPS:
         return []
     return [dataset_id for dataset_id in dataset_order(profiles)
-            if profiles[dataset_id].get("provider") == group and historical_table(profiles[dataset_id])]
+            if profiles[dataset_id].get("provider") == group and not profiles[dataset_id].get("fund_module")
+            and historical_table(profiles[dataset_id])]
 
 
 def dataset_order(dataset_ids):

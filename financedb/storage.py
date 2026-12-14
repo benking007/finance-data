@@ -829,36 +829,22 @@ class Store:
         return {**batch, "params": params}
 
     def _replace_fund_snapshot(self, conn, table, profile, params, current, status):
-        """Replace a complete snapshot (global or one fund) with its checkpoint."""
-        strategy = profile["request"]["strategy"]
+        """Only whole-market, current-only snapshots delete vanished entries."""
         rows = [values for _, values in current.values()]
         if not rows or status != "complete":
             raise BusinessFieldError("基金快照未核验完整非空响应，保留上一批")
-        filters = []
-        if strategy == "code_snapshot":
-            code = params.get("ts_code")
-            if not code or set(params) != {"ts_code"} or any(row["ts_code"] != code for row in rows):
-                raise BusinessFieldError("单基金快照代码不一致")
-            filters.append(table.c.ts_code == code)
-        elif strategy != "snapshot" or params:
-            raise BusinessFieldError("仅允许整表或单基金完整快照替换")
+        if profile["request"]["strategy"] != "snapshot" or params:
+            raise BusinessFieldError("仅允许整表完整快照替换")
         totals = self._lock_totals(conn, table.name)
         field = profile.get("date_field")
-        if "observed_at" in table.c:
-            stamps = {row.get("observed_at") for row in rows}
-            previous = conn.scalar(select(func.max(table.c.observed_at)).where(*filters))
-            if len(stamps) != 1 or not all(stamps) or (previous and previous > next(iter(stamps))):
-                raise BusinessFieldError("基金快照批次混杂、缺失或早于已保存批次")
-        old_dates = list(conn.scalars(select(table.c[field]).where(*filters))) if filters else []
-        conn.execute(table.delete().where(*filters))
+        stamps = {row.get(field) for row in rows}
+        previous = conn.scalar(select(func.max(table.c[field])))
+        if len(stamps) != 1 or not all(stamps) or (previous and previous > next(iter(stamps))):
+            raise BusinessFieldError("基金快照批次混杂、缺失或早于已保存批次")
+        conn.execute(table.delete())
         self._insert_rows(conn, table, rows)
-        if not filters:
-            totals.update(conn.execute(self.business_summary(table)).mappings().one())
-            self._upsert(conn, dataset_counts, [totals], ["row_count", "min_date", "max_date"])
-        else:
-            changes = [(normalize_date(day), "") for day in old_dates]
-            changes.extend(("", normalize_date(row[field])) for row in rows)
-            self._update_totals(conn, table, totals, len(rows) - len(old_dates), changes)
+        totals.update(conn.execute(self.business_summary(table)).mappings().one())
+        self._upsert(conn, dataset_counts, [totals], ["row_count", "min_date", "max_date"])
 
     def complete_verified_code_scope(self, profile, checkpoint, detail):
         """Advance a saved sample after its code shards have been verified."""

@@ -8,11 +8,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import httpx
+
 from financedb.catalog import load_profiles, public_profiles
 from financedb.computed import ComputedClient
 from financedb.fund_identity import master_roles, require_role
 from financedb.ingest import IngestError, Partition, _grid, _partition_id, run_ingestion, snapshot_scope_for
-from financedb.ops import full_offline_member, historical_table, parse_backfill_codes
+from financedb.official_sources import OfficialClient, RoutingClient
+from financedb.ops import full_offline_member, historical_table, history_backfill_tree, parse_backfill_codes
 from financedb.public_query import PublicQuery, PublicQueryError
 from financedb.storage import Store
 from financedb.web import grantable_datasets
@@ -83,6 +86,101 @@ class FundIntegrationTest(unittest.TestCase):
         self.assertEqual(require_role(money, "000003.OF"), "000003.OF")
         with self.assertRaises(IngestError):
             master_roles(self.store, p, DAY + timedelta(days=1))
+
+    def test_protected_single_code_requests_never_send_on_ambiguity(self):
+        self.master([dict(ts_code=CODE, market="O", fund_type="货币型"),
+                     dict(ts_code="000001.SZ", market="E", fund_type="股票型"),
+                     dict(ts_code="000002.OF", market="E", fund_type="货币型"),
+                     dict(ts_code="000003.OF", market="O", fund_type="股票型")])
+        query = Mock(return_value=[])
+        for key, p in self.profiles.items():
+            if not p.get("fund_module") or p["request"]["strategy"] == "snapshot":
+                continue
+            for code in (CODE, "000001.SZ", "000002.OF", "000009.OF"):
+                with self.subTest(key=key, code=code):
+                    report = self.pull(key, query, mode="history", start="20240301", end="20240303",
+                                       dataset_codes={key: [code]})
+                    self.assertNotEqual(report["status"], "complete", report)
+                    self.assertFalse(self.store.list_partitions(key))
+        report = self.pull("fund_money_income", query, mode="history", start="20240301", end="20240303",
+                           codes=["000003.OF"])
+        self.assertNotEqual(report["status"], "complete")
+        query.assert_not_called()
+
+    def test_explicit_and_automatic_money_through_routing_client(self):
+        key = "fund_money_income"
+        self.master([dict(ts_code=CODE, market="O", fund_type="货币型"),
+                     dict(ts_code="000002.SZ", market="E", fund_type="货币市场型"),
+                     dict(ts_code="000003.OF", market="O", fund_type="股票型")])
+        codes = []
+
+        def handle(req):
+            codes.append(req.url.params["fundCode"])
+            return httpx.Response(200, json={"Data": {"LSJZList": [
+                {"FSRQ": "2024-03-02", "DWJZ": "0.02", "LJJZ": "1.23%"}]}, "TotalCount": 1, "ErrCode": 0})
+
+        with RoutingClient(official=OfficialClient(transport=httpx.MockTransport(handle), min_interval=0)) as client:
+            for chosen in ([CODE], []):
+                result = run_ingestion(self.store, self.profiles, [key], client=client, mode="history", today=DAY,
+                                       start="20240301", end="20240303", dataset_codes={key: chosen})
+                self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(codes, ["000001", "000002"])
+        self.assertEqual(self.store.instrument_codes(key), [CODE, "000002.SZ"])
+        self.assertEqual({r["yield_7d_pct"] for r in self.store.scan_rows(key, ("yield_7d_pct",))}, {"1.23"})
+        groups = history_backfill_tree(self.profiles, {"entries": [], "tree": []})
+        group, = [g for g in groups if g["title"] == "公募基金（第三方）"]
+        self.assertIn(key, {row["dataset_id"] for row in group["children"]})
+        self.assertNotIn("group", group)
+
+    def test_six_digit_batch_joins_atomically_no_stale_subjects(self):
+        self.master([dict(ts_code=CODE, market="O"), dict(ts_code="000002.SZ", market="E")])
+        for key in ("fund_purchase_status", "fund_classification"):
+            def batch(*raw_codes):
+                return [dict(fund_code=raw, observed_at="2024-03-31T10:30:00.000000+08:00", name="示例基金")
+                        for raw in raw_codes]
+            for rows, success, expected in [
+                (batch("000001", "000002"), True, [CODE, "000002.SZ"]),
+                (batch("000002", "000003"), False, [CODE, "000002.SZ"]),
+                ([], False, [CODE, "000002.SZ"]),
+                ([*batch("000001"), dict(batch("000002")[0], observed_at="2024-03-31T11:30:00.000000+08:00")],
+                 False, [CODE, "000002.SZ"]),
+                (batch("000002"), True, ["000002.SZ"]),
+            ]:
+                report = self.pull(key, Mock(return_value=rows), refresh_dataset=key)
+                self.assertEqual(report["status"] == "complete", success, report)
+                self.assertEqual(self.store.instrument_codes(key), expected)
+                self.assertEqual(self.store.row_count(key), len(expected))
+
+    def test_team_same_day_versions_are_not_union_or_last_writer_wins(self):
+        key = "fund_manager_tenure"
+        self.master([dict(ts_code="009999.OF", market="O")])
+        document = """<title>样本(009999)</title><table>
+        <tr><th>起始期</th><th>截止期</th><th>基金经理</th><th>任职期间</th><th>任职回报(%)</th></tr>
+        <tr><td>2023-12-29</td><td>至今</td><td>甲、乙</td><td>94天</td><td>-2.35%</td></tr></table>"""
+        for text in (document, document, document.replace("甲、乙", "丙")):
+            transport = httpx.MockTransport(lambda request: httpx.Response(200, text=text))
+            with OfficialClient(transport=transport, min_interval=0) as client:
+                result = self.pull(key, client.query, refresh_dataset=key)
+                self.assertEqual(result["status"], "complete", result)
+        versions = {row["snapshot_id"] for row in self.store.scan_rows(key, ("snapshot_id",))}
+        self.assertEqual(len(versions), 2)
+        self.assertEqual(self.store.row_count(key), 2)
+
+    def test_industry_membership_has_no_roster_count_and_replaces_per_code(self):
+        key = "fund_industry_allocation"
+        self.master([dict(ts_code=CODE, market="O")])
+        for codes in (["A", "B"], ["C"]):
+            rows = [dict(ts_code=CODE, con_code=code, industry_name="示例", end_date="2023-12-31",
+                         nav_ratio_pct="10") for code in codes]
+            # Refresh also refreshes the fund master; simulate all six responses.
+            def query(profile, params, **kw):
+                if profile["id"] == "fund_basic":
+                    return [dict(ts_code=CODE, **params)] if params == {"status": "L", "market": "O"} else []
+                return rows
+            result = self.pull(key, query, refresh_dataset=key)
+            self.assertEqual(result["status"], "complete", result)
+            self.assertEqual(sorted(r["con_code"] for r in self.store.scan_rows(key, ("con_code",))), codes)
+        self.assertIn(CODE, self.store.current_membership_observations(key, [CODE]))
 
     def test_otc_complete_page_walk_then_filter_and_resume(self):
         profile = self.profiles[OTC]
