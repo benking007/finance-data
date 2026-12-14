@@ -49,9 +49,9 @@ PR #2，合并提交 `06628736`。
 
 `fred_us_series` 的序列号是 `MTSR133FMS`、`MTSO133FMS`、`MTSDS133FMS`、`GFDEBTN`、`CIVPART`、`AHETPI`、`INDPRO`、`UMCSENT`、`MORTGAGE30US`、`CSUSHPINSA`、`BOPGSTB`、`IEABC`、`NFCI`、`DTWEXBGS`、`BAMLC0A0CM`、`BAMLH0A0HYM2`。`MORTGAGE30US` 按周保留。`AHETPI` 和 `INDPRO` 存同比，同时保留原始水平。同比 `value` 入库前量化到 18 位小数，列仍是 `DECIMAL(45, 18)`；`raw_value` 不量化。ICE 两条是 `BAMLC0A0CM` 和 `BAMLH0A0HYM2`，单位百分点。
 
-`eia_weekly_petroleum` 是 `WCESTUS1`、`WGTSTUS1`、`WPULEUS3`，不含库欣现货 `RWTC`。`eia_monthly_supply` 是 `MCRFPUS2`（千桶/日）和八个致密油产区的已实现月份；预测月不入库。
+`eia_weekly_petroleum` 是 `WCESTUS1`、`WGTSTUS1`、`WPULEUS3`，不含库欣现货 `RWTC`。库欣 `RWTC` 2026-12-14 起不迁，见 [migration.md](migration.md)。`eia_monthly_supply` 是 `MCRFPUS2`（千桶/日）和八个致密油产区的已实现月份；预测月不入库。
 
-统计局、财政部、央行这几张的历史下界是 `2016-01-01`。`cn_bop_bpm6` 的增量窗口是 800 天，更早的修订要重跑历史。`cn_cfets_valuation` 按日取最新已披露子集，最多约 10 个交易日，不逐年回补；子集是货币网每天第一页的 1000 只（全量约 4.6 万只），上游只能回查约 3 个月。
+统计局、财政部、央行这几张的历史下界是 `2016-01-01`。`cn_bop_bpm6` 的增量窗口是 800 天，更早的修订要重跑历史。`cn_cfets_valuation` 按日取最新已披露子集，最多约 10 个交易日，不逐年回补；子集是货币网每天第一页的 1000 只（全量约 4.6 万只），上游只能回查约 3 个月。这是债券估值，不是货币网汇率中间价原文；中间价原文 2026-12-14 起不迁，见 [migration.md](migration.md)。
 
 ## 第三批
 
@@ -62,7 +62,7 @@ PR #2，合并提交 `06628736`。
 | `ecb_key_rate` | ECB 三大政策利率。只存公布日，不前向填充 |
 | `ecb_yield_curve` | 欧元区国债曲线，AAA 与全部国家，六个期限 |
 | `ecb_fx` | 1 欧元兑 20 个仍在公布的货币 |
-| `bis_policy_rate` | BIS 政策利率。名单冻结，欧元区只用 `XM` |
+| `bis_policy_rate` | BIS 政策利率。名单冻结，欧元区只用 `XM`。不是有效汇率；有效汇率 2026-12-14 起不迁，见 [migration.md](migration.md) |
 | `fed_h6_money` | H.6 货币存量。`value` 不乘 `multiplier` |
 | `fed_h10_fx` | H.10 汇率。报价方向按文件原样 |
 | `cftc_futures_cot` | 同一 CFTC 资源里除黄金以外的期货分类持仓 |
