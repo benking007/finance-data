@@ -5,7 +5,7 @@ description: 改 finance-data 的采集、表、运营页、公开 API 或做 fi
 
 # finance-data
 
-改采集、表、运营页、公开 API，或把 fin-data 的数据迁进来时，先读本文件。表清单在 [datasets.md](datasets.md)。历史导入和还不能下线的上游在 [migration.md](migration.md)。踩过的坑和通用做法在文末「经验」。
+改采集、表、运营页、公开 API，或把 fin-data 的数据迁进来时，先读本文件。表清单在 [datasets.md](datasets.md)。历史导入，以及 2026-12-14 起不再迁移、fin-data 可以整体下线的范围，在 [migration.md](migration.md)。踩过的坑和通用做法在文末「经验」。
 
 ## 硬规则
 
@@ -289,9 +289,11 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 从本机 SQLite 导出一次性灌入，不连接 fin-data 进程，也不写采集检查点。目标表必须是空的。导入后的增量仍从官方源抓。源表、跳过项和命令见 [migration.md](migration.md)。
 
-## 还不能下线 fin-data
+## fin-data 可以整体下线
 
-下面这些独立上游还没有采集器，fin-data 不能关。迁完或明确停用后再关。清单见 [migration.md](migration.md)。
+用户 2026-12-14 决定：还没迁进本库的部分不再迁移，fin-data 可以整体下线。原先「还不能下线」的 8 个独立上游（华证 ESG、BIS 有效汇率、SIA/WSTS、德国 10 年实际利率、库欣 `RWTC`、问财宏观、OECD CLI、货币网汇率中间价原文），以及题材、情绪、ASPD、策略、快照、简报等留在 fin-data 的部分，都改为不迁。已迁入并在本库采集的表保持原样。
+
+下线动作在 fin-data / ai-agent-platform 侧由人执行。本仓库的 agent 不关生产任务，不连生产库。清单见 [migration.md](migration.md)。
 
 ## 采集行为
 
@@ -540,4 +542,4 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 
 ## 习惯
 
-每完成一批接入，更新 [datasets.md](datasets.md) 的表清单（含历史起点和增量时间）和 [migration.md](migration.md) 的未迁范围，PR 描述写好「部署后」的工作台和开放站点步骤，等用户明确同意后再合并进 main。
+每完成一批接入，更新 [datasets.md](datasets.md) 的表清单（含历史起点和增量时间）和 [migration.md](migration.md) 的不迁范围，PR 描述写好「部署后」的工作台和开放站点步骤，等用户明确同意后再合并进 main。2026-12-14 起，还没迁进本库的 fin-data 部分不再开新的迁移，见 migration.md。
