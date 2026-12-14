@@ -4,7 +4,7 @@ from calendar import monthrange
 from datetime import datetime, time, timedelta
 
 from .catalog import retention_policy
-from .ingest import SHANGHAI, SNAPSHOT_RELEASE_TIMES, incremental_release_times, profile_for_mode
+from .ingest import SHANGHAI, SNAPSHOT_RELEASE_TIMES, incremental_release_times, presumed_closed, profile_for_mode
 
 
 DEFAULT_POLL_TIME = time(21, 30)
@@ -71,7 +71,8 @@ def table_schedule_target(now, clock, policy, *, next_run=False, session_open=No
     """Return the next future schedule target, or the most recent due target.
 
     session_open(calendar, exchange, day) may report a known opening or closure.
-    Unknown dates keep their normal polling slot.
+    Unknown dates keep their normal polling slot, except unsynced weekends of
+    the mainland calendar (ingest.presumed_closed).
     """
     local_now = now.astimezone(SHANGHAI)
     target_clock = time.fromisoformat(clock)
@@ -95,7 +96,10 @@ def table_schedule_target(now, clock, policy, *, next_run=False, session_open=No
         # A matching local calendar can span weekends or extended holidays.
         for _ in range(370):
             market_day = target_day - market_offset
-            if session_open(policy["calendar"], policy["exchange"], market_day) is not False:
+            status = session_open(policy["calendar"], policy["exchange"], market_day)
+            if status is None and presumed_closed(policy["calendar"], market_day):
+                status = False
+            if status is not False:
                 break
             target_day += direction * DAY
         else:
