@@ -54,6 +54,9 @@ const statuses = {
 };
 
 const DATE_RESET_MAX_DAYS = 31;
+const BACKFILL_CODE_LIMIT = 200;
+const BACKFILL_CODE_PATTERN = /^[0-9A-Z][0-9A-Z._-]{0,31}$/;
+const BACKFILL_CODE_SEPARATORS = /[\s,，、;；]+/;
 
 function node(tag, content, className) {
   const result = document.createElement(tag);
@@ -1130,7 +1133,35 @@ async function loadHistoryDatasets() {
   }
 }
 
+function parseBackfillCodes(text) {
+  const codes = [...new Set(text.split(BACKFILL_CODE_SEPARATORS).filter(Boolean).map((code) => code.toUpperCase()))];
+  const invalid = codes.filter((code) => !BACKFILL_CODE_PATTERN.test(code));
+  if (invalid.length) {
+    return {codes, error: `代码格式不正确：${invalid.slice(0, 5).join("、")}（只能含字母、数字和 . _ -，例如 000300.SH）`};
+  }
+  if (codes.length > BACKFILL_CODE_LIMIT) {
+    return {codes, error: `代码清单最多 ${BACKFILL_CODE_LIMIT} 个，当前 ${codes.length} 个。`};
+  }
+  return {codes, error: ""};
+}
+
+function updateBackfillCodeInput() {
+  const input = element("history-backfill-codes");
+  const hint = element("history-backfill-codes-hint");
+  const table = app.historyTable;
+  const support = table?.code_list;
+  const reason = !table ? "先选择数据表。" : table.group ? "整组回刷不能指定代码，请单选一张数据表。"
+    : support?.param ? "" : `${support?.reason || "该表不支持指定代码"}。`;
+  input.disabled = Boolean(reason) || Boolean(app.config?.demo);
+  const parsed = reason ? {codes: [], error: ""} : parseBackfillCodes(input.value);
+  feedback(hint, reason ? `${reason}不填时回刷整张表。` : parsed.error
+    || (parsed.codes.length ? `只回刷 ${number.format(parsed.codes.length)} 个代码（按 ${support.param} 请求），其他代码的分片不受影响；续跑时填同一清单。`
+      : `可填 ${support.param}，逗号或换行分隔；不填时回刷整张表。`), Boolean(parsed.error));
+  return {...parsed, active: !reason && parsed.codes.length > 0};
+}
+
 function updateHistoryBackfillControls() {
+  const codeList = updateBackfillCodeInput();
   const start = element("history-backfill-start");
   const end = element("history-backfill-end");
   const today = beijingDate.format(new Date());
@@ -1140,14 +1171,15 @@ function updateHistoryBackfillControls() {
   const invalidRange = dates && (start.value > end.value || end.value > today);
   const blocked = app.ops ? jobBlockedReason(app.ops, "backfill") : "";
   const submit = element("history-backfill-submit");
-  submit.disabled = !app.ops || Boolean(blocked || invalidRange) || !app.historyTable || !dates;
-  submit.title = blocked;
+  submit.disabled = !app.ops || Boolean(blocked || invalidRange || codeList.error) || !app.historyTable || !dates;
+  submit.title = blocked || codeList.error;
   const reset = element("date-reset-open");
   const days = dates ? (Date.parse(end.value) - Date.parse(start.value)) / 86400000 + 1 : 0;
   reset.hidden = Boolean(app.config?.demo);
   reset.disabled = !app.ops || !databaseReady(app.ops) || !app.historyTable?.dataset_id || !dates
-    || invalidRange || days > DATE_RESET_MAX_DAYS;
-  reset.title = days > DATE_RESET_MAX_DAYS ? `一次最多清除 ${DATE_RESET_MAX_DAYS} 天` : "";
+    || invalidRange || days > DATE_RESET_MAX_DAYS || codeList.active;
+  reset.title = codeList.active ? "清除日期数据会删除整张表这些日期的全部代码，请先清空代码清单"
+    : days > DATE_RESET_MAX_DAYS ? `一次最多清除 ${DATE_RESET_MAX_DAYS} 天` : "";
   const active = jobActive(app.ops?.history_backfill?.status);
   const rangeMessage = start.value > end.value ? "结束日期需晚于或等于开始日期。" : "结束日期不能晚于北京时间今天。";
   element("history-backfill-blocked").textContent = active || !app.historyTree?.length ? ""
@@ -1214,7 +1246,9 @@ function renderHistoryBackfill(state) {
   const table = job.group ? `${job.title} · ${number.format(job.group_datasets?.length || 0)} 张表`
     : historyTableLabel(findHistoryTable(app.historyTree, job.dataset_id)) || job.dataset_id;
   kv(element("history-backfill-metadata"), [
-    [job.group ? "分组" : "数据表", table], ["数据日期", dateRange(job)], ["启动时间", displayTime(job.started_at)],
+    [job.group ? "分组" : "数据表", table], ["数据日期", dateRange(job)],
+    ...(job.codes?.length ? [["代码清单", `${job.codes.join("、")}（${number.format(job.codes.length)} 个，其他代码不在本次范围）`]] : []),
+    ["启动时间", displayTime(job.started_at)],
   ]);
   drawProgress(element("history-backfill-progress"), element("history-backfill-percent"), progressOf(groups, datasets, status), status);
   const group = groups[0];
@@ -2049,7 +2083,7 @@ function jobHistoryTitle(entry) {
   if (entry.trigger === "history_backfill" && entry.group) return `整组回刷 · ${entry.title}`;
   if (entry.trigger === "history_backfill") {
     const label = historyTableLabel(findHistoryTable(app.historyTree, entry.dataset_id)) || entry.dataset_id;
-    return `单表回刷 · ${label}`;
+    return entry.codes?.length ? `单表回刷 · ${label}（${number.format(entry.codes.length)} 个代码）` : `单表回刷 · ${label}`;
   }
   if (entry.trigger === "category_schedule") {
     const categories = Object.keys(entry.scheduled_categories || {});
@@ -2874,6 +2908,7 @@ element("job-initialization-submit").addEventListener("click", async () => {
 });
 element("history-backfill-start").addEventListener("input", updateHistoryBackfillControls);
 element("history-backfill-end").addEventListener("input", updateHistoryBackfillControls);
+element("history-backfill-codes").addEventListener("input", updateHistoryBackfillControls);
 element("history-backfill-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (element("history-backfill-submit").disabled) return;
@@ -2881,8 +2916,11 @@ element("history-backfill-form").addEventListener("submit", async (event) => {
   const start = element("history-backfill-start").value;
   const end = element("history-backfill-end").value;
   const target = group ? {group} : {dataset_id};
+  const {codes, active} = updateBackfillCodeInput();
+  if (active) target.codes = codes;
   await performOperation("/ops/jobs/history-backfill", "POST", {...target, start, end},
-    group ? "整组历史回刷任务已提交。" : "单表历史回刷任务已提交。", "history-backfill-feedback");
+    group ? "整组历史回刷任务已提交。" : active ? `单表历史回刷任务已提交（${number.format(codes.length)} 个代码）。`
+      : "单表历史回刷任务已提交。", "history-backfill-feedback");
 });
 element("date-reset-open").addEventListener("click", () => void openDateReset());
 element("date-reset-input").addEventListener("input", () => {

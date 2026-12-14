@@ -61,6 +61,9 @@ MIGRATION_ACTIVE = {"starting", "running", "stopping"}
 DATE_RESET = "date_reset"
 HISTORY_BACKFILL = "backfill"
 HISTORY_BACKFILL_GROUPS = {"computed"}
+BACKFILL_CODE_LIMIT = 200
+BACKFILL_CODE_PATTERN = re.compile(r"[0-9A-Z][0-9A-Z._-]{0,31}")
+BACKFILL_CODE_SEPARATORS = re.compile(r"[\s,，、;；]+")
 TABLE_REFRESH = "table_refresh"
 FAST_INCREMENTAL = "incremental_fast"
 SLOW_INCREMENTAL = "incremental"
@@ -117,12 +120,62 @@ def historical_table(profile):
     )
 
 
+def backfill_code_param(profile):
+    """Return the request parameter a single-table backfill can narrow by code, or None."""
+    request = profile.get("request", {})
+    if not historical_table(profile) or not (request.get("code_param") or profile.get("code_field")):
+        return None
+    if request["strategy"] == "code_window":
+        return request.get("code_param", "ts_code")
+    return request.get("code_param")
+
+
+def backfill_code_list_reason(profile):
+    """Explain why a table cannot take a code list, or return None when it can."""
+    if backfill_code_param(profile):
+        return None
+    if not historical_table(profile):
+        return "该数据表不支持单表历史回刷"
+    if not (profile.get("request", {}).get("code_param") or profile.get("code_field")):
+        return "该表没有证券代码字段，不能指定代码"
+    return "该接口按日期整批返回、不接受代码参数，不能只回刷部分代码"
+
+
+def parse_backfill_codes(profile, values):
+    """Normalize a code list for a single-table backfill; raise ValueError when it is not usable."""
+    codes = []
+    for value in values or ():
+        codes.extend(part for part in BACKFILL_CODE_SEPARATORS.split(str(value)) if part)
+    codes = list(dict.fromkeys(code.upper() for code in codes))
+    if not codes:
+        return []
+    reason = backfill_code_list_reason(profile)
+    if reason:
+        raise ValueError(f"{reason}，请清空代码清单")
+    if len(codes) > BACKFILL_CODE_LIMIT:
+        raise ValueError(f"代码清单最多 {BACKFILL_CODE_LIMIT} 个，本次 {len(codes)} 个")
+    invalid = [code for code in codes if not BACKFILL_CODE_PATTERN.fullmatch(code)]
+    if invalid:
+        raise ValueError(f"代码格式不正确：{'、'.join(invalid[:5])}（只能含字母、数字和 . _ -，例如 000300.SH）")
+    request = profile["request"]
+    fixed = request.get("fixed_codes")
+    pattern = request.get("code_pattern")
+    outside = [code for code in codes if (fixed and code not in fixed)
+               or (pattern and re.fullmatch(pattern, code) is None)]
+    if outside:
+        raise ValueError(f"以下代码不在该表已配置的标的范围内：{'、'.join(outside[:5])}")
+    return codes
+
+
 def history_backfill_tree(profiles, inventory):
+    def leaf(dataset_id):
+        item = {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
+        param = backfill_code_param(profiles[dataset_id])
+        item["code_list"] = {"param": param} if param else {"reason": backfill_code_list_reason(profiles[dataset_id])}
+        return item
+
     leaves = {
-        entry["doc_id"]: [
-            {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
-            for dataset_id in entry["profile_ids"] if historical_table(profiles[dataset_id])
-        ]
+        entry["doc_id"]: [leaf(dataset_id) for dataset_id in entry["profile_ids"] if historical_table(profiles[dataset_id])]
         for entry in inventory["entries"]
     }
 
@@ -138,7 +191,7 @@ def history_backfill_tree(profiles, inventory):
     tree = list(available(inventory["tree"]))
     for provider in ("official", "computed"):
         group = [
-            {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
+            leaf(dataset_id)
             for dataset_id in dataset_order(profiles)
             if profiles[dataset_id].get("provider") == provider and historical_table(profiles[dataset_id])
         ]
@@ -645,14 +698,17 @@ class JobManager:
             return self._launch(mode, selected, first, last, "manual", is_full=is_full,
                                 initialized_datasets=initialized)
 
-    def start_history_backfill(self, *, dataset_id=None, group=None, start, end):
+    def start_history_backfill(self, *, dataset_id=None, group=None, start, end, codes=None):
         if group is not None:
             if dataset_id is not None:
                 raise ValueError("请只选择一张数据表或一个分组")
+            if any(str(value).strip() for value in codes or ()):
+                raise ValueError("整组回刷不能指定代码清单，请单选一张数据表")
             return self._start_group_backfill(group, start, end)
         profile = self.profiles.get(dataset_id, {})
         if not historical_table(profile):
             raise ValueError("该数据表不支持按日期回刷历史")
+        codes = parse_backfill_codes(profile, codes)
         first, last = _date_input(start), _date_input(end)
         if first is None or last is None:
             raise ValueError("请选择开始日期和结束日期")
@@ -668,7 +724,7 @@ class JobManager:
         with self._lock:
             datasets = self._with_dependencies([dataset_id], "history")
             return self._launch("history", datasets, first, last, "history_backfill",
-                                display_scope=[dataset_id], lane=HISTORY_BACKFILL)
+                                display_scope=[dataset_id], lane=HISTORY_BACKFILL, codes=codes)
 
     def _start_group_backfill(self, group, start, end):
         members = history_group_datasets(self.profiles, group)
@@ -729,7 +785,7 @@ class JobManager:
     def _launch(self, mode, datasets, first, last, trigger, *, category=None, scheduled_target=None,
                 scheduled_categories=None, is_full=False, display_scope=None,
                 initialized_datasets=None, display_groups=None, lane=None, table_targets=None, snapshot_times=None,
-                backfill_group=None):
+                backfill_group=None, codes=None):
         self.query_store()
         initialized_datasets = initialized_datasets or {}
         work = [key for key in datasets if key not in initialized_datasets]
@@ -779,6 +835,8 @@ class JobManager:
                        group_datasets=dataset_order(visible))
         elif kind in {HISTORY_BACKFILL, TABLE_REFRESH}:
             job["dataset_id"], = visible
+        if codes:
+            job["codes"] = list(codes)
         if kind == TABLE_REFRESH:
             profile = self.profiles[job["dataset_id"]]
             job["title"] = profile.get("title", job["dataset_id"])
@@ -817,7 +875,8 @@ class JobManager:
                                       "table_targets": table_targets})
         self.ops_log.emit("job.started", "INFO", **log_fields, message=f"任务已启动：{self._job_label(job)}",
                           detail={"start": job["start"], "end": job["end"], "datasets": dataset_order(visible)[:200],
-                                  "dependencies": [key for key in datasets if key not in visible][:50]})
+                                  "dependencies": [key for key in datasets if key not in visible][:50],
+                                  **({"codes": job["codes"]} if codes else {})})
         try:
             run.worker.start()
         except RuntimeError as error:
@@ -886,7 +945,12 @@ class JobManager:
         title = job.get("title") or job.get("category") or job.get("dataset_id")
         lane = {HISTORY_BACKFILL: "单表历史回刷", TABLE_REFRESH: "新鲜度刷新", FAST_INCREMENTAL: "快速增量",
                 SLOW_INCREMENTAL: "增量", CODE_MIGRATION: "代码迁移", DATE_RESET: "清除日期数据"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
-        return f"{lane} · {title}" if title else lane
+        label = f"{lane} · {title}" if title else lane
+        codes = job.get("codes")
+        if codes:
+            shown = "、".join(codes[:3]) + (f" 等 {len(codes)} 个代码" if len(codes) > 3 else "")
+            label = f"{label}（仅 {shown}）"
+        return label
 
     def stop_job(self, *, expected_job_id=None):
         with self._lock:
@@ -1168,16 +1232,23 @@ class JobManager:
             raise ValueError("该数据表不支持单表历史回刷，不能按日期清除")
         return profile
 
-    def preview_date_reset(self, *, dataset_id, start, end):
+    @staticmethod
+    def _reject_reset_codes(codes):
+        if any(str(value).strip() for value in codes or ()):
+            raise ValueError("清除日期数据会删除这张表这些日期的全部代码，不能只清部分代码；请先清空代码清单")
+
+    def preview_date_reset(self, *, dataset_id, start, end, codes=None):
         """Count what clearing a date range would remove. Writes nothing."""
+        self._reject_reset_codes(codes)
         profile = self._date_reset_profile(dataset_id)
         first, last = date_reset.parse_range(start, end)
         with self.borrow_store() as store:
             plan = date_reset.preview(store, profile, first, last)
         return {key: value for key, value in plan.items() if not key.startswith("_")}
 
-    def reset_dates(self, *, dataset_id, start, end, fingerprint, confirm, user):
+    def reset_dates(self, *, dataset_id, start, end, fingerprint, confirm, user, codes=None):
         """Delete a date range's rows and checkpoints so the next single-table backfill fetches it again."""
+        self._reject_reset_codes(codes)
         profile = self._date_reset_profile(dataset_id)
         first, last = date_reset.parse_range(start, end)
         phrase = date_reset.confirm_phrase(dataset_id, first, last)
@@ -1409,7 +1480,8 @@ class JobManager:
         if interrupted:
             finished_at = timestamp()
             for job in interrupted:
-                job.update(status="interrupted", finished_at=finished_at, message="服务中断。重新启动同一范围可续跑。")
+                job.update(status="interrupted", finished_at=finished_at, message="服务中断。重新启动同一范围可续跑。"
+                           + ("续跑时填同一代码清单。" if job.get("codes") else ""))
                 self.ops_log.emit("job.interrupted", "WARN", **self._job_log_fields(job), status="interrupted",
                                   message=f"服务重启前任务未结束：{self._job_label(job)}，重新提交同一范围可续跑")
             self._write_op("job_history", self._history)
@@ -1604,6 +1676,8 @@ class JobManager:
             client = RoutingClient(inner)
             if initialized_datasets:
                 options["initialized_datasets"] = initialized_datasets
+            if job.get("codes"):
+                options["dataset_codes"] = {job["dataset_id"]: list(job["codes"])}
             now = datetime.now(LOCAL_ZONE)
             today = now.date()
             if job.get("category") == US_FINANCIAL_WEEKLY and job.get("scheduled_target"):
@@ -1825,6 +1899,8 @@ class JobManager:
                     final_status, message = "interrupted", "服务中断，已提交的分片保留。"
                 else:
                     final_status, message = "cancelled", "任务已暂停，可使用同一范围续跑。"
+                if job.get("codes"):
+                    message += "续跑时填同一代码清单。"
             for entry in run.datasets.values():
                 if entry["status"] in {"queued", "running"}:
                     entry["status"] = "unstarted" if entry["status"] == "queued" else final_status

@@ -135,6 +135,7 @@ class HistoryBackfillInput(BaseModel):
     group: str | None = Field(default=None, min_length=1, max_length=32)
     start: str = Field(min_length=1, max_length=10)
     end: str = Field(min_length=1, max_length=10)
+    codes: list[Annotated[str, Field(max_length=4000)]] | None = Field(default=None, max_length=200)
 
 
 class TableRefreshInput(BaseModel):
@@ -153,6 +154,7 @@ class DateResetPreviewInput(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=128)
     start: str = Field(min_length=1, max_length=10)
     end: str = Field(min_length=1, max_length=10)
+    codes: list[Annotated[str, Field(max_length=4000)]] | None = Field(default=None, max_length=200)
 
 
 class DateResetInput(DateResetPreviewInput):

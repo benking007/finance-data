@@ -176,6 +176,9 @@ tr:nth-child(even) td { background: #f9fbff; }
 .history-backfill-path label { flex: 0 1 17rem; }
 .history-backfill-path select { width: 100%; }
 .history-backfill-coverage { margin: 0; }
+.history-backfill-codes { display: grid; gap: .3rem; max-width: 36rem; }
+.history-backfill-codes textarea { width: 100%; resize: vertical; font-family: inherit; }
+#history-backfill-codes-hint { margin: -.35rem 0 0; }
 .history-backfill-report { margin-top: 1rem; border-top: 1px solid var(--faint); }
 .history-backfill-report .ops-kv { margin-top: .75rem; }
 #history-backfill-message:not(:empty), #job-message:not(:empty) { margin-top: .35rem; }
