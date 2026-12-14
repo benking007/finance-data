@@ -351,7 +351,9 @@ class WorkflowTest(unittest.TestCase):
             index = {item["id"]: item for item in metadata["datasets"]}
             self.assertEqual(index["daily"]["path"], ["股票数据", "行情数据", "历史日线"])
             self.assertEqual(index["fund_company"]["path"], ["公募基金", "基金管理人"])
-            self.assertEqual(len([item for item in index.values() if item["category"] == "公募基金"]), 9)
+            fund_tables = [item for item in index.values() if item["category"] == "公募基金"]
+            self.assertEqual(len(fund_tables), 10)
+            self.assertEqual(index["fund_share_otc"]["category"], "公募基金")
 
             dataset = browser.get("/v1/api-reference/datasets/daily")
             self.assertEqual(dataset.status_code, 200, dataset.text)

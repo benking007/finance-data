@@ -18,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .api_reference import MAX_QUERY_YEARS
 from .business_tables import business_tables
+from .catalog import public_profiles
 from .web import csv_cell, fields_for, parse_date_filter
 
 
@@ -158,7 +159,7 @@ class PublicQuery:
         if not isinstance(cursor_secret, bytes) or len(cursor_secret) < 32 or not 1 <= cursor_seconds <= 86400:
             raise ValueError("分页签名密钥或有效期无效")
         self.store = store
-        self.profiles = profiles
+        self.profiles = public_profiles(profiles)
         self.business_fields = {name: tuple(table.c.keys()) for name, table in business_tables.items()}
         self._generation = uuid4().hex
         self._cursor_secret = cursor_secret

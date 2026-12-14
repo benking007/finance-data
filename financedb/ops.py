@@ -158,7 +158,7 @@ def parse_backfill_codes(profile, values):
     if invalid:
         raise ValueError(f"代码格式不正确：{'、'.join(invalid[:5])}（只能含字母、数字和 . _ -，例如 000300.SH）")
     request = profile["request"]
-    fixed = request.get("fixed_codes")
+    fixed = request.get("fixed_codes") or request.get("code_source_filters", {}).get("ts_code")
     pattern = request.get("code_pattern")
     outside = [code for code in codes if (fixed and code not in fixed)
                or (pattern and re.fullmatch(pattern, code) is None)]
@@ -189,12 +189,13 @@ def history_backfill_tree(profiles, inventory):
                     yield {"title": node["title"], "children": children}
 
     tree = list(available(inventory["tree"]))
-    for provider in ("official", "computed"):
-        group = [
-            leaf(dataset_id)
-            for dataset_id in dataset_order(profiles)
-            if profiles[dataset_id].get("provider") == provider and historical_table(profiles[dataset_id])
-        ]
+    groups = {"official": [], "computed": [], "fund_module": []}
+    for dataset_id in dataset_order(profiles):
+        profile = profiles[dataset_id]
+        provider = "fund_module" if profile.get("fund_module") else profile.get("provider")
+        if provider in groups and historical_table(profile):
+            groups[provider].append(leaf(dataset_id))
+    for provider, group in groups.items():
         if group:
             node = {"title": profiles[group[0]["dataset_id"]]["category"], "children": group}
             if provider in HISTORY_BACKFILL_GROUPS:
@@ -207,7 +208,8 @@ def history_group_datasets(profiles, group):
     if group not in HISTORY_BACKFILL_GROUPS:
         return []
     return [dataset_id for dataset_id in dataset_order(profiles)
-            if profiles[dataset_id].get("provider") == group and historical_table(profiles[dataset_id])]
+            if profiles[dataset_id].get("provider") == group and not profiles[dataset_id].get("fund_module")
+            and historical_table(profiles[dataset_id])]
 
 
 def dataset_order(dataset_ids):
@@ -1943,6 +1945,9 @@ class JobManager:
             if category == US_FINANCIAL_WEEKLY or (categories is not None and category not in categories):
                 continue
             scope = self._category_scope(category, plan)
+            scope = [key for key in scope if not self.profiles[key].get("fund_review")]
+            if not scope:
+                continue
             effective = self._effective_category_plan(category, plan, scope)
             run = self._category_plans["runs"].get(category, {})
             yield plan | run | {"datasets": scope, "time": plan["time"], "last_target": effective["last_target"],
@@ -2820,6 +2825,13 @@ class JobManager:
                     "alerts": self.alerts.summary(self.target_id()),
                     "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
                     "code_migrations": self._migration_views(), "retired_datasets": self._retired_datasets(),
+                    "fund_sources": [
+                        {"dataset_id": key, "title": profile["title"], "description": profile["description"],
+                         "enabled": runnable(profile), "category": profile["category"],
+                         "trial_codes": profile["request"].get("code_source_filters", {}).get("ts_code"),
+                         "strategy": profile["request"]["strategy"], "backfill": historical_table(profile)}
+                        for key, profile in self.profiles.items() if profile.get("fund_review")
+                    ],
                     "full_history_categories": list(categories), "initialized_categories": initialized,
                     "all_categories_initialized": bool(categories) and len(initialized) == len(categories),
                     "initialization_batch_categories": [name for name in INITIALIZATION_BATCH if name in categories]}

@@ -11996,6 +11996,46 @@
       "history_probe_basis": "覆盖境内基金市场早期。"
     },
     {
+      "id": "fund_share_otc",
+      "title": "场外公募基金份额（已观测）",
+      "category": "公募基金",
+      "doc_id": 207,
+      "doc_url": "https://tushare.pro/document/2?doc_id=207",
+      "description": "Tushare fund_share 按自然日不带 market 分页，校验后仅保留 .OF。单位万份，不是申购或赎回流量，不承诺全市场或历史覆盖。近 5 天空结果暂不结案。",
+      "api_name": "fund_share",
+      "mode": "history",
+      "fund_review": true,
+      "offline_enabled": false,
+      "key": ["ts_code", "trade_date"],
+      "fields": ["ts_code", "trade_date", "fd_share"],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "完整场外基金代码（.OF）"},
+        "trade_date": {"type": "str", "default": true, "description": "份额变动日期"},
+        "fd_share": {"type": "float", "default": true, "description": "总份额（万份）"}
+      },
+      "request": {
+        "strategy": "date",
+        "date_param": "trade_date",
+        "code_param": "ts_code",
+        "code_pattern": "[0-9]{6}\\.OF",
+        "pagination": {
+          "page_size": 2000,
+          "max_pages": 200,
+          "verify_end": true,
+          "verify_first_short_page": true
+        },
+        "sample_days": 7,
+        "incremental_days": 10,
+        "incremental_next_day_release_time": "09:00",
+        "defer_recent_empty_days": 5
+      },
+      "date_field": "trade_date",
+      "code_field": "ts_code",
+      "row_limit": 2000,
+      "history_probe_start": "1990-01-01",
+      "history_probe_basis": "同 fund_share，仅为探测下界，场外实际可得范围需抽样核验。"
+    },
+    {
       "id": "fut_mapping",
       "title": "期货主力与连续合约",
       "category": "期货数据",

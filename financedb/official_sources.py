@@ -5,8 +5,8 @@ checkpoints and business tables. This module only replaces the upstream read.
 
 SEC requires FINANCEDB_SEC_CONTACT or SEC_CONTACT (real name and email).
 Chinabond curve ids and the FRED CSV/API fallback follow fin-data at
-ai-agent-platform commit 10300a2. Eastmoney and a-stock chinabond pages are
-not used. Treasury yield curves are not collected here.
+ai-agent-platform commit 10300a2. Third-party fund adapters share the HTTP
+transport, not an assertion that their source is an official institution.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from collections import OrderedDict
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
+from importlib import import_module
 from urllib.parse import urlsplit
 from urllib.request import getproxies_environment, proxy_bypass_environment
 import csv
@@ -31,6 +32,7 @@ from zipfile import ZipFile
 import httpx
 
 from . import ops_log
+from .business_tables import business_tables
 from .ingest import (
     SHANGHAI, STREAMED_SEC_DATASETS, HourlyQuotaError, IngestError, RequestError, _check_cancelled, _wait,
 )
@@ -126,6 +128,8 @@ OFFICIAL_DATASET_IDS = (
     "global_asset_daily",
     "sina_flash_news",
 )
+FUND_ADAPTERS = {key: table.info["profile"]["fund_module"] for key, table in business_tables.items()
+                 if table.info["profile"].get("fund_module")}
 SEC_DATASETS = {
     "sec_filing_index", "sec_company_facts", "sec_form4_trade", "sec_13f_holding",
 }
@@ -1688,6 +1692,14 @@ class OfficialClient:
         return rows
 
     def _query(self, dataset_id, api_name, profile, params, cancelled):
+        if dataset_id in FUND_ADAPTERS:
+            if not profile.get("offline_enabled") or not profile.get("_fund_roles"):
+                raise IngestError("基金数据源未启用或尚未核验完整主档")
+            if profile["request"]["strategy"] != "snapshot":
+                from .fund_identity import require_role
+                require_role(profile, params.get("ts_code"))
+            adapter = import_module(f".fund_{FUND_ADAPTERS[dataset_id]}", __package__)
+            return adapter.query(self, profile, params, cancelled)
         from .official_next import query_batch
         batched = query_batch(self, dataset_id, api_name, profile, params, cancelled)
         if batched is not None:
@@ -1819,7 +1831,7 @@ class RoutingClient:
         self.official.close()
 
     def dataset_metrics(self, dataset_id):
-        if dataset_id in OFFICIAL_DATASET_IDS:
+        if dataset_id in OFFICIAL_DATASET_IDS or dataset_id in FUND_ADAPTERS:
             return self.official.dataset_metrics(dataset_id)
         inner = getattr(self.tushare, "dataset_metrics", None)
         if callable(inner):

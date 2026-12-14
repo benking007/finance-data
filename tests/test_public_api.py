@@ -170,7 +170,8 @@ class PublicApiTest(unittest.TestCase):
             listed = self.get(browser, "/v1/datasets")
             self.assertNotIn("tushare.pro", listed.text)
             catalog = listed.json()["datasets"]
-            self.assertEqual({row["id"] for row in catalog}, set(self.profiles))
+            self.assertEqual({row["id"] for row in catalog},
+                             {k for k, p in self.profiles.items() if p.get("public_enabled", True)})
             self.assertTrue(all("doc_url" not in row and "source_url" not in row for row in catalog))
             detail = self.get(browser, "/v1/datasets/daily")
             self.assertNotIn("tushare.pro", detail.text)

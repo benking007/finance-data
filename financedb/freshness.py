@@ -63,9 +63,28 @@ def snapshot_observations(store, profile, days):
         observed = _current_membership_observed(store, profile, days[0])
         return {observed.date(): observed} if observed and observed.date() in days else {}
     profile = profile_for_mode(profile, "incremental")
-    selectors = tuple(plan_partitions(store, profile, mode="incremental", today=days[0]))
+    try:
+        selectors = tuple(plan_partitions(store, profile, mode="incremental", today=days[0]))
+    except IngestError:
+        return {}
     if not selectors:
         return {}
+    if profile.get("fund_module") and profile["request"]["strategy"] == "code_snapshot":
+        # A monthly sweep over the fund roster can exceed both DBs' bind limits.
+        complete = {}
+        for day in days:
+            first = None
+            for offset in range(0, len(selectors), 500):
+                ids = [_partition_id(profile, selector, f"snapshot:{day.isoformat()}")
+                       for selector in selectors[offset:offset + 500]]
+                receipts = store.completed_partition_receipts(profile["id"], ids, row_limit=profile.get("row_limit"))
+                if len(receipts) != len(ids) or any(status != "complete" for status, _ in receipts.values()):
+                    break
+                stamp = min(datetime.fromisoformat(value) for _, value in receipts.values())
+                first = min(first, stamp) if first else stamp
+            else:
+                complete[day] = first
+        return complete
     groups = {day: [_partition_id(profile, selector, f"snapshot:{day.isoformat()}")
                     for selector in selectors] for day in days}
     receipts = store.completed_partition_receipts(

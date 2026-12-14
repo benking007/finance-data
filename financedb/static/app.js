@@ -2057,6 +2057,22 @@ function renderCodeMigration(state) {
     migration.mapping.map((item) => [node("code", item.legacy), node("code", item.code), item.name]), "");
 }
 
+function renderFundSources(state) {
+  const rows = state.fund_sources || [];
+  element("fund-source-panel").hidden = !rows.length;
+  if (!rows.length) return;
+  const stats = new Map((state.database || []).map((item) => [item.dataset_id, item]));
+  asTable(element("fund-sources"), ["数据表", "采集", "粒度", "采集范围", "已入库记录", "已入库日期范围", "来源与口径"],
+    rows.map((row) => {
+      const stat = stats.get(row.dataset_id) || {};
+      return [freshnessTableName(row), row.enabled ? "已启用" : "未启用",
+        row.strategy.endsWith("snapshot") ? "观察快照" : "历史",
+        row.trial_codes?.length ? `限 ${row.trial_codes.length} 个代码` :
+          row.strategy.startsWith("code_") ? "按主档逐代码" : "整批",
+        number.format(stat.row_count || 0), codeSpan(stat.min_date, stat.max_date), row.description];
+    }), "");
+}
+
 function renderRetiredDatasets(state) {
   const rows = state.retired_datasets || [];
   element("retired-panel").hidden = !rows.length;
@@ -2450,6 +2466,7 @@ function renderOperations(state) {
   renderFullJob(state);
   renderHistoryBackfill(state);
   renderTableSchedules(state);
+  renderFundSources(state);
   renderRetiredDatasets(state);
   renderScheduleCards(state);
   asTable(element("job-history"), ["任务", "开始时间", "结束时间", "状态", "结果", "日志"],

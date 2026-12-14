@@ -41,6 +41,8 @@ python -m financedb --database-url sqlite:///data/dev.sqlite3 import-fin-data-hi
 
 下线动作在 fin-data / ai-agent-platform 侧由人执行。本仓库的 agent 不关生产任务，不连生产库。
 
+公募基金补差不恢复 `ifund_base_sync`，不迁 `fund_market_snapshot`，也不把 ifund 的业务行导入生产。`fund_premium_daily` 和其后的本地派生只读本库。`financedb/fund_migration.py` 的 `preview_export` 只在离线样本上预览带有 Tushare 或东财来源证据的份额、持仓和拆分，不写库、不生成采集回执。东财新表是新的采集适配器，默认关闭。口径见 [datasets.md](datasets.md) 和 SKILL.md「公募基金补差」。
+
 下面 8 个上游以前写在「还不能下线」里，当时本库没有采集器。现在改为不迁，不再加采集器。
 
 | 上游 | fin-data 侧 | 本库 |

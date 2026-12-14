@@ -524,7 +524,62 @@ _OFFICIAL_SAMPLES = {
             "top_amount": "2650.3", "top_share": "36.91",
         },
     },
+    "fund_premium_daily": {
+        "query": {"code": "510300.SH", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "ts_code": "510300.SH", "trade_date": "20240102", "close": "4.01", "unit_nav": "4",
+            "nav_ann_date": "20240103", "premium_pct": "0.25",
+        },
+    },
 }
+
+
+def _fund_samples():
+    # Illustrative projections only; no live pages, names or evidence hashes.
+    observed = {"observed_date": "20240401"}
+    version = {"observed_date": "2024-04-01", "snapshot_id": "a" * 64, "seq": 1}
+    market = {"observed_at": "2024-04-01T08:30:00.000000+08:00", "fund_code": "009999"}
+    announcement = {"ann_date": "2024-04-01", "ann_id": "AN" + "1" * 18}
+    report = announcement | {"end_date": "2024-03-31"}
+    annual = report | {"end_date": "2023-12-31"}
+    exposure = observed | annual | {"taxonomy": "THS_N", "status": "matched", "class_code": "880001.TI",
+                                    "weight_pct": "1.2"}
+    samples = {
+        "fund_share_otc": {"trade_date": "20240401", "fd_share": "1200"},
+        "fund_benchmark_component": observed | {"seq": 1, "component": "示例指数", "weight_pct": "80"},
+        "fund_return_snapshot": observed | {"nav_date": "20240329", "base_1m": "20240229", "return_1m": "2"},
+        "fund_risk_snapshot": observed | {"period": "1y", "observations": 240, "drawdown_pct": "8.5"},
+        "fund_holding_stock_return": observed | {"symbol": "600001.SH", "trade_date": "20240401", "return_ytd": "5"},
+        "fund_exposure": exposure,
+        "fund_exposure_reverse": exposure,
+        "fund_purchase_status": market | {"subscribe_status": "限制大额申购", "subscribe_limit": "2000"},
+        "fund_classification": market | {"fund_type": "混合型"},
+        "fund_money_income": {"income_date": "2024-04-01", "income_per_10k": "0.35", "yield_7d_pct": "1.3"},
+        "fund_split": {"ex_date": "2024-04-01", "ratio_text": "1:2", "split_ratio": "2"},
+        "fund_manager_tenure": version | {"manager_team": "甲、乙", "is_incumbent": 1, "return_pct": "2.5"},
+        "fund_fee_tier": version | {"fee_type": "申购费率", "fee_value": "1.5", "fee_unit": "%"},
+        "fund_peer_return": version | {"period": "1m", "fund_return_pct": "2", "peer_return_pct": "1.8"},
+        "fund_fee_change": announcement | {"fee_type": "管理费率", "old_rate_pct": "1.5", "new_rate_pct": "1.2"},
+        "fund_asset_allocation": {"end_date": "2024-03-31", "stock_pct": "65", "net_assets": "120000000"},
+        "fund_industry_allocation": {"end_date": "2024-03-31", "con_code": "C", "nav_ratio_pct": "25"},
+        "fund_financial_indicators": {"end_date": "2023-12-31", "report_type": "F", "profit": "1200000"},
+        "fund_stock_holdings": {"end_date": "2024-03-31", "symbol": "600001", "shares_10k": "3", "nav_ratio_pct": "1.2"},
+        "fund_bond_holdings": {"end_date": "2024-03-31", "symbol": "123001", "market_value_10k": "20"},
+        "fund_announcements": announcement | {"ann_types": "3", "title": "示例基金第一季度报告"},
+        "fund_report_index": report | {"report_type": "Q1", "is_revision": 0},
+        "fund_report_relation": report | {"related_code": "009998", "relation_type": 10},
+        "fund_report_flow": report | {"begin_share": "100", "subscribe_share": "20", "redeem_share": "5", "end_share": "115"},
+        "fund_report_holder": annual | {"holder_count": 50, "inst_ratio": "70", "retail_ratio": "30"},
+        "fund_report_quarter": report | {"profit": "125", "realized_profit": "100", "fair_value_change": "25"},
+        "fund_report_fof": report | {"holding_code": "009998", "holding_value": "30000", "holding_ratio": "3"},
+        "fund_report_stock": annual | {"strategy": "default", "stock_code": "600001", "market_value": "12000",
+                                        "nav_ratio": "1.2", "is_complete": 0},
+    }
+    return {key: {"query": {"code": row["class_code"] if key == "fund_exposure_reverse" else "009999.OF"},
+                  "row": {"ts_code": "009999.OF", **row}} for key, row in samples.items()}
+
+
+_OFFICIAL_SAMPLES.update(_fund_samples())
 
 
 def _rows_example(entry, fields):

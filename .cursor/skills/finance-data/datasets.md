@@ -95,6 +95,42 @@ PR #2，合并提交 `06628736`。
 | `industry_peer_valuation` | `trade_date`、`level`、`ind_code` | `daily_basic`（`pe_ttm`、`pb`、`total_mv`）、`index_member_all`、`fina_indicator`（`roe`） | 申万一级（`L1`）和二级（`L2`）各一行。统计口径同 fin-data `composite_routes/industry_valuation.py`：PE(TTM)、PB 只算大于 0 的，分位线性插值；每项有 `count`、`min`、`p25`、`median`、`p75`、`max`、`mean`。另有 PE 最低、最高的成分股代码，总市值合计和中位数（万元）。成分按 `in_date`、`out_date` 取当天在册的（两端都算），同一天落在两段时取 `in_date` 较晚的一段；fin-data 只用 `is_new=Y` 的当前成分，历史日期两边会不同。ROE 是截至当天已公告的最近一期年报（`end_date` 12-31），含负值，不用季报。`n_members` 是当天有 `daily_basic` 的成分股数。`daily_basic` 当天没有数据不写，当天只入了一部分时下次增量重算 | 2010-01-01；31 天一窗；每天 18:30 增量（`daily_basic` 是 17:15）回看 10 天 |
 | `index_ew_pe` | `trade_date`、`ts_code` | `daily_basic`（`pe_ttm`）、`index_weight`（`000300.SH`、`399006.SZ`） | 行情看板用。`000001.SH`、`000300.SH`、`399006.SZ` 各一行。`pe_ttm_ew` 是每只正 PE 成分股等额持有时组合的 PE，即正 PE(TTM) 的调和平均；Tushare 对亏损股不给 `pe_ttm`，这些股票计入 `loss_count`、不参与计算；另有正 PE 中位数。沪深300、创业板指的成分取 `index_weight` 当天或之前最近一期快照（`member_date`），快照超过 62 天就不写；上证指数（`method=exchange`）取当天全部沪市 A 股（60 开头，科创板 2020-07-23 起），不扣风险警示股和新股，是近似口径。`daily_basic` 当天没有数据不写 | 2015-01-01；31 天一窗；每天 18:30 增量回看 10 天 |
 | `a_turnover_concentration` | `trade_date` | `daily`（`amount`） | 行情看板用。当天成交额大于 0 的沪深北 A 股里，成交额前 5%（只数向上取整）的成交额占全部的比例 `top_share`（%）；另有股票数、前 5% 只数、全部和前 5% 成交额（亿元）。`daily` 当天没有数据不写 | 2015-01-01；31 天一窗；每天 18:30 增量回看 10 天 |
+| `fund_premium_daily` | `ts_code`、`trade_date` | `fund_basic` 市场 E、六位 `.SH`/`.SZ`、`fund_type` 在 `computed.UNIT_NAV_TYPES` 内；`fund_daily.close` 和 `fund_nav.unit_nav` | 未复权收盘对同日单位净值，`premium_pct = (close / unit_nav - 1) × 100`，单位 %，保留到小数点后 10 位。多版取最新公告并带 `nav_ann_date`（可空），不是收盘时可见值；两值必须为正。非实时 IOPV 折溢价 | 2000-01-03（同 `fund_daily`，实际取输入交集）；31 天一窗；每天 22:00（北京时间）增量回看 10 天；单表回刷可指定完整代码 |
+
+## 公募基金补差（默认关闭）
+
+采集和公开读取分开点名，环境变量见 SKILL.md。下表时间都是北京时间。`history_probe_start=1990-01-01` 只是请求下界，不是已核实的最早日期。第三方逐代码请求串行。
+
+| id | 业务键 | 来源与粒度 | 调度和请求 |
+| --- | --- | --- | --- |
+| `fund_share_otc` | `ts_code`,`trade_date` | Tushare `fund_share`，分页后只留 `.OF`，`fd_share` 万份 | 次日 09:00，回看 10 天；近 5 天空日不结案。每页 2000，最多 200 页 |
+| `fund_purchase_status` | `ts_code`,`observed_at` | 东财当前申赎和申购限额（元）。整表一个批次，空限额不是 0 | 08:30 一次全量。只留最新完整批次 |
+| `fund_classification` | `ts_code`,`observed_at` | 东财当前细分类原文，不覆盖 `fund_basic` | 08:30 一次全量 |
+| `fund_money_income` | `ts_code`,`income_date` | 东财万份收益（元/万份）和七日年化（%）。只限当前类型「货币型」「货币市场型」 | 次日 08:30，366 天窗，回看 10 天。每页 20 条 |
+| `fund_split` | `ts_code`,`ex_date` | 东财 F10 明示拆分，旧 1 份对应新 X 份。不限基金类型 | 次日 08:30，每代码读整页后裁窗，回看 31 天 |
+| `fund_manager_tenure` | `ts_code`,`observed_date`,`snapshot_id`,`seq` | 东财团队任期和任职回报（%）。同日多版都留 | 21:30，每代码 1 次。自动范围 `status=L` |
+| `fund_fee_tier` | 同上 | 东财原费率阶梯，% 或元，不采用优惠价 | 21:30，每代码 1 次。自动范围 `status=L` 或 `I` |
+| `fund_peer_return` | `ts_code`,`observed_date`,`snapshot_id`,`period` | 东财基金与「同类平均」共同基日收益（%） | 21:30，每代码 1 次 |
+| `fund_fee_change` | `ts_code`,`ann_id`,`fee_type` | 可核对六列表头的费率公告，调整前后年费率（%）和 PDF SHA-256 | 21:30，回看 10 天。索引最多 20 页，每窗最多 50 份 PDF |
+| `fund_asset_allocation` | `ts_code` | 东财最新资产配置。比例为占净值（%），净资产由亿元转为元 | 22:00，每代码 1 次。只留最新一期 |
+| `fund_industry_allocation` | `ts_code`,`con_code` | 东财原行业码，按基金整组替换。失败保留上次 | 22:00，每代码 1 次 |
+| `fund_financial_indicators` | `ts_code`,`end_date` | 东财财务指标。6 月 30 日半年报、12 月 31 日年报，不拆单季 | 22:00，1830 天窗，回看 366 天 |
+| `fund_stock_holdings` | `ts_code`,`end_date`,`symbol` | 东财列示股票，`topline=100`。市值、股数单位为万元、万股，比例占净值 | 22:00，366 天窗，回看 185 天 |
+| `fund_bond_holdings` | `ts_code`,`end_date`,`symbol` | 东财列示债券，不推算数量 | 同上 |
+| `fund_announcements` | `ts_code`,`ann_id` | 东财公告索引，只收 2 分红、3 定期报告、4 人事 | 22:00，14610 天窗，回看 10 天。三类索引每类最多 20 页 |
+| `fund_report_index` | `ts_code`,`ann_id` | 发行人定期报告索引，按公告日保留版本 | 21:00，2000-01-01 起，366 天窗，回看 10 天 |
+| `fund_report_relation` | 另加 `related_code` | 季报明确同级，代码保持六位 | 21:10。七表合计约 `7P+4Q+2L` 次/代码/窗 |
+| `fund_report_flow` | `ts_code`,`ann_id` | 季报份额流量，单位份。不用余额差补申购、赎回 | 21:20 |
+| `fund_report_holder` | `ts_code`,`ann_id` | 年报、中报，且只有单一份额 | 21:30 |
+| `fund_report_quarter` | `ts_code`,`ann_id` | 季报利润和净值，单位元、元/份 | 21:40 |
+| `fund_report_fof` | 另加 `holding_code` | 季报基金投资明细。前十不是全持仓 | 21:50 |
+| `fund_report_stock` | 另加 `strategy`,`stock_code` | 年报、中报全持股。`is_complete=1` 才表示市值与股票总额勾稽 | 22:00 |
+| `fund_benchmark_component` | `ts_code`,`seq` | 本库当前 `benchmark` 的显式加权分量。权重和必须为 100 | 22:30 整表替换。无外部请求 |
+| `fund_return_snapshot` | `ts_code` | 最新复权净值的 1/3/6 月、1/3/5 年和年初以来收益（%） | 22:30。锚点最多早 10 天，终点最多晚 10 天 |
+| `fund_risk_snapshot` | `ts_code`,`period` | 收益、回撤、波动和比率。基准须显式绑定，否则只算绝对指标 | 22:30。无风险 0，波动年化 252 |
+| `fund_holding_stock_return` | `ts_code`,`symbol` | 已公告最近一期持仓的个股年初涨幅或同日总市值（元） | 22:30。最多 100 只，不是持仓贡献 |
+| `fund_exposure` | `ts_code`,`taxonomy`,`class_code` | ETF 年报按总资产的当前申万一级；年报或中报按净值的当前同花顺 N | 22:30。最新版本不完整只记原因 |
+| `fund_exposure_reverse` | 同上，代码字段是 `class_code` | 当天暴露和东财行业配置的反查。只代表已观察样本 | 23:00 |
 
 ## 行情看板加的官方表
 

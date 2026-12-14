@@ -37,7 +37,7 @@ from .api_reference import (
     API_KEY_HEADER, API_TITLE, API_VERSION, MAX_QUERY_YEARS, dataset_entry, dataset_paths, reference_dataset, reference_index,
 )
 from .business_tables import business_tables
-from .catalog import catalog_api_view, catalog_snapshot, is_tushare_link, load_profiles
+from .catalog import catalog_api_view, catalog_snapshot, is_tushare_link, load_profiles, public_profiles
 from .storage import DEFAULT_DATABASE_URL, Store
 
 
@@ -320,13 +320,14 @@ def grantable_datasets(profiles: dict) -> list[dict]:
     from .realtime import RESTRICTED_REALTIME
 
     offline = [{"id": dataset_id, "title": profile.get("title") or dataset_id, "category": profile.get("category") or "其他"}
-               for dataset_id, profile in profiles.items() if dataset_id in business_tables]
+               for dataset_id, profile in public_profiles(profiles).items() if dataset_id in business_tables]
     return offline + [{"id": dataset_id, "title": title, "category": "实时行情（按用户授权）", "restricted": True}
                       for dataset_id, title in RESTRICTED_REALTIME.items()]
 
 
 def create_app(database_url: str | None = None, *, job_manager=None, accounts_path=None) -> FastAPI:
     profiles = load_profiles()
+    publishable = set(public_profiles(profiles))
     mode = os.getenv("FINANCEDB_WEB_MODE", "local").strip().lower()
     if mode not in {"local", "published"}:
         raise ValueError("FINANCEDB_WEB_MODE 必须为 local 或 published")
@@ -354,7 +355,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         publish_url = os.getenv("FINANCEDB_PUBLISH_DATABASE_URL")
         if not publish_url or publish_url == private_url:
             raise ValueError("发布服务必须配置独立的 FINANCEDB_PUBLISH_DATABASE_URL")
-        if not allowed_datasets or not allowed_datasets <= profiles.keys():
+        if not allowed_datasets or not allowed_datasets <= publishable:
             raise ValueError("发布服务必须配置有效的 FINANCEDB_PUBLISHED_DATASETS")
         try:
             published_fields = json.loads(os.getenv("FINANCEDB_PUBLISHED_FIELDS_JSON", "{}"))
@@ -578,8 +579,12 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
     def reference_access(request: Request, key: str | None = Security(API_KEY)) -> KeyPolicy:
         return resolve_access(request, key, enforce_rate_limit=False)
 
+    def visible_datasets(policy):
+        permitted = allowed_datasets & policy.datasets
+        return permitted if policy.admin and not published else permitted & publishable
+
     def accessible_profile(dataset_id: str, policy: KeyPolicy) -> dict:
-        if dataset_id not in policy.datasets or dataset_id not in allowed_datasets:
+        if dataset_id not in visible_datasets(policy):
             raise HTTPException(404, "数据集不存在或未开放")
         return profiles[dataset_id]
 
@@ -752,7 +757,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
     @app.get("/v1/api-reference", summary="查看当前权限下的 API 文档索引", tags=["API 参考"])
     def api_reference(policy: KeyPolicy = Depends(reference_access)):
-        allowed = allowed_datasets & policy.datasets
+        allowed = visible_datasets(policy)
         entries = [reference_entry(dataset_id, profile, policy)
                    for dataset_id, profile in profiles.items() if dataset_id in allowed]
         return reference_index(entries, auth_required=True, daily_limit=policy.requests_per_day,
@@ -770,9 +775,10 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
     @app.get("/v1/datasets", summary="查看已开放的数据目录", tags=["目录与定义"])
     def datasets(policy: KeyPolicy = Depends(access), store: Store = Depends(active_store)):
         stats = {entry["dataset_id"]: entry for entry in store.list_stats()}
+        allowed = visible_datasets(policy)
         return {"datasets": [
             describe(dataset_id, profile, stats.get(dataset_id, {}), policy)
-            for dataset_id, profile in profiles.items() if dataset_id in allowed_datasets & policy.datasets
+            for dataset_id, profile in profiles.items() if dataset_id in allowed
         ]}
 
     @app.get("/v1/datasets/{dataset_id}", summary="查看数据定义与覆盖", tags=["目录与定义"])

@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .api_reference import dataset_entry, dataset_paths, reference_dataset
 from .business_tables import business_tables
-from .catalog import catalog_snapshot, is_tushare_link, load_profiles
+from .catalog import catalog_snapshot, is_tushare_link, load_profiles, public_profiles
 from .public_accounts import mount_public_accounts
 from .realtime import realtime_catalog
 from .realtime_query import PLATFORM_REFRESH_SECONDS, STALE_SECONDS
@@ -363,7 +363,7 @@ def create_public_site(role, *, website_url, docs_url, api_url, openapi, account
     if role not in {"website", "docs"}:
         raise ValueError("公开页面服务只支持 website 或 docs")
     website, docs, api = map(_origin, (website_url, docs_url, api_url))
-    profiles = load_profiles()
+    profiles = public_profiles(load_profiles())
     paths = dataset_paths(catalog_snapshot(profiles))
     entries = {key: dataset_entry(profile, paths.get(key), columns=business_tables[key].c.keys(), csv_allowed=True)
                for key, profile in profiles.items() if key in business_tables}

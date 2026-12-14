@@ -1,0 +1,140 @@
+{
+  "profiles": [
+    {
+      "id": "fund_purchase_status",
+      "title": "公募基金申赎状态与申购限额（东财快照）",
+      "category": "公募基金（第三方）",
+      "provider": "official",
+      "source_url": "https://fund.eastmoney.com/Data/Fund_JJJZ_Data.aspx",
+      "doc_url": "https://fund.eastmoney.com/Fund_sgzt_bzdm.html",
+      "description": "东方财富天天基金当前申购、赎回状态原文及日累计申购限额。按实际观测批次记录，不能回溯首次采集前的状态或推定变更日期。限额不明时为空，不表示零或不限额。采集及再分发权限须另行确认。",
+      "api_name": "fund_purchase_status",
+      "mode": "snapshot",
+      "offline_enabled": false,
+      "public_enabled": false,
+      "key": ["ts_code", "observed_at"],
+      "fields": ["ts_code", "fund_code", "observed_at", "name", "subscribe_status", "redeem_status", "subscribe_limit"],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "主档唯一匹配的完整份额代码"},
+        "fund_code": {"type": "str", "default": true, "description": "东财六位代码，保留前导零"},
+        "observed_at": {"type": "str", "default": true, "description": "本批采集时间（北京时间，ISO 8601），不是生效日"},
+        "name": {"type": "str", "default": true, "description": "东财基金简称"},
+        "subscribe_status": {"type": "str", "default": true, "description": "当前申购状态原文"},
+        "redeem_status": {"type": "str", "default": true, "description": "当前赎回状态原文"},
+        "subscribe_limit": {"type": "float", "default": true, "description": "日累计申购限额（元），未知为空"}
+      },
+      "request": {
+        "strategy": "snapshot",
+        "code_source": "fund_basic",
+        "require_nonempty": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "08:30"
+      },
+      "date_field": "observed_at",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "fund_classification",
+      "title": "公募基金细分类（东财快照）",
+      "category": "公募基金（第三方）",
+      "provider": "official",
+      "source_url": "https://fund.eastmoney.com/js/fundcode_search.js",
+      "doc_url": "https://fund.eastmoney.com/",
+      "description": "东方财富天天基金当次字典的基金类型原文。缺失不按名称或其他来源推测，不覆盖主档，不代表历史分类或上市记录。采集及再分发权限须另行确认。",
+      "api_name": "fund_classification",
+      "mode": "snapshot",
+      "offline_enabled": false,
+      "public_enabled": false,
+      "key": ["ts_code", "observed_at"],
+      "fields": ["ts_code", "fund_code", "observed_at", "name", "fund_type"],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "主档唯一匹配的完整份额代码"},
+        "fund_code": {"type": "str", "default": true, "description": "东财六位代码，保留前导零"},
+        "observed_at": {"type": "str", "default": true, "description": "本批采集时间（北京时间，ISO 8601），不是生效日"},
+        "name": {"type": "str", "default": true, "description": "东财基金简称"},
+        "fund_type": {"type": "str", "default": true, "description": "东财基金细分类原文，未知为空"}
+      },
+      "request": {
+        "strategy": "snapshot",
+        "code_source": "fund_basic",
+        "require_nonempty": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "08:30"
+      },
+      "date_field": "observed_at",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "fund_money_income",
+      "title": "货币基金万份收益与七日年化（东财）",
+      "category": "公募基金（第三方）",
+      "provider": "official",
+      "source_url": "https://api.fund.eastmoney.com/f10/lsjz",
+      "doc_url": "https://fund.eastmoney.com/HBJJ_pjsyl.html",
+      "description": "东方财富天天基金披露的货币基金收益，按自然日保留原值，不当作净值、不补节假日。仅限 fund_basic 当前 fund_type 明确为货币型、货币市场型且角色唯一的份额，不能证明历史分类。历史范围、采集及再分发权限须另行确认。",
+      "api_name": "fund_money_income",
+      "mode": "history",
+      "offline_enabled": false,
+      "public_enabled": false,
+      "key": ["ts_code", "income_date"],
+      "fields": ["ts_code", "income_date", "income_per_10k", "yield_7d_pct"],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "主档核验后的完整货币基金份额代码"},
+        "income_date": {"type": "str", "default": true, "description": "收益日（YYYY-MM-DD，北京时间）"},
+        "income_per_10k": {"type": "float", "default": true, "description": "每万份收益（元/万份），不是单位净值"},
+        "yield_7d_pct": {"type": "float", "default": true, "description": "七日年化收益率（%，1.5 表示 1.5%）"}
+      },
+      "request": {
+        "strategy": "code_window",
+        "code_source": "fund_basic",
+        "code_source_filters": {"fund_type": ["货币型", "货币市场型"]},
+        "code_param": "ts_code",
+        "code_pattern": "[0-9]{6}\\.(?:OF|SH|SZ)",
+        "window_days": 366,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 10,
+        "sample_days": 10,
+        "incremental_next_day_release_time": "08:30"
+      },
+      "history_probe_start": "1990-01-01",
+      "date_field": "income_date",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "fund_split",
+      "title": "公募基金份额拆分折算（东财）",
+      "category": "公募基金（第三方）",
+      "provider": "official",
+      "source_url": "https://fundf10.eastmoney.com/",
+      "doc_url": "https://fundf10.eastmoney.com/",
+      "description": "东方财富天天基金 F10 明示的拆分折算日、类型及旧一份对应的新份数。不含现金分红，不覆盖复权净值。历史范围、采集及再分发权限须另行确认。",
+      "api_name": "fund_split",
+      "mode": "history",
+      "offline_enabled": false,
+      "public_enabled": false,
+      "key": ["ts_code", "ex_date"],
+      "fields": ["ts_code", "ex_date", "split_type", "ratio_text", "split_ratio"],
+      "field_info": {
+        "ts_code": {"type": "str", "default": true, "description": "主档核验后的完整份额代码"},
+        "ex_date": {"type": "str", "default": true, "description": "拆分折算日（YYYY-MM-DD，北京时间）"},
+        "split_type": {"type": "str", "default": true, "description": "拆分类型原文"},
+        "ratio_text": {"type": "str", "default": true, "description": "原始拆分折算比例（1:X）"},
+        "split_ratio": {"type": "float", "default": true, "description": "旧 1 份对应的新份数 X，非百分比"}
+      },
+      "request": {
+        "strategy": "code_window",
+        "code_source": "fund_basic",
+        "code_param": "ts_code",
+        "code_pattern": "[0-9]{6}\\.(?:OF|SH|SZ)",
+        "window_days": 36525,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 31,
+        "sample_days": 31,
+        "incremental_next_day_release_time": "08:30"
+      },
+      "history_probe_start": "1990-01-01",
+      "date_field": "ex_date",
+      "code_field": "ts_code"
+    }
+  ]
+}

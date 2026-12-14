@@ -445,6 +445,13 @@
             </div>
           </form>
         </dialog>
+        <details class="panel table-schedule-panel" id="fund-source-panel" hidden>
+          <summary id="fund-source-heading">公募基金补差 · 采集范围</summary>
+          <p class="muted fine">默认关闭，不随全库离线采集。核实来源使用范围后，在运营站部署配置 FINANCEDB_FUND_COLLECTION_DATASETS 中逐表指定。启用后先核对基金列表，再在单表历史回刷或按表增量中验证。采集开关不授予公开读取权限。</p>
+          <p class="muted fine">第三方逐代码表可用 FINANCEDB_FUND_TRIAL_CODES 限定试采，未限制会遍历主档。申赎、分类始终整批核验。</p>
+          <p class="muted fine">报告七表没有跨表去重，每张表都重读索引。索引 P 页、季报 Q 份、年报或中报 L 份时，七表合计约 7P+4Q+2L 次请求（不含重试）。先用少量完整代码和短公告日窗口核索引，再分批取明细；单表回刷一次最多 200 个代码。检查点只跳过同一张表、同一代码、同一窗口里已完成的分片。同一公告编号会覆盖，不同编号的修订都保留，不能按编号大小选最新；最新一份缺失或不完整时不回退旧版。持有人只收单一份额。全持股只有 is_complete 为 1 才表示市值与股票总额勾稽通过。</p>
+          <div id="fund-sources" class="table-scroller" tabindex="0" aria-labelledby="fund-source-heading"></div>
+        </details>
         <div class="panel table-schedule-panel" id="retired-panel" hidden>
           <h3 id="retired-heading">已停用的数据表</h3>
           <p class="muted fine">这些表不再出现在定时增量、分类任务和历史回刷里，也不再报错；已入库的历史照常可查。</p>

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
@@ -11,6 +13,31 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 SOURCE = "https://tushare.pro/document/2"
 CATALOG_DIR = Path(__file__).resolve().parents[1] / "catalog"
+FUND_SOURCES = ("market", "reports", "disclosure", "people")
+
+
+def public_profiles(profiles):
+    """Unreviewed data is absent even from grants, docs and stale account grants."""
+    return {key: item for key, item in profiles.items() if item.get("public_enabled", True)}
+
+
+def _fund_settings(profiles):
+    # No wildcards: collection and redistribution are separate reviews.
+    enabled = {name.strip() for name in os.getenv("FINANCEDB_FUND_COLLECTION_DATASETS", "").split(",")}
+    published = {name.strip() for name in os.getenv("FINANCEDB_FUND_PUBLIC_DATASETS", "").split(",")}
+    trial = os.getenv("FINANCEDB_FUND_TRIAL_CODES", "").strip()
+    trial_codes = sorted({code.strip() for code in trial.split(",")}) if trial else []
+    if any(not re.fullmatch(r"[0-9]{6}\.(OF|SH|SZ)", code) for code in trial_codes):
+        raise ValueError("FINANCEDB_FUND_TRIAL_CODES 只接受逗号分隔的完整基金代码")
+    for profile in profiles:
+        if profile.get("fund_review"):
+            profile["offline_enabled"] = profile["id"] in enabled
+            profile["public_enabled"] = profile["id"] in published
+            if profile["offline_enabled"]:
+                # Opting into a targeted trial is not blanket permission for a full crawl.
+                profile["full_offline_enabled"] = False
+                if trial_codes and profile.get("fund_module") and profile["request"]["strategy"].startswith("code_"):
+                    profile["request"].setdefault("code_source_filters", {})["ts_code"] = trial_codes
 
 # A capped day first walks the same offset/limit pages. An over-cap response
 # replayed by a verified walk completes the day; a sample of exactly the cap
@@ -81,6 +108,19 @@ def load_profiles() -> dict[str, dict]:
         if path.exists():
             extra = json.loads(path.read_text(encoding="utf-8"))
             payload["profiles"].extend(extra.get("profiles", ()))
+    for module in FUND_SOURCES:
+        path = CATALOG_DIR / f"fund_{module}_profiles.json"
+        for profile in json.loads(path.read_text(encoding="utf-8"))["profiles"]:
+            if profile.get("provider") != "official" or profile["request"].get("code_source") != "fund_basic":
+                raise ValueError(f"第三方基金采集必须通过 OfficialClient 和基金名录：{profile['id']}")
+            profile.update(fund_review=True, fund_module=module)
+            request = profile["request"]
+            if request["strategy"] == "snapshot":
+                profile.update(replace_snapshot=True, retention="current_entity")
+            elif request["strategy"] == "code_snapshot" and "snapshot_id" in profile["key"]:
+                profile["versioned_snapshot"] = True
+            payload["profiles"].append(profile)
+    _fund_settings(payload["profiles"])
     profiles = {}
     for profile in payload["profiles"]:
         if profile["id"] in profiles:
