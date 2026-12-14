@@ -326,13 +326,15 @@ Tushare 限速在 `ingest.RateLimiter`，按接口（`api_name`）各算一个�
 - 续页仍核验不过时，按触顶样本里出现过的 `ts_code` 逐代码补采（`cap_observed_dimensions: ["ts_code"]`，和 `ths_hot` 一样）。单个代码一天只有几十行，不会触顶；子分片核对回来的行都是请求的代码和日期。样本里没出现的代码证明不了，所以这一天仍是 partial，信息里写「触顶样本只能确认已出现的 ts_code 范围」，工作台照常记 WARN `partition.partial`。不按 `stock_basic`、`hk_basic`、`us_basic` 全名录逐代码拆：每个触顶分片要几千到上万次请求，热榜里港股、美股的代码格式也没核对过；要改先问用户。
 - 分片 id 不变，修复上线后在工作台对 `dc_hot` 做「单表历史回刷」覆盖触顶的日期就会重试这些分片，已完成的跳过。
 
-`ccass_hold_detail` 每次最多 6000 行（`row_limit`），一天的明细远超这个数，2026-12-10 之前每天都失败，一天也没有入库。做法照 `dc_concept_cons`：先按 `trade_date` 整日请求一次，没触顶就整天完成；触顶时按当天 `ccass_hold` 的 `ts_code` 逐代码各请求一次（`cap_split: ["ts_code"]`、`date_cap_code_source: "ccass_hold"`），每个子分片核对回来的行都是请求的代码，触顶样本里的记录必须在对应子分片里重现。拆分维度以接口为准：Tushare 文档（`doc_id=274`，现在页面「文档不存在」，按 Web Archive 2026-08-15 的存档）的输入参数只有 `ts_code`、`hk_code`、`trade_date`、`start_date`、`end_date`，没有参与者参数，所以不能按 `col_participant_id` 拆；`hk_code` 和 `ts_code` 是同一证券的两种写法。名录不用 `hk_basic`：明细里有北向 A 股（文档示例 `605009.SH`、`hk_code` 95009），`hk_basic` 不含这些代码，也不含 `ETF67.HK` 这类代码。当天的持股汇总列出了当天中央结算系统里的每只证券，是唯一能证明覆盖全部代码的名录。不用 `offset`/`limit` 续页（文档写了「可以分页提取」，但没有核验过），也不保留触顶样本。安全规则不放宽：当天 `ccass_hold` 没有完整采集（complete 或 empty 之外，包括 partial）、为空，或触顶样本里有不在当天汇总里的代码，整天失败（「ccass_hold 的 … 标的目录尚未完整采集」「触顶样本含名录外 ts_code …」）；单个代码也触顶时那个子分片失败（「达到单次行数上限 6000（trade_date=…, ts_code=…）」），整天不算完成。`ETF67.HK` 的 7 天和 20260630（`300302.SZ`）的汇总以前整片失败，`ccass_hold_detail` 那几天也跟着失败；2026-12-12 起汇总那几天丢掉冲突代码后能完成，明细要这几天时再按需回刷，触顶样本里出现被丢掉的代码时仍失败（见上文 `drop_conflicting_keys`）。工作台的按表任务和单表回刷会自动先跑 `ccass_hold`（它再依赖 `hk_tradecal`、`hk_basic`），汇总已完成的日子跳过。文档写明每分钟 300 次，profile 带 `quota.per_minute: 300`，限速器实际放行 270 次/分钟。每个触顶日请求数约为 1 + 当天汇总的代码数（约 5000–6000，以库里 `ccass_hold` 当天行数为准），约 20 分钟一天。分片 id 不变，回刷同一日期范围就会重试以前失败的日子。2026-12-13 起这张表不进全库离线、不补历史，见下文「`ccass_hold_detail` 不进全库离线」。
+`ccass_hold_detail` 每次最多 6000 行（`row_limit`），一天的明细远超这个数，2026-12-10 之前每天都失败，一天也没有入库。做法照 `dc_concept_cons`：先按 `trade_date` 整日请求一次，没触顶就整天完成；触顶时按当天 `ccass_hold` 的 `ts_code` 逐代码各请求一次（`cap_split: ["ts_code"]`、`date_cap_code_source: "ccass_hold"`），每个子分片核对回来的行都是请求的代码，触顶样本里的记录必须在对应子分片里重现。拆分维度以接口为准：Tushare 文档（`doc_id=274`，现在页面「文档不存在」，按 Web Archive 2023-12-01 的存档；2026-08-15 的存档已经是「文档不存在」）的输入参数只有 `ts_code`、`hk_code`、`trade_date`、`start_date`、`end_date`，没有参与者参数，所以不能按 `col_participant_id` 拆；`hk_code` 和 `ts_code` 是同一证券的两种写法。名录不用 `hk_basic`：明细里有北向 A 股（文档示例 `605009.SH`、`hk_code` 95009），`hk_basic` 不含这些代码，也不含 `ETF67.HK` 这类代码。当天的持股汇总列出了当天中央结算系统里的每只证券，是唯一能证明覆盖全部代码的名录。不用 `offset`/`limit` 续页（文档写了「可以分页提取」，但没有核验过），也不保留触顶样本。安全规则不放宽：当天 `ccass_hold` 没有完整采集（complete 或 empty 之外，包括 partial）、为空，或触顶样本里有不在当天汇总里的代码，整天失败（「ccass_hold 的 … 标的目录尚未完整采集」「触顶样本含名录外 ts_code …」）；单个代码也触顶时那个子分片失败（「达到单次行数上限 6000（trade_date=…, ts_code=…）」），整天不算完成。`ETF67.HK` 的 7 天和 20260630（`300302.SZ`）的汇总以前整片失败，`ccass_hold_detail` 那几天也跟着失败；2026-12-12 起汇总那几天丢掉冲突代码后能完成，明细要这几天时再按需回刷，触顶样本里出现被丢掉的代码时仍失败（见上文 `drop_conflicting_keys`）。工作台的按表任务和单表回刷会自动先跑 `ccass_hold`（它再依赖 `hk_tradecal`、`hk_basic`），汇总已完成的日子跳过。文档写明每分钟 300 次，profile 带 `quota.per_minute: 300`，限速器实际放行 270 次/分钟。每个触顶日请求数约为 1 + 当天汇总的代码数（约 5000–6000，以库里 `ccass_hold` 当天行数为准），约 20 分钟一天。分片 id 不变，回刷同一日期范围就会重试以前失败的日子。2026-12-13 起这张表不进全库离线、不补历史，见下文「`ccass_hold_detail` 不进全库离线」。
 
-`ccass_hold_detail` 的参与者编号（2026-12-12 起，profile 顶层 `key_fallbacks`，在 `ingest._fill_key_fallbacks`）：以前遇到 `col_participant_id` 为空的行就报「来源记录缺少业务键 col_participant_id」，整片失败。这些行是港交所 CCASS 的「同意披露的投资者户口持有人」（Consenting Investor Participants）：个人或公司以投资者户口直接持股、同意公开，港交所只列名称、地址和持股，不列参与者编号（HKEX《Operating Guide for Investor Participants》4.4；webbsite.hk 的 CCASS 名录里这类参与者也没有编号）。不同意披露的投资者户口只在汇总里合并显示，不进明细。Tushare 文档（`doc_id=274`，Web Archive 2023-01-01 的存档）没有说明这种行，示例里都是 `B0xxxx` 券商席位。这些行是真实持股，不是脏数据，所以不丢，改用合成键：
+`ccass_hold_detail` 的参与者编号（2026-12-12 起，#55，profile 顶层 `key_fallbacks`，在 `ingest._fill_key_fallbacks`）：以前遇到 `col_participant_id` 为空的行就报「来源记录缺少业务键 col_participant_id」（`_validated_rows`，一行缺键整个分片失败，同分片一行也不写），整片失败。这些行是港交所 CCASS 的「同意披露的投资者户口持有人」（Consenting Investor Participants）：个人或公司以投资者户口直接持股、同意公开，港交所只列名称、地址和持股，不列参与者编号（HKEX《Operating Guide for Investor Participants》4.4；webbsite.hk 的 CCASS 名录里这类参与者也没有编号）。不同意披露的投资者户口只在汇总里合并显示，不进明细，所以明细里没有可以当重复丢掉的汇总行。Tushare 文档（`doc_id=274`，Web Archive 2023-01-01、2023-12-01 的存档；2026-08-15 的存档已是「文档不存在」）没有说明这种行，示例里都是 `B0xxxx` 券商席位。这些行是真实持股，不是脏数据，所以不丢，改用合成键：
 
 - `col_participant_id` 为空（`null`、空串或只有空白）时写成 `IP:` 加 `col_participant_name` 的统一写法：先做 NFKC，连续空白收成一个空格，再转大写（`AU SHUK MAN`、`Au  Shuk Man`、全角写法都得到 `IP:AU SHUK MAN`）。同一个投资者在不同日期、整日请求和按代码补采里得到同一个键。`col_participant_name` 保留上游原文。
 - 真实编号是一个字母加五位数字（`A00003`、`B01777`、`C00019`），不会以 `IP:` 开头，所以和已入库的行不会撞键。以前有空编号的那些分片整片失败，没有写进任何行，不需要迁移。
-- 编号和名称都为空的行无法识别，不入库，同分片其余行照常入库；每行记一条 WARN `data.unidentified_row_dropped`（`kind=data`），`detail.row` 带整行原始值。
+- 记录（2026-12-14 起）：分片校验通过后，每个分片有合成键时记一条 INFO `data.key_fallback_filled`（`kind=data`），`detail` 有 `params`（分片参数，按代码补采的子分片带 `ts_code`）、`field`、`source_field`、`prefix`、`count`（入库的合成行数，按名称写法合并掉的不算）、`ts_codes` 和前 20 个 `samples`（代码、上游原名、合成键）。只记 INFO，不写进分片检查点 message。以前合成键不记任何日志，运行日志里查不到。
+- 编号和名称都为空的行无法识别，不入库，同分片其余行照常入库；每行记一条 WARN `data.unidentified_row_dropped`（`kind=data`），`detail` 带分片 `params` 和整行原始值；分片照常 complete，检查点 message 和任务 message 写「已丢弃 N 行 col_participant_id、col_participant_name 都为空、无法识别的记录（见运行日志 data.unidentified_row_dropped）」，不是静默丢弃。
+- 这两类事件都只在分片校验通过时记：分片最后失败（例如合成后同键冲突）时不记，因为那一片一行也没写；触顶样本（`_cap_groups`，`fallback_events=False`）和续页核验的复查（`announce=False`）不记，子分片会重新取到同样的行再记，所以一个代码一天只记一次。
 - 同一分片里两行合成后键相同、内容不同（例如两个同名投资者），仍按通用规则整片失败，报「同一分片内有内容不同且业务键相同的记录（…col_participant_id=IP:…）」，需要人工看。
 - 用这张表算机构持股时，`col_participant_id` 以 `IP:` 开头的是投资者户口持有人，不是券商或托管行席位，按需要筛掉。
 
@@ -445,6 +447,7 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 - 先看工作台「运行日志」（`GET /ops/logs`）和失败分片的 message，再读代码。报错只写业务键的值和列名，足够定位到分片，不用登录服务器。
 - 开发机复现不了的上游错误，不按猜测改：先让报错带上能区分层次的诊断，再加一条能绕开可疑层的回退路径，部署后从运行日志读诊断。先例是货币网 421（#56，见「采集行为」2026-12-12 复查）：开发机各种 Host、SNI、连接复用都是 200，所以 421 来自生产机和源站之间（环境变量代理或 IPv6 前端）；报错写出对端 IP、`Server`、`Via` 和是否经代理，第 2、3 次改走不读代理的 IPv4 直连。
 - Tushare 文档页「文档不存在」时，按 Web Archive 存档核对输入参数和输出列，在本文件写明存档日期（`ccass_hold` 295、`ccass_hold_detail` 274、`ggt_top10` 49）。拆分维度和业务键只能用接口真有的参数和列。
+- 工作台显示的失败可能早于修复上线：先看那次运行的时间和运行日志事件的 `code_version`（部署的 main 提交前 12 位），再和修复 PR 的合并时间比。按交易日触发的表周末和假日不跑，「上次启动」会一直停在上个交易日的结果。先例：`ccass_hold_detail`「来源记录缺少业务键 col_participant_id」最后一次是 2026-12-12（周六）11:54（UTC+8），版本 `a5f0d14e9656`，早于 #55 合并（16:45）；19:21 起部署的 `132c04b470eb` 里这条报错一次也没有。这张表按 `hk_tradecal` 在次日 09:30 触发，所以下一次定时运行是 12-15（周二），等不及就点这一行的「立即更新」。
 - 先判断是上游脏数据还是真实数据，再定处理方式：`ccass_hold` 同键数量不同是上游把两只证券放到了一个代码下；`ccass_hold_detail` 空参与者编号是港交所规则里的投资者户口持有人，是真实持股。查不清就写进 `internal/` 报告问用户，不要猜一个处理办法上线。
 
 ### 业务键冲突和缺键
@@ -455,8 +458,8 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 | --- | --- | --- |
 | 同键只差名称写法 | 规范化（NFKC、空白、取字符序较小者）后确定性合并，记 INFO | `ccass_hold`（`_merge_ccass_names`） |
 | 同键数量列不同，接口没有能区分两行的列 | `drop_conflicting_keys: true`：该键当天几行都不入库，同分片其余照常，记 WARN `data.key_conflict_dropped`（`detail.rows` 带原始值）。不挑一行留下，留哪行都是猜 | `ccass_hold`（`ETF67.HK` 7 天、`300302.SZ` 20260630） |
-| 键字段为空，但行是真实数据 | `key_fallbacks`：用另一列合成键，前缀不可能和真实值撞（`IP:`），合成前统一写法；原列保留原文 | `ccass_hold_detail` 投资者户口持有人 |
-| 键和兜底列都空 | 丢这一行，记 WARN `data.unidentified_row_dropped` | 同上 |
+| 键字段为空，但行是真实数据 | `key_fallbacks`：用另一列合成键，前缀不可能和真实值撞（`IP:`），合成前统一写法；原列保留原文；每分片记 INFO `data.key_fallback_filled` | `ccass_hold_detail` 投资者户口持有人 |
+| 键和兜底列都空 | 丢这一行，记 WARN `data.unidentified_row_dropped`，分片 message 写丢了几行 | 同上 |
 | 其他 | 整片失败，报错只写键值和不同的列名 | 所有表默认 |
 
 - 丢弃或合成都不改已入库的行，分片记完成后也不再重采；上游以后修正不会自动补。

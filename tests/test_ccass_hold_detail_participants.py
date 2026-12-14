@@ -109,7 +109,91 @@ class CcassDetailParticipantTest(unittest.TestCase):
         self.assertEqual(dropped[0][0], ("WARN",))
         self.assertEqual(dropped[0][1]["kind"], "data")
         self.assertIn("ts_code=00101.HK", dropped[0][1]["message"])
+        self.assertIn("col_participant_id、col_participant_name 都为空", dropped[0][1]["message"])
+        self.assertEqual(dropped[0][1]["detail"]["params"], {"trade_date": "20261209"})
         self.assertEqual({fields["detail"]["row"]["col_shareholding"] for _, fields in dropped}, {"321", "654"})
+        [checkpoint] = self.store.list_partitions(DATASET)
+        self.assertEqual(checkpoint["status"], "complete")
+        self.assertIn("已丢弃 2 行 col_participant_id、col_participant_name 都为空", checkpoint["message"])
+        self.assertIn("已丢弃 2 行", report["message"])
+
+    def checkpoint_message(self):
+        return "；".join(row["message"] for row in self.store.list_partitions(DATASET))
+
+    def test_synthesized_keys_are_logged_once_per_shard(self):
+        rows = [
+            holding("00101.HK", "C00019", "HSBC"),
+            holding("00101.HK", None, "Au  Shuk Man", shares="500"),
+            holding("00101.HK", "", "ALLAN INVESTMENT COMPANY LIMITED", shares="700"),
+        ]
+        report, events = self.collect(CcassClient(rows, [summary("00101.HK")], cap=6000))
+        self.assertEqual(report["status"], "complete", report)
+        filled = [(args, fields) for event, args, fields in events if event == "data.key_fallback_filled"]
+        self.assertEqual(len(filled), 1)
+        args, fields = filled[0]
+        self.assertEqual(args, ("INFO",))
+        self.assertEqual(fields["kind"], "data")
+        self.assertIn("2 行 col_participant_id 为空", fields["message"])
+        detail = fields["detail"]
+        self.assertEqual((detail["field"], detail["source_field"], detail["prefix"], detail["count"]),
+                         ("col_participant_id", "col_participant_name", "IP:", 2))
+        self.assertEqual(detail["params"], {"trade_date": "20261209"})
+        self.assertEqual(detail["ts_codes"], ["00101.HK"])
+        self.assertEqual(detail["samples"], [
+            {"ts_code": "00101.HK", "col_participant_name": "Au  Shuk Man", "col_participant_id": "IP:AU SHUK MAN"},
+            {"ts_code": "00101.HK", "col_participant_name": "ALLAN INVESTMENT COMPANY LIMITED",
+             "col_participant_id": "IP:ALLAN INVESTMENT COMPANY LIMITED"},
+        ])
+        self.assertNotIn("IP:", self.checkpoint_message())
+
+    def test_capped_day_logs_synthesized_keys_in_the_code_children(self):
+        self.profiles[DATASET] = self.profiles[DATASET] | {"row_limit": 3}
+        rows = [
+            holding("00101.HK", None, "AU SHUK MAN", shares="500"),
+            holding("00101.HK", "C00019", "HSBC"),
+            holding("00700.HK", None, "ZHANG WEN", shares="800"),
+            holding("00700.HK", "B01777", "大和"),
+        ]
+        report, events = self.collect(CcassClient(rows, [summary("00101.HK"), summary("00700.HK")], cap=3))
+        self.assertEqual(report["status"], "complete", report)
+        filled = [fields["detail"] for event, _, fields in events if event == "data.key_fallback_filled"]
+        self.assertEqual(sorted((item["params"].get("ts_code"), item["count"]) for item in filled),
+                         [("00101.HK", 1), ("00700.HK", 1)])
+
+    def test_merged_name_variants_are_counted_once(self):
+        rows = [
+            holding("00101.HK", None, "CHAN TAI MAN\\'S", shares="500"),
+            holding("00101.HK", None, "Chan Tai Man's", shares="500"),
+        ]
+        report, events = self.collect(CcassClient(rows, [summary("00101.HK")], cap=6000))
+        self.assertEqual(report["status"], "complete", report)
+        self.assertEqual([row[2] for row in self.stored()], ["IP:CHAN TAI MAN'S"])
+        filled = [fields["detail"] for event, _, fields in events if event == "data.key_fallback_filled"]
+        self.assertEqual([item["count"] for item in filled], [1])
+
+    def test_a_failed_shard_logs_no_fallback_events(self):
+        rows = [
+            holding("00101.HK", None, "AU SHUK MAN", shares="500"),
+            holding("00101.HK", None, "Au Shuk Man", shares="600"),
+            holding("00101.HK", None, None, shares="1"),
+        ]
+        report, events = self.collect(CcassClient(rows, [summary("00101.HK")], cap=6000))
+        self.assertEqual(report["status"], "failed", report)
+        self.assertIn("col_participant_id=IP:AU SHUK MAN", report["message"])
+        self.assertFalse([event for event, _, _ in events
+                          if event in {"data.key_fallback_filled", "data.unidentified_row_dropped"}])
+
+    def test_revalidation_without_announce_logs_nothing(self):
+        from financedb.ingest import Partition, _validated_rows
+        rows = [holding("00101.HK", None, "AU SHUK MAN"), holding("00101.HK", None, None)]
+        partition = Partition(params={"trade_date": "20261209"})
+        events = []
+        with patch("financedb.ingest.ops_log.emit",
+                   side_effect=lambda event, *args, **fields: events.append(event)):
+            result = _validated_rows(self.profiles[DATASET], partition, rows, announce=False)
+        self.assertEqual([row["col_participant_id"] for row in result], ["IP:AU SHUK MAN"])
+        self.assertEqual(events, [])
+        self.assertFalse(getattr(result, "warnings", ()))
 
     def test_capped_day_verifies_investor_rows_in_the_code_child(self):
         self.profiles[DATASET] = self.profiles[DATASET] | {"row_limit": 3}

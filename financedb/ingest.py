@@ -1252,7 +1252,8 @@ def _cap_groups(profile, partition, raw, response_field, *, verify_rows=False):
     groups = defaultdict(set)
     keys = profile.get("key", ())
     table = business_tables[profile.get("id") or profile["api_name"]] if verify_rows else None
-    for row in _validated_rows(profile, partition, raw):
+    # The children fetch these rows again and log their synthesized keys there.
+    for row in _validated_rows(profile, partition, raw, fallback_events=False):
         value = row.get(response_field)
         if isinstance(value, (dict, list)):
             raise IngestError(f"来源字段 {response_field} 含非标量值，无法验证拆分覆盖范围")
@@ -1320,14 +1321,16 @@ def _merge_name_variants(profile, kept, row, fields):
     return True
 
 
-def _fill_key_fallbacks(profile, fallbacks, row):
+def _fill_key_fallbacks(fallbacks, row):
     """Give rows without a key value a stable key built from another column.
 
     CCASS lists consenting Investor Participants by name with no participant
     ID. The prefix cannot occur in a real ID (one letter and five digits), and
     the normalized name keeps the key the same across days and split requests.
-    A row with neither value cannot be identified; it is left out with a WARN.
+    Returns the filled key names, or None when a row has neither value and
+    cannot be identified; the caller logs both.
     """
+    filled = []
     for name, fallback in fallbacks.items():
         value = row.get(name)
         if isinstance(value, str) and value.strip():
@@ -1336,19 +1339,50 @@ def _fill_key_fallbacks(profile, fallbacks, row):
             continue
         source = row.get(fallback["field"])
         label = _ccass_name(source).upper() if isinstance(source, str) else ""
-        if label:
-            row[name] = fallback["prefix"] + label
-            continue
-        dataset = profile.get("id") or profile.get("api_name")
-        identity = {field: row.get(field) for field in profile.get("key", ()) if field != name}
+        if not label:
+            return None
+        row[name] = fallback["prefix"] + label
+        filled.append(name)
+    return filled
+
+
+KEY_FALLBACK_SAMPLES = 20
+
+
+def _key_fallback_events(profile, partition, fallbacks, filled, unidentified):
+    """One INFO per shard for synthesized keys, one WARN per row that could not be identified.
+
+    Returns the checkpoint warning for dropped rows; synthesized keys are
+    ordinary data and stay out of the checkpoint message.
+    """
+    dataset = profile.get("id") or profile.get("api_name")
+    scope = ", ".join(f"{name}={value}" for name, value in partition.params.items())
+    for name, rows in filled.items():
+        fallback = fallbacks[name]
+        samples = [{"ts_code": row.get("ts_code"), fallback["field"]: original, name: row[name]}
+                   for row, original in rows[:KEY_FALLBACK_SAMPLES]]
+        ops_log.emit(
+            "data.key_fallback_filled", "INFO", kind="data",
+            message=f"{dataset}（{scope}）有 {len(rows)} 行 {name} 为空，按 {fallback['field']} "
+                    f"合成为 {fallback['prefix']}<名称>，照常入库",
+            detail={"dataset_id": dataset, "params": dict(partition.params), "field": name,
+                    "source_field": fallback["field"], "prefix": fallback["prefix"], "count": len(rows),
+                    "ts_codes": sorted({row.get("ts_code") for row, _ in rows if row.get("ts_code")})[:KEY_FALLBACK_SAMPLES],
+                    "samples": samples},
+        )
+    if not unidentified:
+        return None
+    columns = "、".join(dict.fromkeys(part for name, fallback in fallbacks.items()
+                                      for part in (name, fallback["field"])))
+    for row in unidentified:
+        identity = {field: row.get(field) for field in profile.get("key", ()) if field not in fallbacks}
         ops_log.emit(
             "data.unidentified_row_dropped", "WARN", kind="data",
-            message=f"{dataset} 有一行 {name} 和 {fallback['field']} 都为空，无法识别，不入库"
+            message=f"{dataset} 有一行 {columns} 都为空，无法识别，不入库"
                     f"（{', '.join(f'{field}={value}' for field, value in identity.items())}）",
-            detail={"dataset_id": dataset, "row": dict(row)},
+            detail={"dataset_id": dataset, "params": dict(partition.params), "row": dict(row)},
         )
-        return False
-    return True
+    return f"已丢弃 {len(unidentified)} 行 {columns} 都为空、无法识别的记录（见运行日志 data.unidentified_row_dropped）"
 
 
 def _same_key_conflict(keys, identity, previous, row):
@@ -1417,7 +1451,7 @@ def _partition_id(profile: Mapping[str, Any], partition: Partition, scope: str) 
 
 def _validated_rows(
     profile: Mapping[str, Any], partition: Partition, rows: Iterable[Mapping[str, Any]], *,
-    check_expected_rows: bool = True, announce: bool = True,
+    check_expected_rows: bool = True, announce: bool = True, fallback_events: bool = True,
 ) -> list[dict[str, Any]]:
     request = profile.get("request", {})
     date_field = profile.get("date_field")
@@ -1433,6 +1467,7 @@ def _validated_rows(
     keys = profile.get("key", [])
     required_fields = request.get("required_row_fields", ())
     key_fallbacks = profile.get("key_fallbacks", {})
+    filled, unidentified = {}, []
     nullable_keys = set(profile.get("nullable_keys", ()))
     required_keys = set(keys) - nullable_keys
     optional_keys = nullable_keys.intersection(request.get("optional_response_fields", ()))
@@ -1464,8 +1499,14 @@ def _validated_rows(
         if name_fields:
             # Before the key fallback, so an IP: key does not depend on the escaping.
             _collapse_escaped_apostrophes(row, name_fields)
-        if key_fallbacks and not _fill_key_fallbacks(profile, key_fallbacks, row):
-            continue
+        if key_fallbacks:
+            originals = {name: original.get(fallback["field"]) for name, fallback in key_fallbacks.items()}
+            names = _fill_key_fallbacks(key_fallbacks, row)
+            if names is None:
+                unidentified.append(dict(original))
+                continue
+            for name in names:
+                filled.setdefault(name, []).append((row, originals[name]))
         missing_keys = [name for name in keys if name not in row or (
             name in required_keys and row[name] in (None, "")
         )]
@@ -1532,6 +1573,13 @@ def _validated_rows(
             expected_rows = {row for row in expected_rows if tuple(row[index] for index in positions) not in dropped}
         if not expected_rows.issubset(_projected_row(table, row) for row in result):
             raise IngestError("子分片缺少上限响应中已出现的记录，无法核验完整性")
+    if announce and fallback_events and (filled or unidentified):
+        kept = {id(row) for row in result}
+        filled = {name: [item for item in rows if id(item[0]) in kept] for name, rows in filled.items()}
+        dropped = _key_fallback_events(profile, partition, key_fallbacks,
+                                       {name: rows for name, rows in filled.items() if rows}, unidentified)
+        if dropped:
+            warnings = (*warnings, dropped)
     return SourceRows(result, warnings) if warnings else result
 
 
