@@ -79,16 +79,28 @@ assert.deepEqual(daily.spark, [90,97]);
     await promise;
   }
   await tick('20261214102059', 105);
-  await tick('20261214102100', 106);
-  await tick('20261214102131', 1000);
   assert.equal(feed.current(daily).price, 101);
   assert.equal(feed.current(daily).fresh, false);
-  await tick('20261214102101', 102);
+  await tick('20261214102100', 106); // Same minute-resolution stamp, new price: a newer tick.
+  assert.equal(feed.current(daily).price, 106);
+  assert.equal(feed.current(daily).fresh, true);
   assert.deepEqual(events.at(-1), ['sse', 1]);
+  await tick('20261214102131', 1000);
+  assert.equal(feed.current(daily).price, 106);
+  assert.equal(feed.current(daily).fresh, false);
+  await tick('20261214102101', 102);
+  assert.deepEqual(events.at(-1), ['sse', -1]);
   Date.now = () => Date.parse('2026-12-14T02:25:02Z');
   await tick('20261214102101', 102);
   assert.equal(feed.current(daily).fresh, false);
   await tick('20261214102502', 105);
+  // Opened after the last print went stale (lunch break, after the close): shown, not marked live.
+  const lunch = createFeed(() => {});
+  const lunchPoll = lunch.refresh();
+  requests.at(-1).resolve(new Response(china('20261214101500', 104)));
+  await lunchPoll;
+  assert.equal(lunch.current(daily).price, 104);
+  assert.equal(lunch.current(daily).fresh, false);
   const timeouts = [];
   global.setTimeout = (fn, ms) => { assert.equal(ms, 5000); timeouts.push(fn); };
   global.fetch = (_, { signal }) => new Promise((resolve, reject) => signal.addEventListener('abort', reject));

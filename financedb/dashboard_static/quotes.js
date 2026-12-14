@@ -114,16 +114,19 @@ const marketQuotes = (() => {
 
     function accept(id, q) {
       const old = latest[id], now = Date.now();
-      if (!q || q.time > now + FUTURE_TOLERANCE || now - q.time > MAX_AGE || (old && q.time < old.time)
-          || (old && q.time === old.time && q.price !== old.price)) {
+      if (!q || q.time > now + FUTURE_TOLERANCE || (old && q.time < old.time)) {
         if (old?.fresh) {
           old.fresh = false;
           update(id, 0);
         }
         return;
       }
-      if (old?.fresh && old.time === q.time && old.chgPct === q.chgPct) return;
-      latest[id] = { ...q, fresh: true };
+      // jin.js stamps quotes to the minute, so a new price can carry the previous stamp. Polls of one
+      // source never overlap, so that is a newer tick, not a late reply.
+      const fresh = now - q.time <= MAX_AGE;
+      if (old && old.fresh === fresh && old.time === q.time && old.price === q.price && old.chgPct === q.chgPct) return;
+      // A quote too old to count as live (lunch break, after the close) still beats an older daily close.
+      latest[id] = { ...q, fresh };
       update(id, old ? Math.sign(q.price - old.price) : 0);
     }
 
