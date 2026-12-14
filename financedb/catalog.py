@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import re
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
@@ -21,23 +19,11 @@ def public_profiles(profiles):
     return {key: item for key, item in profiles.items() if item.get("public_enabled", True)}
 
 
-def _fund_settings(profiles):
-    # No wildcards: collection and redistribution are separate reviews.
-    enabled = {name.strip() for name in os.getenv("FINANCEDB_FUND_COLLECTION_DATASETS", "").split(",")}
-    published = {name.strip() for name in os.getenv("FINANCEDB_FUND_PUBLIC_DATASETS", "").split(",")}
-    trial = os.getenv("FINANCEDB_FUND_TRIAL_CODES", "").strip()
-    trial_codes = sorted({code.strip() for code in trial.split(",")}) if trial else []
-    if any(not re.fullmatch(r"[0-9]{6}\.(OF|SH|SZ)", code) for code in trial_codes):
-        raise ValueError("FINANCEDB_FUND_TRIAL_CODES 只接受逗号分隔的完整基金代码")
+def _keep_fund_tables_out_of_full_offline(profiles):
+    """Collect from backfill and table schedules, not a full-library history job."""
     for profile in profiles:
         if profile.get("fund_review"):
-            profile["offline_enabled"] = profile["id"] in enabled
-            profile["public_enabled"] = profile["id"] in published
-            if profile["offline_enabled"]:
-                # Opting into a targeted trial is not blanket permission for a full crawl.
-                profile["full_offline_enabled"] = False
-                if trial_codes and profile.get("fund_module") and profile["request"]["strategy"].startswith("code_"):
-                    profile["request"].setdefault("code_source_filters", {})["ts_code"] = trial_codes
+            profile["full_offline_enabled"] = False
 
 # A capped day first walks the same offset/limit pages. An over-cap response
 # replayed by a verified walk completes the day; a sample of exactly the cap
@@ -120,7 +106,7 @@ def load_profiles() -> dict[str, dict]:
             elif request["strategy"] == "code_snapshot" and "snapshot_id" in profile["key"]:
                 profile["versioned_snapshot"] = True
             payload["profiles"].append(profile)
-    _fund_settings(payload["profiles"])
+    _keep_fund_tables_out_of_full_offline(payload["profiles"])
     profiles = {}
     for profile in payload["profiles"]:
         if profile["id"] in profiles:

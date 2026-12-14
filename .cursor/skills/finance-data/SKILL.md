@@ -189,7 +189,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 2026-12-14 按 ifund `ba9c384` 的口径接入，不调用 ifund，不导入其业务库，不恢复 `ifund_base_sync`。东财、天天基金是第三方网站；`provider=official` 只表示走 `OfficialClient`，目录分类是「公募基金（第三方）」，不能写成监管或发行人官方披露。字段、分页和请求量见 [fund-market.md](fund-market.md)、[fund-people.md](fund-people.md)、[fund-disclosure.md](fund-disclosure.md)、[fund-reports.md](fund-reports.md)，表清单见 [datasets.md](datasets.md)。
 
-- 默认全部关闭，也不进全库离线。`FINANCEDB_FUND_COLLECTION_DATASETS` 和 `FINANCEDB_FUND_PUBLIC_DATASETS` 用逗号写精确表名，分别打开采集和公开读取；没有通配符，采集开关不授予公开权限。未点名的表对公开查询、说明书和授权目录都不可见，旧授权也不能读到。`FINANCEDB_FUND_TRIAL_CODES` 可选，只接受完整的 `.OF/.SH/.SZ`，限制第三方逐代码表的自动规划和手填代码；两张东财全量快照仍是整批。
+- 默认可采集，也默认可授权，跟库里其他表一样出现在单表历史回刷、数据表定时增量和工作台分类里。代码范围是当天 `fund_basic` 和回刷时手填的代码清单，不再用试采代码收窄。不进全库离线（`load_profiles` 给 `fund_review` 写 `full_offline_enabled: false`）：这些表按代码串行，报告七表不能跟全库离线一起对全市场开历史。逐表定时默认关闭，要在「数据表定时增量」里单独打开。两张东财全量快照仍是整批。
 - 凡是东财六位主体，发请求前都用**当天** `fund_basic` 的 E/O × D/I/L 六片完整回执核验六位唯一、市场和后缀。缺片、冲突、市场不符或货币类型不在「货币型」「货币市场型」都不发请求、不记完成。`fund_money_income` 的自动规划同样只取这两类，显式代码也要再验。`O` 对应 `.OF`，`E` 对应 `.SH` 或 `.SZ`。同级份额、被投基金和持仓证券保持原码，不拼成主体。
 - 申赎和分类按整张表的一个北京时间 `observed_at`（ISO 微秒，带 `+08:00`）替换；空批、身份缺失或混批次保留上一批，消失的基金不沿用。经理任期、费率阶梯和同类收益按 `ts_code + observed_date + snapshot_id` 保留同日整组，摘要相同则幂等，同日两版都留，不取并集。行业配置按基金整组替换，名录没有行业个数，空结果不写成零持仓。
 - `fund_share_otc` 仍用 Tushare `fund_share`，不改原 `fund_share`。按自然日、不传 `market` 走完分页后再只留 `.OF`，单位万份。近 5 个自然日没有记录不记空完成。历史下界 1990-01-01 只是探测，不是已验证覆盖。
@@ -199,7 +199,8 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
   - 去重边界：检查点只跳过同一张表、同一代码、同一窗口里已完成的分片，表与表之间不共用。索引里的公告编号必须唯一，重复就整窗失败，不静默合并。业务键含 `ann_id`：同一编号内容变化会覆盖，`pdf_sha256` 只供对照；不同编号的修订都留，不能按编号大小或下载顺序选最新。下游先读索引再对明细，最新一份缺失、歧义或不完整时不回退旧版。
   - `fund_report_holder` 只接受单一份额的年报、中报。`fund_report_stock` 只有 `is_complete=1` 才表示明细市值与报告里的股票总额勾稽；为 0 时只供逐行看，前十和多份额共享组合不是全组合。缺市场时用当日完整 `stock_basic` 的六位唯一结果，冲突就停。
 - 本地派生在 `financedb/fund_metrics.py`、`financedb/fund_exposure.py`，仍由 `ComputedClient` 只读本库。区间收益、风险、基准分量、持仓股表现和分类暴露都是当前观察，不是时点历史。风险基准默认不绑定；只有完整代码和基准原文都对上 `benchmark_bindings` 才读 `index_daily`。CLS 没有来源，不做。`fund_migration.preview_export` 只预览带有来源证据的份额、持仓和拆分样本，不写库、不生成采集回执。
-- 启用后的验收只在工作台：先刷新当天 `fund_basic`，在「公募基金补差」看开关和试采范围；历史表走单表回刷，当前快照走按表更新。公开读取另在开放站点按表勾选，并保留原勾选。真实历史覆盖、限流和再分发授权都还没验证，不能因为离线测试通过就默认打开。
+- 公开侧默认出现在可授权目录。哪个用户能读只在开放站点 `https://open-api.invstbot.com/admin/users` 按用户和数据集授予；未授权是 403，不是匿名可读。工作台不加授权。采集和授权是两件事。
+- 验收只在工作台：先刷新当天 `fund_basic`，在「公募基金补差」看采集范围；历史表走单表回刷，当前快照走按表更新。公开读取在开放站点按表勾选，并保留原勾选。真实历史覆盖、限流和再分发授权都还没验证。
 
 ## 贵金属实时
 

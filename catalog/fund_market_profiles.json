@@ -10,8 +10,6 @@
       "description": "东方财富天天基金当前申购、赎回状态原文及日累计申购限额。按实际观测批次记录，不能回溯首次采集前的状态或推定变更日期。限额不明时为空，不表示零或不限额。采集及再分发权限须另行确认。",
       "api_name": "fund_purchase_status",
       "mode": "snapshot",
-      "offline_enabled": false,
-      "public_enabled": false,
       "key": ["ts_code", "observed_at"],
       "fields": ["ts_code", "fund_code", "observed_at", "name", "subscribe_status", "redeem_status", "subscribe_limit"],
       "field_info": {
@@ -43,8 +41,6 @@
       "description": "东方财富天天基金当次字典的基金类型原文。缺失不按名称或其他来源推测，不覆盖主档，不代表历史分类或上市记录。采集及再分发权限须另行确认。",
       "api_name": "fund_classification",
       "mode": "snapshot",
-      "offline_enabled": false,
-      "public_enabled": false,
       "key": ["ts_code", "observed_at"],
       "fields": ["ts_code", "fund_code", "observed_at", "name", "fund_type"],
       "field_info": {
@@ -74,8 +70,6 @@
       "description": "东方财富天天基金披露的货币基金收益，按自然日保留原值，不当作净值、不补节假日。仅限 fund_basic 当前 fund_type 明确为货币型、货币市场型且角色唯一的份额，不能证明历史分类。历史范围、采集及再分发权限须另行确认。",
       "api_name": "fund_money_income",
       "mode": "history",
-      "offline_enabled": false,
-      "public_enabled": false,
       "key": ["ts_code", "income_date"],
       "fields": ["ts_code", "income_date", "income_per_10k", "yield_7d_pct"],
       "field_info": {
@@ -110,8 +104,6 @@
       "description": "东方财富天天基金 F10 明示的拆分折算日、类型及旧一份对应的新份数。不含现金分红，不覆盖复权净值。历史范围、采集及再分发权限须另行确认。",
       "api_name": "fund_split",
       "mode": "history",
-      "offline_enabled": false,
-      "public_enabled": false,
       "key": ["ts_code", "ex_date"],
       "fields": ["ts_code", "ex_date", "split_type", "ratio_text", "split_ratio"],
       "field_info": {

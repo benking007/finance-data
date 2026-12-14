@@ -1693,7 +1693,7 @@ class OfficialClient:
 
     def _query(self, dataset_id, api_name, profile, params, cancelled):
         if dataset_id in FUND_ADAPTERS:
-            if not profile.get("offline_enabled") or not profile.get("_fund_roles"):
+            if not profile.get("offline_enabled", True) or not profile.get("_fund_roles"):
                 raise IngestError("基金数据源未启用或尚未核验完整主档")
             if profile["request"]["strategy"] != "snapshot":
                 from .fund_identity import require_role

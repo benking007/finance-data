@@ -38,9 +38,6 @@ def require_role(profile, code, *, short=False):
     role = roles.get(raw) if isinstance(raw, str) else None
     if not role or (not short and role[0] != code):
         raise IngestError(f"fund_basic 缺少唯一基金身份或市场不符：{raw}")
-    trial = profile.get("request", {}).get("code_source_filters", {}).get("ts_code")
-    if trial and role[0] not in trial:
-        raise IngestError("基金代码不在已核定的试采范围内")
     if profile["id"] == "fund_money_income" and role[1] not in ("货币型", "货币市场型"):
         raise IngestError(f"fund_basic 未确认货币基金类型：{raw}")
     return role[0]
