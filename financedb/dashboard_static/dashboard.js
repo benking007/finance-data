@@ -420,10 +420,11 @@
     const L = d.live;
     const refresh = '<button class="refresh-btn" id="flow-refresh" type="button">↻ 刷新</button>';
     let html = L && !L.placeholder
-      ? `<div class="flow-head"><span class="flow-title">今日盘中板块主力净流入</span>
-      <span class="flow-meta">东财 ${L.total} 个行业板块 · 截至 ${esc(L.asOf || '—')} · 每 60 秒刷新${L.stale ? ' · <span class="pending-tag">非交易时段，显示最近一次快照</span>' : ''}</span>${refresh}</div>`
-        + flowBlock('live', L, '流出较大', '流入较大', '盘中主力净流入合计<br>（全部行业板块）')
-      : `<div class="placeholder">行业板块主力净流入（今日盘中实时）：${esc((L && L.reason) || '待接入')}</div>`;
+      ? `<div class="flow-head"><span class="flow-title">行业板块主力净流入（盘中快照）</span>
+      <span class="flow-meta">东财 ${L.total} 个行业板块${L.missing ? ` · 盘后名单另有 ${L.missing} 个未计入` : ''}
+      · ${L.timeIsCollection ? '采集于' : '截至'} ${esc(L.asOf || '—')}（北京时间） · 每 60 秒刷新${L.stale ? ' · <span class="pending-tag">含过期快照</span>' : ''}</span>${refresh}</div>`
+        + flowBlock('live', L, '流出较大', '流入较大', '盘中主力净流入合计<br>（本轮已覆盖板块）')
+      : `<div class="placeholder">行业板块主力净流入（盘中快照）：${esc((L && L.reason) || '待接入')}</div>`;
     if (!d.latest) {
       box.innerHTML = html + `<div class="placeholder" style="margin-top:14px">${esc(d.reason || '板块资金流向暂无数据')}</div>`;
       return;
