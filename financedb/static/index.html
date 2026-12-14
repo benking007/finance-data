@@ -445,6 +445,11 @@
             </div>
           </form>
         </dialog>
+        <details class="panel table-schedule-panel" id="fund-source-panel" hidden>
+          <summary id="fund-source-heading">公募基金补差 · 采集范围</summary>
+          <p class="muted fine">默认关闭，不随全库离线采集。核实来源使用范围后，在运营站部署配置 FINANCEDB_FUND_COLLECTION_DATASETS 中逐表指定。启用后先核对基金列表，再在单表历史回刷或按表增量中验证。采集开关不授予公开读取权限。</p>
+          <div id="fund-sources" class="table-scroller" tabindex="0" aria-labelledby="fund-source-heading"></div>
+        </details>
         <div class="panel table-schedule-panel" id="retired-panel" hidden>
           <h3 id="retired-heading">已停用的数据表</h3>
           <p class="muted fine">这些表不再出现在定时增量、分类任务和历史回刷里，也不再报错；已入库的历史照常可查。</p>

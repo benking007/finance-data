@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from .business_tables import BusinessFieldError, business_tables, project_fields
 from .catalog import retention_policy
 from .ingest import (
+    SHANGHAI,
     STREAMED_SEC_DATASETS, IngestCancelled, IngestError, Partition, RequestError, fetch_streamed_batch,
     fetch_validated_partition, profile_for_mode, roster_filter_key, run_ingestion,
 )
@@ -171,6 +172,7 @@ def compare_category(store, profiles, targets, visible, *, client, cancelled, no
 def repair_category(store, profiles, plan, *, client, cancelled, notify):
     progress = {"written": 0, "skipped": 0, "failed": 0, "total": len(plan), "processed": 0, "message": None}
     blocked = set()
+    fund_roles = None
     for item in plan:
         if cancelled():
             break
@@ -185,10 +187,11 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
         if code_param == profile["request"].get("code_param", "ts_code") or code_param in item["params"]:
             profile = effective
         current_membership = retention_policy(profile) == "current_membership"
-        if not profile.get("offline_enabled", True) or current_membership:
+        if not profile.get("offline_enabled", True) or current_membership or profile.get("replace_snapshot"):
             progress["skipped"] += 1
             progress["processed"] += 1
-            reason = "请通过新鲜度检测同步完整名单" if current_membership else "已停止离线采集"
+            reason = ("请在按表增量刷新完整快照" if profile.get("replace_snapshot") else
+                      "请通过新鲜度检测同步完整名单" if current_membership else "已停止离线采集")
             progress["message"] = f"{dataset_id} · {reason}"
             notify(progress.copy())
             continue
@@ -199,6 +202,11 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
                               batch_codes=tuple(item.get("batch_codes", ())),
                               control_codes=frozenset(item.get("control_codes", ())))
         try:
+            if profile.get("fund_module"):
+                from .fund_identity import master_roles
+                if fund_roles is None:
+                    fund_roles = master_roles(store, profiles.get("fund_basic"), datetime.now(SHANGHAI).date())
+                profile = {**profile, "_fund_roles": fund_roles}
             if profile.get("api_name") in STREAMED_SEC_DATASETS:
                 if item.get("batch") is None:
                     raise IngestError("该分片按批走查，请重新走查")

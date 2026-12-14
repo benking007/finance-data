@@ -2820,6 +2820,12 @@ class JobManager:
                     "alerts": self.alerts.summary(self.target_id()),
                     "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
                     "code_migrations": self._migration_views(), "retired_datasets": self._retired_datasets(),
+                    "fund_sources": [
+                        {"dataset_id": key, "title": profile["title"], "description": profile["description"],
+                         "enabled": runnable(profile), "category": profile["category"],
+                         "strategy": profile["request"]["strategy"], "backfill": historical_table(profile)}
+                        for key, profile in self.profiles.items() if profile.get("fund_review")
+                    ],
                     "full_history_categories": list(categories), "initialized_categories": initialized,
                     "all_categories_initialized": bool(categories) and len(initialized) == len(categories),
                     "initialization_batch_categories": [name for name in INITIALIZATION_BATCH if name in categories]}

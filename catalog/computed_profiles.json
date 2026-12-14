@@ -991,8 +991,18 @@
       "offline_enabled": true,
       "description": "仅取 fund_basic 市场 E、沪深代码、已确认单位净值类型的基金。按完整代码和同一日期匹配 fund_daily 未复权收盘价与 fund_nav 单位净值，折溢价率 = (收盘价 / 单位净值 - 1) × 100%。同日多版按库内最新公告计算，不代表当日收盘时已知。最新候选净值冲突（含均无公告日）、缺值或非正不计算，不用旧净值、复权净值或盘中 IOPV 替代。",
       "api_name": "fund_premium_daily",
-      "key": ["ts_code", "trade_date"],
-      "fields": ["ts_code", "trade_date", "close", "unit_nav", "nav_ann_date", "premium_pct"],
+      "key": [
+        "ts_code",
+        "trade_date"
+      ],
+      "fields": [
+        "ts_code",
+        "trade_date",
+        "close",
+        "unit_nav",
+        "nav_ann_date",
+        "premium_pct"
+      ],
       "field_info": {
         "ts_code": {
           "type": "str",
@@ -1039,6 +1049,452 @@
       "date_field": "trade_date",
       "code_field": "ts_code",
       "history_start": "2000-01-03"
+    },
+    {
+      "id": "fund_benchmark_component",
+      "title": "公募基金业绩基准分量",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "replace_snapshot": true,
+      "fund_review": true,
+      "offline_enabled": false,
+      "public_enabled": false,
+      "description": "本库 fund_basic 的当前 benchmark，仅接受显式加权求和且总权重为 100%，按原顺序保留，不推断代码或历史生效日期。",
+      "api_name": "fund_benchmark_component",
+      "key": [
+        "ts_code",
+        "seq"
+      ],
+      "fields": [
+        "ts_code",
+        "observed_date",
+        "seq",
+        "benchmark",
+        "component",
+        "weight_pct"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "基金完整代码"
+        },
+        "observed_date": {
+          "type": "str",
+          "default": true,
+          "description": "本库计算观察日（北京时间，不是生效日）"
+        },
+        "seq": {
+          "type": "int",
+          "default": true,
+          "description": "原文分量序号，从 1 起"
+        },
+        "benchmark": {
+          "type": "str",
+          "default": true,
+          "description": "基准原文"
+        },
+        "component": {
+          "type": "str",
+          "default": true,
+          "description": "分量原名"
+        },
+        "weight_pct": {
+          "type": "float",
+          "default": true,
+          "description": "权重（%）"
+        }
+      },
+      "request": {
+        "strategy": "snapshot",
+        "incremental_include_today": true,
+        "incremental_release_time": "22:30"
+      },
+      "date_field": "observed_date",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "fund_return_snapshot",
+      "title": "公募基金区间收益",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "replace_snapshot": true,
+      "fund_review": true,
+      "offline_enabled": false,
+      "public_enabled": false,
+      "description": "本库 fund_nav 最新公告版有效复权净值，按自然月末截齐或元旦前实际基日，锚点及终点最多滞后 10 天。只算明确单位净值类型，不用累计净值补缺。当前观察，非历史时点。",
+      "api_name": "fund_return_snapshot",
+      "key": [
+        "ts_code"
+      ],
+      "fields": [
+        "ts_code",
+        "observed_date",
+        "nav_date",
+        "base_1m",
+        "return_1m",
+        "base_3m",
+        "return_3m",
+        "base_6m",
+        "return_6m",
+        "base_1y",
+        "return_1y",
+        "base_3y",
+        "return_3y",
+        "base_5y",
+        "return_5y",
+        "base_ytd",
+        "return_ytd"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "基金完整代码"
+        },
+        "observed_date": {
+          "type": "str",
+          "default": true,
+          "description": "本库计算观察日（北京时间，不是生效日）"
+        },
+        "nav_date": {
+          "type": "str",
+          "default": true,
+          "description": "实际复权净值截止日"
+        },
+        "base_1m": {
+          "type": "str",
+          "default": true,
+          "description": "近一月实际基日"
+        },
+        "return_1m": {
+          "type": "float",
+          "default": true,
+          "description": "近一月收益率（%）"
+        },
+        "base_3m": {
+          "type": "str",
+          "default": true,
+          "description": "近三月实际基日"
+        },
+        "return_3m": {
+          "type": "float",
+          "default": true,
+          "description": "近三月收益率（%）"
+        },
+        "base_6m": {
+          "type": "str",
+          "default": true,
+          "description": "近半年实际基日"
+        },
+        "return_6m": {
+          "type": "float",
+          "default": true,
+          "description": "近半年收益率（%）"
+        },
+        "base_1y": {
+          "type": "str",
+          "default": true,
+          "description": "近一年实际基日"
+        },
+        "return_1y": {
+          "type": "float",
+          "default": true,
+          "description": "近一年收益率（%）"
+        },
+        "base_3y": {
+          "type": "str",
+          "default": true,
+          "description": "近三年实际基日"
+        },
+        "return_3y": {
+          "type": "float",
+          "default": true,
+          "description": "近三年收益率（%）"
+        },
+        "base_5y": {
+          "type": "str",
+          "default": true,
+          "description": "近五年实际基日"
+        },
+        "return_5y": {
+          "type": "float",
+          "default": true,
+          "description": "近五年收益率（%）"
+        },
+        "base_ytd": {
+          "type": "str",
+          "default": true,
+          "description": "年初以来实际基日"
+        },
+        "return_ytd": {
+          "type": "float",
+          "default": true,
+          "description": "年初以来收益率（%）"
+        }
+      },
+      "request": {
+        "strategy": "snapshot",
+        "incremental_include_today": true,
+        "incremental_release_time": "22:30"
+      },
+      "date_field": "observed_date",
+      "code_field": "ts_code"
+    },
+    {
+      "id": "fund_risk_snapshot",
+      "title": "公募基金区间风险与基准相关",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "replace_snapshot": true,
+      "fund_review": true,
+      "offline_enabled": false,
+      "public_enabled": false,
+      "description": "本库 fund_nav 复权净值；基准由完整代码和基准原文明确绑定到 index_daily，否则仅算绝对指标。共同日期先对齐再计算，年化 365.25 自然日、波动年化 252、无风险 0，不足 20 个收益只给收益与回撤。",
+      "api_name": "fund_risk_snapshot",
+      "key": [
+        "ts_code",
+        "period"
+      ],
+      "fields": [
+        "ts_code",
+        "observed_date",
+        "period",
+        "base_date",
+        "nav_date",
+        "observations",
+        "index_code",
+        "return_pct",
+        "annual_pct",
+        "simple_annual_pct",
+        "drawdown_pct",
+        "vol_pct",
+        "downside_pct",
+        "sharpe",
+        "sortino",
+        "omega",
+        "calmar",
+        "tracking_error_pct",
+        "information",
+        "m2_pct",
+        "beta",
+        "treynor",
+        "correlation"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "基金完整代码"
+        },
+        "observed_date": {
+          "type": "str",
+          "default": true,
+          "description": "本库计算观察日（北京时间，不是生效日）"
+        },
+        "period": {
+          "type": "str",
+          "default": true,
+          "description": "1w、1m、3m、6m、1y、3y、5y 或 ytd"
+        },
+        "base_date": {
+          "type": "str",
+          "default": true,
+          "description": "实际基日"
+        },
+        "nav_date": {
+          "type": "str",
+          "default": true,
+          "description": "净值截止日"
+        },
+        "observations": {
+          "type": "int",
+          "default": true,
+          "description": "区间收益观测数"
+        },
+        "index_code": {
+          "type": "str",
+          "default": true,
+          "description": "经核定的完整基准代码，空则仅计算绝对风险收益"
+        },
+        "return_pct": {
+          "type": "float",
+          "default": true,
+          "description": "期间收益率（%）"
+        },
+        "annual_pct": {
+          "type": "float",
+          "default": true,
+          "description": "几何年化收益率（%）"
+        },
+        "simple_annual_pct": {
+          "type": "float",
+          "default": true,
+          "description": "简单年化收益率（%）"
+        },
+        "drawdown_pct": {
+          "type": "float",
+          "default": true,
+          "description": "最大回撤幅度（正百分数）"
+        },
+        "vol_pct": {
+          "type": "float",
+          "default": true,
+          "description": "年化样本波动率（%）"
+        },
+        "downside_pct": {
+          "type": "float",
+          "default": true,
+          "description": "零目标下行年化波动率（%）"
+        },
+        "sharpe": {
+          "type": "float",
+          "default": true,
+          "description": "夏普比率"
+        },
+        "sortino": {
+          "type": "float",
+          "default": true,
+          "description": "索提诺比率"
+        },
+        "omega": {
+          "type": "float",
+          "default": true,
+          "description": "欧米伽比率"
+        },
+        "calmar": {
+          "type": "float",
+          "default": true,
+          "description": "卡玛比率"
+        },
+        "tracking_error_pct": {
+          "type": "float",
+          "default": true,
+          "description": "对基准年化跟踪误差（%）"
+        },
+        "information": {
+          "type": "float",
+          "default": true,
+          "description": "信息比率"
+        },
+        "m2_pct": {
+          "type": "float",
+          "default": true,
+          "description": "M²（%）"
+        },
+        "beta": {
+          "type": "float",
+          "default": true,
+          "description": "对基准贝塔"
+        },
+        "treynor": {
+          "type": "float",
+          "default": true,
+          "description": "特雷诺比率"
+        },
+        "correlation": {
+          "type": "float",
+          "default": true,
+          "description": "共同日期收益相关系数（至少 60 个收益）"
+        }
+      },
+      "request": {
+        "strategy": "snapshot",
+        "incremental_include_today": true,
+        "incremental_release_time": "22:30"
+      },
+      "date_field": "observed_date",
+      "code_field": "ts_code",
+      "benchmark_bindings": {}
+    },
+    {
+      "id": "fund_holding_stock_return",
+      "title": "公募披露持仓股年初以来表现",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "snapshot",
+      "retention": "current_entity",
+      "replace_snapshot": true,
+      "fund_review": true,
+      "offline_enabled": false,
+      "public_enabled": false,
+      "description": "本库 fund_portfolio 已公告最近一期（上年至今，最多 100 只），按完整证券代码匹配 daily、hk_daily 原始收盘价。缺年初基价时仅提供有同日 daily_basic 的 A 股总市值；仅已匹配行，非持仓贡献。",
+      "api_name": "fund_holding_stock_return",
+      "key": [
+        "ts_code",
+        "symbol"
+      ],
+      "fields": [
+        "ts_code",
+        "observed_date",
+        "end_date",
+        "ann_date",
+        "symbol",
+        "trade_date",
+        "base_date",
+        "return_ytd",
+        "market_cap"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "基金完整代码"
+        },
+        "observed_date": {
+          "type": "str",
+          "default": true,
+          "description": "本库计算观察日（北京时间，不是生效日）"
+        },
+        "end_date": {
+          "type": "str",
+          "default": true,
+          "description": "持仓报告期末"
+        },
+        "ann_date": {
+          "type": "str",
+          "default": true,
+          "description": "公告日"
+        },
+        "symbol": {
+          "type": "str",
+          "default": true,
+          "description": "完整持仓证券代码"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "实际截止交易日"
+        },
+        "base_date": {
+          "type": "str",
+          "default": true,
+          "description": "元旦前实际基日"
+        },
+        "return_ytd": {
+          "type": "float",
+          "default": true,
+          "description": "个股年初以来涨幅（%，未复权）"
+        },
+        "market_cap": {
+          "type": "float",
+          "default": true,
+          "description": "同日 A 股总市值（元，缺基价时）"
+        }
+      },
+      "request": {
+        "strategy": "snapshot",
+        "incremental_include_today": true,
+        "incremental_release_time": "22:30"
+      },
+      "date_field": "observed_date",
+      "code_field": "ts_code"
     }
   ]
 }

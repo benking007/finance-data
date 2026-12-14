@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as time_of_day, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Event, Lock
@@ -1642,6 +1642,8 @@ def _collect_pages(client, profile, params, pagination, cancelled, *, capped_fir
 
     rows = list(fetch(offset) if capped_first is None else capped_first)
     if len(rows) < size:
+        if rows and pagination.get("verify_first_short_page") and fetch(offset + len(rows)):
+            raise PaginationError("首个短页之后仍有记录，无法核验分页末尾")
         return rows
     previous = _page_fingerprints(rows)
     seen = set(previous)
@@ -2187,6 +2189,14 @@ def fetch_streamed_batch(client, profile, partition, batch, cancelled):
     return _FetchedPartition(raw, _validated_rows(profile, partition, raw), False, False)
 
 
+def _valid_share(value):
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return False
+    return number.is_finite() and number >= 0
+
+
 def fetch_validated_partition(client, profile, partition, cancelled):
     """Use the same validation and cap rules in collection and approved repair."""
     _check_cancelled(cancelled)
@@ -2195,8 +2205,21 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     cap = profile.get("row_limit")
     paginated = bool(request.get("pagination"))
     pagination_error = None
+    if profile.get("fund_module"):
+        from .fund_identity import map_subjects, require_role
+        if not profile.get("_fund_roles") or not profile.get("offline_enabled"):
+            raise IngestError("基金采集未启用或主档未核验")
+        if request["strategy"] != "snapshot":
+            code = partition.params.get("ts_code")
+            require_role(profile, code)
+            if partition.code != code:
+                raise IngestError("基金分片与代码参数不一致")
     raw = _fetch_partition(client, request_profile, partition.params, cancelled)
     _check_cancelled(cancelled)
+    if profile.get("fund_module"):
+        map_subjects(profile, raw)
+    if profile.get("replace_snapshot") and not raw:
+        raise IngestError("基金快照没有可核验的完整结果，保留上一批")
     warnings = getattr(raw, "warnings", ())
     capped = bool(cap and len(raw) >= cap and not paginated)
     if capped and partition.batch_codes:
@@ -2227,6 +2250,13 @@ def fetch_validated_partition(client, profile, partition, cancelled):
         raw = cleaned
     try:
         rows = [] if capped else _validated_rows(profile, partition, raw)
+        if profile.get("id") == "fund_share_otc":
+            # Filter only after checking the complete cross-market page walk.
+            if any(not re.fullmatch(r"[0-9]{6}\.(OF|SH|SZ)", str(row["ts_code"])) for row in rows):
+                raise IngestError("份额响应含无法核实市场的基金代码")
+            rows = [row for row in rows if re.fullmatch(r"[0-9]{6}\.OF", row["ts_code"])]
+            if any(not _valid_share(row.get("fd_share")) for row in rows):
+                raise IngestError("场外份额不是非负有限万份数")
     except PartitionDateMismatch:
         if not request.get("fallback_report_period"):
             raise
@@ -2925,6 +2955,10 @@ class _DatasetPull:
                 )
             return children_complete
 
+        if (not rows and request.get("defer_recent_empty_days") and partition.start
+                and partition.start.date() > self.membership_day - DAY * request["defer_recent_empty_days"]):
+            self._failure(partition_id, partition, IngestError("发布延迟窗口内尚无份额记录，不推进空分片"))
+            return False
         state = "complete" if rows else "empty"
         warning = "；".join(result.warnings)
         # Completed capped days are recognised by this exact message, so the
@@ -3375,6 +3409,14 @@ def run_ingestion(
                 meter.message = "该数据集通过文件、实时、派生或账户专用流程处理"
             else:
                 is_snapshot = request["strategy"] in SNAPSHOT_STRATEGIES
+                if profile.get("fund_module"):
+                    from .fund_identity import master_roles, require_role
+                    roles = master_roles(store, profiles.get("fund_basic"), today)
+                    profile = {**profile, "_fund_roles": roles}
+                    for code in dataset_codes.get(dataset_id, unique_codes):
+                        require_role(profile, code)
+                if profile.get("fund_review") and profile.get("provider") == "computed":
+                    profile = {**profile, "_observation_day": today}
                 dataset_scope = snapshot_scope_for(profile, snapshot_day(profile)) if is_snapshot else scope
                 planning_end = end_date
                 if periodic_refresh and not is_snapshot:

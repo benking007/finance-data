@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
@@ -11,6 +12,25 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 SOURCE = "https://tushare.pro/document/2"
 CATALOG_DIR = Path(__file__).resolve().parents[1] / "catalog"
+FUND_SOURCES = ("market", "reports", "disclosure", "people")
+
+
+def public_profiles(profiles):
+    """Unreviewed data is absent even from grants, docs and stale account grants."""
+    return {key: item for key, item in profiles.items() if item.get("public_enabled", True)}
+
+
+def _fund_settings(profiles):
+    # No wildcards: collection and redistribution are separate reviews.
+    enabled = {name.strip() for name in os.getenv("FINANCEDB_FUND_COLLECTION_DATASETS", "").split(",")}
+    published = {name.strip() for name in os.getenv("FINANCEDB_FUND_PUBLIC_DATASETS", "").split(",")}
+    for profile in profiles:
+        if profile.get("fund_review"):
+            profile["offline_enabled"] = profile["id"] in enabled
+            profile["public_enabled"] = profile["id"] in published
+            if profile["offline_enabled"]:
+                # Opting into a targeted trial is not blanket permission for a full crawl.
+                profile["full_offline_enabled"] = False
 
 # A capped day first walks the same offset/limit pages. An over-cap response
 # replayed by a verified walk completes the day; a sample of exactly the cap
@@ -81,6 +101,21 @@ def load_profiles() -> dict[str, dict]:
         if path.exists():
             extra = json.loads(path.read_text(encoding="utf-8"))
             payload["profiles"].extend(extra.get("profiles", ()))
+    for module in FUND_SOURCES:
+        path = CATALOG_DIR / f"fund_{module}_profiles.json"
+        if path.exists():
+            for profile in json.loads(path.read_text(encoding="utf-8"))["profiles"]:
+                if profile.get("provider") != "official":
+                    raise ValueError(f"基金第三方数据集必须走 OfficialClient：{profile['id']}")
+                profile.update(fund_review=True, fund_module=module)
+                request = profile["request"]
+                request["code_source"] = "fund_basic"
+                if profile["id"] == "fund_money_income":
+                    request["code_source_filters"] = {"fund_type": ["货币型", "货币市场型"]}
+                if request["strategy"] in ("snapshot", "code_snapshot"):
+                    profile["replace_snapshot"] = True
+                payload["profiles"].append(profile)
+    _fund_settings(payload["profiles"])
     profiles = {}
     for profile in payload["profiles"]:
         if profile["id"] in profiles:

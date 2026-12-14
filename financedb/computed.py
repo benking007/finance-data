@@ -20,6 +20,7 @@ import math
 import re
 from statistics import fmean, median, pstdev
 
+from .fund_metrics import HANDLERS as FUND_HANDLERS
 from .ingest import IngestError, _check_cancelled
 from .storage import normalize_date
 
@@ -27,7 +28,7 @@ from .storage import normalize_date
 COMPUTED_DATASET_IDS = frozenset({
     "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
     "usd_index_daily", "eps_consensus", "industry_peer_valuation", "index_ew_pe", "a_turnover_concentration",
-    "fund_premium_daily",
+    "fund_premium_daily", *FUND_HANDLERS,
 })
 NAN = float("nan")
 
@@ -1246,6 +1247,7 @@ def _fund_premium_rows(store, profile, params, cancelled):
 
 
 HANDLERS = {
+    **FUND_HANDLERS,
     "equity_tech_indicator": _equity_rows,
     "fund_premium_daily": _fund_premium_rows,
     "index_ew_pe": _index_ew_pe_rows,
