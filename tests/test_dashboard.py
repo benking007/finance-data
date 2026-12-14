@@ -10,10 +10,11 @@ from fastapi.testclient import TestClient
 
 from financedb.accounts import Accounts
 from financedb.catalog import load_profiles
-from financedb.dashboard import create_dashboard, dashboard_settings
+from financedb.dashboard import create_dashboard, dashboard_settings, flow_block
 from financedb.dashboard_data import (
-    OFFLINE_DATASETS, PublicApiClient, UpstreamError, annual_vol, deviation_block, holding_block, iso_day, max_drawdown,
-    pct_rank, portfolio, position_block, spark, trend_block, years_before,
+    OFFLINE_DATASETS, PublicApiClient, UpstreamError, annual_vol, crowding_block, deviation_block, holding_block,
+    iso_day, max_drawdown, months_before, pct_rank, portfolio, position_block, spark, trend_block, volatility_block,
+    window_label, years_before,
 )
 from financedb.public_api import create_public_api
 from financedb.public_cli import ROLE_PORTS
@@ -51,6 +52,46 @@ class IndicatorTest(unittest.TestCase):
         self.assertGreater(trend["r12m"], 0)
         self.assertEqual(holding_block(points)["winProb1y"], 100.0)
         self.assertIsNone(trend_block(points[:100]))
+
+    def test_window_labels_name_the_real_window(self):
+        self.assertEqual(months_before("2026-12-11", 120), "2016-12-11")
+        self.assertEqual(months_before("2026-03-31", 1), "2026-02-28")
+        self.assertEqual(years_before("2024-02-29", 1), "2023-02-28")
+        ten = daily([1.0] * 3700, start=date(2016, 12, 20))
+        self.assertEqual(window_label(ten, 120), "近10年")
+        self.assertEqual(window_label(ten[200:], 120), "2017年以来")
+        self.assertEqual(window_label(ten), "2016年以来")
+        quarter = daily([1.0] * 95, start=date(2026, 9, 10))
+        self.assertEqual(window_label(quarter, 3), "近3月")
+        self.assertEqual(window_label(quarter[40:], 3), "2026-10-20以来")
+
+    def test_position_uses_ten_years_and_volatility_and_momentum_every_day(self):
+        # Twelve years: high closes in the first two, so they only count toward full-history statistics.
+        points = daily([500 + index * 0.01 for index in range(700)] + [100 + index * 0.01 for index in range(3683)],
+                       start=date(2014, 1, 1))
+        position = position_block(points)
+        self.assertEqual((position["pct"], position["window"]), (100.0, "近10年"))
+        self.assertGreaterEqual(position["start"], months_before(points[-1][0], 120))
+        volatility = volatility_block(points)
+        self.assertEqual((volatility["window"], volatility["start"], volatility["perYear"]),
+                         ("2014年以来", "2014-01-01", 244))
+        trend = trend_block(points)
+        self.assertEqual((trend["window"], trend["start"]), ("2015年以来", "2015-01-01"))
+
+    def test_crowding_reads_month_ends_and_leaves_the_open_month_out(self):
+        points = [("2026-09-29", 30.0), ("2026-09-30", 32.0), ("2026-10-30", 40.0), ("2026-11-27", 36.0),
+                  ("2026-11-30", 34.0), ("2026-12-11", 50.0)]
+        block = crowding_block(points, sessions=2)
+        self.assertEqual((block["share"], block["month"], block["monthDay"]), (34.0, "2026年11月", "2026-11-30"))
+        self.assertEqual((block["pct"], block["mean"], block["months"], block["window"]),
+                         (round(200 / 3, 1), round((32 + 40 + 34) / 3, 2), 3, "2026年以来"))
+        self.assertEqual(block["daily"], {"share": 50.0, "date": "2026-12-11", "avg20": 42.0, "chg20": 14.0})
+        self.assertIsNone(crowding_block(points[-1:])["share"])
+
+    def test_flow_total_adds_only_the_top_inflows_and_outflows(self):
+        entries = [{"net": net} for net in (5, 4, 3, -1, -2, -6)]
+        self.assertEqual(flow_block(entries, top=2)["totalNet"], 5 + 4 - 6 - 2)
+        self.assertEqual(flow_block(entries)["totalNet"], 3)
 
     def test_deviation_needs_three_years_of_closes(self):
         self.assertIsNone(deviation_block(daily([100] * 500)))
@@ -188,14 +229,28 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertIsNotNone(sse["pos"]["pct"])
             self.assertEqual(by_id["nasdaq"]["val"]["type"], "dev")
             self.assertEqual(by_id["gold"]["val"]["type"], "exp")
-            self.assertEqual((sse["val"]["source"], sse["val"]["label"]), ("index_ew_pe", "等权市盈率 · TTM"))
+            # The SSE card shows the CSI 300 equal-weight PE, marked as a proxy.
+            hs300_val = by_id["hs300"]["val"]
+            self.assertEqual((sse["val"]["source"], sse["val"]["label"], sse["val"]["proxy"]),
+                             ("index_ew_pe", "等权市盈率 · TTM（沪深300代理）", "沪深300"))
+            self.assertEqual((sse["val"]["pe"], sse["val"]["pePct"]), (hs300_val["pe"], hs300_val["pePct"]))
+            self.assertEqual((hs300_val["label"], hs300_val["proxy"]), ("等权市盈率 · TTM", None))
+            self.assertIn("不是乐咕", hs300_val["note"])
+            self.assertEqual(hs300_val["window"], f"{self.days[0].year}年以来")
             self.assertEqual(by_id["cyb"]["val"]["source"], "index_dailybasic")
+            self.assertNotIn("ewpe:sse", service.status()["series"])
             top5 = by_id["hs300"]["top5"]
-            self.assertEqual(top5["date"], self.days[-1].isoformat())
+            last_month = (self.days[-1].replace(day=1) - timedelta(days=1))
+            self.assertEqual(top5["month"], f"{last_month.year}年{last_month.month}月")
+            self.assertEqual(top5["monthDay"][:7], last_month.isoformat()[:7])
             self.assertEqual(top5["window"], f"{self.days[0].year}年以来")
             self.assertIsNotNone(top5["pct"])
-            self.assertIsNotNone(top5["chg20"])
+            self.assertIsNotNone(top5["mean"])
+            self.assertEqual(top5["daily"]["date"], self.days[-1].isoformat())
+            self.assertIsNotNone(top5["daily"]["chg20"])
             self.assertNotIn("top5", by_id["sse"])
+            # Volatility, momentum and position cover the whole fixture (shorter than 10 years).
+            self.assertEqual((sse["pos"]["window"], sse["vol"]["window"]), (f"{self.days[0].year}年以来",) * 2)
             bond = by_id["bond"]["val"]
             self.assertEqual(bond["type"], "bondsuite")
             self.assertAlmostEqual(bond["temp"], 100 - bond["yieldPct"], places=1)
@@ -220,12 +275,16 @@ class DashboardServiceTest(unittest.TestCase):
             macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
             self.assertEqual(list(macro), ["y10", "spread", "credit", "dr007", "dxy", "usdcnh", "cpi", "ppi", "pmi", "m2"])
             repo = macro["dr007"]
-            self.assertEqual((repo["dataset"], repo["window"]), ("cn_repo_fixing", f"{max(2017, self.days[0].year)}年以来"))
+            self.assertEqual((repo["dataset"], repo["window"]), ("cn_repo_fixing", "近3月"))
+            self.assertGreaterEqual(repo["start"], months_before(repo["date"], 3))
             self.assertIsNotNone(repo["prev"])
             self.assertEqual(macro["credit"]["name"], "信用利差 3Y AAA中票−国债")
             self.assertEqual(bond["creditLabel"], "3Y AAA中票−国债")
-            # The fixture only has ~800 days of curves, so the window starts where the data does.
-            self.assertEqual(macro["y10"]["window"], f"{(self.end - timedelta(days=800)).year}年以来")
+            # The fixture has ~800 days of curves: the bond cards, and the bond temperature, use 2 years.
+            for card in ("y10", "spread", "credit"):
+                self.assertEqual(macro[card]["window"], "近2年", card)
+                self.assertGreaterEqual(macro[card]["start"], months_before(macro[card]["date"], 24), card)
+            self.assertEqual((bond["window"], bond["yieldPct"]), ("近2年", macro["y10"]["pct"]))
             self.assertEqual(macro["cpi"]["window"], f"{self.days[0].year}年以来")
             self.assertIn("年", macro["cpi"]["date"])
             self.assertIsNotNone(macro["cpi"]["prev"])
@@ -242,6 +301,8 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertNotIn("801081.SI", {item["code"] for item in industry["items"]})
             pcts = [item["pct"] for item in industry["items"]]
             self.assertEqual(pcts, sorted(pcts, reverse=True))
+            self.assertEqual({item["window"] for item in industry["items"]}, {f"{self.days[0].year}年以来"})
+            self.assertIn("不是乐咕", industry["method"])
 
             with patch("financedb.dashboard.FLOW_LIVE_BATCH", 4):
                 before = service.client.requests
@@ -252,10 +313,16 @@ class DashboardServiceTest(unittest.TestCase):
             live = flow["live"]
             self.assertEqual((live["total"], live["missing"], live["stale"]), (9, 1, False))
             self.assertEqual([item["code"] for item in live["inflow"][:2]], ["BK0428.DC", "BK0427.DC"])
+            self.assertEqual((live["inflow"][0]["chg"], live["totalTop"]), (2.1, 100))
             self.assertEqual(live["outflow"][0]["code"], "BK1207.DC")
             self.assertEqual(flow["latest"]["asOf"], self.days[-1].isoformat())
-            self.assertEqual(flow["latest"]["total"], 10)
-            self.assertEqual(flow["month"]["days"], 30)
+            self.assertEqual((flow["latest"]["total"], flow["latest"]["totalTop"]), (10, 100))
+            self.assertEqual({item["chg"] for item in flow["latest"]["inflow"] + flow["latest"]["outflow"]}, {1.0})
+            self.assertNotIn("close", flow["latest"]["inflow"][0])
+            self.assertEqual((flow["month"]["days"], flow["month"]["totalTop"]), (30, None))
+            # Thirty sessions of +1% from the close before the window.
+            self.assertEqual({item["chg"] for item in flow["month"]["inflow"] + flow["month"]["outflow"]},
+                             {round((1.01 ** 30 - 1) * 100, 2)})
             codes = {item["code"] for item in flow["month"]["inflow"] + flow["month"]["outflow"]}
             self.assertNotIn("BK9999", codes)
 
@@ -304,11 +371,12 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertEqual(service.cache.first_day("close:sse"), "2022-01-03")
             self.assertEqual(service.cache.first_day("close:hs300"), first)
             sse = next(item for item in browser.get("/api/assets").json()["assets"] if item["id"] == "sse")
-            self.assertEqual(sse["pos"]["window"], "近5年")
+            self.assertEqual((sse["pos"]["window"], sse["vol"]["window"]), ("2022年以来", "2022年以来"))
             self.assertEqual(sse["sparkD"][0], "2022-01-03")
             status = browser.get("/api/status").json()
             self.assertEqual(status["series"]["close:sse"]["first_day"], "2022-01-03")
-            self.assertEqual((status["history_start"], status["lookback_years"]), (None, 5))
+            self.assertEqual(status["series"]["close:sse"]["keep"], "full")
+            self.assertEqual((status["history_start"], status["windows"]["position"]), (None, 120))
 
             # Other index codes found nothing older: they are not probed again within a day.
             before = service.client.requests
@@ -335,7 +403,7 @@ class DashboardServiceTest(unittest.TestCase):
 
     def test_a_hole_backfilled_after_the_cache_was_filled_is_read(self):
         # Production on 2026-12-12: the gold cache ran 2015 → 2021-01-12, then 2025-12-01 onwards, because
-        # fx_daily was still being backfilled when the dashboard first read it. The cache now keeps five years.
+        # fx_daily was still being backfilled when the dashboard first read it.
         hole = (date(2022, 3, 1), date(2025, 11, 30))
         self.database_url = self.database_url.replace("business.sqlite3", "gapped.sqlite3")
         seed_dashboard(self.database_url, end=self.end, years=6.3, fx_gaps={"XAUUSD.FXCM": hole})
@@ -374,39 +442,88 @@ class DashboardServiceTest(unittest.TestCase):
             status = browser.get("/api/status").json()["series"]["close:gold"]
             self.assertEqual((status["gaps"], status["gap_checked_at"]), ([], clock[0]))
 
-    def test_series_reach_back_five_years_from_their_latest_day(self):
+    def test_each_series_keeps_what_its_cards_need(self):
         self.database_url = self.database_url.replace("business.sqlite3", "long.sqlite3")
-        seed_dashboard(self.database_url, end=self.end, years=8.3)
+        days = seed_dashboard(self.database_url, end=self.end, years=11.3)
         with TestClient(self.api_app(), base_url=API) as api, self.dashboard() as browser:
             service = browser.app.state.service
             service.client.client = api
             service.today = lambda: self.end
             service.refresh()
-            for key in ("close:sse", "close:gold", "close:btc", "dxy", "repo", "macro:cpi", "ewpe:sse", "crowding"):
+            start = days[0].isoformat()
+            # Closes, equal-weight PE, crowding and industry PE keep the table's whole history.
+            for key in ("close:sse", "close:nasdaq", "close:gold", "close:btc", "ewpe:hs300", "pe:cyb", "crowding",
+                        "industry:801780.SI"):
+                self.assertEqual(service.cache.first_day(key), start, key)
+            self.assertEqual(service.cache.first_day("close:oil"), "2016-12-13")
+            # The others keep their window, counted back from the series' own latest day (months for macro).
+            for key, months in (("dxy", 60), ("fx:usdcnh", 60), ("macro:cpi", 60), ("yield:cn", 24),
+                                ("credit:aaa", 24), ("repo", 3)):
                 first, last = service.cache.first_day(key), service.cache.last_day(key)
-                self.assertGreaterEqual(first, years_before(last), key)
-                self.assertLessEqual(first, (date.fromisoformat(years_before(last)) + timedelta(days=7)).isoformat(), key)
-            # Monthly series count back from their own latest month, not from today.
-            self.assertEqual(service.cache.first_day("macro:cpi"), years_before(service.cache.last_day("macro:cpi")))
+                self.assertGreaterEqual(first, months_before(last, months), key)
+                self.assertLessEqual(first, (date.fromisoformat(months_before(last, months))
+                                             + timedelta(days=7)).isoformat(), key)
+            self.assertEqual(service.cache.first_day("macro:cpi"), months_before(service.cache.last_day("macro:cpi"), 60))
             # Short rolling windows keep their own lookback.
             self.assertEqual(service.cache.first_day("news"), (self.end - timedelta(days=2)).isoformat())
             self.assertGreater(service.cache.first_day("flow:industry"), (self.end - timedelta(days=60)).isoformat())
+
             assets = {item["id"]: item for item in browser.get("/api/assets").json()["assets"]}
-            cutoff = years_before(self.days[-1].isoformat())
-            for asset in ("sse", "gold", "oil", "btc"):
-                self.assertGreaterEqual(assets[asset]["sparkD"][0], cutoff)
-                self.assertEqual(assets[asset]["pos"]["window"], "近5年")
-            self.assertGreaterEqual(browser.get("/api/assets").json()["portfolio"]["d"][0], cutoff)
-            # The US indices keep 3 more years as warm-up for the 3-year mean, but still chart 5 years.
-            for asset, key in (("nasdaq", "close:nasdaq"), ("spx", "close:spx")):
-                first, last = service.cache.first_day(key), service.cache.last_day(key)
-                self.assertGreaterEqual(first, years_before(last, 8))
-                self.assertLess(first, years_before(last, 7))
-                self.assertGreaterEqual(assets[asset]["sparkD"][0], cutoff)
-                self.assertEqual((assets[asset]["pos"]["window"], assets[asset]["val"]["window"]), ("近5年", "近5年"))
+            chart_start = months_before(days[-1].isoformat(), 60)
+            for asset in ("sse", "gold", "btc", "nasdaq"):
+                item = assets[asset]
+                self.assertGreaterEqual(item["sparkD"][0], chart_start, asset)
+                self.assertEqual(item["pos"]["window"], "近10年", asset)
+                self.assertGreaterEqual(item["pos"]["start"], months_before(item["date"], 120), asset)
+                self.assertEqual((item["vol"]["window"], item["vol"]["start"]), (f"{start[:4]}年以来", start), asset)
+                self.assertEqual(item["trend"]["start"][:4], str(days[0].year + 1), asset)
+            # Brent starts on 2016-12-13, three days after the 10-year start: still within the grace.
+            self.assertEqual((assets["oil"]["pos"]["window"], assets["oil"]["vol"]["window"]),
+                             ("近10年", "2016年以来"))
+            self.assertGreaterEqual(browser.get("/api/assets").json()["portfolio"]["d"][0], chart_start)
+            # The US deviation percentile counts every day after the 3-year warm-up.
+            deviation = assets["nasdaq"]["val"]
+            self.assertEqual(deviation["window"], f"{deviation['start'][:4]}年以来")
+            self.assertLess(deviation["start"], months_before(days[-1].isoformat(), 84))
+            self.assertEqual(assets["hs300"]["val"]["window"], f"{start[:4]}年以来")
+            self.assertEqual(assets["hs300"]["top5"]["window"], f"{start[:4]}年以来")
             macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
-            self.assertEqual((macro["cpi"]["window"], macro["dxy"]["window"]), ("近5年", "近5年"))
-            self.assertIn("近 5 年", browser.get("/api/industry").json()["method"])
+            self.assertEqual((macro["cpi"]["window"], macro["dxy"]["window"], macro["usdcnh"]["window"]),
+                             ("近5年", "近5年", "近5年"))
+            self.assertEqual(macro["dr007"]["window"], "近3月")
+            industry = browser.get("/api/industry").json()
+            self.assertEqual({item["window"] for item in industry["items"]}, {f"{start[:4]}年以来"})
+            status = browser.get("/api/status").json()["series"]
+            self.assertEqual((status["close:sse"]["keep"], status["yield:cn"]["keep"], status["news"]["keep"]),
+                             ("full", "24 months", "rolling 0.02 years"))
+
+    def test_a_series_whose_fields_changed_is_read_again(self):
+        import json
+        import sqlite3
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.today = lambda: self.end
+            service.refresh()
+        # A cache written before flow rows carried close: the month's price change cannot be computed.
+        with closing(sqlite3.connect(self.cache_path)) as db, db:
+            for day, ident, payload in db.execute(
+                    "SELECT day, ident, payload FROM series_rows WHERE series = 'flow:industry'").fetchall():
+                row = json.loads(payload)
+                row.pop("close")
+                db.execute("UPDATE series_rows SET payload = ? WHERE series = 'flow:industry' AND day = ? AND ident = ?",
+                           (json.dumps(row), day, ident))
+            db.execute("UPDATE series_state SET version = NULL WHERE series = 'flow:industry'")
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.today = lambda: self.end
+            service.refresh()
+            month = browser.get("/api/flow").json()["month"]
+            self.assertIsNotNone(month["inflow"][0]["chg"])
+            self.assertEqual(service.cache.state("flow:industry")["version"], 2)
+            # Series whose spec did not change keep their rows and are not read again.
+            before = service.client.requests
+            service.refresh()
+            self.assertEqual(service.client.requests - before, 1)
 
     def test_unfillable_hole_is_probed_once_a_day(self):
         self.database_url = self.database_url.replace("business.sqlite3", "gapped.sqlite3")
@@ -425,24 +542,24 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertEqual(service.gaps("close:gold"), [("2024-03-01", "2024-06-30")])
 
     @staticmethod
-    def slow_wide_reads(service, *, unreadable_before=None):
-        """Answer yc_cb like production: a read spanning more than a year times out with a 503."""
+    def slow_wide_reads(service, *, unreadable_before=None, max_days=31, dataset="yc_cb"):
+        """Answer ``dataset`` like production yc_cb: a read spanning more than ``max_days`` times out with a 503."""
         reads, rows = [], service.client.rows
 
-        def reading(dataset, **options):
-            if dataset == "yc_cb":
+        def reading(name, **options):
+            if name == dataset:
                 first = date.fromisoformat(iso_day(options["start"]))
                 last = date.fromisoformat(iso_day(options["end"])) if options.get("end") else service.today()
                 reads.append((first, last))
-                if (last - first).days > 366 or (unreadable_before and first < unreadable_before):
+                if (last - first).days >= max_days or (unreadable_before and first < unreadable_before):
                     raise UpstreamError(503, "query_timeout", "数据库查询超时，请稍后重试")
-            return rows(dataset, **options)
+            return rows(name, **options)
 
         service.client.rows = reading
         return reads
 
-    def test_wide_history_that_times_out_is_read_in_yearly_windows(self):
-        # Production on 2026-12-12: yield:cn started 2025-11-27 and its head fill never succeeded.
+    def test_curve_history_is_read_a_month_at_a_time(self):
+        # Production on 2026-12-14: yield:cn still started 2025-11-27; even #65's yearly windows timed out.
         recent = (self.end - timedelta(days=300)).isoformat()
         with self.dashboard(history_start=recent) as browser:
             browser.app.state.service.refresh()
@@ -454,9 +571,43 @@ class DashboardServiceTest(unittest.TestCase):
             state = service.cache.state("yield:cn")
             self.assertIsNone(state["head_error"])
             self.assertIsNotNone(state["head_checked_at"])
-            self.assertLessEqual(service.cache.first_day("yield:cn"), (self.end - timedelta(days=795)).isoformat())
+            last = service.cache.last_day("yield:cn")
+            self.assertLessEqual(service.cache.first_day("yield:cn"),
+                                 (date.fromisoformat(months_before(last, 24)) + timedelta(days=7)).isoformat())
+            self.assertGreaterEqual(service.cache.first_day("yield:cn"), months_before(last, 24))
             self.assertEqual(service.gaps("yield:cn"), [])
-            self.assertTrue(all((last - first).days <= 366 for first, last in reads[1:]))
+            # Every read was a window of at most 31 days; none was tried whole and refused first.
+            self.assertTrue(reads)
+            self.assertTrue(all((last - first).days < 31 for first, last in reads))
+            macro = {card["id"]: card for card in browser.get("/api/macro").json()["cards"]}
+            self.assertEqual(macro["y10"]["window"], "近2年")
+
+    def test_windows_that_still_time_out_are_halved(self):
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.today = lambda: self.end
+            reads = self.slow_wide_reads(service, max_days=10)
+            service.refresh()
+            self.assertIsNone(service.cache.state("yield:cn")["head_error"])
+            self.assertEqual(service.gaps("yield:cn"), [])
+            self.assertLess(service.cache.first_day("yield:cn"),
+                            (date.fromisoformat(months_before(service.cache.last_day("yield:cn"), 24))
+                             + timedelta(days=10)).isoformat())
+            answered = [(first, last) for first, last in reads if (last - first).days < 10]
+            self.assertTrue(answered)
+            # 31-day windows time out, then 15-day ones; the 7-day halves answer.
+            self.assertTrue(all((last - first).days <= 6 for first, last in answered))
+
+    def test_other_wide_ranges_are_tried_whole_then_split(self):
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.today = lambda: self.end
+            reads = self.slow_wide_reads(service, max_days=366, dataset="index_daily")
+            service.refresh()
+            sse_first = service.cache.first_day("close:sse")
+            self.assertEqual(sse_first, self.days[0].isoformat())
+            # One whole read per index_daily code is refused, then the yearly windows answer.
+            self.assertEqual(len([read for read in reads if (read[1] - read[0]).days >= 366]), 4)
 
     def test_failed_head_fill_waits_a_day_and_keeps_its_error(self):
         recent = (self.end - timedelta(days=300)).isoformat()
@@ -523,7 +674,7 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertTrue(browser.app.state.service.refresh())
             assets = browser.get("/api/assets").json()
         btc = next(item for item in assets["assets"] if item["id"] == "btc")
-        self.assertEqual((btc["date"], btc["vol"]["perYear"]), (saturday.isoformat(), 365))
+        self.assertEqual((btc["date"], btc["vol"]["perYear"]), (saturday.isoformat(), 244))
         self.assertEqual(assets["asOf"], self.days[-1].isoformat())
         self.assertNotEqual(assets["banner"], "btc")
 

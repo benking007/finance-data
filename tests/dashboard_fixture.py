@@ -137,10 +137,12 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
                           "n_members": 150, "pe_median": "60"})
         put("industry_peer_valuation", peers)
         flow, rng = [], random.Random(30)
-        for day in days[-40:]:
+        # Board closes rise 1% a session, so a board's change over n sessions is 1.01**n - 1.
+        for session, day in enumerate(days[-40:]):
             for rank, (code, name) in enumerate(BOARDS):
                 net = rng.gauss(0, 2e9) + (3e9 if rank < 2 else -2e9 if rank in (2, 3) else 0)
                 flow.append({"trade_date": compact(day), "content_type": "行业", "ts_code": code, "name": name,
+                             "pct_change": "1.00", "close": f"{1000 * 1.01 ** session:.6f}",
                              "net_amount": f"{net:.0f}", "net_amount_rate": f"{net / 1e9:.2f}"})
             flow.append({"trade_date": compact(day), "content_type": "概念", "ts_code": "BK9999", "name": "概念板块",
                          "net_amount": "9e12", "net_amount_rate": "1"})
@@ -176,7 +178,8 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
             # The last board has no intraday row, so the dashboard reports it as missing.
             write_realtime(store, "rt_sector_flow", {
                 f"{code}.DC": {"ts_code": f"{code}.DC", "name": name, "net_amount": net, "net_amount_rate": net / 1e9,
-                               "flow_rank": rank, "source": "fixture", "source_time": stamp, "collected_at": stamp}
+                               "pct_change": round(net / 1e9, 2), "flow_rank": rank, "source": "fixture",
+                               "source_time": stamp, "collected_at": stamp}
                 for rank, ((code, name), net) in enumerate(zip(BOARDS[:-1], (2.1e9, 1.4e9, -0.8e9, -1.9e9, 0.3e9,
                                                                             -0.2e9, 0.9e9, 1.1e9, -0.5e9)), 1)})
     return days
