@@ -91,6 +91,14 @@ class FundIntegrationTest(unittest.TestCase):
                 self.assertEqual(profile["category"], "公募基金（第三方）")
                 self.assertEqual(profile["request"]["code_source"], "fund_basic")
 
+    def test_operations_page_states_report_budget_and_dedup_limits(self):
+        page = (Path(__file__).resolve().parents[1] / "financedb" / "static" / "index.html").read_text()
+        self.assertIn("7P+4Q+2L", page)
+        self.assertIn("没有跨表去重", page)
+        self.assertIn("持有人只收单一份额", page)
+        self.assertIn("is_complete", page)
+        self.assertIn("不回退旧版", page)
+
     def test_workbench_trial_scope_keeps_master_unfiltered_and_requires_explicit_schedule(self):
         key = "fund_money_income"
         with patch.dict(os.environ, FINANCEDB_FUND_COLLECTION_DATASETS=f"{key},fund_manager_tenure",
