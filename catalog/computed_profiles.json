@@ -621,7 +621,7 @@
       "provider": "computed",
       "mode": "history",
       "offline_enabled": true,
-      "description": "按申万一级、二级行业汇总 A 股成分股的 PE(TTM)、PB、ROE 分布和总市值，统计口径同 fin-data composite_routes/industry_valuation.py：PE、PB 只算大于 0 的值，分位按线性插值。成分按 index_member_all 的纳入、剔除日期取当天在册的（同一只股票当天落在两段时取纳入较晚的一段），估值取 daily_basic 当天的值，ROE 取 fina_indicator 截至当天已公告的最近一期年报（end_date 为 12-31）。daily_basic 当天没有数据就不写那天。",
+      "description": "按申万一级、二级行业汇总整体 PE-TTM、整体 PB、个股 PE-TTM、PB 和年报 ROE 分布及总市值。按 index_member_all 的纳入和剔除日期确定当日成分，首尾两天均计入，区间重叠时取较晚纳入的一段。估值取当日 daily_basic。整体法仅纳入总市值和对应倍数均为正的股票，逐股反推滚动净利润或净资产，再按行业合计计算 PE-TTM 或 PB。个股 PE-TTM、PB 分布分别取正值，分位按线性插值。ROE 取 fina_indicator 截至当日已公告的最近一期年报。当天全市场没有 daily_basic 则跳过，某个行业没有有效样本时对应倍数留空。",
       "api_name": "industry_peer_valuation",
       "key": [
         "trade_date",
@@ -658,7 +658,12 @@
         "pe_min_code",
         "pe_max_code",
         "total_mv_sum",
-        "total_mv_median"
+        "total_mv_median",
+        "n_constituents",
+        "pe_ttm_aggregate",
+        "pe_ttm_valid_count",
+        "pb_aggregate",
+        "pb_valid_count"
       ],
       "field_info": {
         "trade_date": {
@@ -810,9 +815,35 @@
           "type": "float",
           "default": true,
           "description": "成分股总市值中位数（万元）"
+        },
+        "n_constituents": {
+          "type": "int",
+          "default": true,
+          "description": "当日在册成分股数，含没有当日 daily_basic 的股票"
+        },
+        "pe_ttm_aggregate": {
+          "type": "float",
+          "default": true,
+          "description": "行业整体滚动市盈率（倍），按同一批有效样本计算 Σ总市值 ÷ Σ(总市值 ÷ PE-TTM)"
+        },
+        "pe_ttm_valid_count": {
+          "type": "int",
+          "default": true,
+          "description": "参与整体 PE-TTM 计算的股票数，当日总市值和 PE-TTM 均须大于 0"
+        },
+        "pb_aggregate": {
+          "type": "float",
+          "default": true,
+          "description": "行业整体市净率（倍），按同一批有效样本计算 Σ总市值 ÷ Σ(总市值 ÷ PB)"
+        },
+        "pb_valid_count": {
+          "type": "int",
+          "default": true,
+          "description": "参与整体 PB 计算的股票数，当日总市值和 PB 均须大于 0"
         }
       },
       "request": {
+        "version": 2,
         "strategy": "window",
         "window_days": 31,
         "date_format": "%Y%m%d",

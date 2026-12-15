@@ -7,13 +7,14 @@ import unittest
 from unittest.mock import patch
 
 from financedb import computed
+from financedb.business_schema import INDUSTRY_ADDITIONS
 from financedb.catalog import load_profiles, needs_tushare
 from financedb.computed import (
     TECH_DAYS, bullion_change_rows, compute_crowding, compute_etf_entry, compute_factor_history, compute_gsr,
     compute_sge_premium, compute_smart_money, equity_rows_for_code, metal_indicator_rows, rolling_beta,
     rolling_percentile, tech_indicators, usd_index_rows, eps_consensus_rows, industry_peer_rows,
 )
-from financedb.ingest import run_ingestion
+from financedb.ingest import _partition_id, plan_partitions, run_ingestion
 from financedb.ops import backfill_code_param, history_backfill_tree
 from financedb.public_query import PublicQuery, PublicQueryError
 from financedb.storage import Store
@@ -334,10 +335,51 @@ class IndustryPeerTest(unittest.TestCase):
         self.assertEqual((bank["total_mv_sum"], bank["total_mv_median"]), (400.0, 200.0))
         moved = by_key[("20240103", "801780.SI")]
         self.assertEqual(moved["n_members"], 3)
+        # D has entered the industry, but its last quote belongs to the previous day.
+        self.assertEqual((moved["n_constituents"], moved["pe_ttm_valid_count"]), (4, 3))
+        self.assertAlmostEqual(moved["pe_ttm_aggregate"], 450 / (100 / 4 + 300 / 6 + 50 / 7))
         self.assertEqual((moved["pe_min"], moved["pe_median"], moved["pe_max"], moved["pe_max_code"]),
                          (4.0, 6.0, 7.0, "C"))
         self.assertNotIn(("20240103", "801040.SI"), by_key)
         self.assertEqual(by_key[("20240102", "801045.SI")]["pb_count"], 0)
+
+    def test_aggregate_multiples_use_independent_matched_market_values(self):
+        members = {stock: [("2020-01-01", "", BANK)] for stock in "ABCDEFGH"}
+        daily = {"2024-01-02": [
+            {"ts_code": "A", "total_mv": "100", "pe_ttm": "10", "pb": "2"},
+            {"ts_code": "B", "total_mv": 900, "pe_ttm": 30, "pb": -1},
+            {"ts_code": "C", "total_mv": 300, "pe_ttm": -2, "pb": 3},
+            {"ts_code": "D", "total_mv": None, "pe_ttm": 20, "pb": 1},
+            {"ts_code": "E", "total_mv": 10000, "pe_ttm": None, "pb": 0},
+            {"ts_code": "F", "total_mv": 0, "pe_ttm": 12, "pb": NAN},
+            {"ts_code": "G", "total_mv": -100, "pe_ttm": 0, "pb": 2},
+            {"ts_code": "H", "total_mv": float("inf"), "pe_ttm": NAN, "pb": None},
+        ]}
+        rows = industry_peer_rows(daily, members, {}, first="2024-01-02", last="2024-01-02")
+        self.assertEqual({row["level"] for row in rows}, {"L1", "L2"})
+        for row in rows:
+            self.assertEqual((row["pe_ttm_aggregate"], row["pe_ttm_valid_count"]), (25, 2))
+            self.assertAlmostEqual(row["pb_aggregate"], 400 / 150)
+            self.assertEqual(row["pb_valid_count"], 2)
+            self.assertEqual((row["pe_count"], row["pe_median"], row["pb_count"]), (4, 16, 4))
+            self.assertEqual(row["total_mv_sum"], 11300)
+
+    def test_closed_membership_supersedes_old_snapshot_and_missing_day_stays_empty(self):
+        member = {"ts_code": "A", "_date": "2024-01-02", "l1_code": "801780.SI", "l1_name": "银行"}
+        closed = member | {"out_date": "20240103"}
+        daily = {"2024-01-02": [], "2024-01-03": [{"ts_code": "B"}], "2024-01-04": [{"ts_code": "A"}]}
+        for variants in ([member, closed], [closed, member]):
+            members = computed._memberships(variants)
+            row, = industry_peer_rows(daily, members, {}, first="2024-01-02", last="2024-01-04")
+            self.assertEqual((row["trade_date"], row["n_constituents"], row["n_members"]), ("20240103", 1, 0))
+            self.assertEqual((row["pe_ttm_valid_count"], row["pb_valid_count"]), (0, 0))
+            self.assertIsNone(row["pe_ttm_aggregate"])
+            self.assertIsNone(row["pb_aggregate"])
+
+        # A different third-level membership is a separate span in the source snapshot.
+        distinct = computed._memberships([member | {"l3_code": "new"}, closed | {"l3_code": "old"}])
+        active, = industry_peer_rows(daily, distinct, {}, first="2024-01-04", last="2024-01-04")
+        self.assertEqual((active["n_constituents"], active["n_members"]), (1, 1))
 
 
 class IndexEqualWeightPeTest(unittest.TestCase):
@@ -634,11 +676,26 @@ class ComputedIngestTest(unittest.TestCase):
             def query(self, *_args, **_kwargs):
                 raise AssertionError("computed datasets must not call an upstream")
 
-        result = run_ingestion(self.store, self.profiles, ["industry_peer_valuation"], client=NoUpstream(),
+        dataset = "industry_peer_valuation"
+        profile = self.profiles[dataset]
+        previous = profile | {"fields": [x for x in profile["fields"] if x not in INDUSTRY_ADDITIONS],
+                              "request": profile["request"] | {"version": 1}}
+        part, = plan_partitions(self.store, previous, mode="history", start=date(2024, 1, 1),
+                                end=date(2024, 1, 31), today=date(2024, 3, 1))
+        old_id = _partition_id(previous, part, "history")
+        self.store.commit_partition(previous, old_id, part.params, [
+            {"trade_date": "20240102", "level": "L2", "ind_code": "801782.SI", "pe_median": 5.5},
+        ])
+        result = run_ingestion(self.store, self.profiles, [dataset], client=NoUpstream(),
                                mode="history", start="2024-01-01", end="2024-01-31", today="2024-03-01")
         self.assertEqual(result["datasets"][0]["status"], "complete", result)
-        (row,) = self.store.query_rows(self.profiles["industry_peer_valuation"], code="801782.SI", limit=10)["rows"]
+        self.assertTrue(self.store.partition_done(dataset, old_id))
+        self.assertTrue(self.store.partition_done(dataset, _partition_id(profile, part, "history")))
+        (row,) = self.store.query_rows(profile, code="801782.SI", limit=10)["rows"]
         self.assertEqual((row["level"], row["n_members"], row["pe_count"]), ("L2", 2, 2))
+        self.assertEqual((row["n_constituents"], row["pe_ttm_valid_count"], row["pb_valid_count"]), (2, 2, 2))
+        self.assertAlmostEqual(float(row["pe_ttm_aggregate"]), 60 / 11)
+        self.assertEqual(float(row["pb_aggregate"]), 0.5)
         self.assertEqual(float(row["pe_median"]), 5.5)
         self.assertEqual(float(row["roe_median"]), 11.0)
         self.assertEqual(self.store.row_count("industry_peer_valuation"), 2)

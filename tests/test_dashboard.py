@@ -301,8 +301,22 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertNotIn("801081.SI", {item["code"] for item in industry["items"]})
             pcts = [item["pct"] for item in industry["items"]]
             self.assertEqual(pcts, sorted(pcts, reverse=True))
+            median_pcts = [item["windows"]["10y"]["median"]["pct"] for item in industry["items"]]
+            self.assertNotEqual(pcts, median_pcts)
+            self.assertNotEqual(median_pcts, sorted(median_pcts, reverse=True))
             self.assertEqual({item["window"] for item in industry["items"]}, {f"{self.days[0].year}年以来"})
-            self.assertIn("不是乐咕", industry["method"])
+            self.assertIn("整体法 PE-TTM", industry["method"])
+            self.assertEqual((industry["defaultWindow"], industry["ranked"]), ("10y", 6))
+            bank = next(item for item in industry["items"] if item["code"] == "801780.SI")
+            self.assertEqual((bank["constituents"], bank["count"]), (44, 42))
+            self.assertEqual(set(bank["windows"]), {"5y", "10y", "all"})
+            reads = bank["windows"]["10y"]
+            self.assertEqual([reads[k]["count"] for k in ("pe", "median", "pb")], [37, 38, 41])
+            self.assertEqual(bank["pe"], reads["pe"]["value"])
+            self.assertNotEqual(bank["pe"], reads["median"]["value"])
+            self.assertEqual(bank["pct"], reads["pe"]["pct"])
+            self.assertEqual(reads["pe"]["days"], len(self.days))
+            self.assertEqual(reads["pb"]["end"], industry["asOf"])
 
             with patch("financedb.dashboard.FLOW_LIVE_BATCH", 4):
                 before = service.client.requests
@@ -492,7 +506,10 @@ class DashboardServiceTest(unittest.TestCase):
                              ("近5年", "近5年", "近5年"))
             self.assertEqual(macro["dr007"]["window"], "近3月")
             industry = browser.get("/api/industry").json()
-            self.assertEqual({item["window"] for item in industry["items"]}, {f"{start[:4]}年以来"})
+            self.assertEqual({item["window"] for item in industry["items"]}, {"近10年"})
+            for item in industry["items"]:
+                self.assertEqual(item["windows"]["all"]["pe"]["start"], start)
+                self.assertEqual(item["windows"]["5y"]["pe"]["window"], "近5年")
             status = browser.get("/api/status").json()["series"]
             self.assertEqual((status["close:sse"]["keep"], status["yield:cn"]["keep"], status["news"]["keep"]),
                              ("full", "24 months", "rolling 0.02 years"))

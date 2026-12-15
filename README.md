@@ -266,6 +266,20 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH=data/dev-public-accounts.sqlite3
 FINANCEDB_DASHBOARD_API_KEY=<本地预览账号的 API Key> .venv/bin/python -m financedb serve-public dashboard --preview
 ```
 
+#### 申万行业估值与历史回刷
+
+「行业数据读数」按申万一级行业整体法 PE-TTM 的历史分位排名，默认近 10 年，可切换近 5 年和全部历史。PE-TTM 中位数和整体法 PB 各算各的分位。交易日以行业表的最新数据日为准。每个指标的分位等于所选窗口内不高于当日读数的有效交易日占比，含当日。缺当日值、窗口内有待重算的旧记录或不足 244 个有效交易日时，页面提示原因，缺主指标分位的行业不入榜。
+
+成分按估值日在册的 `index_member_all` 区间匹配 `daily_basic`。用正总市值和正 PE-TTM 对应的同一批股票求总市值合计，再除以各股「总市值 ÷ PE-TTM」的合计。PB 同理，单独选择正 PB 样本。反推的盈利和净资产受上游精度影响。中位数使用全部正 PE-TTM，允许个股总市值缺失。页面区分在册数、当日匹配数和各指标有效家数。
+
+首次升级时按以下顺序处理。
+
+1. 先升级运营工作台。在「目标数据库」确认已连接原业务库。工作台初始化时给 `industry_peer_valuation` 补齐 5 个可空字段，保留旧行。随后启动新版公开 API 和行情看板。若公开 API 先启动，补列后需重新启动以识别新增字段。
+2. 在工作台核对 `index_member_all` 的当前及历史成分、`daily_basic` 的日期覆盖，更新缺失输入。到「单表历史回刷」选择「派生指标」下的「申万行业估值分布」，从历史起点回刷至最新交易日。第 2 版分片会重新计算旧日期。ROE 另依赖 `fina_indicator`。
+3. 确认看板账号能读取该表的新字段。如果原授权限制了列，请在开放站点「管理用户」核实。检查 `/api/industry` 的 `asOf`、`ranked` 及 `items[].windows`，核对 31 个行业的样本和未入榜原因。已缓存的旧记录会在历史回刷后自动复查。
+
+接口中 `windows` 分为 `5y`、`10y`、`all`，各含 `pe`、`median`、`pb`。其中 `count` 是当日该指标的有效家数，`days` 是有效交易日数。行业一级字段 `pe`、`pct`、`start` 和 `window` 现在对应默认窗口的整体 PE-TTM。原中位数读数请取 `windows.all.median`。
+
 ### 在其他机器调用 API
 
 在官网生成 API Key，完整值在生成时显示一次。将密钥设置为调用端的 `FINANCEDB_API_KEY` 环境变量。使用以下命令，或在自己的程序里直接发 HTTPS 请求。将示例域名替换为实际的 API 地址。

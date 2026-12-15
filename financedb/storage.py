@@ -27,7 +27,7 @@ from sqlalchemy.pool import StaticPool
 from .business_query import business_row_order, event_date_column, indexed_date_filter
 from .business_schema import (
     AuctionPriceStorageMismatch, FactorValueStorageMismatch, check_mysql_business_schema, ensure_auction_price_storage,
-    ensure_factor_value_storage, migrate_business_tables,
+    ensure_factor_value_storage, ensure_industry_valuation_columns, migrate_business_tables,
 )
 from .business_tables import BusinessFieldError, business_columns, business_metadata, business_row, business_tables, project_fields
 from . import ops_settings
@@ -208,6 +208,9 @@ def create_schema(conn, *, upgrade=False):
         ensure_auction_price_storage(conn, existing, upgrade=upgrade)
     except (FactorValueStorageMismatch, AuctionPriceStorageMismatch) as exc:
         raise SchemaMismatch(str(exc)) from None
+    if not upgrade:
+        # The workbench initializes its target here. Read-only services never run DDL.
+        ensure_industry_valuation_columns(conn, existing)
     metadata.create_all(conn, tables=[table for table in metadata.sorted_tables if table.name not in existing])
     business_metadata.create_all(conn, tables=missing)
     if version != SCHEMA_VERSION:
@@ -613,6 +616,14 @@ class Store:
             raise SchemaMismatch("Initialize the finance database first") from exc
         if version != SCHEMA_VERSION:
             raise SchemaMismatch("请先初始化业务数据库")
+
+    def stored_fields(self, dataset_id):
+        """Physical columns at startup, including during a rolling schema rollout."""
+        with self._read_connection() as conn:
+            inspector = inspect(conn)
+            if not inspector.has_table(dataset_id):
+                return set()
+            return {column["name"].lower() for column in inspector.get_columns(dataset_id)}
 
     def close(self):
         dispose = False

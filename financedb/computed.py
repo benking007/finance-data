@@ -921,10 +921,15 @@ def _memberships(rows):
         if not code or not start:
             continue
         levels = {level: (row.get(f"{level.lower()}_code"), row.get(f"{level.lower()}_name")) for level in PEER_LEVELS}
-        members.setdefault(code, []).append((start, normalize_date(row.get("out_date")), levels))
-    for spans in members.values():
-        spans.sort(key=lambda span: span[0], reverse=True)
-    return members
+        # The snapshot table keeps distinct rows. A later snapshot can close a
+        # previously open span without deleting the original open record.
+        key = (start, row.get("l1_code"), row.get("l2_code"), row.get("l3_code"))
+        spans = members.setdefault(code, {})
+        end = normalize_date(row.get("out_date"))
+        if key not in spans or end > spans[key][1]:
+            spans[key] = (start, end, levels)
+    return {code: sorted(spans.values(), key=lambda span: (span[0], span[1] or "9999-12-31"), reverse=True)
+            for code, spans in members.items()}
 
 
 def _industry_on(spans, day):
@@ -955,41 +960,58 @@ def _annual_roe(rows):
     return output
 
 
+def _aggregate_multiple(market_values, multiples):
+    """Reconstruct earnings or book equity from the same stocks as the numerator."""
+    valid = market_values.keys() & multiples.keys()
+    if not valid:
+        return None, 0
+    cap = math.fsum(market_values[code] for code in valid)
+    base = math.fsum(market_values[code] / multiples[code] for code in valid)
+    return _out(cap / base, 18), len(valid)
+
+
 def industry_peer_rows(daily, members, roe, *, first, last):
     """One row per trade date, level and Shenwan industry from ``daily`` = {ISO date: [daily_basic rows]}."""
     output = []
     for day in sorted(daily):
-        if not first <= day <= last:
+        if not first <= day <= last or not daily[day]:
             continue
+        quotes = {row["ts_code"]: row for row in daily[day]}
         groups = {}
-        for row in daily[day]:
-            levels = _industry_on(members.get(row["ts_code"], ()), day)
+        for stock, spans in members.items():
+            levels = _industry_on(spans, day)
             if levels is None:
                 continue
             for level, (code, name) in levels.items():
                 if code:
-                    groups.setdefault((level, code), {"name": name, "rows": []})["rows"].append(row)
+                    group = groups.setdefault((level, code), {"name": name, "stocks": []})
+                    group["stocks"].append(stock)
         for (level, code), group in sorted(groups.items()):
-            rows = group["rows"]
-            pe = [(value, row["ts_code"]) for row in rows if (value := _float(row.get("pe_ttm"))) is not None and value > 0]
-            pb = [value for row in rows if (value := _float(row.get("pb"))) is not None and value > 0]
-            mv = [value for row in rows if (value := _float(row.get("total_mv"))) is not None and value > 0]
+            rows = [quotes[stock] for stock in group["stocks"] if stock in quotes]
+            pe, pb, mv = {}, {}, {}
             roes = []
             for row in rows:
-                days, values = roe.get(row["ts_code"], ((), ()))
+                stock = row["ts_code"]
+                for field, values in (("pe_ttm", pe), ("pb", pb), ("total_mv", mv)):
+                    value = _float(row.get(field))
+                    if value is not None and value > 0:
+                        values[stock] = value
+                days, series = roe.get(stock, ((), ()))
                 position = bisect_right(days, day)
                 if position:
-                    roes.append(values[position - 1])
+                    roes.append(series[position - 1])
             item = {"trade_date": _compact(day), "level": level, "ind_code": code, "ind_name": group["name"],
-                    "n_members": len(rows)}
-            item.update(_stats("pe", [value for value, _code in pe]))
-            item.update(_stats("pb", pb))
+                    "n_constituents": len(group["stocks"]), "n_members": len(rows)}
+            item["pe_ttm_aggregate"], item["pe_ttm_valid_count"] = _aggregate_multiple(mv, pe)
+            item["pb_aggregate"], item["pb_valid_count"] = _aggregate_multiple(mv, pb)
+            item.update(_stats("pe", pe.values()))
+            item.update(_stats("pb", pb.values()))
             item.update(_stats("roe", roes))
             if pe:
-                item["pe_min_code"] = min(pe)[1]
-                item["pe_max_code"] = max(pe)[1]
+                item["pe_min_code"] = min(pe, key=lambda stock: (pe[stock], stock))
+                item["pe_max_code"] = max(pe, key=lambda stock: (pe[stock], stock))
             if mv:
-                item.update(total_mv_sum=_out(sum(mv)), total_mv_median=_out(_quantile(sorted(mv), 0.5)))
+                item.update(total_mv_sum=_out(sum(mv.values())), total_mv_median=_out(median(mv.values())))
             output.append(item)
     return output
 
@@ -997,8 +1019,7 @@ def industry_peer_rows(daily, members, roe, *, first, last):
 def _industry_peer_rows(store, profile, params, cancelled):
     first, last = _window(profile, params)
     members = _memberships(store.scan_rows(
-        "index_member_all", ("ts_code", "in_date", "out_date", *(f"{level.lower()}_{part}" for level in PEER_LEVELS
-                                                                  for part in ("code", "name")))))
+        "index_member_all", ("ts_code", "in_date", "out_date", "l1_code", "l1_name", "l2_code", "l2_name", "l3_code")))
     _check_cancelled(cancelled)
     roe = _annual_roe(store.scan_rows("fina_indicator", ("ts_code", "end_date", "ann_date", "roe"),
                                       start=first - timedelta(days=ROE_LOOKBACK_DAYS), end=last))

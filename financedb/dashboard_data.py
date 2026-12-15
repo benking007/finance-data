@@ -170,7 +170,8 @@ def series_specs():
     return specs
 
 
-INDUSTRY_FIELDS = "trade_date,level,ind_code,ind_name,n_members,pe_median"
+INDUSTRY_FIELDS = ("trade_date,level,ind_code,ind_name,n_constituents,n_members,"
+                   "pe_ttm_aggregate,pe_ttm_valid_count,pe_median,pe_count,pb_aggregate,pb_valid_count")
 OFFLINE_DATASETS = tuple(dict.fromkeys(
     [spec.dataset for spec in series_specs()] + ["industry_peer_valuation"]))
 REALTIME_SOURCES = {

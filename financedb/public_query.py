@@ -17,6 +17,7 @@ from fastapi.responses import Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from .api_reference import MAX_QUERY_YEARS
+from .business_schema import INDUSTRY_VALUATION
 from .business_tables import business_tables
 from .catalog import public_profiles
 from .web import csv_cell, fields_for, parse_date_filter
@@ -161,6 +162,11 @@ class PublicQuery:
         self.store = store
         self.profiles = public_profiles(profiles)
         self.business_fields = {name: tuple(table.c.keys()) for name, table in business_tables.items()}
+        if getattr(store, "read_only", False) and INDUSTRY_VALUATION in self.profiles:
+            # An API instance started before the workbench upgrade must still serve the old projections.
+            stored = store.stored_fields(INDUSTRY_VALUATION)
+            self.business_fields[INDUSTRY_VALUATION] = tuple(
+                name for name in self.business_fields[INDUSTRY_VALUATION] if name in stored)
         self._generation = uuid4().hex
         self._cursor_secret = cursor_secret
         self._cursor_seconds = cursor_seconds

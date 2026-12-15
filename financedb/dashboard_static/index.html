@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>行情看板 · 全球大类资产行情与日线指标</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/assets/dashboard.css?v=3">
+<link rel="stylesheet" href="/assets/dashboard.css?v=4">
 <script src="/assets/quotes.js?v=2" defer></script>
-<script src="/assets/dashboard.js?v=3" defer></script>
+<script src="/assets/dashboard.js?v=4" defer></script>
 </head>
 <body>
 <header class="top">
@@ -17,6 +17,7 @@
       <span class="live" id="livebox" title="实时品种数量与最新源时间（北京时间）" hidden><i></i>实时 <span id="live-ts">—</span></span>
       <span class="asof" id="asof">数据加载中…</span>
     </div>
+    <span class="asof" id="industry-date" hidden>估值日加载中…</span>
   </div>
   <nav class="tabs" aria-label="看板分类">
     <div class="tabs-in">
@@ -34,12 +35,33 @@
     <div id="rows"></div>
   </section>
   <section id="view-macro" hidden></section>
-  <section id="view-industry" hidden></section>
+  <section id="view-industry" hidden aria-labelledby="industry-title">
+    <div class="industry-head">
+      <div>
+        <h2 id="industry-title">申万一级行业估值</h2>
+        <div class="industry-rule">按整体法 PE-TTM 的历史分位从高到低排列</div>
+      </div>
+      <div class="industry-windows" role="group" aria-label="历史分位统计区间">
+        <button type="button" data-window="5y" aria-pressed="false">近 5 年</button>
+        <button type="button" data-window="10y" aria-pressed="true">近 10 年</button>
+        <button type="button" data-window="all" aria-pressed="false">全部历史</button>
+      </div>
+    </div>
+    <details class="industry-method">
+      <summary>如何看行业估值与分位</summary>
+      <p>整体法 PE-TTM 用有效成分股的总市值合计除以近四个季度净利润合计。PE-TTM 中位数反映行业内典型盈利公司的估值。整体法 PB 用有效成分股的总市值合计除以净资产合计。</p>
+      <p>在册数取估值日的申万行业成分，当日匹配数只计有每日指标的股票。各指标只计入对应估值倍数为正的股票，整体法还要求总市值为正。</p>
+      <p>各指标分别与自身历史比较。分位为 80% 表示在所选区间内，80% 的有效交易日读数不高于当日。卡片标出实际统计区间，展开底部的样本明细可查看各指标的有效家数和交易日数。</p>
+      <p>整体法 PE-TTM 分位低于 10% 为冰点，达到 10%、30%、70%、90% 依次为偏冷、中性、偏暖、炙热。当天缺少有效读数或区间内不足 244 个有效交易日的行业不参与排名。分档只描述估值位置，不预测涨跌。</p>
+    </details>
+    <div id="industry-results"></div>
+  </section>
   <section id="view-flow" hidden></section>
   <footer class="foot">
     <p><b>实时报价</b>：全球市场页可见时每秒尝试直连腾讯行情（上证、沪深300、创业板指、纳斯达克综合、标普500）和黄金价格网 jin.js（伦敦金、ICE 布伦特），源数据可能延迟。报价时间为北京时间，曲线按行情源交易日期更新尾点。红底、绿底表示比上一笔有效报价上涨、下跌；涨跌幅按源昨收或昨结算价计算。无新鲜报价时显示最近报价或日线。比特币美元指数、中证全债和组合仅展示日线。</p>
-    <p><b>日线与其他数据</b>：经金融数据库公开 API 读取。上证指数、沪深300、创业板指、中证全债＝指数日线（index_daily）；纳斯达克综合、标普500＝国际主要指数（index_global）；黄金＝FXCM XAUUSD（fx_daily）；原油＝新浪财经 ICE 布伦特连续合约日线（global_asset_daily，2016 年 12 月起）；比特币＝新浪财经比特币美元指数日线（global_asset_daily）；国债收益率＝中债国债收益率曲线（yc_cb）；信用利差＝中债 AAA 中短期票据（cn_credit_curve，暂无时用 AA+）减同期限国债；资金面＝7 天银银间回购定盘利率 FDR007（cn_repo_fixing）；美元指数＝FXCM 六币种按 ICE 公式复算（usd_index_daily）；A 股市盈率＝成分股自算的等权 PE-TTM（index_ew_pe，正 PE 调和平均，不是乐咕原值；暂无时用 index_dailybasic 整体法），上证指数没有可比的等权 PE，估值卡以沪深300等权 PE 代理；成交额集中度＝全 A 成交额前 5% 个股占比（a_turnover_concentration），卡片取最近一个完整月份的月末值；行业估值＝申万一级成分股 PE-TTM 中位数（industry_peer_valuation，自算，不是乐咕等权 PE）；板块资金流向＝东方财富行业板块主力净流入（盘后 moneyflow_ind_dc；盘中 rt_sector_flow，交易时段每 2 分钟采集），今日合计只加总流入、流出各前 100 名，近一月为全部板块合计，板块名后为对应周期涨跌幅；相关资讯＝新浪财经 7×24 焦点快讯（sina_flash_news），按标题关键词匹配，只显示标题并链接原文。</p>
-    <p>各卡窗口从该序列最新数据日往前算，卡片写实际窗口：数据够长时写「近10年」「近2年」「近3月」，不够长或用全部历史时写起始年（例如「2016年以来」）。走势图＝近 5 年；位置分位＝当前收盘价在近 10 年全部交易日中的排名占比；波动率＝20 日日收益标准差×√244 年化，分位取该序列全部历史的滚动 20 日波动；动量分位＝近 12 月涨幅在全部历史滚动 12 月涨幅中的分位；美股偏离度分位、A 股等权 PE 分位、行业 PE 分位、拥挤度月度分位和均值都用全部历史；10Y 国债收益率、期限利差、信用利差和债市温度（100−10Y 收益率分位）用近 2 年；资金面 FDR007 用近 3 月；美元指数、离岸人民币、CPI、PPI、PMI、M2 用近 5 年。美股指数以价格偏离 3 年均线作估值代理；黄金、原油、比特币没有市盈率，估值卡改看近 1 年持有体验。组合基准线＝中证全债 50%＋其余 6 资产等权（不含原油、比特币，共同交易日每日再平衡），与资产走势同起点＝100 对比。虚线框为尚未接入的数据。</p>
+    <p><b>日线与其他数据</b>：经金融数据库公开 API 读取。上证指数、沪深300、创业板指、中证全债＝指数日线（index_daily）；纳斯达克综合、标普500＝国际主要指数（index_global）；黄金＝FXCM XAUUSD（fx_daily）；原油＝新浪财经 ICE 布伦特连续合约日线（global_asset_daily，2016 年 12 月起）；比特币＝新浪财经比特币美元指数日线（global_asset_daily）；国债收益率＝中债国债收益率曲线（yc_cb）；信用利差＝中债 AAA 中短期票据（cn_credit_curve，暂无时用 AA+）减同期限国债；资金面＝7 天银银间回购定盘利率 FDR007（cn_repo_fixing）；美元指数＝FXCM 六币种按 ICE 公式复算（usd_index_daily）；A 股市盈率＝成分股自算的等权 PE-TTM（index_ew_pe，正 PE 调和平均，不是乐咕原值；暂无时用 index_dailybasic 整体法），上证指数没有可比的等权 PE，估值卡以沪深300等权 PE 代理；成交额集中度＝全 A 成交额前 5% 个股占比（a_turnover_concentration），卡片取最近一个完整月份的月末值；板块资金流向＝东方财富行业板块主力净流入（盘后 moneyflow_ind_dc；盘中 rt_sector_flow，交易时段每 2 分钟采集），今日合计只加总流入、流出各前 100 名，近一月为全部板块合计，板块名后为对应周期涨跌幅；相关资讯＝新浪财经 7×24 焦点快讯（sina_flash_news），按标题关键词匹配，只显示标题并链接原文。</p>
+    <p>全球市场和宏观数据的统计区间从各序列的最新数据日往前算。数据够长时写「近10年」「近2年」「近3月」，不够长或用全部历史时写起始年（例如「2016年以来」）。走势图＝近 5 年；位置分位＝当前收盘价在近 10 年全部交易日中的排名占比；波动率＝20 日日收益标准差×√244 年化，分位取该序列全部历史的滚动 20 日波动；动量分位＝近 12 月涨幅在全部历史滚动 12 月涨幅中的分位；美股偏离度分位、A 股等权 PE 分位、拥挤度月度分位和均值都用全部历史；10Y 国债收益率、期限利差、信用利差和债市温度（100−10Y 收益率分位）用近 2 年；资金面 FDR007 用近 3 月；美元指数、离岸人民币、CPI、PPI、PMI、M2 用近 5 年。美股指数以价格偏离 3 年均线作估值代理；黄金、原油、比特币没有市盈率，估值卡改看近 1 年持有体验。组合基准线＝中证全债 50%＋其余 6 资产等权（不含原油、比特币，共同交易日每日再平衡），与资产走势同起点＝100 对比。虚线框为尚未接入的数据。</p>
+    <p><b>行业估值</b> 采用申万一级行业当日在册成分和个股每日指标，计算整体法 PE-TTM、PE-TTM 中位数和整体法 PB（industry_peer_valuation）。分位默认取近 10 年，也可选择近 5 年或全部历史。各指标的实际起止日期和样本数见行业卡片。</p>
     <p>本页为市场读数工具，不构成投资建议。价格分位高不代表马上跌，低不代表马上涨。</p>
   </footer>
 </main>
