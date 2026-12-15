@@ -673,19 +673,34 @@
   }
 
   /* ============ 标签页 ============ */
-  const loaders = { macro: loadMacro, industry: loadIndustry, flow: loadFlow };
+  async function loadMetals(box) {
+    const data = await getJSON('/api/metals');
+    if (data.placeholder) throw new Error(data.reason || '日线数据正在准备');
+    window.metalsPage.render(box, data);
+    $('#pm-error').hidden = true;
+  }
+  const loaders = { macro: loadMacro, industry: loadIndustry, flow: loadFlow, metals: loadMetals };
   const loaded = {};
   const pending = new Set();
   let current = 'market', flowTimer = null;
   async function load(key) {
     if (pending.has(key)) return;
     pending.add(key);
-    const box = key === 'industry' || key === 'macro' ? $('#' + key + '-results') : document.getElementById('view-' + key);
+    const box = key === 'flow' ? $('#view-flow') : $('#' + key + '-results');
     if (!loaded[key]) box.innerHTML = '<div class="placeholder">正在加载…</div>';
     try {
       await loaders[key](box);
       loaded[key] = true;
     } catch (e) {
+      if (key === 'metals') {
+        $('#pm-error').hidden = false;
+        $('#pm-error').textContent = loaded.metals ? '日线刷新失败，保留上次同步的读数。' : '日线暂不可用，盘中报价仍会独立更新。';
+        if (!loaded.metals) {
+          $('#metals-date').textContent = '日线未就绪';
+          box.innerHTML = '';
+        }
+        return;
+      }
       if (key === 'macro') {
         if (loaded.macro) {
           $('#macro-error').textContent = '刷新失败，保留上次同步的读数。';
@@ -707,11 +722,13 @@
     current = key;
     syncFeed();
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === key));
-    ['market', 'macro', 'industry', 'flow'].forEach((v) => { document.getElementById('view-' + v).hidden = v !== key; });
-    $('.top-meta').hidden = key === 'industry' || key === 'macro';
+    ['market', ...Object.keys(loaders)].forEach((v) => { document.getElementById('view-' + v).hidden = v !== key; });
+    $('.top-meta').hidden = ['industry', 'macro', 'metals'].includes(key);
+    $('#market-foot').hidden = key === 'metals';
+    $('#metals-date').hidden = key !== 'metals';
     $('#macro-date').hidden = key !== 'macro';
     $('#industry-date').hidden = key !== 'industry';
-    if (key !== 'market' && (!loaded[key] || key === 'industry' || key === 'macro')) load(key);
+    if (key !== 'market' && (!loaded[key] || key !== 'flow')) load(key);
     if (key === 'flow' && !flowTimer) flowTimer = setInterval(() => { if (current === 'flow') load('flow'); }, 60000);
     window.scrollTo({ top: 0 });
   }
@@ -721,12 +738,14 @@
   function syncFeed() {
     if (current === 'market' && !document.hidden) feed.start();
     else feed.stop();
+    window.metalsPage?.active(current === 'metals' && !document.hidden, () => load('metals'));
   }
   function refreshReadings() {
-    if (['macro', 'industry'].includes(current) && !document.hidden) load(current);
+    if (['macro', 'industry', 'metals'].includes(current) && !document.hidden) load(current);
   }
   document.addEventListener('visibilitychange', () => { syncFeed(); refreshReadings(); });
   window.addEventListener('pagehide', feed.stop);
+  window.addEventListener('pagehide', () => window.metalsPage?.active(false));
   window.addEventListener('pageshow', () => { syncFeed(); refreshReadings(); });
   loadMarket();
   syncFeed();

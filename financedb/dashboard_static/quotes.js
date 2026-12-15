@@ -3,6 +3,8 @@
 const marketQuotes = (() => {
   const indexes = { sse: 'sh000001', hs300: 'sh000300', cyb: 'sz399006', nasdaq: 'usIXIC', spx: 'usINX' };
   const jin = { gold: 'hf_XAU', oil: 'hf_OIL' };
+  // London spot in USD/troy oz. SGE deferred prices stay in CNY/g (Au) and CNY/kg (Ag).
+  const metals = { gold: jin.gold, silver: 'hf_XAG', autd: 'gds_AUTD', agtd: 'gds_AGTD' };
   const supports = (id) => Object.hasOwn(indexes, id) || Object.hasOwn(jin, id);
   const MAX_AGE = 240000, FUTURE_TOLERANCE = 30000;
   const newYork = new Intl.DateTimeFormat('en-GB', {
@@ -51,9 +53,9 @@ const marketQuotes = (() => {
     return quotes;
   }
 
-  function parseJin(data) {
+  function parseJin(data, codes = jin) {
     const quotes = {};
-    for (const [id, key] of Object.entries(jin)) {
+    for (const [id, key] of Object.entries(codes)) {
       const raw = data?.[key];
       if (typeof raw !== 'string' || raw.length > 1024) continue;
       const fields = raw.split(',').map((v) => v.trim());
@@ -71,14 +73,14 @@ const marketQuotes = (() => {
   }
 
   // jin.js is classic script without CORS. Never run third-party code in the dashboard's origin.
-  function readJin(signal) {
+  function readJin(signal, codes) {
     return new Promise((resolve) => {
       const frame = document.createElement('iframe');
       frame.hidden = true;
       frame.setAttribute('sandbox', 'allow-scripts');
       frame.setAttribute('credentialless', '');
       frame.referrerPolicy = 'no-referrer';
-      frame.src = '/assets/jin-frame.html';
+      frame.src = codes === metals ? '/assets/jin-frame.html?metals' : '/assets/jin-frame.html';
       function finish(quotes) {
         window.removeEventListener('message', receive);
         signal.removeEventListener('abort', abort);
@@ -86,7 +88,7 @@ const marketQuotes = (() => {
         resolve(quotes);
       }
       function receive(event) {
-        if (event.origin === 'null' && event.source === frame.contentWindow) finish(parseJin(event.data));
+        if (event.origin === 'null' && event.source === frame.contentWindow) finish(parseJin(event.data, codes));
       }
       const abort = () => finish({});
       signal.addEventListener('abort', abort);
@@ -108,8 +110,15 @@ const marketQuotes = (() => {
   }
 
   function createFeed(update) {
+    return pollingFeed(update, [{ read: readTencent, codes: indexes }, { read: readJin, codes: jin }]);
+  }
+
+  function createMetalsFeed(update) {
+    return pollingFeed(update, [{ read: readJin, codes: metals }]);
+  }
+
+  function pollingFeed(update, sources) {
     const latest = {};
-    const sources = [{ read: readTencent, codes: indexes }, { read: readJin, codes: jin }];
     let timer = null;
 
     function accept(id, q) {
@@ -138,7 +147,7 @@ const marketQuotes = (() => {
       const controller = new AbortController();
       source.controller = controller;
       const timeout = setTimeout(() => controller.abort(), 5000);
-      source.pending = source.read(controller.signal).catch(() => ({})).then((quotes) => {
+      source.pending = source.read(controller.signal, source.codes).catch(() => ({})).then((quotes) => {
         if (source.controller !== controller) return;
         for (const id of Object.keys(source.codes)) accept(id, controller.signal.aborted ? null : quotes[id]);
       }).finally(() => {
@@ -170,7 +179,7 @@ const marketQuotes = (() => {
     return { current, view: (asset) => overlay(asset, current(asset)), start, stop, refresh };
   }
 
-  return { createFeed, parseTencent, parseJin, overlay, supports };
+  return { createFeed, createMetalsFeed, parseTencent, parseJin, overlay, supports };
 })();
 
 if (typeof module !== 'undefined') module.exports = marketQuotes;

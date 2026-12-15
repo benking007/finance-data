@@ -124,6 +124,87 @@ assert.deepEqual(daily.spark, [90,97]);
         result = subprocess.run(["node", "-e", script, str(SCRIPT)], timeout=20, capture_output=True, text=True)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "done"), result.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_metals_only_use_one_opaque_jin_frame_and_keep_native_units(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const { createMetalsFeed, parseJin } = require(process.argv[1]);
+const frameScript = require('node:fs').readFileSync(process.argv[2], 'utf8');
+const frames = [], changes = [];
+const origin = 'https://dashboard.example.test';
+let receive, interval, fetches = 0;
+global.window = {
+  addEventListener: (_, fn) => { receive = fn; },
+  removeEventListener: (_, fn) => { assert.equal(fn, receive); receive = null; },
+};
+global.document = {
+  createElement: () => ({ contentWindow: {}, setAttribute(k,v) { this[k] = v; }, remove() { this.removed = true; } }),
+  body: { append: frame => frames.push(frame) },
+};
+global.fetch = async () => { fetches++; return new Response(''); };
+global.setInterval = (fn, ms) => { assert.equal(ms, 1000); interval = fn; return 1; };
+global.clearInterval = () => { interval = null; };
+Date.now = () => Date.parse('2026-12-15T15:09:00Z');
+const row = (price, prev, time = '23:09:00') => [price,0,1,2,3,4,time,prev,5,6,7,8,'2026-12-15'].join(',');
+function respond(quotes) {
+  const frame = frames.at(-1);
+  assert.equal(frame.sandbox, 'allow-scripts');
+  assert.equal(frame.credentialless, '');
+  assert.equal(frame.referrerPolicy, 'no-referrer');
+  const parent = { postMessage(data, target) {
+    assert.equal(target, origin);
+    assert.deepEqual(Object.keys(data).sort(), ['gds_AGTD','gds_AUTD','hf_XAG','hf_XAU']);
+    receive({ source: frame.contentWindow, origin: 'null', data });
+  } };
+  require('node:vm').runInNewContext(frameScript, {
+    window: { parent, ...quotes }, parent, location: new URL(frame.src, origin),
+    document: { createElement: () => ({}), head: { append: script => script.onload() } },
+  });
+}
+(async () => {
+  const feed = createMetalsFeed((id, dir) => changes.push([id, dir]));
+  const get = (id, date) => feed.current({ id, date });
+  feed.start();
+  const pending = interval();
+  assert.equal(frames.length, 1);
+  const data = { hf_XAG: row(999, 1) };
+  receive({ source: {}, origin: 'null', data });
+  receive({ source: frames[0].contentWindow, origin, data });
+  assert.equal(changes.length, 0);
+  assert.deepEqual(parseJin(data), {}); // The global market still only reads gold and oil.
+  respond({ hq_str_hf_XAU: row(3000, 2999), hq_str_hf_XAG: row(41, 40),
+    hq_str_gds_AUTD: row(710, 0), hq_str_gds_AGTD: row(9550, 9600, '23:08:31'), hq_str_hf_OIL: row(100, 1) });
+  await pending;
+  assert.deepEqual(['gold','silver','autd','agtd'].map(id => get(id).price), [3000,41,710,9550]);
+  assert.equal(get('agtd').time, Date.parse('2026-12-15T15:08:31Z'));
+  assert.equal(get('agtd').fresh, true);
+  assert.equal(get('agtd', '2026-12-16'), null);
+  assert.equal(get('oil'), null);
+  assert.equal(get('autd').chgPct, null);
+  assert.equal(get('silver').chgPct.toFixed(2), '2.50');
+  const next = interval();
+  respond({ hq_str_hf_XAG: row(42, 40), hq_str_gds_AGTD: row(0, 9600), hq_str_SGE_AU9999: row(888, 1) });
+  await next;
+  assert.equal(get('silver').price, 42);
+  assert.equal(get('silver').fresh, true);
+  assert.equal(get('agtd').fresh, false);
+  assert.equal(get('agtd').price, 9550);
+  assert.equal(get('autd').price, 710);
+  const last = interval();
+  feed.stop();
+  await last;
+  assert.equal(get('silver').fresh, false);
+  assert.equal(receive, null);
+  assert.equal(interval, null);
+  assert.ok(frames.every(frame => frame.removed));
+  assert.equal(fetches, 0);
+  console.log('done');
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-e", script, str(SCRIPT), str(SCRIPT.with_name("jin-frame.js"))],
+                                timeout=20, capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "done"), result.stderr)
+
     def test_dashboard_csp_isolates_jin_and_no_quote_api_is_requested(self):
         with dashboard() as client:
             page = client.get("/")

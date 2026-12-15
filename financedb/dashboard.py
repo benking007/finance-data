@@ -27,6 +27,7 @@ from .dashboard_data import (
 )
 from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDOWS as INDUSTRY_WINDOWS, industry_item
 from .dashboard_market import crowding_calendar, daily_leader, due_dates, market_coverage, verified_crowding
+from .dashboard_metals import build_metals, metal_specs
 from .dashboard_valuation import index_valuation, sync_index_samples
 from .dashboard_readings import month_context, paired_spread, portfolio_coverage, reading
 from .public_transport import matches_public_origin, public_authority
@@ -63,7 +64,9 @@ WINDOW_MONTHS = {"chart": CHART_MONTHS, "position": POSITION_MONTHS, "volatility
                  "deviation": None, "index_pe": None, "industry_pe": INDUSTRY_WINDOWS[DEFAULT_WINDOW],
                  "crowding_monthly": None,
                  "bond": BOND_MONTHS, "repo": REPO_MONTHS, "macro": MACRO_MONTHS}
-SERIES_DATASETS = {spec.key: spec.dataset for spec in series_specs()}
+METAL_SPECS = metal_specs()
+METAL_DATASETS = set(spec.dataset for spec in METAL_SPECS) - set(OFFLINE_DATASETS)
+SERIES_DATASETS = {spec.key: spec.dataset for spec in [*series_specs(), *METAL_SPECS]}
 DEFAULT_REFRESH_SECONDS = 600
 INDUSTRY_VERSION = 2
 INDUSTRY_REPAIR_SECONDS = 6 * 3600
@@ -157,8 +160,10 @@ class DashboardService:
                 self.refresh_error = str(exc)
                 LOGGER.warning("dashboard catalog refresh failed: %s", exc)
                 return False
-            grants = sorted(set(OFFLINE_DATASETS) & self.catalog.keys())
+            grants = sorted((set(OFFLINE_DATASETS) | METAL_DATASETS) & self.catalog.keys())
             if grants != self._last_grants:
+                if set(self._last_grants or ()) - set(grants):
+                    self.payloads = {k: v for k, v in self.payloads.items() if k != "metals"}
                 self._last_grants = grants
                 self.cache.save_snapshot("reading_grants", grants)
             for spec in series_specs():
@@ -167,7 +172,7 @@ class DashboardService:
             sync_calendars(self.client, self.cache, self.catalog, self.today(), self.clock())
             sync_index_samples(self)
             self.refreshed_at = now_text()
-            self.rebuild()
+            self.rebuild(sync_metals=True)
             return True
         finally:
             self._refresh_lock.release()
@@ -579,13 +584,23 @@ class DashboardService:
             return None, reason
         return dict(previous, stale=True, missing=missing, reason=reason), reason
 
-    def rebuild(self):
+    def rebuild(self, *, sync_metals=False):
         try:
             bonds = self._bond_reads()
-            self.payloads = {"assets": self._assets(bonds), "macro": self._macro(bonds), "industry": self._industry(),
-                             "flow": self._flow()}
+            # Publish the existing pages before the optional metal histories' first backfill.
+            self.payloads = {**self.payloads, "assets": self._assets(bonds), "macro": self._macro(bonds),
+                             "industry": self._industry(), "flow": self._flow()}
         except Exception:
             LOGGER.exception("dashboard rebuild failed")
+        try:
+            if sync_metals:
+                for spec in METAL_SPECS:
+                    if spec.dataset in self.catalog:
+                        self._sync(spec)
+            self.payloads = {**self.payloads, "metals": build_metals(self)}
+        except Exception:
+            LOGGER.exception("metals dashboard rebuild failed")
+            self.payloads = {k: v for k, v in self.payloads.items() if k != "metals"}
 
     def _assets(self, bonds=None):
         assets, series = [], {}
@@ -862,7 +877,7 @@ class DashboardService:
 
     def status(self):
         series = {}
-        specs = series_specs()
+        specs = [*series_specs(), *METAL_SPECS]
         roster = self.cache.snapshot("industry_roster") or {}
         specs.extend(self._industry_spec(item["code"]) for item in roster.get("items", []))
         for spec in specs:
@@ -886,6 +901,9 @@ class DashboardService:
                                        "min_date": (self.catalog.get(dataset) or {}).get("min_date"),
                                        "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                              for dataset in OFFLINE_DATASETS},
+                "metalDatasets": {dataset: {"granted": dataset in self.catalog,
+                                             "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
+                                  for dataset in sorted(METAL_DATASETS)},
                 "realtime": {**{dataset: list(codes.values()) for dataset, codes in REALTIME_SOURCES.items()},
                              FLOW_LIVE_DATASET: list(self._flow_codes)},
                 "series": series}
@@ -1005,6 +1023,7 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     @app.get("/assets/{name}", include_in_schema=False)
     def asset(name: str):
         types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript", "quotes.js": "text/javascript",
+                 "metals.css": "text/css", "metals.js": "text/javascript",
                  "jin-frame.html": "text/html", "jin-frame.js": "text/javascript"}
         if name not in types:
             return JSONResponse({"error_code": "not_found", "message": "资源不存在"}, status_code=404)
@@ -1020,6 +1039,10 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     @app.get("/api/macro")
     def macro(request: Request):
         return payload(request, "macro")
+
+    @app.get("/api/metals")
+    def metals(request: Request):
+        return payload(request, "metals")
 
     @app.get("/api/industry")
     def industry(request: Request):
