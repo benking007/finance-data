@@ -35,7 +35,9 @@ def indexed_date_filter(table, profile, start, end=None, visible_fields=None):
         (column >= start[:7].replace("-", "")) & (column < next_day.replace("-", "")),
         (column >= first_year + "Q") & (column < last_year + "R"),
         (column >= first_year + "q") & (column < last_year + "r"),
-        column < "0", column >= ":",
+        # An empty source date cannot match. Bounding this range also lets
+        # SQLite use the date index for the OR across mixed date formats.
+        (column > "") & (column < "0"), column >= ":",
     )
 
 

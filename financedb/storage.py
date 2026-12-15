@@ -1294,7 +1294,7 @@ class Store:
         if date_start:
             query = query.where(event_date >= date_start)
         if date_end:
-            query = query.where(event_date <= date_end)
+            query = query.where(func.nullif(event_date, "") <= date_end)
         offset = 0
         cursor_date = None
         if cursor:
@@ -1350,7 +1350,7 @@ class Store:
             if candidates is not None:
                 query = query.where(candidates)
         if date_end:
-            query = query.where(event_date <= date_end)
+            query = query.where(func.nullif(event_date, "") <= date_end)
         ordering = [table.c[code_field]] if code_field and code_field in table.c else []
         query = query.order_by(*ordering, event_date)
         with self._read_connection() as conn:

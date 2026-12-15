@@ -46,6 +46,18 @@ class BusinessQueriesTest(unittest.TestCase):
         self.assertEqual(self.store.instrument_values("daily", event_date="2026-11-24"),
                          ["000001.SZ", "000002.SZ", "000003.SZ"])
 
+    def test_end_only_excludes_undated_rows_from_pages_and_scans(self):
+        dates = ["20261125", "2026-11-24", "20261123", None, "", "unknown"]
+        self.insert([{"ts_code": f"{i:06}.SZ", "trade_date": value}
+                     for i, value in enumerate(dates)])
+
+        end = "2026-11-24"
+        pages = self.collect(end=end)
+        self.assertEqual([row.get("trade_date") for row in pages], ["2026-11-24", "20261123"])
+        scanned = self.store.scan_rows("daily", ("trade_date",), end=end)
+        self.assertCountEqual([row["_date"] for row in scanned], ["2026-11-24", "2026-11-23"])
+        self.assertCountEqual([row.get("trade_date") for row in self.collect()], dates)
+
     def test_date_range_uses_raw_index_and_keeps_month_quarter_and_trimmed_values(self):
         valid = ["202611", "2026-11", "2026Q4", "2026q4", "\t20261124\r", "\u300020261124"]
         self.insert([{"ts_code": f"{i:06}.SZ", "trade_date": raw} for i, raw in enumerate([*valid, "202610", "2026Q3", "202612"])])
