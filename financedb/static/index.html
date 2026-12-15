@@ -118,7 +118,7 @@
       <header class="page-header">
         <div>
           <h1>数据运营</h1>
-          <p>管理上游凭证、离线采集、数据走查和定时增量。</p>
+          <p>管理上游凭证、离线采集和定时增量，检查数据完整性。</p>
           <p class="fine" id="ops-last-refresh">正在读取运营状态…</p>
         </div>
         <div class="page-header-actions">
@@ -300,6 +300,10 @@
               <output id="dashboard-repair-percent" for="dashboard-repair-progress">0%</output>
             </div>
             <p id="dashboard-repair-message" class="fine"></p>
+            <div id="dashboard-repair-blockers" class="dashboard-blockers fine" hidden>
+              <strong>未通过校验</strong>
+              <ul id="dashboard-repair-blocker-list"></ul>
+            </div>
             <details id="dashboard-repair-issues" class="freshness-details" hidden>
               <summary id="dashboard-repair-summary"></summary>
               <ul id="dashboard-repair-list" class="fine"></ul>
@@ -312,77 +316,6 @@
           </div>
           <p id="dashboard-repair-feedback" class="feedback" role="status"></p>
         </section>
-      </section>
-
-      <section class="panel data-audit-panel" aria-labelledby="data-audit-heading">
-        <div class="ops-card-header">
-          <h2 id="data-audit-heading">数据走查</h2>
-          <div class="schedule-card-actions">
-            <span id="data-audit-state" class="state-pill">待开始</span>
-            <button class="button" id="data-audit-stop" type="button" hidden disabled>停止走查</button>
-          </div>
-        </div>
-        <div class="ops-card-body">
-          <p class="muted fine">按分类比对 Tushare 和当前目标数据库。查看差异后，可选择补齐已确认的数据。</p>
-          <form id="data-audit-form" class="inline-form data-audit-controls">
-            <label>数据分类<select id="data-audit-category" name="category" required disabled><option value="">请选择分类</option></select></label>
-            <button class="primary" id="data-audit-submit" type="submit" disabled>走查数据</button>
-          </form>
-          <p id="data-audit-blocked" class="muted fine"></p>
-          <p id="data-audit-feedback" class="feedback" role="status"></p>
-          <div id="data-audit-report" class="data-audit-report" hidden>
-            <dl id="data-audit-metrics" class="ops-kv"></dl>
-            <div class="overall-progress" id="data-audit-progress-line">
-              <progress id="data-audit-progress" max="100" value="0" aria-label="数据走查进度"></progress>
-              <output id="data-audit-percent" for="data-audit-progress">0%</output>
-            </div>
-            <p id="data-audit-message" class="muted fine"></p>
-            <div id="data-audit-results" class="table-scroller audit-results" tabindex="0" aria-label="数据走查明细"></div>
-            <div class="data-audit-actions">
-              <p id="data-audit-repair-info" class="muted fine"></p>
-              <button class="primary" id="data-audit-repair" type="button" disabled>启动补齐</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="panel data-audit-panel" id="code-migration-panel" aria-labelledby="code-migration-heading" hidden>
-        <div class="ops-card-header">
-          <h2 id="code-migration-heading">代码迁移</h2>
-          <div class="schedule-card-actions">
-            <span id="code-migration-state" class="state-pill">待预览</span>
-            <button class="button" id="code-migration-stop" type="button" hidden disabled>停止迁移</button>
-          </div>
-        </div>
-        <div class="ops-card-body">
-          <p class="muted fine">把库里按旧规则记的项目代码改成新代码。先预览（只读），核对映射数、同日冲突和未映射代码后再启动。每个代码单独提交，停止后已迁完的代码保留，重新预览再启动即可继续；迁完后再跑一遍不会改动数据。</p>
-          <form id="code-migration-form" class="inline-form data-audit-controls">
-            <label>迁移<select id="code-migration-select" name="migration" disabled></select></label>
-            <button class="button" id="code-migration-preview" type="submit" disabled>预览</button>
-            <button class="primary" id="code-migration-start" type="button" disabled>开始迁移</button>
-          </form>
-          <p id="code-migration-description" class="muted fine"></p>
-          <p id="code-migration-blocked" class="muted fine"></p>
-          <p id="code-migration-feedback" class="feedback" role="status"></p>
-          <div id="code-migration-report" class="data-audit-report" hidden>
-            <dl id="code-migration-metrics" class="ops-kv"></dl>
-            <div class="overall-progress" id="code-migration-progress-line" hidden>
-              <progress id="code-migration-progress" max="100" value="0" aria-label="代码迁移进度"></progress>
-              <output id="code-migration-percent" for="code-migration-progress">0%</output>
-            </div>
-            <p id="code-migration-message" class="muted fine"></p>
-            <h3 class="fine">待迁移的旧代码</h3>
-            <div id="code-migration-mapped" class="table-scroller audit-results" tabindex="0" aria-label="待迁移的旧代码"></div>
-            <h3 class="fine">未映射的代码（不迁移，原样保留）</h3>
-            <div id="code-migration-unmapped" class="table-scroller audit-results" tabindex="0" aria-label="未映射的代码"></div>
-            <h3 class="fine">同日冲突且值不同（保留新代码的值）</h3>
-            <div id="code-migration-conflicts" class="table-scroller audit-results" tabindex="0" aria-label="值不同的同日冲突"></div>
-            <details>
-              <summary class="fine">查看完整映射表</summary>
-              <div id="code-migration-mapping" class="table-scroller audit-results" tabindex="0" aria-label="代码映射表"></div>
-            </details>
-          </div>
-        </div>
       </section>
 
       <section class="panel job-panel" aria-labelledby="job-heading">
@@ -543,7 +476,7 @@
             <h2 id="ops-log-heading">运行日志</h2>
             <span id="ops-log-state" class="state-pill">待加载</span>
           </div>
-          <p class="muted fine">这里记录采集、回刷、增量、实时同步、完整性检测和走查的进度，保留 7 天。时间为北京时间。</p>
+          <p class="muted fine">查看采集、回刷、增量、实时同步和完整性检测的进度。日志保留 7 天，按北京时间显示。</p>
           <div id="ops-alerts" class="ops-alerts" hidden>
             <div class="ops-alerts-header">
               <h3>待确认的告警</h3>

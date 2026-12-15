@@ -6,18 +6,17 @@ from uuid import uuid4
 
 from .computed import DXY_PAIRS
 from .dashboard_data import GLOBAL_CODES, INDEX_CODES
-from .dashboard_repair import FX_CODES, Step, notify_dashboard, prepare_step
+from .dashboard_repair import FX_CODES, MONTHLY_FIELDS, Step, notify_dashboard, prepare_step
 from .freshness import MARKET_DAILY_TABLES, _business_date, _calendar_for
 from .ingest import CollectionRangeError, _check_cancelled, incremental_date_range, profile_for_mode
 
 LANE = "dashboard_check"
 FIX = "dashboard_fix"
 OPERATION = "latest_dashboard_check"
-MONTHLY = {"cn_m", "cn_cpi", "cn_ppi", "cn_pmi"}
 BY_CODE = {"index_daily": tuple(INDEX_CODES.values()), "index_global": tuple(GLOBAL_CODES.values()),
            "fx_daily": FX_CODES}
 ORDER = ("trade_cal", "us_tradecal", "index_daily", "index_global", "fx_daily", "yc_cb", "cn_credit_curve",
-         "cn_m", "cn_cpi", "cn_ppi", "cn_pmi", "cn_repo_fixing", "global_asset_daily", "moneyflow_ind_dc",
+         *MONTHLY_FIELDS, "cn_repo_fixing", "global_asset_daily", "moneyflow_ind_dc",
          "daily_basic", "usd_index_daily", "index_ew_pe", "industry_peer_valuation")
 DXY_CODES = {code for _, code, _ in DXY_PAIRS}
 
@@ -91,7 +90,7 @@ def _steps(store, gaps, end):
             raise ValueError("检测结果中存在未登记的数据集")
         if key in BY_CODE and code not in BY_CODE[key]:
             raise ValueError("缺口没有可用的标的代码")
-        day = date.fromisoformat(stamp + "-01" if key in MONTHLY else stamp)
+        day = date.fromisoformat(stamp + "-01" if key in MONTHLY_FIELDS else stamp)
         grouped[key, day].add(code)
         if key == "daily_basic":
             grouped["index_ew_pe", day].add("")
@@ -110,7 +109,7 @@ def _steps(store, gaps, end):
                 grouped["usd_index_daily", following].add("")
     for key in targets(gaps):
         for day in sorted(d for dataset, d in grouped if dataset == key):
-            last = day.replace(day=monthrange(day.year, day.month)[1]) if key in MONTHLY else day
+            last = day.replace(day=monthrange(day.year, day.month)[1]) if key in MONTHLY_FIELDS else day
             yield Step(key, day, last, tuple(sorted(grouped[key, day] - {""})))
 
 
@@ -143,6 +142,7 @@ def execute(store, profiles, job, *, approved, collect, update, cancelled, fresh
         pending = [gap for gap in gaps if _identity(gap) in allowed]
         steps = list(_steps(store, pending, end))
         revisions = {}
+        empty_months = set()
         try:
             for i, step in enumerate(steps):
                 _check_cancelled(cancelled)
@@ -157,6 +157,9 @@ def execute(store, profiles, job, *, approved, collect, update, cancelled, fresh
                 result = collect(step, scoped, options)
                 if result["status"] != "complete":
                     failed.append(f'{profiles[key]["title"]} {step.start} 未完成，请查看运行日志。')
+                elif key == "cn_m" and step.start.isoformat()[:7] in result.get("empty_months", ()):
+                    empty_months.add(step.start.isoformat()[:7])
+                    continue
                 if result["status"] in ("complete", "partial") and key in ORDER:
                     span = revisions.setdefault(key, {"id": uuid4().hex, "start": step.start.isoformat()})
                     span["end"] = step.end.isoformat()
@@ -164,6 +167,9 @@ def execute(store, profiles, job, *, approved, collect, update, cancelled, fresh
             notify_dashboard(store, revisions)
         _check_cancelled(cancelled)
         gaps, warnings = inspect("修复后复检", 80, 18)
+        for gap in gaps:
+            if gap["dataset_id"] == "cn_m" and gap["date"] in empty_months:
+                gap["reason"] += "。Tushare 单月、区间和历史查询均未返回当月记录。"
     publish(current="核对名录、名单和各表更新日期", progress=99, completed=max(0, data["total"] - 1))
     report = freshness()
     _check_cancelled(cancelled)

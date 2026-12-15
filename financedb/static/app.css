@@ -190,6 +190,8 @@ tr:nth-child(even) td { background: #f9fbff; }
 .dashboard-task .overall-progress { margin-top: .35rem; }
 .dashboard-task .freshness-details:has(ul) summary, .dashboard-task ul { color: #98531c; }
 .dashboard-task ul { margin: .45rem 0 0; padding-left: 1.35rem; max-height: 12rem; overflow: auto; }
+.dashboard-blockers { margin-top: .65rem; padding: .6rem .85rem; background: #fff7ed; border-radius: .45rem; color: #8a4716; }
+#dashboard-repair-issues summary, #dashboard-repair-issues ul { color: var(--muted); }
 .dashboard-subsection { border-top: 1px solid var(--faint); margin: 0 1.15rem; padding: .95rem 0; }
 .dashboard-subheader { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; }
 .dashboard-subsection h3, #freshness-summary { font-size: 1rem; font-weight: 650; }
@@ -207,18 +209,10 @@ tr:nth-child(even) td { background: #f9fbff; }
 .freshness-details { margin-top: .8rem; }
 .freshness-details summary { color: var(--muted); cursor: pointer; font-size: .94rem; }
 .freshness-details .freshness-results { max-height: 18rem; }
-.data-audit-panel { margin-bottom: 1rem; }
-.data-audit-controls { margin-top: .7rem; }
-.data-audit-controls select { min-width: 12rem; }
-#data-audit-blocked:not(:empty) { margin-top: .5rem; }
-.data-audit-report { margin-top: 1rem; border-top: 1px solid var(--faint); }
-.data-audit-report .ops-kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); }
-#data-audit-message:not(:empty) { margin: .6rem 0; }
 .audit-results { max-height: 25rem; margin-top: .75rem; border: 1px solid var(--faint); border-radius: .62rem; }
 .audit-results th { position: sticky; top: 0; z-index: 1; }
 .audit-results td:not(:last-child) { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .audit-results td:last-child { min-width: 10rem; overflow-wrap: anywhere; }
-.data-audit-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .65rem; margin-top: .8rem; }
 .overall-progress, .schedule-progress { display: flex; align-items: center; gap: .85rem; }
 .overall-progress { margin: .9rem 0 .5rem; }
 .overall-progress output, .schedule-progress > span { min-width: 3ch; text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; font-weight: 650; }

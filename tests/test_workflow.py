@@ -596,7 +596,13 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(operations.status_code, 200)
             self.assertIn('id="operations-view"', operations.text)
             self.assertEqual(browser.get("/operations", headers={"Host": "example.net"}).status_code, 403)
-            self.assertEqual(browser.get("/assets/app.js").status_code, 200)
+            script = browser.get("/assets/app.js")
+            self.assertEqual(script.status_code, 200)
+            for marker in ("data-audit-", "code-migration-", "/ops/data-audits", "/ops/code-migrations"):
+                self.assertNotIn(marker, operations.text + script.text)
+            for marker in ('id="dashboard-check-start"', 'id="freshness-results"', 'id="ops-log-kind"',
+                           '<option value="audit">走查补齐</option>'):
+                self.assertIn(marker, operations.text)
             self.assertEqual(browser.get("/ops/state").status_code, 200)
             secret = "test-token-kept-in-memory"
             denied = browser.post("/ops/token", headers={"Origin": "https://example.net"}, json={"token": secret})

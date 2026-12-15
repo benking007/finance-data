@@ -9,7 +9,7 @@ from .computed import (DXY_LOOKBACK_DAYS, DXY_PAIRS, EW_SNAPSHOT_DAYS, _float, _
                        _memberships, usd_index_rows)
 from .dashboard_data import (GLOBAL_ASSET_CODES, GLOBAL_CODES, GOLD_CODE, INDEX_CODES, INDUSTRY_FIELDS,
                              REPO_CODE, USDCNH_CODE, months_before)
-from .dashboard_repair import DAY, VALUATION_START, plan
+from .dashboard_repair import DAY, MONTHLY_FIELDS, VALUATION_START, plan
 from .ingest import _check_cancelled
 from .storage import normalize_date
 
@@ -19,6 +19,28 @@ EW_CODES = (INDEX_CODES["hs300"], INDEX_CODES["cyb"])
 # even when the provider's calendar or the two curves are missing the same session.
 INDEX_DAY = "2026-11-27"
 CURVE_DAY = "2026-12-14"
+
+
+def confirmed_release(month, as_of):
+    # This campaign independently verified November's releases. Publication
+    # does not imply that the upstream API already has a usable row.
+    return month == "2026-11" and as_of >= date(2026, 12, 14)
+
+
+def monthly_coverage(rows, field, first, last):
+    """Separate missing records from published rows that have no usable value."""
+    expected = set()
+    month = last.replace(day=1).isoformat()
+    while month >= first.replace(day=1).isoformat():
+        expected.add(month[:7])
+        month = months_before(month, 1)
+    present, valid = set(), set()
+    for row in rows:
+        if row["_date"] and (month := row["_date"][:7]) in expected:
+            present.add(month)
+            if _float(row[field]) is not None:
+                valid.add(month)
+    return expected - present, present - valid
 
 
 def _dates(days):
@@ -177,24 +199,17 @@ def _dollar_index(read, first, end, issues):
 
 
 def _monthly(read, scope, end, issues):
-    # This incident confirmed November's releases. Do not assume future release dates.
-    last = scope["cn_m"].end.replace(day=1).isoformat()
-    first = scope["cn_m"].start.isoformat()
-    expected = set()
-    month = last
-    while month >= first:
-        expected.add(month[:7])
-        month = months_before(month, 1)
-    for dataset, label, field in (("cn_m", "M2 同比", "m2_yoy"), ("cn_cpi", "CPI 同比", "nt_yoy"),
-                                  ("cn_ppi", "PPI 同比", "ppi_yoy"), ("cn_pmi", "制造业 PMI", "pmi010000")):
-        months = {row["_date"][:7] for row in read(dataset, (field,), scope[dataset].start)
-                  if row["_date"][:7] in expected and _float(row[field]) is not None}
-        missing = expected - months
-        if last[:7] in missing and not (end.isoformat() >= CURVE_DAY and last[:7] == "2026-11"):
-            missing.remove(last[:7])
-            issues["warnings"].append(f"{label} 尚无 {last[:7]} 数据，请核对发布时间。")
+    for dataset, (label, field) in MONTHLY_FIELDS.items():
+        step = scope[dataset]
+        last = step.end.isoformat()[:7]
+        missing, invalid = monthly_coverage(read(dataset, (field,), step.start), field, step.start, step.end)
+        if last in missing and not confirmed_release(last, end):
+            missing.remove(last)
+            issues["warnings"].append(f"{label} 尚无 {last} 数据，请核对发布时间。")
         if missing:
             issues[dataset].append(f"{label} 缺 {len(missing)} 个月的数据，最近缺少 {max(missing)}。")
+        if invalid:
+            issues[dataset].append(f"{label} 有 {len(invalid)} 个月的记录缺少有效值，最近为 {max(invalid)}。")
 
 
 def _other_daily(read, scope, issues):

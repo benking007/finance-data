@@ -9,7 +9,8 @@ from .computed import (DXY_LOOKBACK_DAYS, DXY_PAIRS, EW_CODE_BATCH, EW_SNAPSHOT_
                        _memberships)
 from .dashboard_data import (GLOBAL_ASSET_CODES, GLOBAL_CODES, GOLD_CODE, INDEX_CODES, INDUSTRY_FIELDS,
                              REPO_CODE, USDCNH_CODE, months_before)
-from .dashboard_repair_checks import CURVE_DAY, EW_CODES
+from .dashboard_repair import MONTHLY_FIELDS
+from .dashboard_repair_checks import CURVE_DAY, EW_CODES, confirmed_release, monthly_coverage
 from .ingest import _check_cancelled
 from .storage import normalize_date
 
@@ -273,14 +274,15 @@ class _Inspection:
         current = (self.end + DAY).replace(day=1).isoformat()
         periods = [months_before(current, i)[:7] for i in range(1, 7)]
         first = date.fromisoformat(periods[-1] + "-01")
-        for key, label, field in (("cn_m", "M2 同比", "m2_yoy"), ("cn_cpi", "CPI 同比", "nt_yoy"),
-                                  ("cn_ppi", "PPI 同比", "ppi_yoy"), ("cn_pmi", "制造业 PMI", "pmi010000")):
-            months = {row["_date"][:7] for row in self.read(key, (field,), since=first)
-                      if _float(row[field]) is not None}
+        last = date.fromisoformat(periods[0] + "-01")
+        for key, (label, field) in MONTHLY_FIELDS.items():
+            missing, invalid = monthly_coverage(self.read(key, (field,), since=first), field, first, last)
             for month in periods:
-                if month in months:
+                if month in invalid:
+                    self.gap(key, month, f"{label} 已有记录但指标无效")
+                if month not in missing:
                     continue
-                if month == periods[0] and not (month == "2026-11" and self.end.isoformat() >= CURVE_DAY):
+                if month == periods[0] and not confirmed_release(month, self.end):
                     self.warn(f"{month} {label} 暂无数据，请核对发布时间")
                 else:
                     self.gap(key, month, f"缺 {label}")

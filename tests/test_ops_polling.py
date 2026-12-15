@@ -52,7 +52,7 @@ request = async (path, options = {}) => {
 const read = renderOperations;
 renderOperations = (state, progressOnly) => {read(state, progressOnly); states.push(state);};
 resetForDatabaseTarget = state => resets.push(state.ops_target_id);
-renderRealtime = renderDataAudit = renderCodeMigration = loadOpsLog = () => {};
+renderRealtime = loadOpsLog = () => {};
 renderFullJob = renderHistoryBackfill = renderScheduleCards = () => {};
 const paths = () => calls.map(c => c.path);
 const fireTimeout = ms => {
@@ -99,6 +99,21 @@ assert.equal(calls.length, 2);
 document.hidden = false; responses.push(full()); tick(); await flush();
 responses.push(full()); element("ops-refresh").click(); await flush();
 assert.deepEqual(paths(), Array(4).fill("/ops/state"));
+""")
+
+    def test_legacy_jobs_still_guard_target_changes_without_panels(self):
+        self.run_js(r"""
+assert(!element("data-audit-form") && !element("code-migration-panel"));
+const target = element("database-target-submit");
+renderOperations(full({data_audit:{id:"old", status:"repairing"}}));
+assert(target.disabled && element("clear-token").disabled);
+assert(jobBlockedReason(app.ops, "offline"));
+renderOperations(full({code_migrations:[{id:"legacy", run:{status:"running"}}]}));
+assert(target.disabled);
+assert(!element("clear-token").disabled);
+renderOperations(full({code_migrations:[{id:"legacy", run:{status:"complete"}}]}));
+assert(!target.disabled);
+assert.deepEqual(paths(), []);
 """)
 
     def test_progress_updates_visible_table_and_resyncs_on_completion_or_target_change(self):
@@ -229,6 +244,13 @@ assert.deepEqual(paths(), ["/ops/state", "/ops/jobs/dashboard-repair", "/ops/sta
 assert.equal(element("ops-poll-status").textContent, "");
 assert.match(element("dashboard-repair-feedback").textContent, /job-7/);
 assert(start.hidden);
+responses.push(full({dashboard_repair:{status:"partial", id:"job-7", total:22, completed:20,
+  waiting_for_source:{dataset:"cn_m", month:"2026-11"}, message:"2026-11 的 M2 同比仍缺失。"}}));
+await pollOperations(true);
+assert.equal(element("dashboard-repair-feedback").textContent, "本次任务编号 job-7");
+assert.equal(element("dashboard-repair-state").textContent, "待上游更新");
+assert(!start.hidden && !start.disabled);
+assert.equal(calls.filter(c => c.method === "POST").length, 1);
 """)
 
     def test_ambiguous_submit_timeout_only_retries_reads_and_releases_after_sync(self):
@@ -256,8 +278,7 @@ assert.match(element("ops-status").textContent, /next/);
     def test_minimal_launch_headers_batch_ids_and_legacy_stop(self):
         self.run_js(r"""
 for (const path of ["/ops/jobs", "/ops/jobs/history-backfill", "/ops/jobs/dashboard-check",
-    "/ops/jobs/dashboard-fix", "/ops/category-jobs", "/ops/table-jobs", "/ops/realtime/refresh",
-    "/ops/data-audits", "/ops/data-audits/abc/repair", "/ops/code-migrations/a/start"]) {
+    "/ops/jobs/dashboard-fix", "/ops/category-jobs", "/ops/table-jobs", "/ops/realtime/refresh"]) {
   responses.push({accepted:true, job_id:"single"}, full());
   assert(await performOperation(path, "POST", {dataset_id:"daily"}, "已提交。"));
   await flush();

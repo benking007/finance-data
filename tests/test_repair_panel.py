@@ -93,6 +93,35 @@ const render = (status, extra = {}, has_token = true) => renderOperations({has_t
 })().catch(e => {console.error(e); process.exitCode = 1;});
 """)
 
+    def test_repair_separates_blockers_from_warnings_and_does_not_claim_completion_while_waiting(self):
+        self.run_js(r"""
+const get = name => elements.get("dashboard-repair-" + name);
+const gold = "黄金 GMT 日期未对齐", m2 = "M2 同比缺少 2026-11";
+const render = fields => renderOperations({has_token:true, dashboard_repair:{
+  id:"run-2", status:"partial", total:22, completed:20, progress:90, issues:[gold, m2],
+  warnings:[gold], blockers:[m2], ...fields}});
+render({});
+assert.equal(get("blockers").hidden, false);
+assert.deepEqual(get("blocker-list").children.map(li => li.textContent), [m2]);
+assert.deepEqual(get("list").children.map(li => li.textContent), [gold]);
+assert.match(get("summary").textContent, /不影响完成/);
+assert.match(get("current").textContent, /最终校验/);
+assert.equal(get("start").textContent, "重试未完成步骤");
+render({waiting_for_source:{dataset:"cn_m", month:"2026-11"}, message:"Tushare 未返回 2026-11"});
+assert.equal(get("state").textContent, "待上游更新");
+assert.equal(get("count").textContent, "已通过 20 / 22 步");
+assert.equal(get("percent").textContent, "90%");
+assert.equal(get("message").textContent, "Tushare 未返回 2026-11");
+assert.equal(get("start").textContent, "复核并补采 M2");
+assert(!get("start").disabled && get("stop").hidden && get("blockers").hidden);
+render({status:"complete", completed:22, progress:100, issues:[gold], blockers:[]});
+assert.equal(get("progress").value, 100);
+assert(get("start").hidden && get("blockers").hidden && !get("issues").hidden);
+assert.equal(get("current").textContent, "");
+assert.equal(calls.length, 0);
+console.log("done");
+""")
+
     def test_check_is_read_only_and_reusable_and_fix_is_bound_to_current_report(self):
         self.run_js(r"""
 const get = name => elements.get("dashboard-check-" + name);

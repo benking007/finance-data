@@ -70,6 +70,7 @@ function node(tag, content, className) {
 
 function feedback(id, message = "", isError = false) {
   const target = typeof id === "string" ? element(id) : id;
+  if (target.dataset?.acceptedId) delete target.dataset.acceptedId;
   target.textContent = message;
   target.classList.toggle("error", isError);
 }
@@ -758,8 +759,13 @@ function databaseReady(state) {
   return !state.target || state.target.status === "ready";
 }
 
+// Older clients can still start these tasks. Keep the same target and credential safeguards.
 function dataAuditActive(audit) {
   return jobActive(audit?.status) || audit?.status === "repairing";
+}
+
+function codeMigrationActive(migration) {
+  return ["starting", "running", "stopping"].includes(migration?.run?.status);
 }
 
 function collectionUnavailableReason(state, needsToken = true) {
@@ -802,8 +808,10 @@ function stopCollection(job, message, target) {
 
 function updateDatabaseTargetControls(state) {
   const jobRunning = collectionActive(state) || app.tableRefreshPending.size > 0;
-  const auditRunning = dataAuditActive(state?.data_audit);
-  const choicesDisabled = !state?.target || app.config.demo || app.targetSubmitting || jobRunning || auditRunning;
+  const blocked = dataAuditActive(state?.data_audit) ? "走查或补齐结束后可切换目标数据库"
+    : state?.code_migrations?.some(codeMigrationActive) ? "迁移结束后可切换目标数据库"
+    : jobRunning ? "采集任务结束后可切换目标数据库" : "";
+  const choicesDisabled = !state?.target || app.config.demo || app.targetSubmitting || Boolean(blocked);
   const showMySQL = element("database-target-mysql").checked;
   element("database-target-choices").disabled = choicesDisabled;
   const fields = element("database-mysql-fields");
@@ -811,7 +819,7 @@ function updateDatabaseTargetControls(state) {
   fields.disabled = choicesDisabled || !showMySQL;
   const submit = element("database-target-submit");
   submit.disabled = choicesDisabled;
-  submit.title = auditRunning ? "走查或补齐结束后可切换目标数据库" : jobRunning ? "采集任务结束后可切换目标数据库" : "";
+  submit.title = blocked;
 }
 
 function renderDatabaseTarget(state) {
@@ -1250,11 +1258,14 @@ function renderDashboardTask(prefix, job) {
   const field = name => element(`${prefix}-${name}`);
   field("panel").hidden = !job;
   if (!job) return;
-  const {status, current, completed, total, progress, issues = []} = job;
+  const {status, current, completed, total, progress} = job;
   const active = jobActive(status);
   const check = prefix === "dashboard-check";
+  const partial = !check && status === "partial";
+  const waiting = partial && job.waiting_for_source;
+  const issues = (!check && Array.isArray(job.warnings) ? job.warnings : job.issues) || [];
   const checking = check && job.mode !== "fix";
-  const label = status === "running" ? (checking ? "检测中" : "修复中") : jobLabel(status);
+  const label = waiting ? "待上游更新" : status === "running" ? (checking ? "检测中" : "修复中") : jobLabel(status);
   pill(field("state"), label, statusKind(status));
   const stop = field("stop");
   stop.textContent = checking ? "停止检测" : "停止修复";
@@ -1262,13 +1273,25 @@ function renderDashboardTask(prefix, job) {
   stop.disabled = stop.hidden || !job.id || !["queued", "starting", "running"].includes(status);
   field("report").hidden = status === "idle";
   if (status === "idle") return;
-  field("current").textContent = active ? current : check && job.start ? `日线范围 ${dateRange(job)}` : "";
-  field("count").textContent = total ? `已完成 ${completed} / ${total} 步` : "";
+  field("current").textContent = waiting ? "待补采 M2 同比并完成最终校验"
+    : partial ? "待补齐数据并完成最终校验"
+    : active ? current : check && job.start ? `日线范围 ${dateRange(job)}` : "";
+  field("count").textContent = total ? `${partial ? "已通过" : "已完成"} ${completed} / ${total} 步` : "";
   field("progress").value = progress;
   field("percent").textContent = `${progress}%`;
+  if (!check) {
+    const blockers = job.blockers || [];
+    field("blockers").hidden = !blockers.length || Boolean(waiting);
+    field("blocker-list").replaceChildren(...blockers.map(item => node("li", item)));
+    const receipt = field("feedback");
+    if (receipt.dataset.acceptedId && receipt.dataset.acceptedId === job.id && !active) {
+      feedback(receipt, `本次任务编号 ${job.id}`);
+    }
+  }
   field("message").textContent = job.message || "";
   field("issues").hidden = !issues.length;
-  const summary = check ? "待核实 · 不自动修复" : "查看核对提示";
+  const summary = check ? "待核实 · 不自动修复"
+    : Array.isArray(job.warnings) ? "仅提示，不影响完成" : "查看核对提示";
   field("summary").textContent = `${summary}（${issues.length} 条）`;
   field("list").replaceChildren(...issues.map((item) => node("li", item)));
   field("time").textContent = [
@@ -1329,7 +1352,7 @@ function renderDashboardRepair(state) {
   const start = element("dashboard-repair-start");
   start.hidden = !action;
   start.disabled = !action || Boolean(blocked) || app.targetSubmitting;
-  start.textContent = action || "";
+  start.textContent = job.status === "partial" && job.waiting_for_source ? "复核并补采 M2" : action || "";
   element("dashboard-repair-blocked").textContent = blocked;
 }
 
@@ -2007,187 +2030,12 @@ async function startTableRefresh(id) {
   }
 }
 
-function auditDifferences(result) {
-  return (result.missing || 0) + (result.changed || 0);
-}
-
 function dateRange(record) {
   return [...new Set([record.start, record.end].filter(Boolean).map(displayDate))].join(" 至 ");
 }
 
-function renderDataAudit(state) {
-  const audit = state.data_audit;
-  const status = audit?.status;
-  const repairing = status === "repairing";
-  const active = dataAuditActive(audit);
-  const select = element("data-audit-category");
-  const categories = state.data_audit_categories || schedulesFrom(state).map((item) => item.category);
-  if (JSON.stringify(Array.from(select.options, (option) => option.value).slice(1)) !== JSON.stringify(categories)) {
-    const previous = select.value;
-    const placeholder = node("option", "请选择分类");
-    placeholder.value = "";
-    select.replaceChildren(placeholder, ...categories.map((category) => {
-      const option = node("option", category);
-      option.value = category;
-      return option;
-    }));
-    if (categories.includes(previous)) select.value = previous;
-    else if (categories.includes(audit?.category)) select.value = audit.category;
-  }
-
-  const blocked = collectionUnavailableReason(state) || (!categories.length ? "暂无可走查的分类。" : "");
-  const start = element("data-audit-submit");
-  const stop = element("data-audit-stop");
-  select.disabled = Boolean(blocked || active);
-  start.disabled = Boolean(blocked || active || !select.value);
-  start.title = blocked;
-  stop.hidden = !active || app.config.demo;
-  stop.disabled = !["starting", "running", "repairing"].includes(status);
-  stop.textContent = repairing ? "停止补齐" : "停止走查";
-  element("data-audit-blocked").textContent = active ? "" : blocked;
-
-  const statusLabel = {starting: "启动走查", running: "走查中", repairing: "补齐中", repaired: "已补齐"}[status];
-  pill("data-audit-state", statusLabel || (status ? jobLabel(status) : "待开始"),
-    repairing ? "busy" : status === "repaired" ? "ok" : statusKind(status));
-  element("data-audit-report").hidden = !audit;
-  if (!audit) return;
-
-  const results = [...(audit.results || [])].sort((left, right) => auditDifferences(right) - auditDifferences(left));
-  const scope = audit.scope || dateRange(audit);
-  const count = results.filter((item) => auditDifferences(item) > 0).length;
-  const hasComparedData = results.some((item) => item.checked_partitions > 0);
-  kv(element("data-audit-metrics"), [
-    ["走查分类", audit.category],
-    ["走查范围", scope || "按各接口的增量窗口"],
-    ["已处理数据表", `${auditCount(audit.datasets_checked)} / ${auditCount(audit.datasets_total)}`],
-    ["发现差异的数据表", hasComparedData ? auditCount(count) : "—"],
-    ["发现缺失行", hasComparedData ? auditCount(audit.missing) : "—"],
-    ["发现变更行", hasComparedData ? auditCount(audit.changed) : "—"],
-  ]);
-
-  const repairProgress = audit.repair;
-  const measure = repairProgress?.total > 0 && Number.isInteger(repairProgress.processed)
-    ? {done: repairProgress.processed, total: repairProgress.total, unit: "分片"}
-    : audit.datasets_total > 0 && Number.isInteger(audit.datasets_checked)
-    ? {done: audit.datasets_checked, total: audit.datasets_total, unit: "数据表"} : null;
-  const progress = element("data-audit-progress");
-  progress.setAttribute("aria-label", repairProgress ? "数据补齐进度" : "数据走查进度");
-  element("data-audit-progress-line").hidden = !active && !measure;
-  drawProgress(progress, element("data-audit-percent"), measure, repairing ? "running" : status);
-  element("data-audit-message").textContent = audit.message || "";
-
-  asTable(element("data-audit-results"), ["数据表", "核对状态", "日期范围", "缺失行", "变更行", "已核对上游行", "已核对分片", "失败分片", "说明"],
-    results.map((row) => {
-      const compared = row.checked_partitions > 0;
-      return [
-        node("code", row.dataset_id), badge(row.status, "待核对"), display(dateRange(row)),
-        auditCount(compared ? row.missing : undefined), auditCount(compared ? row.changed : undefined),
-        auditCount(compared ? row.source_rows : undefined), auditCount(row.checked_partitions),
-        auditCount(row.failed_partitions), display(row.message),
-      ];
-    }), jobActive(status) ? "正在核对数据，结果将陆续显示。" : "本次没有可显示的走查明细。");
-
-  const repair = element("data-audit-repair");
-  const repairBlocked = audit.can_repair ? jobBlockedReason(state) : "";
-  repair.disabled = Boolean(active || repairBlocked || audit.can_repair !== true);
-  repair.textContent = repairing ? "补齐中" : "启动补齐";
-  repair.title = repairBlocked;
-  const repaired = repairProgress?.written ?? audit.repaired;
-  const repairNote = [
-    Number.isInteger(repaired) && `已写入 ${auditCount(repaired)} 行`,
-    repairProgress?.skipped > 0 && `跳过 ${auditCount(repairProgress.skipped)} 个分片`,
-    repairProgress?.failed > 0 && `失败 ${auditCount(repairProgress.failed)} 个分片`,
-    repairProgress?.message,
-  ].filter(Boolean).join(" · ");
-  element("data-audit-repair-info").textContent = repairNote || repairBlocked
-    || (audit.can_repair ? `确认后补齐${audit.category}已核对出的差异。` : "");
-}
-
-function codeMigrationActive(migration) {
-  return ["starting", "running", "stopping"].includes(migration?.run?.status);
-}
-
-function selectedCodeMigration(state) {
-  const list = state.code_migrations || [];
-  const select = element("code-migration-select");
-  const ids = list.map((item) => item.id);
-  if (JSON.stringify(Array.from(select.options, (option) => option.value)) !== JSON.stringify(ids)) {
-    const previous = select.value;
-    select.replaceChildren(...list.map((item) => {
-      const option = node("option", item.title);
-      option.value = item.id;
-      return option;
-    }));
-    if (ids.includes(previous)) select.value = previous;
-  }
-  return list.find((item) => item.id === select.value) || list[0];
-}
-
 function codeSpan(first, last) {
   return first || last ? `${displayDate(first)} 至 ${displayDate(last)}` : "—";
-}
-
-function renderCodeMigration(state) {
-  const list = state.code_migrations || [];
-  element("code-migration-panel").hidden = !list.length;
-  if (!list.length) return;
-  const migration = selectedCodeMigration(state);
-  const {preview, run} = migration;
-  const active = codeMigrationActive(migration);
-  const busy = list.some(codeMigrationActive);
-  const blocked = app.config.demo ? "演示环境仅供查看。"
-    : !databaseReady(state) ? state.target?.error || "请先初始化或重新连接目标数据库。" : "";
-  const pending = preview?.mapped?.length || 0;
-  element("code-migration-select").disabled = Boolean(blocked || busy);
-  element("code-migration-preview").disabled = Boolean(blocked || busy);
-  const start = element("code-migration-start");
-  start.disabled = Boolean(blocked || busy || !pending);
-  start.title = blocked || (!preview ? "请先预览" : !pending ? "没有待迁移的旧代码" : "");
-  const stop = element("code-migration-stop");
-  stop.hidden = !active || app.config.demo;
-  stop.disabled = !["starting", "running"].includes(run?.status);
-  element("code-migration-description").textContent =
-    `${migration.description}（数据表 ${migration.dataset_id}，映射 ${number.format(migration.mapping_size)} 条）`;
-  element("code-migration-blocked").textContent = active ? "" : blocked;
-  const label = active ? (run.status === "stopping" ? "正在停止" : "迁移中")
-    : !preview ? "待预览" : pending ? "待迁移" : "已是新代码";
-  pill("code-migration-state", label, active ? "busy" : preview && !pending ? "ok" : pending ? "warning" : "");
-
-  element("code-migration-report").hidden = !preview && !run;
-  if (!preview && !run) return;
-  const unmapped = preview?.unmapped || [];
-  kv(element("code-migration-metrics"), [
-    ["预览时间", displayTime(preview?.created_at)],
-    ["表内行数", preview ? number.format(preview.rows) : "—"],
-    ["映射", preview ? `${number.format(preview.mapping_size)} 条，表里有 ${number.format(preview.legacy_codes)} 个待迁移的旧代码` : "—"],
-    ["待迁移行", preview ? number.format(preview.pending_rows) : "—"],
-    ["已是新代码的行", preview ? number.format(preview.current_rows) : "—"],
-    ["新旧代码同日并存", preview ? `${number.format(preview.conflicts)} 行（值不同 ${number.format(preview.conflicts_differing)} 行）` : "—"],
-    ["未映射的代码", preview ? `${number.format(unmapped.length)} 个，${number.format(preview.unmapped_rows)} 行` : "—"],
-    ["上次迁移", run ? `${jobLabel(run.status)} · ${displayTime(run.finished_at || run.started_at)}` : "—"],
-  ]);
-  const progress = run?.progress;
-  element("code-migration-progress-line").hidden = !active && !progress?.processed;
-  drawProgress(element("code-migration-progress"), element("code-migration-percent"),
-    progress?.total > 0 ? {done: progress.processed, total: progress.total, unit: "个代码"} : null, run?.status);
-  const current = active && progress?.current_code ? `正在迁移：${progress.current_code}。` : "";
-  element("code-migration-message").textContent = current + (run?.message || "");
-
-  asTable(element("code-migration-mapped"), ["旧代码", "新代码", "行数", "日期范围", "同日并存", "其中值不同"],
-    (preview?.mapped || []).map((item) => [
-      node("code", item.legacy), node("code", item.code), number.format(item.rows), codeSpan(item.min_date, item.max_date),
-      number.format(item.conflicts), number.format(item.conflicts_differing),
-    ]), "没有待迁移的旧代码。");
-  asTable(element("code-migration-unmapped"), ["代码", "行数", "日期范围", "行名"],
-    unmapped.map((item) => [node("code", item.code), number.format(item.rows), codeSpan(item.min_date, item.max_date),
-      (item.names || []).join("、")]), "没有未映射的代码。");
-  asTable(element("code-migration-conflicts"), ["旧代码", "新代码", "日期", "不同的字段", "旧值", "保留的值"],
-    (preview?.conflict_samples || []).map((item) => [
-      node("code", item.old_code), node("code", item.new_code), displayDate(item.date), item.fields.join("、"),
-      display(item.old), display(item.kept),
-    ]), "没有值不同的同日冲突。");
-  asTable(element("code-migration-mapping"), ["旧代码", "新代码", "新行名"],
-    migration.mapping.map((item) => [node("code", item.legacy), node("code", item.code), item.name]), "");
 }
 
 function databaseStats(state, stat = {}) {
@@ -2600,8 +2448,6 @@ function renderOperations(state, progressOnly = false) {
   }
   renderDashboardRepair(state);
   renderRealtime(state);
-  renderDataAudit(state);
-  renderCodeMigration(state);
   renderFreshness(state);
   if (!targetChanged && app.freshness && state.table_refresh_jobs?.some((job) => job.finished_at
     && !previousRefreshJobs.some((prior) => prior.id === job.id && prior.finished_at === job.finished_at))) {
@@ -2739,8 +2585,6 @@ async function pollOperations(force = false) {
 
 function jobStartKey(path, body) {
   if (path.startsWith("/ops/jobs/dashboard-")) return "dashboard";
-  if (path === "/ops/data-audits" || (path.startsWith("/ops/data-audits/") && path.endsWith("/repair"))) return "audit";
-  if (path.startsWith("/ops/code-migrations/") && path.endsWith("/start")) return "migration";
   if (path === "/ops/jobs" || (path.startsWith("/ops/jobs/") && !path.startsWith("/ops/jobs/stop"))
       || ["/ops/category-jobs", "/ops/table-jobs", "/ops/table-jobs/batch", "/ops/realtime/refresh"].includes(path)) {
     return `${path}:${body?.dataset_id || body?.category || ""}`;
@@ -2779,6 +2623,7 @@ async function performOperation(path, method, body, success, target = "ops-statu
     if (result.accepted) {
       opsPoll.submitted.set(key, null);
       feedback(target, acceptedMessage(result, message));
+      if (path === "/ops/jobs/dashboard-repair" && result.job_id) element(target).dataset.acceptedId = result.job_id;
       refresh = true;
     } else {
       // Older servers and configuration writes can still return a complete snapshot.
@@ -3247,57 +3092,6 @@ element("history-backfill-stop").addEventListener("click", () => {
   const job = app.ops?.history_backfill;
   if (element("history-backfill-stop").disabled) return;
   stopCollection(job, "已请求停止回刷。", "history-backfill-feedback");
-});
-element("data-audit-category").addEventListener("change", () => {
-  if (app.ops) renderDataAudit(app.ops);
-});
-element("data-audit-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const category = element("data-audit-category").value;
-  if (!category || element("data-audit-submit").disabled) return;
-  await performOperation("/ops/data-audits", "POST", {category}, "数据走查已启动。", "data-audit-feedback");
-});
-element("data-audit-repair").addEventListener("click", async () => {
-  const id = app.ops?.data_audit?.id;
-  if (!id || element("data-audit-repair").disabled) return;
-  await performOperation(`/ops/data-audits/${encodeURIComponent(id)}/repair`, "POST", undefined,
-    "补齐任务已启动。", "data-audit-feedback");
-});
-element("data-audit-stop").addEventListener("click", async () => {
-  const audit = app.ops?.data_audit;
-  if (!audit?.id || element("data-audit-stop").disabled) return;
-  await performOperation(`/ops/data-audits/${encodeURIComponent(audit.id)}/stop`, "POST", undefined,
-    audit.status === "repairing" ? "已请求停止补齐。" : "已请求停止走查。", "data-audit-feedback");
-});
-function chosenCodeMigration() {
-  return (app.ops?.code_migrations || []).find((item) => item.id === element("code-migration-select").value);
-}
-element("code-migration-select").addEventListener("change", () => {
-  if (app.ops) renderCodeMigration(app.ops);
-});
-element("code-migration-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const migration = chosenCodeMigration();
-  if (!migration || element("code-migration-preview").disabled) return;
-  await performOperation(`/ops/code-migrations/${encodeURIComponent(migration.id)}/preview`, "POST", undefined,
-    "预览已更新，核对后再开始迁移。", "code-migration-feedback");
-});
-element("code-migration-start").addEventListener("click", async () => {
-  const migration = chosenCodeMigration();
-  const preview = migration?.preview;
-  if (!preview?.fingerprint || element("code-migration-start").disabled) return;
-  const prompt = `按 ${displayTime(preview.created_at)} 的预览迁移 ${number.format(preview.legacy_codes)} 个旧代码、`
-    + `${number.format(preview.pending_rows)} 行。其中 ${number.format(preview.conflicts)} 行与新代码同日并存，`
-    + "这些旧行会删除、保留新代码的值。确定开始吗？";
-  if (!window.confirm(prompt)) return;
-  await performOperation(`/ops/code-migrations/${encodeURIComponent(migration.id)}/start`, "POST",
-    {preview_id: preview.fingerprint}, "代码迁移已启动。", "code-migration-feedback");
-});
-element("code-migration-stop").addEventListener("click", async () => {
-  const migration = chosenCodeMigration();
-  if (!migration || element("code-migration-stop").disabled) return;
-  await performOperation(`/ops/code-migrations/${encodeURIComponent(migration.id)}/stop`, "POST", undefined,
-    "已请求停止迁移。", "code-migration-feedback");
 });
 element("job-stop").addEventListener("click", () => {
   const job = collectionJob(app.ops, "offline");
