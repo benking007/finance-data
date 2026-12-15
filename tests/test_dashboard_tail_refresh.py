@@ -145,3 +145,34 @@ class MacroTailRefreshTest(unittest.TestCase):
         self.now += 1
         self.service._sync(missing)
         self.assertEqual(self.client.rows.call_count, 1)
+
+    def test_sparse_new_month_preserves_previous_and_rejects_duplicate_values(self):
+        spec = self.seed("macro:m2", [{"month": "202609", "m2_yoy": 6.9}, {"month": "202610", "m2_yoy": 7.1}],
+                         first="2026-09-01", last="2026-10-01")
+        self.service.catalog[spec.dataset]["max_date"] = "2026-11-01"
+        nov = {"month": "202611", "m2_yoy": 7.1}
+        self.client.rows.return_value = [nov, dict(nov, m2_yoy=200)]
+        self.service._sync(spec)
+        self.assertEqual(self.service.cache.last_day(spec.key), "2026-10-01")
+        self.assertTrue(self.service.cache.state(spec.key)["error"])
+        self.client.rows.return_value = [nov]
+        self.now += MACRO_RECHECK_SECONDS
+        self.service._sync(spec)
+        current = next(c for c in self.service._macro()["cards"] if c["id"] == "m2")
+        self.assertEqual((current["count"], current["prev"], current["delta"]), (3, 7.1, 0))
+        self.service.catalog[spec.dataset]["dashboard_repair"] = {
+            "id": "a" * 32, "start": "2026-11-01", "end": "2026-11-30"}
+        self.client.rows.return_value = [dict(nov, m2_yoy=None)]
+        self.service._sync(spec)
+        self.assertTrue(self.service.cache.state(spec.key)["repair_error"])
+        self.assertEqual(self.service._points(spec.key, "m2_yoy")[-1], ("2026-11-01", 7.1))
+
+    def test_successful_empty_catalog_does_not_serve_revoked_cached_observations(self):
+        self.seed("macro:m2", [{"month": "202611", "m2_yoy": 7.1}])
+        self.client.datasets.return_value = {}
+        self.assertTrue(self.service.refresh())
+        for service in (self.service, self.restart()):
+            card = next(c for c in service._macro()["cards"] if c["id"] == "m2")
+            self.assertTrue(card["placeholder"])
+            self.assertIn("授权", card["reason"])
+            self.assertIsNone(service._assets()["portfolio"])

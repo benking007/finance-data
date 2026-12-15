@@ -463,18 +463,19 @@ def position_block(points, months=POSITION_MONTHS):
     shown = within(points, months)
     high = max(value for _, value in _window(points, 1))
     return {"pct": pct_rank([value for _, value in shown], last), "window": window_label(shown, months),
-            "start": shown[0][0], "fromHigh52w": round((last / high - 1) * 100, 1), "high52w": round(high, 4)}
+            "start": shown[0][0], "count": len(shown), "fromHigh52w": round((last / high - 1) * 100, 1), "high52w": round(high, 4)}
 
 
 def volatility_block(points, per_year=ANNUAL_DAYS):
     """Current 20-day volatility and its percentile among every 20-day window in ``points``."""
     values = [value for _, value in points]
-    if len(values) < 22:
+    if len(values) < 21:
         return None
     rolling = [annual_vol(values[i - 20:i + 1], per_year) for i in range(20, len(values))]
     current = rolling[-1]
-    return {"ann20": round(current, 1), "pctAll": pct_rank(rolling, current), "window": window_label(points),
-            "start": points[0][0], "perYear": per_year}
+    return {"ann20": round(current, 1), "pctAll": pct_rank(rolling, current) if len(rolling) > 1 else None,
+            "window": window_label(points), "start": points[0][0], "perYear": per_year,
+            "count": len(rolling), "firstWindow": points[20][0], "base": points[-21][0]}
 
 
 def change_over(points, days, end_index=None):
@@ -503,9 +504,15 @@ def trend_block(points):
             base = points[position - 1][1]
             if base:
                 rolling.append((days[index], (points[index][1] / base - 1) * 100))
+    def base_date(distance):
+        cutoff = (date.fromisoformat(days[-1]) - timedelta(days=distance)).isoformat()
+        offset = bisect_right(days, cutoff)
+        return days[offset - 1] if offset else None
+
     return {"r12m": round(r12, 1), "r3m": None if r3 is None else round(r3, 1),
-            "momPct": pct_rank([value for _, value in rolling], r12), "window": window_label(rolling),
-            "start": rolling[0][0]}
+            "momPct": pct_rank([value for _, value in rolling], r12) if len(rolling) > 1 else None,
+            "window": window_label(rolling), "start": rolling[0][0], "count": len(rolling),
+            "base3m": base_date(91), "base12m": base_date(365)}
 
 
 def deviation_block(points, years=DEVIATION_YEARS, since=None):
@@ -523,9 +530,10 @@ def deviation_block(points, years=DEVIATION_YEARS, since=None):
     shown = [item for item in history if since is None or item[0] >= since] or history[-1:]
     current = shown[-1][1]
     return {"type": "dev", "label": "估值代理 · 价格偏离度", "dev": round(current, 1),
-            "devPct": pct_rank([value for _, value in shown], current), "window": window_label(shown),
-            "start": shown[0][0],
-            "note": "美股指数没有免费 PE 源：当前价相对 3 年均线的偏离度及其历史分位"}
+            "devPct": pct_rank([value for _, value in shown], current) if len(shown) > 1 else None,
+            "window": window_label(shown),
+            "start": shown[0][0], "count": len(shown), "span": span,
+            "note": f"收盘价相对最近 {span} 个收盘价均值的偏离程度"}
 
 
 def holding_block(points):
@@ -536,7 +544,8 @@ def holding_block(points):
         return None
     wins = sum(1 for value in buys if last > value)
     return {"type": "exp", "label": "持有体验", "winProb1y": round(wins / len(buys) * 100, 1),
-            "note": "没有市盈率概念：近 1 年任一交易日买入并持有至今的盈利概率"}
+            "count": len(buys), "start": year[0][0], "wins": wins,
+            "note": "按过去一年各日收盘价买入并持有至本期收盘的盈利样本占比"}
 
 
 def pe_block(points, note, *, label, source, proxy=None):
@@ -545,7 +554,8 @@ def pe_block(points, note, *, label, source, proxy=None):
         return None
     day, value = points[-1]
     return {"type": "pe", "label": label, "pe": round(value, 2),
-            "pePct": pct_rank([item for _, item in points], value), "window": window_label(points),
+            "pePct": pct_rank([item for _, item in points], value) if len(points) > 1 else None,
+            "window": window_label(points), "count": len(points),
             "start": points[0][0], "date": day, "note": note, "source": source, "proxy": proxy}
 
 

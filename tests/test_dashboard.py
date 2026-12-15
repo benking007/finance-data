@@ -97,7 +97,8 @@ class IndicatorTest(unittest.TestCase):
         self.assertIsNone(deviation_block(daily([100] * 500)))
         block = deviation_block(daily([100] * 732 + [110]))
         self.assertGreater(block["dev"], 9)
-        self.assertEqual(block["devPct"], 100.0)
+        self.assertIsNone(block["devPct"])  # One deviation cannot establish an extreme.
+        self.assertEqual(deviation_block(daily([100] * 733 + [110]))["devPct"], 100.0)
         # Only days from ``since`` count toward the percentile; earlier ones are warm-up.
         points = daily([100] * 732 + [130] * 20 + [95] * 50)
         self.assertLess(deviation_block(points)["devPct"], 100.0)
@@ -684,6 +685,8 @@ class DashboardServiceTest(unittest.TestCase):
         saturday = self.end + timedelta(days=(5 - self.end.weekday()) % 7)
         with closing(Store(self.database_url)) as store:
             store.commit_partition(load_profiles()["global_asset_daily"], "weekend", {}, [
+                {"ts_code": "BTCUSD", "name": "BTCUSD", "trade_date": (saturday - timedelta(days=1)).isoformat(),
+                 "close": "970000", "source": "fixture"},
                 {"ts_code": "BTCUSD", "name": "BTCUSD", "trade_date": saturday.isoformat(), "close": "999999",
                  "source": "fixture"}])
         self.api = self.enterContext(TestClient(self.api_app(), base_url=API))

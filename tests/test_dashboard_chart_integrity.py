@@ -52,6 +52,15 @@ class ChartIntegrityTest(unittest.TestCase):
                                 timeout=10, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_daily_leader_stays_separate_from_a_negative_intraday_quote(self):
+        self.run_chart(r"""
+api.load({...data, banner:"sse"});
+const quote = overlay(asset, {day:"2026-12-16", price:116.4, chgPct:-3, fresh:true});
+assert.equal(quote.chgPct,-3);
+assert.doesNotMatch(api.alistHTML(),/🔥/);
+assert.match(api.alistHTML(),/2026-12-15 日线领涨 · 上证指数 \+1.25%/);
+""")
+
     def test_only_common_days_share_the_baseline_without_interpolation_or_extension(self):
         self.run_chart(r"""
 const geometry = api.chartGeometry(asset);
