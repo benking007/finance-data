@@ -70,9 +70,11 @@
 
   function portAsset() {
     const P = DATA && DATA.portfolio;
-    if (!P?.stats || P.members?.length !== 7) return null;
+    if (!P?.stats || P.members?.length !== 7 || !(P.d?.length >= 2) || P.d.length !== P.nav?.length ||
+        P.d.at(-1) !== P.stats.date) return null;
     const s = P.stats;
-    return { id: '__port', name: '组合', sub: '债50% + 6资产等权', price: s.nav, dp: 2, unit: '净值', date: s.date,
+    const sub = P.stale ? `截至 ${s.date}` : '债50% + 6资产等权';
+    return { id: '__port', name: '组合', sub, stale: P.stale, price: s.nav, dp: 2, unit: '净值', date: s.date,
       chgPct: s.chg, spark: P.nav, sparkD: P.d, trend: { r12m: s.r12m }, stats: s };
   }
   const findAsset = (id) => (id === '__port' ? portAsset() : DATA.assets.find((x) => x.id === id));
@@ -85,45 +87,50 @@
         <div><div class="arow-name">${esc(a.name)}${fire}</div><div class="arow-sub">${esc(a.sub || a.unit || '')}</div></div>
         <div class="arow-quote">${quoteFields('arow', 'arow-chg')}</div></button>`;
     };
-    const note = pa ? '' : '<div class="portfolio-note" role="status">组合暂停更新 · 七项资产的共同日线不足</div>';
+    const reason = DATA.portfolioReason || DATA.portfolio?.reason || '七项资产的共同日线不足';
+    const note = pa && !pa.stale ? '' : `<div class="portfolio-note" role="status">组合暂停更新 · ${esc(reason)}${pa ? `。沿用 ${esc(pa.date)} 的净值` : ''}</div>`;
     return note + '<div class="alist-options">' + (pa ? row(pa) : '') + DATA.assets.map(row).join('') +
       '</div><div class="alist-foot">点击切换 · 🔥 = 最近日线领涨</div>';
   }
 
   function portSeries(a) {
+    if (a.id === '__port' || !portAsset()) return null;
     const P = DATA.portfolio;
-    if (!portAsset() || !P.d || !a.sparkD) return null;
-    const map = {};
-    P.d.forEach((d, i) => { map[d] = P.nav[i]; });
-    const pv = a.sparkD.map((d) => (map[d] != null ? map[d] : null));
-    for (let i = 0; i < pv.length; i++) {
-      if (pv[i] != null) continue;
-      if (a.quote && i === pv.length - 1 && a.quote.day > P.d.at(-1)) continue;
-      let l = i - 1; while (l >= 0 && pv[l] == null) l--;
-      let r = i + 1; while (r < pv.length && pv[r] == null) r++;
-      const lv = l >= 0 ? pv[l] : null, rv = r < pv.length ? pv[r] : null;
-      pv[i] = lv != null && rv != null ? lv + (rv - lv) * (i - l) / (r - l) : (lv != null ? lv : rv);
-    }
-    const first = pv.find((v) => v != null);
-    return first == null ? null : pv.map((v) => (v == null ? null : v / first * 100));
+    const byDate = new Map(P.d.map((day, i) => [day, P.nav[i]]));
+    // A quote can replace the last daily close even when its date is unchanged.
+    const nav = a.sparkD.map((day, i) => {
+      if (a.quote && i === a.sparkD.length - 1) return null;
+      const value = byDate.get(day);
+      return num(value) && value > 0 ? value : null;
+    });
+    const base = nav.findIndex(num);
+    if (base < 0 || !nav.slice(base + 1).some(num)) return null;
+    return { base, nav, indexed: nav.map(v => v == null ? null : v / nav[base] * 100) };
   }
 
   function chartGeometry(a) {
-    const sp = a.spark.map((v) => v / a.spark[0] * 100);
-    const port = a.id === '__port' ? null : portSeries(a);
-    const vals = sp.concat(port ? port.filter((v) => v != null) : []);
+    const port = portSeries(a);
+    const sp = a.spark.map(v => v / a.spark[port?.base ?? 0] * 100);
+    const vals = port ? sp.concat(port.indexed.filter(num)) : sp;
     const min = Math.min(...vals), max = Math.max(...vals);
     return { sp, port, min, max, rng: (max - min) || 1 };
   }
 
+  const chartWidth = 720, chartInset = 8, plotWidth = chartWidth - 2 * chartInset;
+  const plotX = (i, length) => chartInset + i / Math.max(1, length - 1) * plotWidth;
   function bigChartSVG(a, { sp, port, min, rng }) {
     const up = ((a.trend && a.trend.r12m) || 0) > 0;
     const color = a.id === '__port' ? '#4861F2' : up ? '#E5484D' : '#12A56A';
-    const W = 720, H = 250, pt = 10, pb = 8, iw = W - 16, ih = H - pt - pb;
-    const px = (i) => (8 + i / (sp.length - 1) * iw).toFixed(1);
+    const W = chartWidth, H = 250, pt = 10, pb = 8, ih = H - pt - pb;
+    const px = (i) => plotX(i, sp.length).toFixed(1);
     const py = (v) => (pt + (1 - (v - min) / rng) * ih).toFixed(1);
     const pts = sp.map((v, i) => `${px(i)},${py(v)}`).join(' ');
-    const portPts = port ? port.map((v, i) => (v == null ? null : `${px(i)},${py(v)}`)).filter(Boolean).join(' ') : '';
+    // Start a separate subpath after each gap. Round caps keep isolated points visible.
+    const portPath = port?.indexed.map((v, i, values) => {
+      if (v == null) return '';
+      const point = `${px(i)},${py(v)}`;
+      return num(values[i - 1]) ? `L${point}` : `M${point}h0`;
+    }).join(' ');
     const grid = [0.15, 0.38, 0.62, 0.85].map((f) => `<line x1="8" x2="${W - 8}" y1="${(pt + f * ih).toFixed(1)}" y2="${(pt + f * ih).toFixed(1)}" stroke="rgba(0,0,0,.06)" stroke-dasharray="1 3"/>`).join('');
     const last = sp.length - 1;
     return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="${esc(a.name)}走势">
@@ -131,7 +138,7 @@
       ${grid}<line x1="8" x2="${W - 8}" y1="${py(100)}" y2="${py(100)}" stroke="#D8DBE0" stroke-dasharray="4 4"/>
       <polygon points="8,${H - pb} ${pts} ${W - 8},${H - pb}" fill="url(#ag)"/>
       <polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-      ${portPts ? `<polyline points="${portPts}" fill="none" stroke="#4861F2" stroke-width="1" opacity=".85" vector-effect="non-scaling-stroke"/>` : ''}
+      ${portPath ? `<path d="${portPath}" fill="none" stroke="#4861F2" stroke-width="1.4" stroke-linecap="round" opacity=".85" vector-effect="non-scaling-stroke"/>` : ''}
       <circle class="${a.quote?.fresh ? 'live-dot' : ''}" cx="${px(last)}" cy="${py(sp[last])}" r="3.2" fill="${color}" stroke="#fff" stroke-width="1.5"/></svg>`;
   }
 
@@ -143,14 +150,37 @@
       return head + `<div class="placeholder" style="margin-top:18px">历史日线：${esc(a.reason)}</div>`;
     }
     const chips = a.id === '__port'
-      ? `<span class="chip">近12月涨幅<b>${fmtChg(a.stats.r12m)}</b></span><span class="chip">年化波动<b>${show(a.stats.vol20, '%')}</b></span>
-         <span class="chip">最大回撤<b>${show(a.stats.maxDD, '%')}</b></span><span class="chip">再平衡<b>每日</b></span>`
+      ? `<span class="chip">近12月涨幅<b>${fmtChg(a.stats.r12m)}</b></span><span class="chip">近20个共同日年化波动<b>${show(a.stats.vol20, '%')}</b></span>
+         <span class="chip">区间最大回撤<b>${show(a.stats.maxDD, '%')}</b></span><span class="chip">再平衡<b>每个共同交易日</b></span>`
       : `<span class="chip">${esc((a.pos && a.pos.window) || '')}位置分位<b>${show(a.pos && a.pos.pct, '%')}</b></span><span class="chip">波动率(20日年化)<b>${show(a.vol && a.vol.ann20, '%')}</b></span>
          <span class="chip">近12月涨幅<b>${fmtChg(a.trend && a.trend.r12m)}</b></span><span class="chip">距52周高点<b>${show(a.pos && a.pos.fromHigh52w, '%')}</b></span>`;
-    return head + `<div class="chips"><span class="chip">日线指标 · ${esc(a.date)}</span>${chips}</div>
+    return head + `<div class="chips"><span class="chip">${a.id === '__port' ? '最近共同交易日' : '日线指标'} · ${esc(a.date)}</span>${chips}</div>
       <div class="legend"><span><i style="background:${a.id === '__port' ? '#4861F2' : ((a.trend && a.trend.r12m) || 0) > 0 ? '#E5484D' : '#12A56A'}"></i>${esc(a.id === '__port' ? '组合净值' : a.name)}</span>
-        ${a.id === '__port' || !portAsset() ? '' : '<span><i style="background:#4861F2"></i>组合（债50% + 其余等权）</span>'}<span>虚线＝起点</span></div>
+        <span class="chart-basis"></span></div>
       <div class="achart"></div><div class="achart-x"></div>`;
+  }
+
+  function chartBasis(a, port) {
+    if (port) return `<i style="background:#4861F2"></i>组合（仅共同日） · ${esc(a.sparkD[port.base])} 均折算为 100（虚线）`;
+    if (a.id === '__port') return '中证全债 50% + 其余 6 项等权 · 虚线为起始净值 100';
+    return '虚线为起始价格' + (portAsset() ? ' · 图中共同日不足，暂不对比组合' : '');
+  }
+
+  function chartTooltip(a, { port, sp }, i) {
+    const last = i === a.spark.length - 1, quote = last && a.quote, portfolio = a.id === '__port';
+    const source = quote ? (quote.fresh ? '实时' : '最近报价') : portfolio ? '组合净值' : '日线收盘';
+    let text = `${esc(a.sparkD[i])} · ${source}<br><b>${fmtPrice(a.spark[i], a.dp)}</b>`;
+    if (i > 0) {
+      const change = last ? a.chgPct : (a.spark[i] / a.spark[i - 1] - 1) * 100;
+      const label = quote ? (a.id === 'oil' ? '较昨结算' : '较昨收') : portfolio ? '较上一共同日'
+        : last ? '较前一日线' : `区间涨跌（较 ${esc(a.sparkD[i - 1])}）`;
+      if (num(change)) text += `<br>${label} ${fmtChg(change)}`;
+    }
+    if (port) {
+      text += `<br>折算指数 ${sp[i].toFixed(2)}`;
+      if (port.nav[i] != null) text += `<br>组合净值 ${port.nav[i].toFixed(2)} · 折算指数 ${port.indexed[i].toFixed(2)}`;
+    }
+    return text;
   }
 
   function drawChart(a) {
@@ -161,7 +191,8 @@
     box.dataset.chart = key;
     const geometry = chartGeometry(a);
     const { sp, port, min, max, rng } = geometry;
-    const scale = (v) => fmtPrice(v / 100 * a.spark[0], a.dp);
+    $('.chart-basis').innerHTML = chartBasis(a, port);
+    const scale = (v) => port ? fmtPrice(v, 2) : fmtPrice(v / 100 * a.spark[0], a.dp);
     box.innerHTML = `${bigChartSVG(a, geometry)}
       <span class="ylab" style="top:2%">${scale(max)}</span><span class="ylab" style="top:47%">${scale((min + max) / 2)}</span><span class="ylab" style="bottom:4%">${scale(min)}</span>
       <div class="vline" hidden></div><div class="tip" hidden></div>`;
@@ -169,13 +200,17 @@
       .map((day) => `<span>${esc(day)}</span>`).join('');
     const vline = box.querySelector('.vline'), tip = box.querySelector('.tip');
     function tooltip(fx) {
-      const i = Math.round(fx * (sp.length - 1));
-      const chg = i === sp.length - 1 ? a.chgPct : i > 0 ? (a.spark[i] / a.spark[i - 1] - 1) * 100 : null;
+      const ratio = (fx * chartWidth - chartInset) / plotWidth;
+      const i = Math.round(Math.max(0, Math.min(1, ratio)) * (sp.length - 1));
+      const x = plotX(i, sp.length) / chartWidth;
+      const y = (sp[i] - min) / rng;
       vline.hidden = tip.hidden = false;
-      vline.style.left = (i / (sp.length - 1) * 100) + '%';
-      tip.style.left = Math.min(90, Math.max(10, i / (sp.length - 1) * 100)) + '%';
-      tip.style.top = ((1 - (sp[i] - min) / rng) * 88 + 6) + '%';
-      tip.innerHTML = `${esc(a.sparkD[i])}<br><b>${fmtPrice(a.spark[i], a.dp)}</b>${chg != null ? ` <span>${fmtChg(chg)}</span>` : ''}${port && port[i] != null ? `<br>组合 ${port[i].toFixed(1)}` : ''}`;
+      tip.innerHTML = chartTooltip(a, geometry, i);
+      vline.style.left = (x * 100) + '%';
+      const margin = tip.offsetWidth / 2;
+      tip.style.left = Math.max(margin, Math.min(box.clientWidth - margin, x * box.clientWidth)) + 'px';
+      tip.style.top = ((1 - y) * 88 + 6) + '%';
+      tip.style.transform = y > .5 ? 'translate(-50%, 8px)' : 'translate(-50%, calc(-100% - 8px))';
     }
     box.onmousemove = (e) => {
       const rect = box.getBoundingClientRect();
@@ -264,18 +299,26 @@
       <div class="mrow"><span class="mrow-label">日频 ${esc(d.date || '')}</span><span class="mrow-val sub">${show(d.share, '%')} · 近20日均 ${show(d.avg20, '%')}</span></div></div>
       <div class="mcard-foot"><span>a_turnover_concentration · 月末值</span><span>${esc(c.month)}</span></div></div>`;
   }
+  function sampleLine(c, unit = '天') {
+    if (!c.count) return '';
+    return `<div class="sample-line">${esc(c.start)} 起 · ${c.count} ${unit}${c.count < 2 ? ' · 样本不足，暂无分位' : ''}</div>`;
+  }
+  const timingNote = c => c.timingNote ? `<div class="reading-warning">${esc(c.timingNote)}</div>` : '';
   function bondCards(a) {
     const v = a.val;
-    const one = (title, value, unit, pct, note) => (num(value)
-      ? `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${title}</span>${band(pct)}</div>
-          <div class="mcard-main"><div><div class="big">${value}<small>${unit}</small></div><div class="sub">${note}</div></div>${donut(pct, bandOf(pct)[1])}</div>
-          <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(pct, '%')}</span></div></div>
-          <div class="mcard-foot"><span>中债</span><span>${esc(v.date || '')}</span></div></div>`
-      : pendingCard(title, '对应曲线暂无数据或未授权'));
-    return one('债市温度 · 综合读数', v.temp, '°', v.temp, '温度越高＝债市越贵（100−10Y收益率分位）')
-      + one('利率环境 · 10Y国债', v.yield, '%', v.yieldPct, '收益率越低债市越贵')
-      + one('期限利差 · 10Y−2Y', v.spread, 'bp', v.spreadPct, '走阔＝曲线变陡')
-      + one('信用利差 · ' + esc(v.creditLabel), v.credit, 'bp', v.creditPct, '越窄＝信用债越贵');
+    const one = (key, title, value, unit, pct, note) => {
+      const obs = v.readings?.[key] || v;
+      if (!num(value)) return pendingCard(title, key === 'y10' && num(v.yield)
+        ? '有效样本不足，暂不计算债市温度' : '对应曲线暂无数据或未授权');
+      return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${title}</span>${band(pct)}</div>
+        <div class="mcard-main"><div><div class="big">${value}<small>${unit}</small></div><div class="sub">${note}</div></div>${donut(pct, bandOf(pct)[1])}</div>
+        <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(obs.window)}分位</span><span class="mrow-val">${show(pct, '%')}</span></div>${sampleLine(obs)}</div>
+        ${timingNote(obs)}<div class="mcard-foot"><span>中债</span><span>${esc(obs.date || '')}</span></div></div>`;
+    };
+    return one('y10', '债市温度 · 综合读数', v.temp, '°', v.temp, '100 减去 10 年国债收益率分位')
+      + one('y10', '利率环境 · 10Y国债', v.yield, '%', v.yieldPct, '10 年国债到期收益率')
+      + one('spread', '期限利差 · 10Y−2Y', v.spread, 'bp', v.spreadPct, '同日 10 年减 2 年国债收益率')
+      + one('credit', '信用利差 · ' + esc(v.creditLabel), v.credit, 'bp', v.creditPct, '同日 3 年中票减 3 年国债收益率');
   }
   function newsStrip(a) {
     const n = a.news || {};
@@ -366,13 +409,18 @@
       <div class="mrows">${num(c.prev) ? `<div class="mrow"><span class="mrow-label">前值</span><span class="mrow-val">${c.prev}${esc(c.unit)}</span></div>` : ''}
         ${num(c.chg) ? `<div class="mrow"><span class="mrow-label">日涨跌</span><span class="mrow-val ${chgCls(c.chg)}">${fmtChg(c.chg)}</span></div>` : ''}
         <div class="mrow"><span class="mrow-label">历史分位（${esc(c.window)}）</span><span class="mrow-val">${show(c.pct, '%')}</span></div></div>
-      <div class="mcard-foot"><span>${esc(c.src)}</span><span>${esc(c.date)}</span></div></div>`;
+      ${sampleLine(c, c.monthly ? '期' : '天')}${timingNote(c)}<div class="mcard-foot"><span>${esc(c.src)}</span><span>${esc(c.date)}</span></div></div>`;
   }
   async function loadMacro(box) {
     const d = await getJSON('/api/macro');
-    if (!d.cards) { box.innerHTML = `<div class="placeholder">${esc(d.reason)}</div>`; return; }
-    box.innerHTML = `<div class="section-sub">宏观与流动性十读数 · 数据期 ${esc(d.asOf || '—')} · 分位窗口以卡片标注为准</div>
-      <div class="grid">${d.cards.map(macroCard).join('')}</div>`;
+    if (!Array.isArray(d.cards) || !d.cards.length) throw new Error(d.reason || '宏观数据尚未就绪');
+    const stamp = Date.parse(d.updatedAt);
+    const label = Number.isFinite(stamp) ? '同步于 ' + beijing(stamp).slice(5, 16) : '同步时间待确认';
+    const content = d.cards.map(macroCard).join('');
+    box.innerHTML = `<div class="section-sub">宏观与流动性 · 各卡标明数据日期或所属月份，时间为北京时间</div>
+      <div class="grid">${content}</div>`;
+    $('#macro-date').textContent = label;
+    $('#macro-error').hidden = true;
   }
 
   /* ============ 行业 ============ */
@@ -543,12 +591,20 @@
   async function load(key) {
     if (pending.has(key)) return;
     pending.add(key);
-    const box = key === 'industry' ? $('#industry-results') : document.getElementById('view-' + key);
+    const box = key === 'industry' || key === 'macro' ? $('#' + key + '-results') : document.getElementById('view-' + key);
     if (!loaded[key]) box.innerHTML = '<div class="placeholder">正在加载…</div>';
     try {
       await loaders[key](box);
       loaded[key] = true;
     } catch (e) {
+      if (key === 'macro') {
+        if (loaded.macro) {
+          $('#macro-error').textContent = '刷新失败，保留上次同步的读数。';
+          $('#macro-error').hidden = false;
+          return;
+        }
+        $('#macro-date').textContent = '数据未就绪';
+      }
       if (key === 'industry') {
         industryData = null;
         $('#industry-date').textContent = '数据未就绪';
@@ -563,9 +619,10 @@
     syncFeed();
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === key));
     ['market', 'macro', 'industry', 'flow'].forEach((v) => { document.getElementById('view-' + v).hidden = v !== key; });
-    $('.top-meta').hidden = key === 'industry';
+    $('.top-meta').hidden = key === 'industry' || key === 'macro';
+    $('#macro-date').hidden = key !== 'macro';
     $('#industry-date').hidden = key !== 'industry';
-    if (key !== 'market' && (!loaded[key] || key === 'industry')) load(key);
+    if (key !== 'market' && (!loaded[key] || key === 'industry' || key === 'macro')) load(key);
     if (key === 'flow' && !flowTimer) flowTimer = setInterval(() => { if (current === 'flow') load('flow'); }, 60000);
     window.scrollTo({ top: 0 });
   }
@@ -576,13 +633,13 @@
     if (current === 'market' && !document.hidden) feed.start();
     else feed.stop();
   }
-  function refreshIndustry() {
-    if (current === 'industry' && !document.hidden) load('industry');
+  function refreshReadings() {
+    if (['macro', 'industry'].includes(current) && !document.hidden) load(current);
   }
-  document.addEventListener('visibilitychange', () => { syncFeed(); refreshIndustry(); });
+  document.addEventListener('visibilitychange', () => { syncFeed(); refreshReadings(); });
   window.addEventListener('pagehide', feed.stop);
-  window.addEventListener('pageshow', () => { syncFeed(); refreshIndustry(); });
+  window.addEventListener('pageshow', () => { syncFeed(); refreshReadings(); });
   loadMarket();
   syncFeed();
-  setInterval(() => { refreshIndustry(); return loadMarket(); }, 10 * 60000);
+  setInterval(() => { refreshReadings(); return loadMarket(); }, 10 * 60000);
 })();

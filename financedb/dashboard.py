@@ -20,10 +20,11 @@ from .dashboard_data import (
     ANNUAL_DAYS, BOND_MONTHS, CHART_MONTHS, CREDIT_CURVES, INDUSTRY_FIELDS, MACRO_MONTHS, NEWS_KEYWORDS,
     OFFLINE_DATASETS, POSITION_MONTHS, REALTIME_SOURCES, REPO_MONTHS, PublicApiClient, SeriesCache, SeriesSpec,
     UpstreamError, _number, crowding_block, deviation_block, holding_block, iso_day, months_before, news_matches,
-    now_text, pct_rank, pe_block, portfolio, position_block, series_specs, spark, trend_block, volatility_block,
-    window_label, within,
+    now_text, pe_block, portfolio, position_block, series_specs, spark, trend_block, volatility_block,
+    within,
 )
 from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDOWS as INDUSTRY_WINDOWS, industry_item
+from .dashboard_readings import paired_spread, portfolio_coverage, reading
 from .public_transport import matches_public_origin, public_authority
 from .realtime_sector_flow import sector_flow_open
 
@@ -33,6 +34,13 @@ ASSETS = Path(__file__).with_name("dashboard_static")
 LIVE_SECONDS = 55
 RETRY_LAGGING_SECONDS = 3600
 HEAD_RECHECK_SECONDS = 86400
+# Revisions to published values need not change max_date or row_count.
+MACRO_RECHECK_SECONDS = 6 * 3600
+MACRO_RECHECK_FIELDS = {
+    "macro:cpi": "nt_yoy", "macro:ppi": "ppi_yoy", "macro:pmi": "pmi010000", "macro:m2": "m2_yoy",
+    "yield:cn": "yield", "repo": "rate_pct", "dxy": "dxy", "fx:usdcnh": "bid_close",
+    **{key: "yield_pct" for key, _, _ in CREDIT_CURVES},
+}
 # A daily series starts on the first session after the floor; within this many days it counts as complete.
 HEAD_GRACE_DAYS = 31
 # Cached days further apart than this are a hole (a backfill that landed after the cache was filled).
@@ -206,18 +214,68 @@ class DashboardService:
                     and state.get("repair_error") is None and not state.get("error")
                     and notice.get("change_start") and notice.get("change_end")):
                 notice = {**notice, "start": notice["change_start"], "end": notice["change_end"]}
-            self._sync_repair(spec, notice, floor, latest, now)
+            checked_tail = self._sync_repair(spec, notice, floor, latest, now)
             if notice["start"] <= last:
                 # A replay that also advanced this series can cover the entire tail.
                 last = self.cache.last_day(spec.key)
+                if spec.key in MACRO_RECHECK_FIELDS and checked_tail:
+                    self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
         state = self.cache.state(spec.key)
+        if last == latest and spec.key in MACRO_RECHECK_FIELDS:
+            if not pending:
+                self._recheck_macro_tail(spec, floor, latest, state, now)
+            return
         if (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now):
             return
         since = max(floor, (date.fromisoformat(last) - timedelta(days=spec.lookback_days)).isoformat())
         self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
 
+    def _recheck_macro_tail(self, spec, floor, latest, state, now):
+        """Bound both successful probes and failed retries across process restarts."""
+        attempted = state.get("attempted_at")
+        if (state.get("seen_max") == latest and attempted is not None
+                and 0 <= now - attempted < MACRO_RECHECK_SECONDS):
+            return
+        first = max(floor, (date.fromisoformat(latest) - timedelta(days=spec.lookback_days)).isoformat())
+        field = MACRO_RECHECK_FIELDS[spec.key]
+
+        def valid(row):
+            value = _number(row.get(field))
+            return (value is not None and not isinstance(row[field], bool)
+                    and (spec.key not in ("fx:usdcnh", "dxy") or value > 0))
+
+        # These slices have one observation per date except for the treasury
+        # curve. A provider may spell its 3Y term as either "3" or "3.0".
+        def identity(day, row):
+            return day, _number(row.get("curve_term"))
+
+        try:
+            rows = self._read(spec, first, latest)
+            fresh, seen = {}, set()
+            for day, ident, row in rows:
+                key = identity(day, row)
+                if key in seen:
+                    raise UpstreamError(502, "duplicate_observation", "宏观复核返回重复读数")
+                seen.add(key)
+                if valid(row):
+                    fresh[key] = (day, ident, row)
+            if not any(day == latest for day, _ in fresh):
+                raise UpstreamError(502, "missing_observation", "宏观复核未返回最新一期有效读数")
+        except (UpstreamError, httpx.HTTPError) as exc:
+            LOGGER.warning("dashboard macro recheck %s failed: %s", spec.key, exc)
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
+            return
+        # A sparse reply may update just one month or term. Preserve the
+        # other readings and commit the entire short window atomically.
+        for day, row in self.cache.rows(spec.key):
+            if first <= day <= latest:
+                ident = "|".join(str(row.get(name)) for name in spec.ident)
+                fresh.setdefault(identity(day, row), (day, ident, row))
+        self.cache.merge_rows(spec.key, fresh.values(), start=first, end=latest, keep_from=floor)
+        self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
+
     def _sync_repair(self, spec, notice, floor, latest, now):
-        """Replay the workbench's correction even when max_date and row_count did not change."""
+        """Replay a workbench correction and report whether it included the latest observation."""
         first, last = max(floor, notice["start"]), min(latest, notice["end"])
         rows = []
         if first <= last:
@@ -228,8 +286,9 @@ class DashboardService:
             except (UpstreamError, httpx.HTTPError) as exc:
                 LOGGER.warning("dashboard repair %s failed: %s", spec.key, exc)
                 self.cache.apply_repair(spec.key, notice["id"], checked_at=now, error=str(exc))
-                return
+                return False
         self.cache.apply_repair(spec.key, notice["id"], checked_at=now, rows=rows)
+        return any(day == latest for day, _, _ in rows)
 
     @staticmethod
     def _recently_seen(state, latest, now):
@@ -252,6 +311,8 @@ class DashboardService:
         rows = []
         for row in self.client.rows(spec.dataset, code=spec.code, start=_compact(start),
                                     end=None if end is None else _compact(end), fields=spec.fields):
+            if not isinstance(row, dict):
+                raise UpstreamError(502, "invalid_row", "公开 API 返回的数据行格式无效")
             day = iso_day(row.get(spec.date_field))
             if day is None or day < start or (end and day > end) or (spec.keep and not spec.keep(row)):
                 continue
@@ -476,41 +537,54 @@ class DashboardService:
     def _bond_reads(self):
         terms = self._yields()
         y10, y2, y3 = (dict(terms[key]) for key in (10, 2, 3))
-        y10_points = sorted(y10.items())
-        spread = sorted((day, (y10[day] - y2[day]) * 100) for day in y10 if day in y2)
-
-        def read(points, **meta):
-            if not points:
-                return None
-            points = within(points, BOND_MONTHS)
-            return {"v": points[-1][1], "pct": pct_rank([value for _, value in points], points[-1][1]),
-                    "date": points[-1][0], "window": window_label(points, BOND_MONTHS), "start": points[0][0], **meta}
-
+        spread = paired_spread(y10, y2, "10 年国债", "2 年国债", BOND_MONTHS)
         credit = None
         for key, _curve, label in CREDIT_CURVES:
             yields = dict(self._points(key, "yield_pct"))
-            credit = read(sorted((day, (yields[day] - y3[day]) * 100) for day in yields if day in y3), label=label)
+            credit = paired_spread(yields, y3, f"3 年 {label} 中票", "3 年国债", BOND_MONTHS, label=label)
             if credit:
                 break
-        return read(y10_points), read(spread), credit
+        return reading(sorted(y10.items()), BOND_MONTHS), spread, credit
+
+    def _portfolio(self, series):
+        # A revoked dataset must not be exposed via a saved result.
+        if self.catalog and any(ASSET_SOURCES[key] not in self.catalog for key in PORTFOLIO_WEIGHTS):
+            return None, "组合所需数据未全部授权"
+        missing = [key for key in PORTFOLIO_WEIGHTS if not series.get(key)]
+        names = [item["name"] for item in ASSET_META if item["id"] in missing]
+        result = portfolio(series, PORTFOLIO_WEIGHTS)
+        previous = self.cache.snapshot("portfolio_seven_v1")
+        if result and (not previous or result["stats"]["date"] >= previous["stats"]["date"]):
+            if result != previous:
+                self.cache.save_snapshot("portfolio_seven_v1", result)
+            return result, None
+        reason = "缺少" + "、".join(names) + "的有效日线" if names else "七项资产的共同日线不足"
+        if result:
+            reason = "本次共同估值日早于上次结果"
+        if not previous:
+            return None, reason
+        return dict(previous, stale=True, missing=missing, reason=reason), reason
 
     def rebuild(self):
         try:
-            self.payloads = {"assets": self._assets(), "macro": self._macro(), "industry": self._industry(),
+            bonds = self._bond_reads()
+            self.payloads = {"assets": self._assets(bonds), "macro": self._macro(bonds), "industry": self._industry(),
                              "flow": self._flow()}
         except Exception:
             LOGGER.exception("dashboard rebuild failed")
 
-    def _assets(self):
+    def _assets(self, bonds=None):
         assets, series = [], {}
-        y10, spread, credit = self._bond_reads()
+        y10, spread, credit = bonds or self._bond_reads()
         headlines = sorted((row for _day, row in self.cache.rows("news")),
                            key=lambda row: str(row.get("pub_time") or ""), reverse=True)
         news_reason = None if headlines else self._missing_reason("news", "sina_flash_news")
         for meta in ASSET_META:
             asset = meta["id"]
             field = "bid_close" if asset == "gold" else "close"
-            points = self._points(f"close:{asset}", field)
+            granted = not self.catalog or ASSET_SOURCES[asset] in self.catalog
+            points = [(day, price) for day, price in self._points(f"close:{asset}", field)
+                      if price > 0] if granted else []
             if len(points) < 2:
                 assets.append({**meta, "placeholder": True,
                                "reason": self._missing_reason(f"close:{asset}", ASSET_SOURCES[asset])})
@@ -546,7 +620,8 @@ class DashboardService:
                                "spread": _round(spread and spread["v"], 1), "spreadPct": spread and spread["pct"],
                                "credit": _round(credit and credit["v"], 1), "creditPct": credit and credit["pct"],
                                "creditLabel": f"3Y {credit['label'] if credit else 'AAA'}中票−国债",
-                               "date": y10 and y10["date"]}
+                               "date": y10 and y10["date"],
+                               "readings": {"y10": y10, "spread": spread, "credit": credit}}
             if asset == "hs300":
                 item["top5"] = crowding_block(self._points("crowding", "top_share")) or {
                     "placeholder": True, "reason": self._missing_reason("crowding", "a_turnover_concentration")}
@@ -556,33 +631,31 @@ class DashboardService:
         latest = max((item["date"] for item in live if item["cls"] != "crypto"), default=None)
         leaders = [item for item in live if item["date"] == latest]
         banner = max(leaders, key=lambda item: item["chgPct"])["id"] if leaders else None
+        result, reason = self._portfolio(series)
+        self._portfolio_coverage = portfolio_coverage(series, PORTFOLIO_WEIGHTS)
         return {"asOf": latest, "updatedAt": self.refreshed_at, "banner": banner, "assets": assets,
-                "portfolio": portfolio(series, PORTFOLIO_WEIGHTS)}
+                "portfolio": result, "portfolioReason": reason}
 
     def _macro_card(self, key, field, *, digits=2, months=MACRO_MONTHS, **meta):
         points = self._points(key, field)
         if not points:
             return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
-        day, value = points[-1]
-        shown = within(points, months)
-        card = {**meta, "v": round(value, digits), "pct": pct_rank([item for _, item in shown], value),
-                "window": window_label(shown, months), "start": shown[0][0]}
+        card = reading(points, months, **meta)
+        card["v"] = round(card["v"], digits)
+        card["prev"] = _round(card["prev"], digits)
         if meta.get("monthly"):
-            card["date"] = _month_label(day)
-            card["prev"] = round(points[-2][1], 2) if len(points) > 1 else None
-        else:
-            card["date"] = day
+            card["period"] = card["date"][:7]
+            card["date"] = _month_label(card["date"])
         return card
 
-    def _macro(self):
-        y10, spread, credit = self._bond_reads()
+    def _macro(self, bonds=None):
+        y10, spread, credit = bonds or self._bond_reads()
         cards = []
 
         def bond_card(read, *, key, digits, **meta):
             if read is None:
                 return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
-            return {**meta, "v": round(read["v"], digits), "pct": read["pct"], "date": read["date"],
-                    "window": read["window"], "start": read["start"]}
+            return {**meta, **read, "v": round(read["v"], digits), "prev": _round(read["prev"], digits)}
 
         cards.append(bond_card(y10, id="y10", name="10Y国债收益率", unit="%", digits=2, key="yield:cn",
                                dataset="yc_cb", note="收益率越低债市越贵", src="中债国债收益率曲线"))
@@ -596,14 +669,12 @@ class DashboardService:
         repo = self._macro_card("repo", "rate_pct", months=REPO_MONTHS, id="dr007", name="资金面 FDR007", unit="%",
                                 dataset="cn_repo_fixing", src="中国货币网",
                                 note="7天银银间回购定盘利率（DR007 定盘口径），越高资金越紧")
-        if not repo.get("placeholder"):
-            points = self._points("repo", "rate_pct")
-            repo["prev"] = round(points[-2][1], 2) if len(points) > 1 else None
         cards.append(repo)
         dxy = self._macro_card("dxy", "dxy", id="dxy", name="美元指数", unit="", dataset="usd_index_daily",
                                note="强美元压制非美资产", src="FXCM 六币种复算", digits=4)
         if not dxy.get("placeholder"):
-            last = self.cache.rows("dxy")[-1][1]
+            last = next(row for day, row in self.cache.rows("dxy")
+                        if day == dxy["date"] and _number(row.get("dxy")) is not None)
             dxy["chg"] = _round(_number(last.get("dxy_pct_chg")))
         cards.append(dxy)
         cnh = self._macro_card("fx:usdcnh", "bid_close", id="usdcnh", name="离岸人民币", unit="",
@@ -772,6 +843,7 @@ class DashboardService:
                                 "repair_error": state.get("repair_error"),
                                 "gaps": self.gaps(spec.key)[:MAX_GAPS_PER_PROBE]}
         return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
+                "portfolio": getattr(self, "_portfolio_coverage", None),
                 "history_start": self.history_start, "windows": {**WINDOW_MONTHS, "industry_windows": INDUSTRY_WINDOWS},
                 "datasets": {dataset: {"granted": dataset in self.catalog,
                                        "min_date": (self.catalog.get(dataset) or {}).get("min_date"),
