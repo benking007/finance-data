@@ -669,7 +669,7 @@ class DashboardServiceTest(unittest.TestCase):
             by_id = {item["id"]: item for item in browser.get("/api/assets").json()["assets"]}
             self.assertTrue(by_id["nasdaq"]["placeholder"])
             self.assertIn("用户管理", by_id["nasdaq"]["reason"])
-            self.assertEqual(len(browser.get("/api/assets").json()["portfolio"]["members"]), 5)
+            self.assertIsNone(browser.get("/api/assets").json()["portfolio"])
             self.assertFalse(browser.get("/api/status").json()["datasets"]["index_global"]["granted"])
 
     def test_news_without_a_grant_says_so(self):

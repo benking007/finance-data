@@ -4,10 +4,13 @@ import base64
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import csv
+from datetime import date
 import hashlib
 import hmac
 import io
 import json
+import logging
+import re
 from threading import Lock
 from time import monotonic, time
 from uuid import uuid4
@@ -37,6 +40,22 @@ def _json(value):
 
 def _digest(value):
     return hashlib.sha256(_json(value)).hexdigest()
+
+
+def _repair_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value) is not None
+
+
+def _repair_dates(span, prefix=""):
+    """Only canonical calendar dates can be compared lexically or exposed to clients."""
+    first, last = span.get(prefix + "start"), span.get(prefix + "end")
+    try:
+        if (date.fromisoformat(first).isoformat() == first and date.fromisoformat(last).isoformat() == last
+                and first <= last):
+            return first, last
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def _encode(data):
@@ -168,6 +187,8 @@ class PublicQuery:
             self.business_fields[INDUSTRY_VALUATION] = tuple(
                 name for name in self.business_fields[INDUSTRY_VALUATION] if name in stored)
         self._generation = uuid4().hex
+        self._repair_revisions = {}
+        self._notice_warning = False
         self._cursor_secret = cursor_secret
         self._cursor_seconds = cursor_seconds
         self._cache = _QueryCache(max_bytes=cache_bytes, max_entries=cache_entries,
@@ -193,7 +214,44 @@ class PublicQuery:
             raise PublicQueryError("dataset_forbidden", "此账号未获授权读取该数据集", 403)
         return visible
 
-    def _describe(self, dataset_id, columns, stats, csv_allowed):
+    def _dashboard_repairs(self):
+        """Read one cache-invalidation notice per uncached catalog, never expose the job or its payload."""
+        read = getattr(self.store, "read_operation", None)
+        if read is None:
+            return {}
+        try:
+            notice = read("dashboard_repair_notice")
+        except (SQLAlchemyError, ValueError):
+            # A read-only release may not include the workbench's operation_state table.
+            if not self._notice_warning:
+                logging.getLogger(__name__).warning("未能读取看板修复通知，请检查目标库的通知记录和读取权限")
+                self._notice_warning = True
+            return {}
+        self._notice_warning = False
+        if not isinstance(notice, dict) or not isinstance(notice.get("datasets"), dict):
+            return {}
+        repairs = {}
+        for name, span in notice["datasets"].items():
+            if name not in self.profiles or not isinstance(span, dict):
+                continue
+            revision = span.get("id", notice.get("id"))
+            bounds = _repair_dates(span)
+            if not _repair_id(revision) or not bounds:
+                continue
+            first, last = bounds
+            item = repairs[name] = {"id": revision, "start": first, "end": last}
+            # Invalid or incomplete change metadata must fall back to the cumulative range.
+            changed, previous = _repair_dates(span, "change_"), span.get("previous_id")
+            if (changed and first <= changed[0] and changed[1] <= last
+                    and (previous is None or (_repair_id(previous) and previous != revision))):
+                item.update(change_start=changed[0], change_end=changed[1])
+                if previous:
+                    item["previous_id"] = previous
+        # A matching row query may still be in the 30-second cache when the dashboard sees this notice.
+        self._repair_revisions.update({name: span["id"] for name, span in repairs.items()})
+        return repairs
+
+    def _describe(self, dataset_id, columns, stats, csv_allowed, repairs):
         profile = self.profiles[dataset_id]
         date_field = profile.get("date_field")
         code_field = profile.get("code_field")
@@ -210,6 +268,7 @@ class PublicQuery:
             "min_date": stats.get("min_date") if date_field in columns else None,
             "max_date": stats.get("max_date") if date_field in columns else None,
             "last_sync": None,
+            **({"dashboard_repair": repairs[dataset_id]} if date_field in columns and dataset_id in repairs else {}),
             "queryable": True,
             "can_export": csv_allowed,
         }
@@ -220,8 +279,9 @@ class PublicQuery:
             return {"datasets": []}
 
         def load():
+            repairs = self._dashboard_repairs()
             stats = self.store.dataset_count_summaries()
-            return {"datasets": [self._describe(name, columns, stats.get(name, {}), policy.csv)
+            return {"datasets": [self._describe(name, columns, stats.get(name, {}), policy.csv, repairs)
                                  for name, columns in visible]}
 
         key = _digest(["datasets", visible, policy.csv])
@@ -232,9 +292,10 @@ class PublicQuery:
         profile = self.profiles[dataset_id]
 
         def load():
+            repairs = self._dashboard_repairs()
             stats = self.store.dataset_count_summaries(dataset_id).get(dataset_id, {})
             return {
-                **self._describe(dataset_id, columns, stats, policy.csv),
+                **self._describe(dataset_id, columns, stats, policy.csv, repairs),
                 "fields": [field for field in fields_for(profile) if field["name"] in columns],
                 "key": [name for name in profile.get("key", []) if name in columns],
             }
@@ -305,7 +366,7 @@ class PublicQuery:
             writer.writerows([csv_cell(row[name]) for name in requested] for row in result["rows"])
             return Response("\ufeff" + payload.getvalue(), media_type="text/csv",
                             headers={"Content-Disposition": f'attachment; filename="{dataset_id}.csv"'})
-        key = _digest(["rows", query, marker])
+        key = _digest(["rows", query, marker, self._repair_revisions.get(dataset_id)])
         result = self._cache.read(key, 30, load)
         if result["next_cursor"]:
             result["next_cursor"] = self._sign_cursor(query, result["next_cursor"])

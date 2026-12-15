@@ -241,7 +241,9 @@ class PublicApiClient:
         cursor = None
         while True:
             page = self.get(f"/v1/datasets/{dataset}/rows", {**params, **({"cursor": cursor} if cursor else {})})
-            yield from page.get("rows", [])
+            if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
+                raise UpstreamError(502, "invalid_page", "公开 API 未返回数据行列表")
+            yield from page["rows"]
             cursor = page.get("next_cursor")
             if not cursor:
                 return
@@ -251,7 +253,8 @@ class PublicApiClient:
 
 
 STATE_COLUMNS = {"head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL", "head_error": "TEXT",
-                 "gap_checked_at": "REAL", "gap_row_count": "INTEGER", "gap_error": "TEXT", "version": "INTEGER"}
+                 "gap_checked_at": "REAL", "gap_row_count": "INTEGER", "gap_error": "TEXT", "version": "INTEGER",
+                 "repair_id": "TEXT", "repair_checked_at": "REAL", "repair_error": "TEXT"}
 
 
 class SeriesCache:
@@ -356,6 +359,16 @@ class SeriesCache:
                             "VALUES (?, ?, ?, ?) ON CONFLICT(series) DO UPDATE SET "
                             "gap_checked_at = excluded.gap_checked_at, gap_row_count = excluded.gap_row_count, "
                             "gap_error = excluded.gap_error", (series, checked_at, row_count, error))
+
+    def apply_repair(self, series, revision, *, checked_at, rows=(), error=None):
+        """Commit an additive correction and its receipt together. A failed read preserves all old rows."""
+        with self._lock, self.db:
+            if error is None:
+                self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)", self._encoded(series, rows))
+            self.db.execute("INSERT INTO series_state (series, repair_id, repair_checked_at, repair_error) "
+                            "VALUES (?, ?, ?, ?) ON CONFLICT(series) DO UPDATE SET repair_id = excluded.repair_id, "
+                            "repair_checked_at = excluded.repair_checked_at, repair_error = excluded.repair_error",
+                            (series, revision, checked_at, error))
 
     def save_snapshot(self, name, payload):
         with self._lock, self.db:
@@ -602,8 +615,8 @@ def max_drawdown(values):
 
 def portfolio(series, weights):
     """Daily rebalanced NAV on the days every component has a close, starting at 100."""
-    members = [asset for asset in weights if series.get(asset)]
-    if not members:
+    members = list(weights)
+    if not members or any(not series.get(asset) for asset in members):
         return None
     total = sum(weights[asset] for asset in members)
     lookup = {asset: dict(series[asset]) for asset in members}

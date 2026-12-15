@@ -274,6 +274,15 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 公开 API 进程自己的直连 Tushare 客户端（`public_api`，超时 2 秒、只试一次，逐请求 3 秒截止）不受这几个变量影响。
 - 测试见 `tests/test_realtime_retry.py`，用假时钟和 MockTransport，不请求真实上游。
 
+## 运营工作台的数据完整性检测
+
+2026-12-15 起，原「新鲜度检测」位置改为「数据完整性检测」。保留按表刷新、名录和名单同步，以及定时检查和告警。表级最新日期与日内字段、历史漏日分开显示。详细口径见 README 的「数据完整性检测」段落。
+
+- 日常检测由管理员手动触发 `POST /ops/jobs/dashboard-check`，无需 Token，只读业务数据，按北京时间昨天往前共 30 个自然日检查。宏观月表检查最近 6 个已结束月份。看板关键序列在 `dashboard_recent.py`，其他已初始化日频表的整日缺口在 `dashboard_check.py`。新增判定规则要说明日历和实际数据期。无法确认的只提示。
+- 管理员点击修复才发 `POST /ops/jobs/dashboard-fix`，只接受当前目标库最新的 `check_id`。服务器重新核验，按上次确认范围和当前缺口的交集取数，再计算受影响的派生表，完成后自动复检。停止后重新检测。两类结果在 `/ops/state.dashboard_check`。旧 `/ops/freshness` 仍用于刷新单表后的最新日期与名录状态。
+- `POST /ops/jobs/dashboard-repair` 是独立的一次性历史任务。首次点击固定范围，先同步输入，后重算指数等权 PE、申万行业估值等，再核对。工作台按目标库保存 `dashboard_repair_v1`，完成后锁定。中断可续跑，校验不通过的输入及依赖重试时换分片版本。股票估值不把亏损股记为缺数。组合缺一整项时暂停展示，不能重新分配权重。
+- 这三种任务共用 JobManager 的名额、停止和日志，互斥运行。修复沿用原采集器、同表互斥和业务键。旧历史分片不能阻挡修复，也不删同表其他代码。写入 `dashboard_repair_notice` 后，公开 API 只向有相应授权的账号返回数据集版本与日期范围。看板连续收到版本时读本次区间，错过版本时读累计区间。刷新失败保留原缓存，查看 `/api/status` 的 `repair_error`。不要清空缓存。
+
 ## 行情看板
 
 用户 2026-12-11 定的第一阶段：照 hangqing.r9aihub.com 的版式做一个公开行情看板，不用 R9 品牌、不做名人观点；只用本库已有数据，缺数据的模块显示占位；受限实时表可以公开展示；部署成金融数据库体系下单独的子站点。评估报告在 Project 存储 `docs/hangqing-dashboard-assessment.md`。阶段 C（用户 2026-12-12 定）按类分 PR 补派生表和新采集，派生计算和采集都做成工作台任务；已接入的是等权 PE（`index_ew_pe`）、成交额集中度（`a_turnover_concentration`）、AAA 中票曲线（`cn_credit_curve` 的 `mtn_aaa`）、回购定盘利率（`cn_repo_fixing`，看板用 FDR007 代替 DR007，原因见 [datasets.md](datasets.md)「行情看板加的官方表」）、原油和比特币（日线 `global_asset_daily`，实时 `rt_global_quote`）、盘中板块资金流（`rt_sector_flow`）、资讯（`sina_flash_news`），阶段 C 已全部接入。

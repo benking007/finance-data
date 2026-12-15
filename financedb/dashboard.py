@@ -171,28 +171,65 @@ class DashboardService:
         floor = self._floor(spec, latest, catalog_min)
         self.cache.prune(spec.key, floor)
         last = self.cache.last_day(spec.key)
+        state = self.cache.state(spec.key)
+        notice = info.get("dashboard_repair")
+        revision = notice and notice["id"]
+        pending = revision and (state.get("repair_id") != revision or state.get("repair_error") is not None)
+        waiting = (pending and state.get("repair_id") == revision
+                   and now - state["repair_checked_at"] < HEAD_RECHECK_SECONDS)
         if last is None:
             # A code the table does not carry yet (say, before its backfill) is asked again hourly or on a new max_date.
-            state = self.cache.state(spec.key)
-            if state.get("head_floor") == floor and self._recently_seen(state, latest, now):
+            if waiting or (not pending and state.get("head_floor") == floor and self._recently_seen(state, latest, now)):
                 return
             try:
                 self._fetch_range(spec, floor, None, floor=floor)
             except (UpstreamError, httpx.HTTPError) as exc:
                 LOGGER.warning("dashboard sync %s failed: %s", spec.key, exc)
+                if pending:
+                    self.cache.apply_repair(spec.key, revision, checked_at=now, error=str(exc))
                 self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
                 return
+            if pending:
+                # A cold start has already read the full retained history.
+                self.cache.apply_repair(spec.key, revision, checked_at=now)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
             self.cache.set_head(spec.key, floor=floor, catalog_min=catalog_min, checked_at=now)
             self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
             return
-        self._fill_head(spec, floor, catalog_min, latest, now)
-        self._fill_gaps(spec, floor, info.get("row_count"), latest, now)
+        if not pending:
+            self._fill_head(spec, floor, catalog_min, latest, now)
+            self._fill_gaps(spec, floor, info.get("row_count"), latest, now)
+        elif not waiting:
+            # A prior receipt can be missing (offline, newly granted) or record a failed read.
+            # Only a successful direct predecessor permits replaying just the latest change.
+            if (notice.get("previous_id") and state.get("repair_id") == notice["previous_id"]
+                    and state.get("repair_error") is None and not state.get("error")
+                    and notice.get("change_start") and notice.get("change_end")):
+                notice = {**notice, "start": notice["change_start"], "end": notice["change_end"]}
+            self._sync_repair(spec, notice, floor, latest, now)
+            if notice["start"] <= last:
+                # A replay that also advanced this series can cover the entire tail.
+                last = self.cache.last_day(spec.key)
         state = self.cache.state(spec.key)
         if (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now):
             return
         since = max(floor, (date.fromisoformat(last) - timedelta(days=spec.lookback_days)).isoformat())
         self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
+
+    def _sync_repair(self, spec, notice, floor, latest, now):
+        """Replay the workbench's correction even when max_date and row_count did not change."""
+        first, last = max(floor, notice["start"]), min(latest, notice["end"])
+        rows = []
+        if first <= last:
+            try:
+                # Keep the previous readings until every window for this series is available.
+                for _, _, page in self._read_windows(spec, first, last, spec.window_days):
+                    rows.extend(page)
+            except (UpstreamError, httpx.HTTPError) as exc:
+                LOGGER.warning("dashboard repair %s failed: %s", spec.key, exc)
+                self.cache.apply_repair(spec.key, notice["id"], checked_at=now, error=str(exc))
+                return
+        self.cache.apply_repair(spec.key, notice["id"], checked_at=now, rows=rows)
 
     @staticmethod
     def _recently_seen(state, latest, now):
@@ -258,29 +295,21 @@ class DashboardService:
         go newest first and each is merged as it arrives, so a failed attempt still moves the first cached
         day back and the next one resumes there.
         """
-        if spec.window_days and len(self._windows(start, end, spec.window_days)) > 1:
-            self._fetch_windows(spec, start, end, spec.window_days, floor=floor)
-            return
-        try:
-            rows = self._read(spec, start, end)
-        except UpstreamError as exc:
-            if exc.status != 503 or len(self._windows(start, end, MIN_FETCH_WINDOW_DAYS)) < 2:
-                raise
-            LOGGER.info("dashboard sync %s: %s, reading in windows", spec.key, exc)
-            self._fetch_windows(spec, start, end, FETCH_WINDOW_DAYS, floor=floor)
-            return
-        self.cache.merge_rows(spec.key, rows, start=start, end=end or OPEN_END, keep_from=floor)
+        for first, last, rows in self._read_windows(spec, start, end, spec.window_days):
+            self.cache.merge_rows(spec.key, rows, start=first, end=last or OPEN_END, keep_from=floor)
 
-    def _fetch_windows(self, spec, start, end, days, *, floor):
-        for first, last in self._windows(start, end, days):
+    def _read_windows(self, spec, start, end, days):
+        windows = self._windows(start, end, days) if days else [(start, end)]
+        for first, last in windows:
             try:
                 rows = self._read(spec, first, last)
             except UpstreamError as exc:
-                if exc.status != 503 or days <= MIN_FETCH_WINDOW_DAYS:
+                if exc.status != 503 or len(self._windows(first, last, MIN_FETCH_WINDOW_DAYS)) < 2:
                     raise
-                self._fetch_windows(spec, first, last, max(MIN_FETCH_WINDOW_DAYS, days // 2), floor=floor)
+                smaller = max(MIN_FETCH_WINDOW_DAYS, days // 2) if days else FETCH_WINDOW_DAYS
+                yield from self._read_windows(spec, first, last, smaller)
                 continue
-            self.cache.merge_rows(spec.key, rows, start=first, end=last or OPEN_END, keep_from=floor)
+            yield first, last, rows
 
     def _fill_head(self, spec, floor, catalog_min, latest, now):
         """Read history older than the cache once the platform has it (for example after a backfill).
@@ -363,10 +392,12 @@ class DashboardService:
             return
         now = self.clock()
         roster = self.cache.snapshot("industry_roster") or {}
+        revision = (info.get("dashboard_repair") or {}).get("id")
         # A same-day correction or backfill need not change max_date. Read all L1 values for
         # the latest day together, so a refresh costs one request rather than 31.
         refresh_day = (roster.get("version") != INDUSTRY_VERSION or roster.get("max_date") != latest
                        or roster.get("row_count") != info.get("row_count")
+                       or roster.get("revision") != revision
                        or now - roster["checked_at"] >= DEFAULT_REFRESH_SECONDS)
         if refresh_day:
             try:
@@ -379,7 +410,8 @@ class DashboardService:
                 return
             names = {item["code"]: item["name"] for item in roster.get("items", [])}
             names.update({code: row.get("ind_name") or code for code, row in rows.items()})
-            roster.update(version=INDUSTRY_VERSION, max_date=latest, checked_at=now, row_count=info.get("row_count"),
+            roster.update(version=INDUSTRY_VERSION, max_date=latest, revision=revision,
+                          checked_at=now, row_count=info.get("row_count"),
                           items=[{"code": code, "name": name} for code, name in sorted(names.items())])
         if not roster["items"]:
             self._industry_error = "最新交易日暂无申万一级行业数据"
@@ -396,7 +428,7 @@ class DashboardService:
             floor = self._floor(spec, latest, iso_day(info.get("min_date")))
             day_rows = [(latest, "", rows[code])] if code in rows else []
             self.cache.merge_rows(spec.key, day_rows, start=latest, end=latest, keep_from=floor)
-            if repair:
+            if repair and self.cache.state(spec.key).get("repair_error") is None:
                 self._repair_industry(spec, floor, latest)
         if refresh_day:
             if repair:
@@ -722,7 +754,10 @@ class DashboardService:
 
     def status(self):
         series = {}
-        for spec in series_specs():
+        specs = series_specs()
+        roster = self.cache.snapshot("industry_roster") or {}
+        specs.extend(self._industry_spec(item["code"]) for item in roster.get("items", []))
+        for spec in specs:
             state = self.cache.state(spec.key)
             keeps = (f"rolling {spec.years} years" if spec.years is not None
                      else "full" if spec.keep_months is None else f"{spec.keep_months} months")
@@ -733,6 +768,8 @@ class DashboardService:
                                 "head_error": state.get("head_error"),
                                 "gap_checked_at": state.get("gap_checked_at"),
                                 "gap_error": state.get("gap_error"),
+                                "repair_checked_at": state.get("repair_checked_at"),
+                                "repair_error": state.get("repair_error"),
                                 "gaps": self.gaps(spec.key)[:MAX_GAPS_PER_PROBE]}
         return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
                 "history_start": self.history_start, "windows": {**WINDOW_MONTHS, "industry_windows": INDUSTRY_WINDOWS},

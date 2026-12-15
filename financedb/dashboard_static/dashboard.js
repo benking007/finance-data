@@ -70,7 +70,7 @@
 
   function portAsset() {
     const P = DATA && DATA.portfolio;
-    if (!P || !P.stats) return null;
+    if (!P?.stats || P.members?.length !== 7) return null;
     const s = P.stats;
     return { id: '__port', name: '组合', sub: '债50% + 6资产等权', price: s.nav, dp: 2, unit: '净值', date: s.date,
       chgPct: s.chg, spark: P.nav, sparkD: P.d, trend: { r12m: s.r12m }, stats: s };
@@ -85,12 +85,14 @@
         <div><div class="arow-name">${esc(a.name)}${fire}</div><div class="arow-sub">${esc(a.sub || a.unit || '')}</div></div>
         <div class="arow-quote">${quoteFields('arow', 'arow-chg')}</div></button>`;
     };
-    return (pa ? row(pa) : '') + DATA.assets.map(row).join('') + '<div class="alist-foot">点击切换 · 🔥 = 最近日线领涨</div>';
+    const note = pa ? '' : '<div class="portfolio-note" role="status">组合暂停更新 · 七项资产的共同日线不足</div>';
+    return note + '<div class="alist-options">' + (pa ? row(pa) : '') + DATA.assets.map(row).join('') +
+      '</div><div class="alist-foot">点击切换 · 🔥 = 最近日线领涨</div>';
   }
 
   function portSeries(a) {
     const P = DATA.portfolio;
-    if (!P || !P.d || !a.sparkD) return null;
+    if (!portAsset() || !P.d || !a.sparkD) return null;
     const map = {};
     P.d.forEach((d, i) => { map[d] = P.nav[i]; });
     const pv = a.sparkD.map((d) => (map[d] != null ? map[d] : null));
@@ -145,10 +147,9 @@
          <span class="chip">最大回撤<b>${show(a.stats.maxDD, '%')}</b></span><span class="chip">再平衡<b>每日</b></span>`
       : `<span class="chip">${esc((a.pos && a.pos.window) || '')}位置分位<b>${show(a.pos && a.pos.pct, '%')}</b></span><span class="chip">波动率(20日年化)<b>${show(a.vol && a.vol.ann20, '%')}</b></span>
          <span class="chip">近12月涨幅<b>${fmtChg(a.trend && a.trend.r12m)}</b></span><span class="chip">距52周高点<b>${show(a.pos && a.pos.fromHigh52w, '%')}</b></span>`;
-    const members = a.id === '__port' && DATA.portfolio.members.length < 7 ? `<div class="sub">当前组合只含：${esc(DATA.portfolio.members.join('、'))}</div>` : '';
-    return head + `<div class="chips"><span class="chip">日线指标 · ${esc(a.date)}</span>${chips}</div>${members}
+    return head + `<div class="chips"><span class="chip">日线指标 · ${esc(a.date)}</span>${chips}</div>
       <div class="legend"><span><i style="background:${a.id === '__port' ? '#4861F2' : ((a.trend && a.trend.r12m) || 0) > 0 ? '#E5484D' : '#12A56A'}"></i>${esc(a.id === '__port' ? '组合净值' : a.name)}</span>
-        ${a.id === '__port' ? '' : '<span><i style="background:#4861F2"></i>组合（债50% + 其余等权）</span>'}<span>虚线＝起点</span></div>
+        ${a.id === '__port' || !portAsset() ? '' : '<span><i style="background:#4861F2"></i>组合（债50% + 其余等权）</span>'}<span>虚线＝起点</span></div>
       <div class="achart"></div><div class="achart-x"></div>`;
   }
 

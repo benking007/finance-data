@@ -1,0 +1,178 @@
+"""Repeatable checks and operator-authorized repair of the most recent report only."""
+from calendar import monthrange
+from collections import defaultdict
+from datetime import date
+from uuid import uuid4
+
+from .computed import DXY_PAIRS
+from .dashboard_data import GLOBAL_CODES, INDEX_CODES
+from .dashboard_repair import FX_CODES, Step, notify_dashboard, prepare_step
+from .freshness import MARKET_DAILY_TABLES, _business_date, _calendar_for
+from .ingest import CollectionRangeError, _check_cancelled, incremental_date_range, profile_for_mode
+
+LANE = "dashboard_check"
+FIX = "dashboard_fix"
+OPERATION = "latest_dashboard_check"
+MONTHLY = {"cn_m", "cn_cpi", "cn_ppi", "cn_pmi"}
+BY_CODE = {"index_daily": tuple(INDEX_CODES.values()), "index_global": tuple(GLOBAL_CODES.values()),
+           "fx_daily": FX_CODES}
+ORDER = ("trade_cal", "us_tradecal", "index_daily", "index_global", "fx_daily", "yc_cb", "cn_credit_curve",
+         "cn_m", "cn_cpi", "cn_ppi", "cn_pmi", "cn_repo_fixing", "global_asset_daily", "moneyflow_ind_dc",
+         "daily_basic", "usd_index_daily", "index_ew_pe", "industry_peer_valuation")
+DXY_CODES = {code for _, code, _ in DXY_PAIRS}
+
+
+def initial(fix=False):
+    return {"mode": "fix" if fix else "check", "check_id": None, "can_fix": False, "total": 0,
+            "completed": 0, "current": "等待任务开始", "progress": 0, "gaps": [], "issues": [], "freshness": None}
+
+
+def view(job):
+    if not job:
+        return dict(initial(), id=None, status="idle", message="", started_at=None, finished_at=None)
+    state = {key: job.get(key) for key in ("id", "status", "started_at", "finished_at", "message", "start", "end")}
+    state.update(job["recent"])
+    if state["status"] == "starting":
+        state["status"] = "queued"
+    if state["status"] not in ("complete", "partial"):
+        state["can_fix"] = False
+    return state
+
+
+def targets(gaps):
+    names = {gap["dataset_id"] for gap in gaps}
+    if "daily_basic" in names:
+        names.update(("industry_peer_valuation", "index_ew_pe"))
+    if any(item["dataset_id"] == "fx_daily" and item["code"] in DXY_CODES for item in gaps):
+        names.add("usd_index_daily")
+    return [key for key in ORDER if key in names] + sorted(names - set(ORDER))
+
+
+def other_daily_gaps(store, profiles, start, end, now, cancelled):
+    """Use the existing market calendars for initialized daily tables outside the dashboard."""
+    sessions = {}
+    gaps = []
+    for key in sorted((MARKET_DAILY_TABLES & profiles.keys()) - set(ORDER)):
+        _check_cancelled(cancelled)
+        profile = profile_for_mode(profiles[key], "incremental")
+        try:
+            _, cutoff = incremental_date_range(profile, now)
+        except CollectionRangeError:
+            continue
+        first, last = max(start, _business_date(profile.get("history_start")) or start), min(end, cutoff)
+        if first > last:
+            continue
+        calendar, exchange = _calendar_for(key, profile["request"])
+        cache_key = (calendar, exchange)
+        if cache_key not in sessions:
+            sessions[cache_key] = store.calendar_sessions(start, end, exchange=exchange, dataset_id=calendar)
+        days = {day for day, opened in sessions[cache_key].items() if opened and first <= day <= last}
+        if not days:
+            continue
+        counts = store.daily_row_counts(key, first, last)
+        for day in sorted(days, reverse=True):
+            if not counts.get(day.isoformat()):
+                gaps.append({"dataset_id": key, "title": profile["title"], "date": day.isoformat(),
+                             "code": "", "reason": "交易日历确认开市，整日没有记录"})
+    return gaps
+
+
+def _identity(gap):
+    return gap["dataset_id"], gap["date"], gap["code"]
+
+
+def _steps(store, gaps, end):
+    """Don't widen disjoint days into a single range. Only include dependent calculations."""
+    grouped = defaultdict(set)
+    fx_days = set()
+    for gap in gaps:
+        key, stamp, code = _identity(gap)
+        if key not in ORDER and key not in MARKET_DAILY_TABLES:
+            raise ValueError("检测结果中存在未登记的数据集")
+        if key in BY_CODE and code not in BY_CODE[key]:
+            raise ValueError("缺口没有可用的标的代码")
+        day = date.fromisoformat(stamp + "-01" if key in MONTHLY else stamp)
+        grouped[key, day].add(code)
+        if key == "daily_basic":
+            grouped["index_ew_pe", day].add("")
+            grouped["industry_peer_valuation", day].add("")
+        if key == "fx_daily" and code in DXY_CODES:
+            fx_days.add(day)
+    # Restoring a missing day also changes the next complete day's prior close.
+    dxy_days = fx_days | {day for key, day in grouped if key == "usd_index_daily"}
+    if dxy_days:
+        existing = sorted({date.fromisoformat(row["_date"]) for row in store.scan_rows(
+            "usd_index_daily", ("trade_date",), start=min(dxy_days), end=end) if row["_date"]})
+        for day in dxy_days:
+            grouped["usd_index_daily", day].add("")
+            following = next((value for value in existing if value > day), None)
+            if following:
+                grouped["usd_index_daily", following].add("")
+    for key in targets(gaps):
+        for day in sorted(d for dataset, d in grouped if dataset == key):
+            last = day.replace(day=monthrange(day.year, day.month)[1]) if key in MONTHLY else day
+            yield Step(key, day, last, tuple(sorted(grouped[key, day] - {""})))
+
+
+def execute(store, profiles, job, *, approved, collect, update, cancelled, freshness, eligible, now):
+    from .dashboard_recent import inspect_recent
+
+    start, end = date.fromisoformat(job["start"]), date.fromisoformat(job["end"])
+    fixing = job["trigger"] == FIX
+    data = initial(fixing)
+
+    def publish(**changes):
+        data.update(changes)
+        update(data.copy())
+
+    def inspect(label, offset, weight):
+        def progress(completed, total, current):
+            pct = int(offset + weight * completed / (total + 2))
+            publish(current=f"{label} · {current}", completed=completed, total=total + 2, progress=pct)
+        gaps, warnings = inspect_recent(store, start=start, end=end, cancelled=cancelled, progress=progress)
+        _check_cancelled(cancelled)
+        publish(current=f"{label} · 已初始化的其他日频表", completed=max(0, data["total"] - 2))
+        gaps.extend(other_daily_gaps(store, eligible, start, end, now, cancelled))
+        gaps.sort(key=lambda gap: gap["date"], reverse=True)
+        return gaps, warnings
+
+    gaps, warnings = inspect("修复前复核" if fixing else "检测", 0, 15 if fixing else 95)
+    failed = []
+    if fixing:
+        allowed = {_identity(gap) for gap in approved}
+        pending = [gap for gap in gaps if _identity(gap) in allowed]
+        steps = list(_steps(store, pending, end))
+        revisions = {}
+        try:
+            for i, step in enumerate(steps):
+                _check_cancelled(cancelled)
+                key = step.dataset
+                publish(current=f'修复 · {profiles[key]["title"]} · {step.start}', completed=i, total=len(steps),
+                        progress=15 + int(65 * i / len(steps)))
+                # A previously successful historical partition may still have a missing row.
+                local = profiles
+                if key not in ORDER:
+                    local = {**profiles, key: profile_for_mode(profiles[key], "incremental")}
+                scoped, options = prepare_step(store, local, step, job["id"], cancelled, targeted=True)
+                result = collect(step, scoped, options)
+                if result["status"] != "complete":
+                    failed.append(f'{profiles[key]["title"]} {step.start} 未完成，请查看运行日志。')
+                if result["status"] in ("complete", "partial") and key in ORDER:
+                    span = revisions.setdefault(key, {"id": uuid4().hex, "start": step.start.isoformat()})
+                    span["end"] = step.end.isoformat()
+        finally:
+            notify_dashboard(store, revisions)
+        _check_cancelled(cancelled)
+        gaps, warnings = inspect("修复后复检", 80, 18)
+    publish(current="核对名录、名单和各表更新日期", progress=99, completed=max(0, data["total"] - 1))
+    report = freshness()
+    _check_cancelled(cancelled)
+    problems = len(gaps)
+    publish(current="复检完成" if fixing else "检测完成", progress=100, completed=data["total"], gaps=gaps,
+            issues=failed + warnings, check_id=job["id"], can_fix=bool(gaps), freshness=report)
+    if fixing:
+        msg = f"复检仍有 {problems} 处缺口。" if problems else "复检未发现可修复的近期缺口。"
+        if failed:
+            msg = f"有 {len(failed)} 个修复步骤未完成。" + msg
+        return ("partial" if problems or failed else "complete"), msg
+    return "complete", (f"发现 {problems} 处可修复缺口。" if problems else "未发现可修复的近期缺口。")

@@ -1121,6 +1121,24 @@ class Store:
         with self._read_connection() as conn:
             return conn.scalar(select(func.count()).select_from(table).where(*self._rows_between(table, start, end)))
 
+    def daily_row_counts(self, dataset_id, start, end):
+        """Group by the indexed source date. Normalize the small grouped result, not millions of rows."""
+        table = business_tables[dataset_id]
+        profile = table.info["profile"]
+        column = table.c[profile["date_field"]]
+        first, last = normalize_date(start), normalize_date(end)
+        query = select(column, func.count()).group_by(column)
+        candidates = indexed_date_filter(table, profile, first, last)
+        if candidates is not None:
+            query = query.where(candidates)
+        counts = defaultdict(int)
+        with self._read_connection() as conn:
+            for raw, count in conn.execute(query):
+                day = normalize_date(raw)
+                if first <= day <= last:
+                    counts[day] += count
+        return dict(counts)
+
     def delete_rows_between(self, dataset_id, start, end):
         """Delete business rows of a date range and keep ``dataset_counts`` in step. Revisions stay."""
         table = business_tables[dataset_id]
