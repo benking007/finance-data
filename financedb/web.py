@@ -142,6 +142,11 @@ class TableRefreshInput(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=128)
 
 
+class DashboardFixInput(BaseModel):
+    model_config = {"extra": "forbid"}
+    check_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
 class TableJobsInput(BaseModel):
     dataset_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1, max_length=2000)
 
@@ -963,6 +968,21 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         @app.post("/ops/jobs/history-backfill", status_code=202, include_in_schema=False)
         def ops_history_backfill(input_data: HistoryBackfillInput, request: Request):
             run_operation(editable_operations(request).start_history_backfill, **input_data.model_dump())
+            return ops_state(request)
+
+        @app.post("/ops/jobs/dashboard-repair", status_code=202, include_in_schema=False)
+        def ops_dashboard_repair(request: Request):
+            run_operation(editable_operations(request).start_dashboard_repair)
+            return ops_state(request)
+
+        @app.post("/ops/jobs/dashboard-check", status_code=202, include_in_schema=False)
+        def ops_dashboard_check(request: Request):
+            run_operation(editable_operations(request).start_dashboard_check)
+            return ops_state(request)
+
+        @app.post("/ops/jobs/dashboard-fix", status_code=202, include_in_schema=False)
+        def ops_dashboard_fix(input_data: DashboardFixInput, request: Request):
+            run_operation(editable_operations(request).start_dashboard_check, check_id=input_data.check_id)
             return ops_state(request)
 
         @app.get("/ops/freshness", include_in_schema=False)

@@ -3147,13 +3147,15 @@ def run_ingestion(
     dataset_gate: Callable[[str, Cancelled], ContextManager[tuple[str, str] | None]] | None = None,
     settings: Mapping[str, int] | None = None,
     dataset_codes: Mapping[str, Sequence[str]] | None = None,
+    history_selection: Mapping[str, Collection[tuple[date, str | None]]] | None = None,
 ) -> dict[str, Any]:
     """Run ready datasets by category and commit each dataset in plan order.
 
     ``dataset_gate`` wraps each table; it yields ``None`` to run it, or a ``(status, message)``
     pair to record that table without collecting it. ``settings`` is the resolved ``ops_settings``
     snapshot the job started with. ``dataset_codes`` limits the named history tables to those codes
-    while their dependencies still run in full.
+    while their dependencies still run in full. An internal history repair may further restrict
+    daily partitions to (date, code) pairs, using None for requests that cover an entire day.
     """
     settings = settings or ops_settings.resolve()
     if mode not in ("sample", "history", "incremental"):
@@ -3169,6 +3171,10 @@ def run_ingestion(
     dataset_codes = {key: list(dict.fromkeys(values)) for key, values in (dataset_codes or {}).items() if values}
     if dataset_codes and (mode != "history" or codes or recent_history):
         raise ValueError("按表指定代码仅支持指定日期范围的历史采集")
+    if history_selection and (mode != "history" or recent_history or any(
+            profiles[key]["request"]["strategy"] != "date"
+            or profiles[key]["request"].get("unit", "day") != "day" for key in history_selection)):
+        raise ValueError("指定交易日仅支持按日分片的历史任务")
     start_date = _date(start) if start else None
     end_date = _date(end) if end else None
     clock = datetime.now(SHANGHAI)
@@ -3472,19 +3478,24 @@ def run_ingestion(
                 planning_day = today
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):
                     planning_day = history_policy_today
+                selection = (history_selection or {}).get(dataset_id)
                 partitions = plan_partitions(
                     store, profile, mode=mode, today=planning_day,
                     start=None if (recent_history and dataset_id in CALENDAR_DATASETS
                                    or refresh_dataset and dataset_id != refresh_dataset) else start_date,
                     end=planning_end, codes=dataset_codes.get(dataset_id, unique_codes), current_time=clock.time(),
-                    universe=verified_universe, dated_universe=verified_date_universe, report_size=meter.set_planned,
-                    allow_range_probes=max_partitions is None,
+                    universe=verified_universe, dated_universe=verified_date_universe,
+                    report_size=meter.set_planned if selection is None else None,
+                    allow_range_probes=max_partitions is None and selection is None,
                 )
+                if selection is not None:
+                    partitions = [item for item in partitions if (item.start.date(), item.code) in selection]
+                    meter.set_planned(len(partitions))
                 planned, _ = runner.pull_all(partitions, table_fetch_workers(profile, workers, settings))
                 meter.planned = meter.completed + meter.skipped + meter.failed
                 if meter.failed:
                     meter.status = "partial" if meter.completed or meter.skipped or meter.rows else "failed"
-                elif planned or request.get("date_code_source"):
+                elif planned or request.get("date_code_source") or selection is not None:
                     meter.status = "complete"
                     if meter.retired_partitions and not meter.message:
                         meter.message = (f"{meter.retired_partitions} 个板块连续 {runner.retire_empty_days} 天"

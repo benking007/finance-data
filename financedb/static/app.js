@@ -34,6 +34,7 @@ const app = {
   historyTable: null,
   historyCoverageRequest: null,
   freshness: null,
+  freshnessCheckId: null,
   freshnessRequest: null,
   tableRefreshPending: new Set(),
   tableRefreshErrors: new Map(),
@@ -740,7 +741,7 @@ function incrementalJobs(state) {
 
 function collectionActive(state) {
   const jobs = state?.active_jobs ?? [collectionJob(state, "offline"), state?.history_backfill,
-    ...incrementalJobs(state), ...(state?.table_refresh_jobs || [])];
+    state?.dashboard_repair, state?.dashboard_check, ...incrementalJobs(state), ...(state?.table_refresh_jobs || [])];
   return jobs.some((job) => jobActive(job?.status));
 }
 
@@ -756,11 +757,11 @@ function dataAuditActive(audit) {
   return jobActive(audit?.status) || audit?.status === "repairing";
 }
 
-function collectionUnavailableReason(state) {
+function collectionUnavailableReason(state, needsToken = true) {
   if (app.config.demo) return "演示环境仅供查看。";
   if (state.target?.status === "needs_password") return "请在目标数据库中输入 MySQL 密码并连接。";
   if (!databaseReady(state)) return state.target?.error || "请先初始化或重新连接目标数据库。";
-  if (!state.has_token) return "请先在 Tushare 连接中填写 Token。";
+  if (needsToken && !state.has_token) return "请先在 Tushare 连接中填写 Token。";
   return "";
 }
 
@@ -770,7 +771,11 @@ function jobBlockedReason(state, lane, startBlocked) {
   if (lane === "backfill") {
     return jobActive(state.history_backfill?.status) ? "当前单表回刷结束后可启动。" : collectionUnavailableReason(state);
   }
-  if (lane === "table-refresh") return collectionUnavailableReason(state);
+  if (lane === "dashboard_repair" && jobActive(state.dashboard_check?.status)) return "近期数据检查任务结束后可启动。";
+  if (lane === "dashboard_check") {
+    return jobActive(state.dashboard_repair?.status) ? "一次性修复结束后可检测。" : collectionUnavailableReason(state, false);
+  }
+  if (lane === "table-refresh" || lane === "dashboard_repair") return collectionUnavailableReason(state);
   if (lane === "offline" && jobActive(collectionJob(state, lane)?.status)) return "当前离线任务结束后可启动。";
   if (lane && lane !== "offline") {
     const busy = startBlocked ?? incrementalJobs(state)
@@ -844,12 +849,15 @@ function resetForDatabaseTarget(state) {
   app.freshnessRequest?.abort();
   app.freshnessRequest = null;
   app.freshness = null;
+  app.freshnessCheckId = null;
   app.tableRefreshErrors.clear();
   renderFreshnessUnknown(null);
   renderFreshnessSnapshots(null);
   feedback("freshness-feedback");
   feedback("job-initialization-feedback");
   feedback("history-backfill-feedback");
+  feedback("dashboard-check-feedback");
+  feedback("dashboard-repair-feedback");
   void loadHistoryTableCoverage(state);
   element("table-schedule-rows").replaceChildren();
   app.tableScheduleRows.clear();
@@ -1228,6 +1236,93 @@ function submitDateReset(plan) {
     return `已删除 ${number.format(done.rows_deleted)} 行，重置 ${number.format(done.partitions_reset)} 个分片记录。`
       + "用同一日期点「启动回刷」即可重新采集。";
   }, "history-backfill-feedback").then(() => loadHistoryTableCoverage());
+}
+
+function renderDashboardTask(prefix, job) {
+  const field = name => element(`${prefix}-${name}`);
+  field("panel").hidden = !job;
+  if (!job) return;
+  const {status, current, completed, total, progress, issues = []} = job;
+  const active = jobActive(status);
+  const check = prefix === "dashboard-check";
+  const checking = check && job.mode !== "fix";
+  const label = status === "running" ? (checking ? "检测中" : "修复中") : jobLabel(status);
+  pill(field("state"), label, statusKind(status));
+  const stop = field("stop");
+  stop.textContent = checking ? "停止检测" : "停止修复";
+  stop.hidden = !active || app.config.demo;
+  stop.disabled = stop.hidden || !job.id || !["queued", "starting", "running"].includes(status);
+  field("report").hidden = status === "idle";
+  if (status === "idle") return;
+  field("current").textContent = active ? current : check && job.start ? `日线范围 ${dateRange(job)}` : "";
+  field("count").textContent = total ? `已完成 ${completed} / ${total} 步` : "";
+  field("progress").value = progress;
+  field("percent").textContent = `${progress}%`;
+  field("message").textContent = job.message || "";
+  field("issues").hidden = !issues.length;
+  const summary = check ? "待核实 · 不自动修复" : "查看核对提示";
+  field("summary").textContent = `${summary}（${issues.length} 条）`;
+  field("list").replaceChildren(...issues.map((item) => node("li", item)));
+  field("time").textContent = [
+    job.started_at && `开始于 ${displayTime(job.started_at)}`,
+    job.finished_at && `结束于 ${displayTime(job.finished_at)}`,
+  ].filter(Boolean).join(" · ");
+  const log = field("log");
+  log.hidden = !job.id;
+  log.onclick = () => showOpsLog({run_id: job.id});
+}
+
+let dashboardGapSignature = "";
+
+function renderDashboardCheck(state) {
+  const job = state.dashboard_check;
+  element("dashboard-integrity-panel").hidden = !job && !state.dashboard_repair;
+  renderDashboardTask("dashboard-check", job);
+  if (!job) return;
+  const active = jobActive(job.status);
+  const blocked = active ? "" : jobBlockedReason(state, "dashboard_check");
+  const start = element("dashboard-check-start");
+  start.hidden = active;
+  start.disabled = active || Boolean(blocked) || app.targetSubmitting;
+  start.textContent = job.status === "idle" ? "检测近期缺失" : "重新检测";
+  element("dashboard-check-blocked").textContent = blocked;
+
+  const gaps = ["complete", "partial"].includes(job.status) ? job.gaps || [] : [];
+  const table = element("dashboard-check-gaps");
+  table.hidden = !gaps.length;
+  const signature = JSON.stringify(gaps);
+  if (signature !== dashboardGapSignature) {
+    dashboardGapSignature = signature;
+    if (gaps.length) {
+      asTable(table, ["数据表", "数据日期", "标的或范围", "缺失原因"],
+        gaps.map(gap => [gap.title || gap.dataset_id, gap.date,
+          gap.code || (gap.date.length === 7 ? "当月" : "见缺失原因"), gap.reason]), "");
+    } else table.replaceChildren();
+  }
+  if (gaps.length || job.status === "complete") {
+    pill("dashboard-check-state", `确认缺失 ${number.format(gaps.length)} 处`,
+      gaps.length || job.issues?.length ? "warning" : "ok");
+  }
+  const fix = element("dashboard-check-fix");
+  const unavailable = !gaps.length || blocked ? "" : !job.can_fix || !job.check_id
+    ? "请重新检测后再修复。" : collectionUnavailableReason(state);
+  fix.hidden = !gaps.length;
+  fix.disabled = fix.hidden || Boolean(blocked || unavailable) || app.targetSubmitting;
+  element("dashboard-check-fix-blocked").textContent = unavailable;
+}
+
+function renderDashboardRepair(state) {
+  const job = state.dashboard_repair;
+  renderDashboardTask("dashboard-repair", job);
+  if (!job) return;
+  const action = {idle: "开始修复", failed: "重试修复", partial: "重试未完成步骤",
+    cancelled: "继续修复", interrupted: "继续修复"}[job.status];
+  const blocked = action ? jobBlockedReason(state, "dashboard_repair") : "";
+  const start = element("dashboard-repair-start");
+  start.hidden = !action;
+  start.disabled = !action || Boolean(blocked) || app.targetSubmitting;
+  start.textContent = action || "";
+  element("dashboard-repair-blocked").textContent = blocked;
 }
 
 function renderHistoryBackfill(state) {
@@ -1758,13 +1853,25 @@ function renderFreshnessSnapshots(report) {
       displayDate(row.expected_date)]));
 }
 
+function setFreshnessReport(report) {
+  app.freshness = report;
+  renderFreshnessUnknown(report);
+  renderFreshnessSnapshots(report);
+}
+
 function renderFreshness(state) {
+  const check = state?.dashboard_check;
+  // Import each report once. A later single-table refresh may already have newer results.
+  if (app.freshnessCheckId !== (check?.id || null)) {
+    app.freshnessCheckId = check?.id || null;
+    app.freshnessRequest?.abort();
+    app.freshnessRequest = null;
+    app.tableRefreshErrors.clear();
+    feedback("freshness-feedback");
+    setFreshnessReport(null);
+  }
+  if (!app.freshness && check?.freshness && !jobActive(check.status)) setFreshnessReport(check.freshness);
   const report = app.freshness;
-  const scanning = Boolean(app.freshnessRequest);
-  const scan = element("freshness-scan");
-  scan.disabled = !state || !databaseReady(state) || app.targetSubmitting || scanning;
-  scan.textContent = scanning ? "检测中…" : "检测新鲜度";
-  scan.title = state && !databaseReady(state) ? "请先连接目标数据库。" : "";
 
   const metrics = element("freshness-metrics");
   metrics.hidden = !report;
@@ -1781,7 +1888,11 @@ function renderFreshness(state) {
   }
   const target = element("freshness-results");
   target.hidden = !report && !rows.size;
+  element("freshness-report").hidden = target.hidden;
   if (target.hidden) return;
+  element("freshness-summary").textContent = report
+    ? `最新入库日期与名录同步 · ${number.format(report.stale_tables.length)} 张表待刷新`
+    : "最新入库日期与名录同步 · 正在刷新";
 
   const focusedDataset = document.activeElement?.dataset?.tableRefresh;
   let focusedButton;
@@ -1821,7 +1932,7 @@ function renderFreshness(state) {
     refresh.addEventListener("click", () => void startTableRefresh(id));
     if (focusedDataset === id) focusedButton = refresh;
     return [freshnessTableName(row), ...freshnessDates(row), row.reason || "—", progress, refresh];
-  }), report?.checked ? "本次检测未发现需要刷新的数据表。" : "暂无可判断新鲜度的已初始化数据表。");
+  }), report?.checked ? "本次检测未发现需要刷新的数据表。" : "暂时无法判断已初始化的数据表是否需要刷新。");
   if (focusedButton && !focusedButton.disabled) focusedButton.focus({preventScroll: true});
 }
 
@@ -1835,11 +1946,7 @@ async function loadFreshness() {
   renderFreshness(state);
   try {
     const report = await request("/ops/freshness", {signal: controller.signal});
-    if (!controller.signal.aborted) {
-      app.freshness = report;
-      renderFreshnessUnknown(report);
-      renderFreshnessSnapshots(report);
-    }
+    if (!controller.signal.aborted) setFreshnessReport(report);
   } catch (error) {
     if (!controller.signal.aborted) feedback("freshness-feedback", error.message, true);
   } finally {
@@ -2089,6 +2196,9 @@ function renderRetiredDatasets(state) {
 }
 
 function jobHistoryTitle(entry) {
+  if (entry.trigger === "dashboard_check") return "数据完整性检测";
+  if (entry.trigger === "dashboard_fix") return "近期数据缺口修复";
+  if (entry.trigger === "dashboard_repair") return "行情看板数据修复";
   if (entry.trigger === "table_refresh") return `单表刷新 · ${entry.title || entry.dataset_id}`;
   if (entry.trigger === "table_schedule" || entry.trigger === "table_manual") {
     const targets = Object.keys(entry.table_targets || {});
@@ -2455,6 +2565,8 @@ function renderOperations(state) {
   for (const control of document.querySelectorAll("#token-form input, #token-form button[type=submit]")) {
     control.disabled = app.config.demo || jobRunning || auditsRunning;
   }
+  renderDashboardCheck(state);
+  renderDashboardRepair(state);
   renderRealtime(state);
   renderDataAudit(state);
   renderCodeMigration(state);
@@ -2787,7 +2899,6 @@ element("table-schedule-confirm").addEventListener("close", () => {
   if (dialog.returnValue === "confirm" && dialog.datasetIds?.length) void submitTableBatch(dialog.datasetIds);
   dialog.datasetIds = null;
 });
-element("freshness-scan").addEventListener("click", loadFreshness);
 element("history-backfill-retry").addEventListener("click", loadHistoryDatasets);
 element("search").addEventListener("input", renderList);
 element("category").addEventListener("change", () => {
@@ -2923,6 +3034,24 @@ element("job-initialization-submit").addEventListener("click", async () => {
   await performOperation("/ops/full-history/initialized-categories", "PUT", {categories},
     `已标记 ${categories.join("、")}，后续全库离线将跳过这些分类。`, "job-initialization-feedback");
 });
+function bindDashboardAction(id, render, submit) {
+  const button = element(id);
+  button.addEventListener("click", async () => {
+    if (button.disabled || app.opsBusy) return;
+    button.disabled = true;
+    if (!await submit()) render(app.ops);
+  });
+}
+bindDashboardAction("dashboard-check-start", renderDashboardCheck, () =>
+  performOperation("/ops/jobs/dashboard-check", "POST", undefined, "", "dashboard-check-feedback"));
+bindDashboardAction("dashboard-check-fix", renderDashboardCheck, () =>
+  performOperation("/ops/jobs/dashboard-fix", "POST", {check_id: app.ops.dashboard_check.check_id}, "", "dashboard-check-feedback"));
+bindDashboardAction("dashboard-check-stop", renderDashboardCheck, () =>
+  stopCollection(app.ops.dashboard_check, "", "dashboard-check-feedback"));
+bindDashboardAction("dashboard-repair-start", renderDashboardRepair, () =>
+  performOperation("/ops/jobs/dashboard-repair", "POST", undefined, "", "dashboard-repair-feedback"));
+bindDashboardAction("dashboard-repair-stop", renderDashboardRepair, () =>
+  stopCollection(app.ops.dashboard_repair, "", "dashboard-repair-feedback"));
 element("history-backfill-start").addEventListener("input", updateHistoryBackfillControls);
 element("history-backfill-end").addEventListener("input", updateHistoryBackfillControls);
 element("history-backfill-codes").addEventListener("input", updateHistoryBackfillControls);

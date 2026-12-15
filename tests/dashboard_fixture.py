@@ -129,9 +129,14 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
                           for year, month in months])
         peers = []
         for index, (code, name, count) in enumerate(INDUSTRIES):
-            for day, value in walk(20 + index, 15 + 6 * index, days, 0.0001, 0.01):
+            aggregate = walk(80 + index, 12 + 3 * index, days, 0.00005, 0.009)
+            for (day, value), (_, multiple) in zip(walk(20 + index, 15 + 6 * index, days, 0.0001, 0.01),
+                                                   aggregate, strict=True):
                 peers.append({"trade_date": compact(day), "level": "L1", "ind_code": code, "ind_name": name,
-                              "n_members": count, "pe_median": f"{value:.2f}"})
+                              "n_constituents": count + 2, "n_members": count, "pe_count": count - 4,
+                              "pe_ttm_aggregate": f"{multiple:.4f}", "pe_ttm_valid_count": count - 5,
+                              "pe_median": f"{value:.2f}", "pb_aggregate": f"{25 / value:.4f}",
+                              "pb_valid_count": count - 1})
         for day in days[-5:]:
             peers.append({"trade_date": compact(day), "level": "L2", "ind_code": "801081.SI", "ind_name": "半导体",
                           "n_members": 150, "pe_median": "60"})

@@ -17,11 +17,11 @@
     if (p < 90) return ['偏暖', '#F5A623'];
     return ['炙热', '#EF4444'];
   }
-  function donut(pct, color) {
+  function donut(pct, color, digits = 0) {
     const r = 22, c = 2 * Math.PI * r, v = Math.max(0, Math.min(100, pct || 0));
     return `<svg class="donut" viewBox="0 0 54 54" aria-hidden="true"><circle cx="27" cy="27" r="${r}" fill="none" stroke="#EEF0F3" stroke-width="5"/>
       <circle cx="27" cy="27" r="${r}" fill="none" stroke="${color}" stroke-width="5" stroke-linecap="round" stroke-dasharray="${(c * v / 100).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 27 27)"/>
-      <text x="27" y="31" text-anchor="middle" font-size="11" font-weight="700" fill="#14171F">${num(pct) ? Math.round(pct) + '%' : '—'}</text></svg>`;
+      <text x="27" y="31" text-anchor="middle" font-size="${digits ? 10 : 11}" font-weight="700" fill="#14171F">${num(pct) ? pct.toFixed(pct === 100 ? 0 : digits) + '%' : '—'}</text></svg>`;
   }
   const band = (p) => { const [label, color] = bandOf(p); return `<span class="band" style="background:${color}">${label}</span>`; };
   const pill = (v) => `<span class="pill ${chgCls(v)}">${fmtChg(v)}</span>`;
@@ -70,7 +70,7 @@
 
   function portAsset() {
     const P = DATA && DATA.portfolio;
-    if (!P || !P.stats) return null;
+    if (!P?.stats || P.members?.length !== 7) return null;
     const s = P.stats;
     return { id: '__port', name: '组合', sub: '债50% + 6资产等权', price: s.nav, dp: 2, unit: '净值', date: s.date,
       chgPct: s.chg, spark: P.nav, sparkD: P.d, trend: { r12m: s.r12m }, stats: s };
@@ -85,12 +85,14 @@
         <div><div class="arow-name">${esc(a.name)}${fire}</div><div class="arow-sub">${esc(a.sub || a.unit || '')}</div></div>
         <div class="arow-quote">${quoteFields('arow', 'arow-chg')}</div></button>`;
     };
-    return (pa ? row(pa) : '') + DATA.assets.map(row).join('') + '<div class="alist-foot">点击切换 · 🔥 = 最近日线领涨</div>';
+    const note = pa ? '' : '<div class="portfolio-note" role="status">组合暂停更新 · 七项资产的共同日线不足</div>';
+    return note + '<div class="alist-options">' + (pa ? row(pa) : '') + DATA.assets.map(row).join('') +
+      '</div><div class="alist-foot">点击切换 · 🔥 = 最近日线领涨</div>';
   }
 
   function portSeries(a) {
     const P = DATA.portfolio;
-    if (!P || !P.d || !a.sparkD) return null;
+    if (!portAsset() || !P.d || !a.sparkD) return null;
     const map = {};
     P.d.forEach((d, i) => { map[d] = P.nav[i]; });
     const pv = a.sparkD.map((d) => (map[d] != null ? map[d] : null));
@@ -145,10 +147,9 @@
          <span class="chip">最大回撤<b>${show(a.stats.maxDD, '%')}</b></span><span class="chip">再平衡<b>每日</b></span>`
       : `<span class="chip">${esc((a.pos && a.pos.window) || '')}位置分位<b>${show(a.pos && a.pos.pct, '%')}</b></span><span class="chip">波动率(20日年化)<b>${show(a.vol && a.vol.ann20, '%')}</b></span>
          <span class="chip">近12月涨幅<b>${fmtChg(a.trend && a.trend.r12m)}</b></span><span class="chip">距52周高点<b>${show(a.pos && a.pos.fromHigh52w, '%')}</b></span>`;
-    const members = a.id === '__port' && DATA.portfolio.members.length < 7 ? `<div class="sub">当前组合只含：${esc(DATA.portfolio.members.join('、'))}</div>` : '';
-    return head + `<div class="chips"><span class="chip">日线指标 · ${esc(a.date)}</span>${chips}</div>${members}
+    return head + `<div class="chips"><span class="chip">日线指标 · ${esc(a.date)}</span>${chips}</div>
       <div class="legend"><span><i style="background:${a.id === '__port' ? '#4861F2' : ((a.trend && a.trend.r12m) || 0) > 0 ? '#E5484D' : '#12A56A'}"></i>${esc(a.id === '__port' ? '组合净值' : a.name)}</span>
-        ${a.id === '__port' ? '' : '<span><i style="background:#4861F2"></i>组合（债50% + 其余等权）</span>'}<span>虚线＝起点</span></div>
+        ${a.id === '__port' || !portAsset() ? '' : '<span><i style="background:#4861F2"></i>组合（债50% + 其余等权）</span>'}<span>虚线＝起点</span></div>
       <div class="achart"></div><div class="achart-x"></div>`;
   }
 
@@ -375,19 +376,107 @@
   }
 
   /* ============ 行业 ============ */
-  function industryCard(it) {
-    const [, color] = bandOf(it.pct);
-    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(it.name)} <span class="sub">${esc(it.count)}只</span></span>${band(it.pct)}</div>
-      <div class="mcard-main"><div><div class="big">${show(it.pe)}<small>倍</small></div><div class="sub">PE-TTM 中位数 · 申万一级 · 成分股自算</div></div>${donut(it.pct, color)}</div>
-      <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(it.window)}分位</span><span class="mrow-val">${show(it.pct, '%')}</span></div></div>
-      <div class="mcard-foot"><span>industry_peer_valuation</span><span>${esc(it.date)}</span></div></div>`;
+  let industryWindow = '10y', industryData = null;
+  const industryLabels = { pe: '整体法 PE-TTM', median: 'PE-TTM 中位数', pb: '整体法 PB' };
+  const industryPct = (p) => num(p) ? p.toFixed(1) + '%' : '—';
+  const industryRange = (m) => m.start && m.end
+    ? `${esc(m.start)} 至 ${esc(m.end)} · ${show(m.days)} 天` : '暂无有效区间';
+
+  function industryRow(item, asOf) {
+    const windowData = item.windows?.[industryWindow];
+    const sameDay = asOf && item.date === asOf;
+    function metric(key) {
+      const m = windowData?.[key];
+      if (!sameDay || !m || (num(m.value) && m.end !== asOf)) {
+        return { reason: m?.reason || '估值日缺少数据' };
+      }
+      const valid = num(m.value) && m.value > 0;
+      const ranked = valid && !m.reason && num(m.pct) && m.pct >= 0 && m.pct <= 100;
+      return { ...m, value: valid ? m.value : null, pct: ranked ? m.pct : null,
+        reason: m.reason || (ranked ? null : valid ? '分位暂不可用' : '估值日缺少数据') };
+    }
+    return { ...item, pe: metric('pe'), median: metric('median'), pb: metric('pb'),
+      count: sameDay ? item.count : null, constituents: sameDay ? item.constituents : null };
   }
+
+  function industryCard(row, rank, expanded) {
+    const { pe } = row;
+    const [label, color] = bandOf(pe.pct);
+    const mark = rank ? `<span class="industry-band" style="--tone:${color}">${label}</span>`
+      : '<span class="pending-tag">未入榜</span>';
+    const note = (m) => m.reason ? `<div class="industry-note">${esc(m.reason)}</div>` : '';
+    const other = (key) => `<div class="industry-values"><span>${industryLabels[key]}</span>
+      <b>${fmtPrice(row[key].value, 2)}</b><b>${industryPct(row[key].pct)}</b></div>${note(row[key])}`;
+    const detail = Object.keys(industryLabels).map((key) => `<div class="mrow">
+      <span>${industryLabels[key]}</span><b>${show(row[key].count, ' 家')}</b></div>
+      <div class="industry-range">${industryRange(row[key])}</div>`).join('');
+    return `<article class="mcard industry-card" data-code="${esc(row.code)}">
+      <div class="mcard-title"><h3>${rank ? `<span class="industry-rank">${rank}</span>` : ''}${esc(row.name)}</h3>${mark}</div>
+      <div class="mcard-main"><div>
+        <div class="big">${fmtPrice(pe.value, 2)}<small>倍</small></div>
+        <div class="industry-caption">整体法 PE-TTM</div>
+      </div><div class="industry-gauge" role="img" aria-label="整体法 PE-TTM 历史分位 ${industryPct(pe.pct)}">
+        ${donut(pe.pct, color, 1)}<span>历史分位</span>
+      </div></div>
+      ${note(pe)}<div class="industry-range">${industryRange(pe)}</div>
+      <div class="mrows">
+        <div class="industry-values industry-caption"><span>辅助指标</span><span>倍数</span><span>分位</span></div>
+        ${other('median')}${other('pb')}
+      </div>
+      <details class="industry-sample"${expanded.has(row.code) ? ' open' : ''}>
+        <summary>在册 ${show(row.constituents)} · 当日匹配 ${show(row.count)} · PE 有效 ${show(pe.count)} 家</summary>
+        ${detail}
+      </details>
+    </article>`;
+  }
+
+  function industryLeaders(ranked) {
+    // Keep ties together and never show an industry in both groups.
+    let size = Math.min(3, Math.floor(ranked.length / 2));
+    while (size && ranked[size - 1].pe.pct === ranked.at(-size).pe.pct) size--;
+    if (!size) return '';
+    const names = (rows) => rows.map((row) => esc(row.name)).join('、');
+    const high = ranked.filter((row) => row.pe.pct >= ranked[size - 1].pe.pct);
+    const low = ranked.filter((row) => row.pe.pct <= ranked.at(-size).pe.pct).reverse();
+    return `<div class="industry-leaders"><div><b>分位较高</b>${names(high)}</div>
+      <div><b>分位较低</b>${names(low)}</div></div>`;
+  }
+
+  function renderIndustry(box) {
+    const d = industryData;
+    $('#industry-date').textContent = d?.asOf ? '估值日 ' + d.asOf : '暂无估值日';
+    if (!d?.items?.length) {
+      box.innerHTML = `<div class="placeholder">${esc(d?.reason || '行业估值暂无数据')}</div>`;
+      return;
+    }
+    const rows = d.items.map((item) => industryRow(item, d.asOf));
+    const ranked = rows.filter((row) => num(row.pe.pct)).sort((a, b) => b.pe.pct - a.pe.pct);
+    const missing = rows.filter((row) => !num(row.pe.pct));
+    const expanded = new Set([...document.querySelectorAll('.industry-sample[open]')]
+      .map((panel) => panel.closest('article').dataset.code));
+    let rank = 0;
+    const cards = ranked.map((row, i) => {
+      if (row.pe.pct !== ranked[i - 1]?.pe.pct) rank = i + 1;
+      return industryCard(row, rank, expanded);
+    });
+    const skipped = missing.length ? `<h3 class="industry-skipped">未入榜 · ${missing.length} 个行业</h3>
+      <div class="grid">${missing.map((row) => industryCard(row, null, expanded)).join('')}</div>` : '';
+    box.innerHTML = `<div class="section-sub" role="status">${ranked.length} / ${rows.length} 个行业参与排名</div>
+      ${d.reason ? `<div class="industry-note">${esc(d.reason)}</div>` : ''}
+      ${industryLeaders(ranked)}<div class="grid">${cards.join('')}</div>${skipped}`;
+  }
+
+  const windowButtons = document.querySelectorAll('.industry-windows button');
+  windowButtons.forEach((btn) => {
+    btn.onclick = () => {
+      industryWindow = btn.dataset.window;
+      windowButtons.forEach((other) => other.setAttribute('aria-pressed', String(btn === other)));
+      if (industryData) renderIndustry($('#industry-results'));
+    };
+  });
   async function loadIndustry(box) {
-    const d = await getJSON('/api/industry');
-    if (!d.items || !d.items.length) { box.innerHTML = `<div class="placeholder">${esc(d.reason || '行业估值暂无数据')}</div>`; return; }
-    const hot = d.items.slice(0, 3).map((i) => i.name).join('、'), cold = d.items.slice(-3).map((i) => i.name).join('、');
-    box.innerHTML = `<div class="section-sub">${esc(d.method)} · 按分位从高到低 · 数据期 ${esc(d.asOf)}<br>分位最高：${esc(hot)} ｜ 分位最低：${esc(cold)}</div>
-      <div class="grid">${d.items.map(industryCard).join('')}</div>`;
+    industryData = await getJSON('/api/industry');
+    renderIndustry(box);
   }
 
   /* ============ 资金流向 ============ */
@@ -449,12 +538,24 @@
   /* ============ 标签页 ============ */
   const loaders = { macro: loadMacro, industry: loadIndustry, flow: loadFlow };
   const loaded = {};
+  const pending = new Set();
   let current = 'market', flowTimer = null;
   async function load(key) {
-    const box = document.getElementById('view-' + key);
+    if (pending.has(key)) return;
+    pending.add(key);
+    const box = key === 'industry' ? $('#industry-results') : document.getElementById('view-' + key);
     if (!loaded[key]) box.innerHTML = '<div class="placeholder">正在加载…</div>';
-    try { await loaders[key](box); loaded[key] = true; } catch (e) {
+    try {
+      await loaders[key](box);
+      loaded[key] = true;
+    } catch (e) {
+      if (key === 'industry') {
+        industryData = null;
+        $('#industry-date').textContent = '数据未就绪';
+      }
       box.innerHTML = `<div class="err">数据加载失败（${esc(e.message)}），请稍后刷新重试。</div>`;
+    } finally {
+      pending.delete(key);
     }
   }
   function switchView(key) {
@@ -462,7 +563,9 @@
     syncFeed();
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === key));
     ['market', 'macro', 'industry', 'flow'].forEach((v) => { document.getElementById('view-' + v).hidden = v !== key; });
-    if (key !== 'market' && !loaded[key]) load(key);
+    $('.top-meta').hidden = key === 'industry';
+    $('#industry-date').hidden = key !== 'industry';
+    if (key !== 'market' && (!loaded[key] || key === 'industry')) load(key);
     if (key === 'flow' && !flowTimer) flowTimer = setInterval(() => { if (current === 'flow') load('flow'); }, 60000);
     window.scrollTo({ top: 0 });
   }
@@ -473,10 +576,13 @@
     if (current === 'market' && !document.hidden) feed.start();
     else feed.stop();
   }
-  document.addEventListener('visibilitychange', syncFeed);
+  function refreshIndustry() {
+    if (current === 'industry' && !document.hidden) load('industry');
+  }
+  document.addEventListener('visibilitychange', () => { syncFeed(); refreshIndustry(); });
   window.addEventListener('pagehide', feed.stop);
-  window.addEventListener('pageshow', syncFeed);
+  window.addEventListener('pageshow', () => { syncFeed(); refreshIndustry(); });
   loadMarket();
   syncFeed();
-  setInterval(loadMarket, 10 * 60000);
+  setInterval(() => { refreshIndustry(); return loadMarket(); }, 10 * 60000);
 })();

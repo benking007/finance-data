@@ -182,6 +182,20 @@ tr:nth-child(even) td { background: #f9fbff; }
 .history-backfill-report { margin-top: 1rem; border-top: 1px solid var(--faint); }
 .history-backfill-report .ops-kv { margin-top: .75rem; }
 #history-backfill-message:not(:empty), #job-message:not(:empty) { margin-top: .35rem; }
+.dashboard-task { margin-bottom: 1rem; overflow-wrap: anywhere; }
+.dashboard-task .schedule-card-actions { flex-wrap: wrap; }
+.dashboard-task-blocked:not(:empty) { margin-top: .4rem; }
+.dashboard-task-line { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .85rem; margin-top: .75rem; }
+.dashboard-task-count, .dashboard-task-line .button, .dashboard-task-line .primary { margin-left: auto; }
+.dashboard-task .overall-progress { margin-top: .35rem; }
+.dashboard-task .freshness-details:has(ul) summary, .dashboard-task ul { color: #98531c; }
+.dashboard-task ul { margin: .45rem 0 0; padding-left: 1.35rem; max-height: 12rem; overflow: auto; }
+.dashboard-subsection { border-top: 1px solid var(--faint); margin: 0 1.15rem; padding: .95rem 0; }
+.dashboard-subheader { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; }
+.dashboard-subsection h3, #freshness-summary { font-size: 1rem; font-weight: 650; }
+#freshness-summary { cursor: pointer; }
+.dashboard-subsection > p.fine:first-of-type { margin-top: .35rem; }
+#dashboard-check-gaps td:first-child, #dashboard-check-gaps td:nth-child(3) { white-space: normal; min-width: 8rem; }
 .freshness-panel { margin-bottom: 1rem; }
 .freshness-results { max-height: 28rem; margin-top: .75rem; border: 1px solid var(--faint); border-radius: .62rem; }
 .freshness-results th { position: sticky; top: 0; z-index: 1; }
@@ -354,6 +368,15 @@ tr:nth-child(even) td { background: #f9fbff; }
   .table-schedule-filter label { flex: 1 1 10rem; }
   .table-schedule-filter p { margin-left: 0; }
   .ops-card-header, .ops-card-body, .schedule-card-header, .schedule-card-body, .token-strip { padding-left: .85rem; padding-right: .85rem; }
+  .dashboard-subsection { margin: 0 .85rem; }
+  #dashboard-check-gaps table, #dashboard-check-gaps tbody { display: block; }
+  #dashboard-check-gaps thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #dashboard-check-gaps tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(6rem, 36%); gap: .18rem .5rem; padding: .6rem; }
+  #dashboard-check-gaps tbody tr + tr { border-top: 1px solid var(--faint); }
+  #operations-view #dashboard-check-gaps td { min-width: 0; padding: 0; border: 0; white-space: normal; }
+  #dashboard-check-gaps td:first-child { font-weight: 650; }
+  #dashboard-check-gaps td:nth-child(2), #dashboard-check-gaps td:nth-child(3) { text-align: right; color: var(--muted); }
+  #dashboard-check-gaps td:nth-child(3) { grid-column: 2; grid-row: 2; }
   #token-form { width: 100%; }
   #token-form label { flex: 1 1 13rem; }
   .job-stages td:first-child { min-width: 6rem; }

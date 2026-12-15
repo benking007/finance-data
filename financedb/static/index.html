@@ -222,27 +222,94 @@
         </div>
       </section>
 
-      <section class="panel freshness-panel" aria-labelledby="freshness-heading">
-        <div class="ops-card-header">
-          <h2 id="freshness-heading">新鲜度检测</h2>
-          <div class="schedule-card-actions">
-            <button class="primary" id="freshness-scan" type="button" disabled>检测新鲜度</button>
+      <section class="panel dashboard-task" id="dashboard-integrity-panel" aria-labelledby="dashboard-check-heading" hidden>
+        <div id="dashboard-check-panel" hidden>
+          <div class="ops-card-header">
+            <h2 id="dashboard-check-heading">数据完整性检测</h2>
+            <div class="schedule-card-actions">
+              <span id="dashboard-check-state" class="state-pill" role="status">待开始</span>
+              <button class="primary" id="dashboard-check-start" type="button" disabled>检测近期缺失</button>
+            </div>
+          </div>
+          <div class="ops-card-body">
+            <p class="muted fine">日频检查截至昨日的 30 个自然日，月频检查最近 6 个已结束的月份。检测不会修改业务数据，修复后自动复检。</p>
+            <p class="muted fine">看板关键指标按标的或期限核对。其他已初始化且有交易日历的日频表只查整日缺失。</p>
+            <p id="dashboard-check-blocked" class="dashboard-task-blocked muted fine"></p>
+            <div id="dashboard-check-report" hidden>
+              <div class="dashboard-task-line">
+                <strong id="dashboard-check-current"></strong>
+                <span id="dashboard-check-count" class="dashboard-task-count muted fine"></span>
+              </div>
+              <div class="overall-progress">
+                <progress id="dashboard-check-progress" max="100" value="0" aria-label="近期数据检测与修复进度"></progress>
+                <output id="dashboard-check-percent" for="dashboard-check-progress">0%</output>
+              </div>
+              <p id="dashboard-check-message" class="fine"></p>
+              <div id="dashboard-check-gaps" class="table-scroller audit-results" tabindex="0" aria-label="近期数据缺口" hidden></div>
+              <details id="dashboard-check-issues" class="freshness-details" hidden>
+                <summary id="dashboard-check-summary"></summary>
+                <ul id="dashboard-check-list" class="fine"></ul>
+              </details>
+              <div class="dashboard-task-line">
+                <span id="dashboard-check-time" class="muted fine"></span>
+                <button class="link-button" id="dashboard-check-log" type="button" hidden>查看本次运行日志</button>
+                <button class="button" id="dashboard-check-stop" type="button" hidden disabled>停止检测</button>
+                <button class="primary" id="dashboard-check-fix" type="button" hidden disabled>修复已检测缺口</button>
+              </div>
+              <p id="dashboard-check-fix-blocked" class="dashboard-task-blocked muted fine"></p>
+            </div>
+            <p id="dashboard-check-feedback" class="feedback" role="status"></p>
           </div>
         </div>
-        <div class="ops-card-body">
-          <p class="muted fine">当前名录和名单可直接同步。已初始化的历史日频表按应入库的交易日检测。</p>
+
+        <details id="freshness-report" class="dashboard-subsection" hidden>
+          <summary id="freshness-summary">最新入库日期与名录同步</summary>
+          <p class="muted fine">这里只检查已入库的最新业务日期和名录同步状态，不计入上方缺口数。可逐表刷新或同步名单。</p>
           <p id="freshness-feedback" class="feedback" role="status"></p>
           <dl id="freshness-metrics" class="ops-kv" hidden></dl>
-          <div id="freshness-results" class="table-scroller freshness-results" tabindex="0" aria-label="数据新鲜度检测结果" hidden></div>
+          <div id="freshness-results" class="table-scroller freshness-results" tabindex="0" aria-label="各表更新检查结果" hidden></div>
           <details id="freshness-snapshots" class="freshness-details" hidden>
             <summary id="freshness-snapshots-summary">已同步名录和名单</summary>
             <div id="freshness-snapshot-results" class="table-scroller freshness-results" tabindex="0" aria-label="已同步名录和名单明细"></div>
           </details>
           <details id="freshness-unknown" class="freshness-details" hidden>
             <summary id="freshness-unknown-summary">暂无法判断</summary>
-            <div id="freshness-unknown-results" class="table-scroller freshness-results" tabindex="0" aria-label="暂无法判断新鲜度的数据表"></div>
+            <div id="freshness-unknown-results" class="table-scroller freshness-results" tabindex="0" aria-label="暂无法判断是否需要更新的数据表"></div>
           </details>
-        </div>
+        </details>
+
+        <section class="dashboard-subsection" id="dashboard-repair-panel" aria-labelledby="dashboard-repair-heading" hidden>
+          <div class="dashboard-subheader">
+            <h3 id="dashboard-repair-heading">行情看板数据修复 · 一次性</h3>
+            <div class="schedule-card-actions">
+              <span id="dashboard-repair-state" class="state-pill" role="status">待开始</span>
+              <button class="button" id="dashboard-repair-start" type="button" disabled>开始修复</button>
+            </div>
+          </div>
+          <p class="muted fine">补采近 5 年的资产日线、近期宏观数据和板块资金流，重算指数和行业估值。完成后通知看板刷新。</p>
+          <p id="dashboard-repair-blocked" class="dashboard-task-blocked muted fine"></p>
+          <div id="dashboard-repair-report" hidden>
+            <div class="dashboard-task-line">
+              <strong id="dashboard-repair-current"></strong>
+              <span id="dashboard-repair-count" class="dashboard-task-count muted fine"></span>
+            </div>
+            <div class="overall-progress">
+              <progress id="dashboard-repair-progress" max="100" value="0" aria-label="行情看板数据修复进度"></progress>
+              <output id="dashboard-repair-percent" for="dashboard-repair-progress">0%</output>
+            </div>
+            <p id="dashboard-repair-message" class="fine"></p>
+            <details id="dashboard-repair-issues" class="freshness-details" hidden>
+              <summary id="dashboard-repair-summary"></summary>
+              <ul id="dashboard-repair-list" class="fine"></ul>
+            </details>
+            <div class="dashboard-task-line">
+              <span id="dashboard-repair-time" class="muted fine"></span>
+              <button class="link-button" id="dashboard-repair-log" type="button" hidden>查看本次运行日志</button>
+              <button class="button" id="dashboard-repair-stop" type="button" hidden disabled>停止修复</button>
+            </div>
+          </div>
+          <p id="dashboard-repair-feedback" class="feedback" role="status"></p>
+        </section>
       </section>
 
       <section class="panel data-audit-panel" aria-labelledby="data-audit-heading">
@@ -474,7 +541,7 @@
             <h2 id="ops-log-heading">运行日志</h2>
             <span id="ops-log-state" class="state-pill">待加载</span>
           </div>
-          <p class="muted fine">采集、回刷、增量、实时、新鲜度和走查的每一步都记在这里，保留 7 天。时间为北京时间。</p>
+          <p class="muted fine">这里记录采集、回刷、增量、实时同步、完整性检测和走查的进度，保留 7 天。时间为北京时间。</p>
           <div id="ops-alerts" class="ops-alerts" hidden>
             <div class="ops-alerts-header">
               <h3>待确认的告警</h3>
@@ -509,7 +576,7 @@
                 <option value="request">上游请求</option>
                 <option value="realtime">实时</option>
                 <option value="schedule">定时计划</option>
-                <option value="freshness">新鲜度</option>
+                <option value="freshness">更新日期与名录</option>
                 <option value="audit">走查补齐</option>
                 <option value="target">目标库</option>
                 <option value="config">参数配置</option>

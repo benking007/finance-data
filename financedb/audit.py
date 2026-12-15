@@ -191,7 +191,7 @@ def repair_category(store, profiles, plan, *, client, cancelled, notify):
             progress["skipped"] += 1
             progress["processed"] += 1
             reason = ("请在按表增量刷新完整快照" if profile.get("replace_snapshot") else
-                      "请通过新鲜度检测同步完整名单" if current_membership else "已停止离线采集")
+                      "请在数据完整性检测中同步完整名单" if current_membership else "已停止离线采集")
             progress["message"] = f"{dataset_id} · {reason}"
             notify(progress.copy())
             continue

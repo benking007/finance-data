@@ -3,12 +3,38 @@
 from sqlalchemy import Integer, MetaData, Text, inspect
 from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.schema import CreateColumn, CreateIndex, CreateTable
 
 from .business_tables import business_tables
 
 
 LEGACY_DATASET_FIELDS = {"fut_tick": ("source_sha256", "source_row")}
+INDUSTRY_VALUATION = "industry_peer_valuation"
+INDUSTRY_ADDITIONS = ("n_constituents", "pe_ttm_aggregate", "pe_ttm_valid_count", "pb_aggregate", "pb_valid_count")
+
+
+def ensure_industry_valuation_columns(conn, existing):
+    """Append nullable metrics without rebuilding the table or changing earlier observations."""
+    if INDUSTRY_VALUATION not in existing:
+        return
+    table = business_tables[INDUSTRY_VALUATION]
+    actual = {column["name"].lower() for column in inspect(conn).get_columns(table.name)}
+    missing = [field for field in INDUSTRY_ADDITIONS if field not in actual]
+    if not missing:
+        return
+    if set(table.c.keys()) - actual - set(INDUSTRY_ADDITIONS) or any(
+            name not in table.c and not name.startswith("_") for name in actual):
+        raise RuntimeError("业务表 industry_peer_valuation 与旧版行业估值表结构不符，未新增估值列")
+    name = conn.dialect.identifier_preparer.quote_identifier(table.name)
+    clauses = [f"ADD COLUMN {CreateColumn(table.c[field]).compile(dialect=conn.dialect)}" for field in missing]
+    if conn.dialect.name == "sqlite":
+        # sqlite3 may defer BEGIN until DML. Keep all five additions atomic.
+        if not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        for clause in clauses:
+            conn.exec_driver_sql(f"ALTER TABLE {name} {clause}")
+    else:
+        conn.exec_driver_sql(f"ALTER TABLE {name} {', '.join(clauses)}")
 
 
 class FactorValueStorageMismatch(RuntimeError):
@@ -78,6 +104,8 @@ def _column_plans(conn, existing, *, upgrade):
         expected = {column.name.lower() for column in business_tables[name].columns}
         actual = {column["name"].lower(): column["name"] for column in reflected[None, name]}
         missing = expected - actual.keys()
+        if upgrade and name == INDUSTRY_VALUATION:
+            missing.difference_update(INDUSTRY_ADDITIONS)
         extra = actual.keys() - expected
         legacy = {column for column in extra if column.startswith("_") or column in LEGACY_DATASET_FIELDS.get(name, ())}
         if missing or extra - legacy:
@@ -203,6 +231,7 @@ def _mysql_migrate(conn, plans):
 def migrate_business_tables(conn, existing):
     """Preserve the business projection of every row, including duplicates."""
     plans = _column_plans(conn, existing, upgrade=True)
+    ensure_industry_valuation_columns(conn, existing)
     if not plans:
         return
     if conn.dialect.name == "sqlite":

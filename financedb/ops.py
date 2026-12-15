@@ -17,13 +17,13 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import ops_alerts, ops_log, ops_settings
-from . import code_migrations, date_reset
+from . import code_migrations, dashboard_check, dashboard_repair, date_reset
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
 from .catalog import needs_tushare as needs_tushare_profile
 from .freshness import DEFAULT_SNAPSHOT_CUTOFF, inspect_freshness, snapshot_observations, tracks_snapshot
 from .ingest import (
-    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, US_DAILY_RELEASE_TIME, CollectionRangeError,
+    SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, US_DAILY_RELEASE_TIME, CollectionRangeError, IngestCancelled,
     RateLimiter, TushareClient, category_worker_count, fetch_worker_count, incremental_date_range,
     incremental_release_times, limit_history_days, profile_for_mode, recent_history_range, request_dependencies,
     run_ingestion, table_size, wide_table,
@@ -352,6 +352,8 @@ class JobManager:
         category_plans = {"plans": None, "runs": {}}
         full_job = None
         backfill_job = None
+        repair_job = None
+        recent_job = None
         history = []
         audit = {}
         migrations = {}
@@ -370,12 +372,20 @@ class JobManager:
             full_job = store.read_operation(FULL_JOB_OPERATION)
             backfill_job = store.read_operation(BACKFILL_OPERATION)
             history = store.read_operation("job_history", history)
+            repair_job = store.read_operation(dashboard_repair.OPERATION)
+            recent_job = store.read_operation(dashboard_check.OPERATION)
+            latest = next((item for item in history if item.get("lane") == dashboard_repair.LANE), None)
+            # The history record is created before the worker starts and survives a crash
+            # before the first checkpoint. The dedicated record survives history rotation.
+            if latest and (not repair_job or latest["started_at"] > repair_job["started_at"]
+                           or (latest["id"] == repair_job["id"] and latest["status"] not in ACTIVE)):
+                repair_job = deepcopy(latest)
             audit = store.read_operation(DATA_AUDIT_OPERATION, {}) or {}
             initialized = store.read_operation(INITIALIZED_CATEGORIES_OPERATION)
             table_schedule = store.read_operation(TABLE_SCHEDULE_OPERATION)
         return {"store": store, "_runs": {}, "_stats": [], "_stats_at": float("-inf"),
                 "_schedule": schedule, "_category_plans": category_plans, "_full_job": full_job, "_backfill_job": backfill_job,
-                "_initialized_categories": initialized,
+                "_initialized_categories": initialized, "_dashboard_repair": repair_job, "_dashboard_check": recent_job,
                 "_table_schedule": table_schedule,
                 "_history": history, "_target_reachable": store is not None,
                 "_data_audit": audit.get("report"), "_audit_plan": audit.get("plan", []),
@@ -683,7 +693,7 @@ class JobManager:
             if mode == "history" and datasets is not None and (first or last):
                 current = [key for key in selected if tracks_snapshot(self.profiles[key])]
                 if current:
-                    raise ValueError(f"请在新鲜度检测中同步以下当前名录或名单：{', '.join(current)}")
+                    raise ValueError(f"请在数据完整性检测中同步以下当前名录或名单：{', '.join(current)}")
             is_full = mode == "history" and datasets is None and first is None and last is None
             initialized = {}
             if is_full:
@@ -727,6 +737,40 @@ class JobManager:
             datasets = self._with_dependencies([dataset_id], "history")
             return self._launch("history", datasets, first, last, "history_backfill",
                                 display_scope=[dataset_id], lane=HISTORY_BACKFILL, codes=codes)
+
+    def _assert_dashboard_idle(self):
+        self.query_store()
+        if any(run.job["lane"] in (dashboard_repair.LANE, dashboard_check.LANE) for run in self._active_runs()):
+            raise RuntimeError("已有数据检测或修复任务，请查看当前进度")
+
+    def start_dashboard_check(self, *, check_id=None):
+        with self._lock:
+            self._assert_dashboard_idle()
+            if check_id is None:
+                end = datetime.now(LOCAL_ZONE).date() - timedelta(days=1)
+                return self._launch("history", [], end - timedelta(days=29), end, dashboard_check.LANE,
+                                    lane=dashboard_check.LANE, recent=dashboard_check.initial())
+            report = dashboard_check.view(self._dashboard_check)
+            if not report["can_fix"] or report["check_id"] != check_id:
+                raise RuntimeError("本次检测已失效或没有可修复的缺口，请重新检测")
+            visible = dashboard_check.targets(report["gaps"])
+            return self._launch("history", self._with_dependencies(visible, "incremental"),
+                                _date_input(report["start"]), _date_input(report["end"]), dashboard_check.FIX,
+                                lane=dashboard_check.LANE, display_scope=visible, recent=dashboard_check.initial(True))
+
+    def start_dashboard_repair(self):
+        with self._lock:
+            self._assert_dashboard_idle()
+            previous = self._dashboard_repair
+            if previous and previous["status"] == "complete":
+                raise RuntimeError("当前数据库已完成本次行情看板修复")
+            last = _date_input(previous["end"]) if previous else datetime.now(LOCAL_ZONE).date() - timedelta(days=1)
+            steps = dashboard_repair.plan(last)
+            first = next(step.start for step in steps if step.dataset == "index_daily")
+            visible = [step.dataset for step in steps]
+            return self._launch("history", self._with_dependencies(visible, "history"), first, last,
+                                dashboard_repair.LANE, lane=dashboard_repair.LANE, display_scope=visible,
+                                repair=dashboard_repair.initial(steps, previous))
 
     def _start_group_backfill(self, group, start, end):
         members = history_group_datasets(self.profiles, group)
@@ -787,7 +831,7 @@ class JobManager:
     def _launch(self, mode, datasets, first, last, trigger, *, category=None, scheduled_target=None,
                 scheduled_categories=None, is_full=False, display_scope=None,
                 initialized_datasets=None, display_groups=None, lane=None, table_targets=None, snapshot_times=None,
-                backfill_group=None, codes=None):
+                backfill_group=None, codes=None, repair=None, recent=None):
         self.query_store()
         initialized_datasets = initialized_datasets or {}
         work = [key for key in datasets if key not in initialized_datasets]
@@ -825,6 +869,12 @@ class JobManager:
                "scheduled_target": scheduled_target, "scheduled_categories": scheduled_categories or {}, "is_full": is_full}
         if is_full:
             job["recent_history"] = True
+        if repair is not None:
+            job["repair"] = repair
+            for key in repair["done"]:
+                entries[key].update(status="skipped", planned=0)
+        if recent is not None:
+            job["recent"] = recent
         if table_targets:
             job["table_targets"] = table_targets
             if len(table_targets) == 1:
@@ -945,7 +995,9 @@ class JobManager:
 
     def _job_label(self, job):
         title = job.get("title") or job.get("category") or job.get("dataset_id")
-        lane = {HISTORY_BACKFILL: "单表历史回刷", TABLE_REFRESH: "新鲜度刷新", FAST_INCREMENTAL: "快速增量",
+        lane = {dashboard_check.LANE: "修复近期缺口" if job.get("trigger") == dashboard_check.FIX else "数据完整性检测",
+                dashboard_repair.LANE: "行情看板数据修复", HISTORY_BACKFILL: "单表历史回刷",
+                TABLE_REFRESH: "单表刷新", FAST_INCREMENTAL: "快速增量",
                 SLOW_INCREMENTAL: "增量", CODE_MIGRATION: "代码迁移", DATE_RESET: "清除日期数据"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
         label = f"{lane} · {title}" if title else lane
         codes = job.get("codes")
@@ -1451,6 +1503,10 @@ class JobManager:
     def _recover_latest_run(self):
         if self.store is None:
             return
+        if self._dashboard_repair and self._dashboard_repair["status"] in ACTIVE:
+            self._dashboard_repair.update(status="interrupted", finished_at=timestamp(),
+                                          message="服务已中断，可从上次保存的进度继续修复。")
+            self._write_op(dashboard_repair.OPERATION, self._dashboard_repair)
         saved_plans = self._category_plans["plans"]
         if saved_plans and US_CATEGORY in saved_plans and US_CATEGORY not in self._schedule_datasets():
             self._save_category_plans(self._category_plans | {"plans": self._plans_for_display()})
@@ -1484,6 +1540,10 @@ class JobManager:
             for job in interrupted:
                 job.update(status="interrupted", finished_at=finished_at, message="服务中断。重新启动同一范围可续跑。"
                            + ("续跑时填同一代码清单。" if job.get("codes") else ""))
+                if job.get("lane") == dashboard_check.LANE:
+                    job["message"] = "服务已中断，请重新检测。"
+                    self._dashboard_check = job.copy()
+                    self._write_op(dashboard_check.OPERATION, self._dashboard_check)
                 self.ops_log.emit("job.interrupted", "WARN", **self._job_log_fields(job), status="interrupted",
                                   message=f"服务重启前任务未结束：{self._job_label(job)}，重新提交同一范围可续跑")
             self._write_op("job_history", self._history)
@@ -1600,6 +1660,12 @@ class JobManager:
         self._category_plans = data
 
     def _persist_job_views(self, job, *, categories=None):
+        if job.get("lane") == dashboard_check.LANE and categories is None:
+            self._dashboard_check = {key: value for key, value in job.items() if key not in ("datasets", "categories")}
+            self._write_op(dashboard_check.OPERATION, self._dashboard_check)
+        if job.get("lane") == dashboard_repair.LANE and categories is None:
+            self._dashboard_repair = {key: value for key, value in job.items() if key not in ("datasets", "categories")}
+            self._write_op(dashboard_repair.OPERATION, self._dashboard_repair)
         if categories is None and job["status"] not in ACTIVE and job.get("table_targets"):
             self._persist_table_runs(job)
         if job.get("is_full") and (self._full_job or {}).get("id") != job["id"]:
@@ -1641,6 +1707,40 @@ class JobManager:
         with self._log_bind(run_id=job["id"], trigger=job["trigger"], lane=job["lane"], mode=job["mode"]):
             self._run_job(run, datasets, first, last, token, initialized_datasets)
 
+    def _run_dashboard_task(self, run, client, today, options):
+        def collect(step, profiles, extra):
+            # A resumed campaign can cross midnight. Revalidate the day's directory before
+            # planning current stock snapshots or splitting an oversized daily response.
+            names = [step.dataset]
+            if step.dataset in ("index_member_all", "daily_basic"):
+                names.insert(0, "stock_basic")
+            return self._runner(self.store, profiles, names, client=client, mode="history",
+                                start=step.start, end=step.end, cancelled=run.stop.is_set, today=today,
+                                progress=lambda event: self._progress(run, event), **options, **extra)
+
+        if run.job["lane"] == dashboard_check.LANE:
+            def recent_progress(data):
+                with self._lock:
+                    run.job["recent"] = data
+
+            with self._lock:
+                eligible = {key: profile for key, profile in self.profiles.items()
+                            if self._table_refresh_eligible(profile)}
+                approved = (self._dashboard_check or {}).get("recent", {}).get("gaps", [])
+            return dashboard_check.execute(self.store, self.profiles, run.job, approved=approved, collect=collect,
+                                           update=recent_progress, cancelled=run.stop.is_set,
+                                           freshness=self.freshness_report, eligible=eligible, now=datetime.now(LOCAL_ZONE))
+
+        def update(data, *, save):
+            with self._lock:
+                run.job["repair"] = data
+                checkpoint = run.job.copy()
+            if save:
+                self._write_op(dashboard_repair.OPERATION, checkpoint)
+
+        return dashboard_repair.execute(self.store, self.profiles, run.job, collect=collect,
+                                        update=update, cancelled=run.stop.is_set)
+
     def _run_job(self, run, datasets, first, last, token, initialized_datasets):
         WORKBENCH_JOB.set(True)
         job = run.job
@@ -1650,6 +1750,9 @@ class JobManager:
             if not self._admit(run):
                 return
             self._flush_operations(attempts=1)
+            if job["trigger"] == dashboard_check.LANE:
+                final_status, message = self._run_dashboard_task(run, None, None, {})
+                return
             if not datasets:
                 final_status, message = "complete", "所有分类均已初始化，本次跳过全库离线。"
                 return
@@ -1693,6 +1796,9 @@ class JobManager:
                 today = scope_today
             if self._runner is run_ingestion:
                 options["dataset_gate"] = lambda dataset_id, should_stop: self._hold_dataset(run, dataset_id, should_stop)
+            if job["lane"] in (dashboard_repair.LANE, dashboard_check.LANE):
+                final_status, message = self._run_dashboard_task(run, client, today, options)
+                return
             result = self._runner(self.store, self.profiles, datasets, client=client, mode=job["mode"], start=first, end=last,
                                   progress=lambda event: self._progress(run, event), cancelled=run.stop.is_set,
                                   today=today, **options)
@@ -1726,6 +1832,8 @@ class JobManager:
                     latest = _date_input(stored.get("max_date"))
                     if latest is None or latest < last:
                         final_status, message = "partial", "刷新请求已结束，目标日期的数据仍未入库。"
+        except IngestCancelled:
+            final_status, message = "cancelled", "任务已暂停，可继续修复。"
         except Exception as exc:
             final_status, message = "failed", f"任务发生错误（{type(exc).__name__}）。"
             fields = self._job_log_fields(job)
@@ -1903,6 +2011,8 @@ class JobManager:
                     final_status, message = "cancelled", "任务已暂停，可使用同一范围续跑。"
                 if job.get("codes"):
                     message += "续跑时填同一代码清单。"
+                if job["lane"] == dashboard_check.LANE:
+                    message = "任务已停止，已写入的数据保留，请重新检测。"
             for entry in run.datasets.values():
                 if entry["status"] in {"queued", "running"}:
                     entry["status"] = "unstarted" if entry["status"] == "queued" else final_status
@@ -1911,6 +2021,9 @@ class JobManager:
             job_state = self._job_state(run)
             record = next(item for item in self._history if item["id"] == job["id"])
             record.update(job)
+            if job["lane"] == dashboard_check.LANE:
+                # The potentially large list belongs only to the latest target-specific report.
+                record.pop("recent", None)
             if (job.get("is_full") or job.get("category") or job.get("scheduled_categories")
                     or job.get("dataset_id") or job.get("group")):
                 record["categories"] = job_state["categories"]
@@ -2443,7 +2556,7 @@ class JobManager:
             self.freshness_report()
         except Exception as exc:
             self.ops_log.exception("freshness.check_failed", exc, level="WARN", kind="freshness",
-                                   message=f"定时新鲜度检测失败：{type(exc).__name__}: {exc}")
+                                   message=f"定时检查更新日期失败：{type(exc).__name__}: {exc}")
 
     def _log_freshness(self, report):
         """Record tables whose freshness changed since the last full report."""
@@ -2800,6 +2913,11 @@ class JobManager:
             job = active_jobs[0] if active_jobs else next(iter(jobs.values()), None)
             full_job = offline if offline and offline.get("is_full") else deepcopy(self._full_job)
             backfill_job = jobs.get(HISTORY_BACKFILL) or deepcopy(self._backfill_job)
+            repair = dashboard_repair.view(jobs.get(dashboard_repair.LANE) or self._dashboard_repair, self.profiles)
+            recent = dashboard_check.view(jobs.get(dashboard_check.LANE) or self._dashboard_check)
+            if dashboard_check.LANE in jobs:
+                # Keep the large freshness report in only one place in the polling response.
+                jobs[dashboard_check.LANE].pop("recent", None)
             table_refresh_jobs = {job["dataset_id"]: job for job in jobs.values() if job["lane"] == TABLE_REFRESH}
             for record in self._history:
                 if record.get("lane") == TABLE_REFRESH and record["dataset_id"] not in table_refresh_jobs:
@@ -2811,7 +2929,8 @@ class JobManager:
             categories = self._full_history_categories()
             initialized = [name for name in categories if name in (self._initialized_categories or {})]
             return {"has_token": bool(self._token), "token_saved": self._token_saved, "job": job, "full_job": full_job,
-                    "history_backfill": backfill_job, "active_jobs": active_jobs,
+                    "history_backfill": backfill_job, "active_jobs": active_jobs, "dashboard_repair": repair,
+                    "dashboard_check": deepcopy(recent),
                     "job_slots": {"limit": self._job_limit, "running": len(self._admitted), "queued": len(self._waiting)},
                     "pending_writes": sorted(self._pending_ops),
                     "table_refresh_jobs": list(table_refresh_jobs.values()),

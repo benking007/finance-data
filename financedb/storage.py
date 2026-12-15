@@ -27,7 +27,7 @@ from sqlalchemy.pool import StaticPool
 from .business_query import business_row_order, event_date_column, indexed_date_filter
 from .business_schema import (
     AuctionPriceStorageMismatch, FactorValueStorageMismatch, check_mysql_business_schema, ensure_auction_price_storage,
-    ensure_factor_value_storage, migrate_business_tables,
+    ensure_factor_value_storage, ensure_industry_valuation_columns, migrate_business_tables,
 )
 from .business_tables import BusinessFieldError, business_columns, business_metadata, business_row, business_tables, project_fields
 from . import ops_settings
@@ -208,6 +208,9 @@ def create_schema(conn, *, upgrade=False):
         ensure_auction_price_storage(conn, existing, upgrade=upgrade)
     except (FactorValueStorageMismatch, AuctionPriceStorageMismatch) as exc:
         raise SchemaMismatch(str(exc)) from None
+    if not upgrade:
+        # The workbench initializes its target here. Read-only services never run DDL.
+        ensure_industry_valuation_columns(conn, existing)
     metadata.create_all(conn, tables=[table for table in metadata.sorted_tables if table.name not in existing])
     business_metadata.create_all(conn, tables=missing)
     if version != SCHEMA_VERSION:
@@ -613,6 +616,14 @@ class Store:
             raise SchemaMismatch("Initialize the finance database first") from exc
         if version != SCHEMA_VERSION:
             raise SchemaMismatch("请先初始化业务数据库")
+
+    def stored_fields(self, dataset_id):
+        """Physical columns at startup, including during a rolling schema rollout."""
+        with self._read_connection() as conn:
+            inspector = inspect(conn)
+            if not inspector.has_table(dataset_id):
+                return set()
+            return {column["name"].lower() for column in inspector.get_columns(dataset_id)}
 
     def close(self):
         dispose = False
@@ -1109,6 +1120,24 @@ class Store:
         table = business_tables[dataset_id]
         with self._read_connection() as conn:
             return conn.scalar(select(func.count()).select_from(table).where(*self._rows_between(table, start, end)))
+
+    def daily_row_counts(self, dataset_id, start, end):
+        """Group by the indexed source date. Normalize the small grouped result, not millions of rows."""
+        table = business_tables[dataset_id]
+        profile = table.info["profile"]
+        column = table.c[profile["date_field"]]
+        first, last = normalize_date(start), normalize_date(end)
+        query = select(column, func.count()).group_by(column)
+        candidates = indexed_date_filter(table, profile, first, last)
+        if candidates is not None:
+            query = query.where(candidates)
+        counts = defaultdict(int)
+        with self._read_connection() as conn:
+            for raw, count in conn.execute(query):
+                day = normalize_date(raw)
+                if first <= day <= last:
+                    counts[day] += count
+        return dict(counts)
 
     def delete_rows_between(self, dataset_id, start, end):
         """Delete business rows of a date range and keep ``dataset_counts`` in step. Revisions stay."""
