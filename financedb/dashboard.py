@@ -24,7 +24,7 @@ from .dashboard_data import (
     within,
 )
 from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDOWS as INDUSTRY_WINDOWS, industry_item
-from .dashboard_readings import paired_spread, portfolio_coverage, reading
+from .dashboard_readings import month_context, paired_spread, portfolio_coverage, reading
 from .public_transport import matches_public_origin, public_authority
 from .realtime_sector_flow import sector_flow_open
 
@@ -638,14 +638,23 @@ class DashboardService:
 
     def _macro_card(self, key, field, *, digits=2, months=MACRO_MONTHS, **meta):
         points = self._points(key, field)
+        if key in ("fx:usdcnh", "dxy"):
+            points = [(day, v) for day, v in points if v > 0]
         if not points:
             return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
         card = reading(points, months, **meta)
+        if key == "repo":
+            card["rate"], card["prevRate"] = _round(card["v"], 4), _round(card["prev"], 4)
         card["v"] = round(card["v"], digits)
         card["prev"] = _round(card["prev"], digits)
         if meta.get("monthly"):
+            card.update(month_context(within(points, months)))
             card["period"] = card["date"][:7]
             card["date"] = _month_label(card["date"])
+        elif key == "fx:usdcnh":
+            card["chg"] = round((points[-1][1] / points[-2][1] - 1) * 100, 2) if len(points) > 1 else None
+        elif key == "repo":
+            card["deltaBp"] = round((points[-1][1] - points[-2][1]) * 100, 2) if len(points) > 1 else None
         return card
 
     def _macro(self, bonds=None):
@@ -655,43 +664,53 @@ class DashboardService:
         def bond_card(read, *, key, digits, **meta):
             if read is None:
                 return {**meta, "placeholder": True, "reason": self._missing_reason(key, meta["dataset"])}
-            return {**meta, **read, "v": round(read["v"], digits), "prev": _round(read["prev"], digits)}
+            scale = 100 if meta["unit"] == "%" else 1
+            change = (read["v"] - read["prev"]) * scale if read["prev"] is not None else None
+            return {**meta, **read, "v": round(read["v"], digits), "prev": _round(read["prev"], digits),
+                    "rate": _round(read["v"], 4 if scale == 100 else 2),
+                    "prevRate": _round(read["prev"], 4 if scale == 100 else 2), "deltaBp": _round(change)}
 
         cards.append(bond_card(y10, id="y10", name="10Y国债收益率", unit="%", digits=2, key="yield:cn",
-                               dataset="yc_cb", note="收益率越低债市越贵", src="中债国债收益率曲线"))
+                               dataset="yc_cb", note="10 年期国债到期收益率", src="中债国债收益率曲线"))
         cards.append(bond_card(spread, id="spread", name="期限利差 10Y−2Y", unit="bp", digits=1, key="yield:cn",
-                               dataset="yc_cb", note="走阔＝曲线变陡", src="中债国债收益率曲线"))
+                               dataset="yc_cb", note="同日 10 年减 2 年国债收益率", src="中债国债收益率曲线"))
         label = credit["label"] if credit else CREDIT_CURVES[0][2]
         fallback = "；AAA 曲线暂无数据，先用 AA+" if label != CREDIT_CURVES[0][2] else ""
         cards.append(bond_card(credit, id="credit", name=f"信用利差 3Y {label}中票−国债", unit="bp", digits=1,
                                key=CREDIT_CURVES[0][0], dataset="cn_credit_curve",
-                               note=f"越窄＝信用债越贵{fallback}", src="中债官网 · 中债国债曲线"))
+                               note=f"同日 3 年中票减 3 年国债收益率{fallback}", src="中债官网 · 中债国债曲线"))
         repo = self._macro_card("repo", "rate_pct", months=REPO_MONTHS, id="dr007", name="资金面 FDR007", unit="%",
                                 dataset="cn_repo_fixing", src="中国货币网",
-                                note="7天银银间回购定盘利率（DR007 定盘口径），越高资金越紧")
+                                note="7 天银银间回购定盘利率")
         cards.append(repo)
         dxy = self._macro_card("dxy", "dxy", id="dxy", name="美元指数", unit="", dataset="usd_index_daily",
-                               note="强美元压制非美资产", src="FXCM 六币种复算", digits=4)
+                               note="六个币种同日买入收盘价复算", src="FXCM 六币种复算", digits=4)
         if not dxy.get("placeholder"):
             last = next(row for day, row in self.cache.rows("dxy")
                         if day == dxy["date"] and _number(row.get("dxy")) is not None)
             dxy["chg"] = _round(_number(last.get("dxy_pct_chg")))
+            if dxy["prev"] and dxy["chg"] is not None:
+                from_prior = 100 * (dxy["v"] / dxy["prev"] - 1)
+                if abs(from_prior - dxy["chg"]) > 0.01:
+                    dxy["changeMismatch"] = True
+                    dxy["timingNote"] = "涨跌幅与上次有效收盘不一致，暂不比较。"
         cards.append(dxy)
-        cnh = self._macro_card("fx:usdcnh", "bid_close", id="usdcnh", name="离岸人民币", unit="",
-                               dataset="fx_daily", note="数值下降＝人民币升值", src="FXCM USDCNH", digits=4,
+        cnh = self._macro_card("fx:usdcnh", "bid_close", id="usdcnh", name="美元兑离岸人民币", unit="",
+                               dataset="fx_daily", note="数值下降＝人民币升值", src="FXCM USD/CNH 买入收盘", digits=4,
                                inverse=True)
-        if not cnh.get("placeholder"):
-            points = self._points("fx:usdcnh", "bid_close")
-            cnh["chg"] = round((points[-1][1] / points[-2][1] - 1) * 100, 2) if len(points) > 1 else None
         cards.append(cnh)
         for key, field, card_id, name, unit, dataset, note, src in (
-            ("macro:cpi", "nt_yoy", "cpi", "CPI 同比", "%", "cn_cpi", "通胀水温", "国家统计局"),
-            ("macro:ppi", "ppi_yoy", "ppi", "PPI 同比", "%", "cn_ppi", "工业品价格，企业盈利先行", "国家统计局"),
+            ("macro:cpi", "nt_yoy", "cpi", "CPI 同比", "%", "cn_cpi", "居民消费价格同比变化", "国家统计局"),
+            ("macro:ppi", "ppi_yoy", "ppi", "PPI 同比", "%", "cn_ppi", "工业生产者出厂价格同比变化", "国家统计局"),
             ("macro:pmi", "pmi010000", "pmi", "制造业PMI", "", "cn_pmi", "50 为荣枯线", "国家统计局"),
-            ("macro:m2", "m2_yoy", "m2", "M2 同比", "%", "cn_m", "广义货币扩张速度", "中国人民银行"),
+            ("macro:m2", "m2_yoy", "m2", "M2 同比", "%", "cn_m", "广义货币余额同比变化", "中国人民银行"),
         ):
             cards.append(self._macro_card(key, field, id=card_id, name=name, unit=unit, dataset=dataset, note=note,
                                           src=src, monthly=True))
+        latest_month = max((card["period"] for card in cards if "period" in card), default=None)
+        for card in cards:
+            if "period" in card and card["period"] < latest_month:
+                card["timingNote"] = f'本项数据到 {card["period"]}，其他月度指标最晚到 {latest_month}。'
         dated = [card["date"] for card in cards if not card.get("placeholder") and not card.get("monthly")]
         return {"asOf": max(dated, default=None), "updatedAt": self.refreshed_at, "cards": cards}
 

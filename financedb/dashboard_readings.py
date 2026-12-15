@@ -2,7 +2,7 @@
 
 from datetime import date
 
-from .dashboard_data import pct_rank, window_label, within
+from .dashboard_data import months_before, pct_rank, window_label, within
 
 
 def reading(points, months, **meta):
@@ -44,3 +44,16 @@ def portfolio_coverage(series, members):
             'stockCommonCount': len(stocks), 'unmatchedOnStockDays': unmatched,
             'members': {key: {'first': min(days, default=None), 'last': max(days, default=None),
                               'count': len(days)} for key, days in dates.items()}}
+
+
+def month_context(points):
+    """Compare consecutive months only. A 60-period check must not tunnel through a missing month."""
+    last, value = points[-1]
+    labels = {day[:7]: v for day, v in points}
+    periods = [months_before(last, i)[:7] for i in range(60)]
+    sample = [labels[period] for period in periods if period in labels]
+    gaps = [period for period in reversed(periods) if period >= points[0][0][:7] and period not in labels]
+    adjacent = periods[1] in labels
+    return dict(previousAdjacent=adjacent, gaps=gaps,
+                delta=round(value - labels[periods[1]], 4) if adjacent else None,
+                comparison60={"count": len(sample), "pct": pct_rank(sample, value) if len(sample) == 60 else None})
