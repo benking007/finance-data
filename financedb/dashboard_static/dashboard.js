@@ -17,7 +17,8 @@
     if (p < 90) return ['偏暖', '#F5A623'];
     return ['炙热', '#EF4444'];
   }
-  function donut(pct, color, digits = 0) {
+  function donut(pct, color, digits = 1) {
+    if (!num(pct)) return '';
     const r = 22, c = 2 * Math.PI * r, v = Math.max(0, Math.min(100, pct || 0));
     return `<svg class="donut" viewBox="0 0 54 54" aria-hidden="true"><circle cx="27" cy="27" r="${r}" fill="none" stroke="#EEF0F3" stroke-width="5"/>
       <circle cx="27" cy="27" r="${r}" fill="none" stroke="${color}" stroke-width="5" stroke-linecap="round" stroke-dasharray="${(c * v / 100).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 27 27)"/>
@@ -82,15 +83,18 @@
   function alistHTML() {
     const pa = portAsset();
     const row = (a) => {
-      const fire = a.id === DATA.banner ? ' 🔥' : '';
       return `<button type="button" class="arow" data-id="${esc(a.id)}">${icon(a)}
-        <div><div class="arow-name">${esc(a.name)}${fire}</div><div class="arow-sub">${esc(a.sub || a.unit || '')}</div></div>
+        <div><div class="arow-name">${esc(a.name)}</div><div class="arow-sub">${esc(a.sub || a.unit || '')}</div></div>
         <div class="arow-quote">${quoteFields('arow', 'arow-chg')}</div></button>`;
     };
+    const leader = DATA.assets.find(a => a.id === DATA.banner);
+    const summary = leader && leader.chgPct > 0
+      ? `${esc(leader.date)} 日线领涨 · ${esc(leader.name)} ${fmtChg(leader.chgPct)}`
+      : '选择资产查看价格和日线指标';
     const reason = DATA.portfolioReason || DATA.portfolio?.reason || '七项资产的共同日线不足';
     const note = pa && !pa.stale ? '' : `<div class="portfolio-note" role="status">组合暂停更新 · ${esc(reason)}${pa ? `。沿用 ${esc(pa.date)} 的净值` : ''}</div>`;
     return note + '<div class="alist-options">' + (pa ? row(pa) : '') + DATA.assets.map(row).join('') +
-      '</div><div class="alist-foot">点击切换 · 🔥 = 最近日线领涨</div>';
+      `</div><div class="alist-foot" title="仅比较同日、前收日期相同的日线涨幅">${summary}</div>`;
   }
 
   function portSeries(a) {
@@ -244,60 +248,88 @@
     const low = num(p.pct) && p.pct < 50;
     const share = low ? Math.round((100 - p.pct) * 10) / 10 : p.pct;
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">位置 · ${esc(p.window)}分位</span>${band(p.pct)}</div>
-      <div class="mcard-main"><div><div class="big">${show(p.pct)}<small>%</small></div><div class="sub">比${esc(p.window)} ${show(share, '%')} 的交易日都${low ? '低' : '高'}</div></div>${donut(p.pct, bandOf(p.pct)[1])}</div>
+      <div class="mcard-main"><div><div class="big">${show(p.pct)}<small>%</small></div><div class="sub">${low ? '有 ' + show(share,'%') + ' 的收盘价更高' : '有 ' + show(share,'%') + ' 的收盘价不高于当日'}</div></div>${donut(p.pct, bandOf(p.pct)[1])}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">距52周高点</span><span class="mrow-val ${chgCls(p.fromHigh52w)}">${show(p.fromHigh52w, '%')}</span></div>
       <div class="mrow"><span class="mrow-label">52周高点</span><span class="mrow-val">${fmtPrice(p.high52w, a.dp)}</span></div></div>
-      <div class="mcard-foot"><span>窗口：${esc(p.window)}</span><span>收盘 ${esc(a.date)}</span></div></div>`;
+      <div class="mcard-foot"><span>${esc(p.start)} 起 · ${show(p.count)} 天</span><span>收盘 ${esc(a.date)}</span></div></div>`;
+  }
+  function multipleCard(v) {
+    const ew = v.equalWeight || (v.source === 'index_ew_pe' ? v : null);
+    const index = v.aggregate || (v.source === 'index_dailybasic' ? v : null);
+    const proxy = v.proxy ? ' · ' + esc(v.proxy) + '代理' : '';
+    const primary = v.source === 'index_ew_pe' ? '等额组合' : '整体法';
+    const sample = v.sample;
+    const sampleInfo = sample ? `成分日期 ${esc(sample.memberDate)} · 匹配 ${sample.matched} 家 · 正 PE ${sample.positive} 家`
+      : '成分样本详情暂缺';
+    const metric = (name, data) => data ? `<div class="pe-method">
+      <div class="mrow"><span>${name} · ${esc(data.date)}</span><span class="mrow-val">${show(data.pe, ' 倍')}</span></div>
+      <div class="sample-line">${esc(data.start)} 起 · ${show(data.count)} 天 · 分位 ${show(data.pePct, '%')}</div></div>`
+      : `<div class="sample-line">${name}暂无有效读数</div>`;
+    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">PE-TTM${proxy}</span>${band(v.pePct)}</div>
+      <div class="mcard-main"><div><div class="big">${show(v.pe)}<small>倍</small></div><div class="sub">${primary} · ${esc(v.date)}</div></div>
+      ${num(v.pePct) ? donut(v.pePct,bandOf(v.pePct)[1],1) : ''}</div>
+      <div class="mrows">${metric('等额组合',ew)}${metric('整体法',index)}</div>${timingNote(v)}
+      <details class="pe-detail"><summary>计算口径与成分样本</summary>
+      <div>等额组合取正 PE 成分股的调和平均。整体法取指数公布的滚动市盈率。两种估值各算各的历史分位。</div>
+      <div>${esc(sampleInfo)}</div></details></div>`;
   }
   function cardVal(a) {
     const v = a.val;
     if (!v || v.type === 'placeholder') return pendingCard('估值', (v && v.reason) || '暂无估值数据');
-    if (v.type === 'pe') {
-      return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">估值 · ${esc(v.label)}</span>${band(v.pePct)}</div>
-        <div class="mcard-main"><div><div class="big">${show(v.pe)}<small>倍</small></div><div class="sub">${esc(v.note)}</div></div>${donut(v.pePct, bandOf(v.pePct)[1])}</div>
-        <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(v.pePct, '%')}</span></div></div>
-        <div class="mcard-foot"><span>${esc(v.source)}${v.proxy ? ` · ${esc(v.proxy)}代理` : ''}</span><span>${esc(v.date)}</span></div></div>`;
-    }
+    if (v.type === 'pe') return multipleCard(v);
     if (v.type === 'dev') {
       return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(v.label)}</span>${band(v.devPct)}</div>
-        <div class="mcard-main"><div><div class="big ${chgCls(v.dev)}">${v.dev > 0 ? '+' : ''}${show(v.dev)}<small>%</small></div><div class="sub">收盘价相对3年均线偏离</div></div>${donut(v.devPct, bandOf(v.devPct)[1])}</div>
+        <div class="mcard-main"><div><div class="big ${chgCls(v.dev)}">${v.dev > 0 ? '+' : ''}${show(v.dev)}<small>%</small></div><div class="sub">收盘价相对 ${esc(v.span)} 日均线偏离</div></div>${donut(v.devPct, bandOf(v.devPct)[1])}</div>
         <div class="mrows"><div class="mrow"><span class="mrow-label">偏离度分位（${esc(v.window)}）</span><span class="mrow-val">${show(v.devPct, '%')}</span></div>
-        <div class="mrow"><span class="mrow-label">${esc(v.note)}</span></div></div></div>`;
+        ${sampleLine(v)}<div class="sample-line">价格偏离度，未使用盈利数据</div></div></div>`;
     }
     if (v.type === 'exp') {
-      const good = v.winProb1y >= 50;
-      return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">持有体验 · 近1年</span><span class="band" style="background:${good ? 'var(--up)' : 'var(--down)'}">${good ? '多数盈利' : '多数亏损'}</span></div>
-        <div class="mcard-main"><div><div class="big">${show(v.winProb1y)}<small>%</small></div><div class="sub">近1年任一日买入至今的盈利概率</div></div>${donut(v.winProb1y, good ? '#E5484D' : '#12A56A')}</div>
-        <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.note)}</span></div></div></div>`;
+      const good = v.winProb1y > 50;
+      return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">持有体验 · 近1年</span><span class="band" style="background:${good ? 'var(--up)' : 'var(--down)'}">${good ? '过半盈利' : '盈利未过半'}</span></div>
+        <div class="mcard-main"><div><div class="big">${show(v.winProb1y)}<small>%</small></div><div class="sub">各日买入并持有至今的盈利样本占比</div></div>${donut(v.winProb1y, good ? '#E5484D' : '#12A56A')}</div>
+        <div class="mrows"><div class="sample-line">${esc(v.start)} 起 · ${v.wins} / ${v.count} 个买入日盈利</div>
+      <div class="sample-line">${esc(a.id === 'gold' ? 'FXCM 伦敦金买入收盘 · GMT' : a.id === 'oil' ? '新浪布伦特连续合约日线' : '新浪 BTC/USD 指数日线')}</div></div></div>`;
     }
     return '';
   }
   function cardVol(a) {
     const v = a.vol;
-    if (!v) return pendingCard('波动', '历史不足 20 个交易日');
+    if (!v) {
+      const gaps = a.coverage?.missing || [];
+      const reason = gaps.length ? `最近应有的收盘中缺 ${gaps.length} 天，最近缺 ${gaps.at(-1)}。` : '缺少连续 21 个有效收盘价。';
+      return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">波动 · 20 日年化</span><span class="pending-tag">待核对</span></div>
+        <div class="reading-warning">${esc(reason)}暂不计算波动率和分位。</div><div class="sample-line">${esc(a.coverage?.note || '')}</div></div>`;
+    }
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">波动 · 20日年化</span>${band(v.pctAll)}</div>
-      <div class="mcard-main"><div><div class="big">${show(v.ann20)}<small>%</small></div><div class="sub">处于${esc(v.window)} ${show(v.pctAll, '%')} 分位</div></div>${donut(v.pctAll, bandOf(v.pctAll)[1])}</div>
+      <div class="mcard-main"><div><div class="big">${show(v.ann20)}<small>%</small></div><div class="sub">${esc(v.base)} 至 ${esc(a.date)}</div></div>${donut(v.pctAll, bandOf(v.pctAll)[1])}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(v.window)}分位</span><span class="mrow-val">${show(v.pctAll, '%')}</span></div>
-      <div class="mrow"><span class="mrow-label">口径</span><span class="mrow-val sub">日收益std×√${esc(v.perYear || 244)}</span></div></div></div>`;
+      <div class="mrow"><span class="mrow-label">口径</span><span class="mrow-val sub">样本标准差 × √${esc(v.perYear || 244)}</span></div>
+      <div class="sample-line">${esc(v.firstWindow)} 起 · ${v.count} 个窗口</div>
+      <div class="sample-line">${esc(a.coverage?.note || '')}</div></div></div>`;
   }
   function cardTrend(a) {
     const t = a.trend;
     if (!t) return pendingCard('趋势', '历史不足 1 年');
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">趋势 · 动量</span>${band(t.momPct)}</div>
       <div class="mcard-main"><div><div class="big ${chgCls(t.r12m)}">${fmtChg(t.r12m)}</div><div class="sub">近12月涨幅 · ${esc(t.window)}动量分位 ${show(t.momPct, '%')}</div></div>${donut(t.momPct, bandOf(t.momPct)[1])}</div>
-      <div class="mrows"><div class="mrow"><span class="mrow-label">近12月</span>${pill(t.r12m)}</div><div class="mrow"><span class="mrow-label">近3月</span>${pill(t.r3m)}</div></div></div>`;
+      <div class="mrows"><div class="mrow"><span class="mrow-label">365 天 · 基期 ${esc(t.base12m)}</span>${pill(t.r12m)}</div>
+      <div class="mrow"><span class="mrow-label">91 天 · 基期 ${esc(t.base3m)}</span>${pill(t.r3m)}</div>
+      ${sampleLine(t)}<div class="sample-line">按自然日回看，取目标日或此前最近收盘</div></div></div>`;
   }
   function cardCrowd(a) {
     const c = a.top5;
     if (!c || c.placeholder) return pendingCard('拥挤度 · 成交TOP5%（全A）', (c && c.reason) || '暂无数据');
     const d = c.daily || {};
-    if (!num(c.share)) return pendingCard('拥挤度 · 成交TOP5%（全A）', c.reason || '还没有完整月份');
+    if (!num(c.share)) return `<div class="mcard"><div class="mcard-tag">拥挤度 · 成交 TOP 5%（全 A）</div>
+      <div class="reading-warning">${esc(c.reason || '还没有已核实的完整月份')}</div><div class="sample-line">日频 ${esc(d.date)} · ${show(d.share, '%')}</div></div>`;
     return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">拥挤度 · 成交TOP5%（全A）</span>${band(c.pct)}</div>
       <div class="mcard-main"><div><div class="big">${show(c.share)}<small>%</small></div><div class="sub">${esc(c.month)}末成交额前 5% 个股占全 A 成交额，越高越拥挤</div></div>${donut(c.pct, bandOf(c.pct)[1])}</div>
       <div class="mrows"><div class="mrow"><span class="mrow-label">${esc(c.window)}分位（月度）</span><span class="mrow-val">${show(c.pct, '%')}</span></div>
       <div class="mrow"><span class="mrow-label">${esc(c.window)}均值（月度）</span><span class="mrow-val">${show(c.mean, '%')}</span></div>
       <div class="mrow"><span class="mrow-label">日频 ${esc(d.date || '')}</span><span class="mrow-val sub">${show(d.share, '%')} · 近20日均 ${show(d.avg20, '%')}</span></div></div>
-      <div class="mcard-foot"><span>a_turnover_concentration · 月末值</span><span>${esc(c.month)}</span></div></div>`;
+      ${c.reason ? `<div class="reading-warning">${esc(c.reason)}</div>` : ''}
+      <div class="sample-line">${esc(c.start)} 起 · ${c.months} 个有效月末</div>
+      <div class="mcard-foot"><span>${esc(c.basis)}</span><span>${esc(c.monthDay)}</span></div></div>`;
   }
   function sampleLine(c, unit = '天') {
     if (!c.count) return '';
