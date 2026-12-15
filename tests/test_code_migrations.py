@@ -368,7 +368,7 @@ class WorkbenchMigrationTest(unittest.TestCase):
             state = browser.get("/ops/state").json()
             self.assertEqual(self.view(state)["preview"]["pending_rows"], 0)
             static = browser.get("/assets/app.js").text + browser.get("/assets/index.html").text
-            self.assertIn("code-migration-start", static)
+            self.assertNotIn("code-migration-start", static)
             self.assertIn("retired-datasets", static)
 
 

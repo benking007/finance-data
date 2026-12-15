@@ -78,6 +78,16 @@ class DashboardRepairChecksTest(unittest.TestCase):
     def test_valid_and_explicit_us_holiday(self):
         self.assertEqual({}, self.check())
 
+    def test_missing_month_and_null_reading_are_separate_from_zero(self):
+        self.rows["cn_m"].pop()
+        self.rows["cn_m"][-1]["m2_yoy"] = None
+        self.rows["cn_m"][-2]["m2_yoy"] = 0
+        result = self.check()
+        self.assertEqual({"cn_m"}, result.keys())
+        self.assertEqual(len(result["cn_m"]), 2)
+        self.assertIn("最近缺少 2026-11", result["cn_m"][0])
+        self.assertIn("缺少有效值，最近为 2026-10", result["cn_m"][1])
+
     def test_missing_friday_has_different_treatment_for_gold_and_indices(self):
         for ds, code in (("index_daily", INDEX_CODES["sse"]), ("index_global", GLOBAL_CODES["spx"]),
                          ("fx_daily", GOLD_CODE)):

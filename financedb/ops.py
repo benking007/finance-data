@@ -1713,15 +1713,28 @@ class JobManager:
             self._run_job(run, datasets, first, last, token, initialized_datasets)
 
     def _run_dashboard_task(self, run, client, today, options):
+        from .dashboard_money import MoneySupplyClient
+
+        money = None
+
         def collect(step, profiles, extra):
+            nonlocal money
             # A resumed campaign can cross midnight. Revalidate the day's directory before
             # planning current stock snapshots or splitting an oversized daily response.
             names = [step.dataset]
             if step.dataset in ("index_member_all", "daily_basic"):
                 names.insert(0, "stock_basic")
-            return self._runner(self.store, profiles, names, client=client, mode="history",
-                                start=step.start, end=step.end, cancelled=run.stop.is_set, today=today,
-                                progress=lambda event: self._progress(run, event), **options, **extra)
+            source = client
+            if step.dataset == "cn_m":
+                if money is None:
+                    money = MoneySupplyClient(client, self.profiles["cn_m"])
+                source = money
+            result = self._runner(self.store, profiles, names, client=source, mode="history",
+                                  start=step.start, end=step.end, cancelled=run.stop.is_set, today=today,
+                                  progress=lambda event: self._progress(run, event), **options, **extra)
+            if step.dataset == "cn_m":
+                result = result | {"empty_months": sorted(money.empty_months)}
+            return result
 
         if run.job["lane"] == dashboard_check.LANE:
             def recent_progress(data):

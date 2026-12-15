@@ -16,6 +16,10 @@ NOTICE = "dashboard_repair_notice"
 VALUATION_START = date(2015, 1, 1)
 DAY = timedelta(days=1)
 FX_CODES = (GOLD_CODE, USDCNH_CODE, *(code for _, code, _ in DXY_PAIRS))
+MONTHLY_FIELDS = {
+    "cn_m": ("M2 同比", "m2_yoy"), "cn_cpi": ("CPI 同比", "nt_yoy"),
+    "cn_ppi": ("PPI 同比", "ppi_yoy"), "cn_pmi": ("制造业 PMI", "pmi010000"),
+}
 
 
 @dataclass(frozen=True)
@@ -42,7 +46,7 @@ def plan(end):
         Step("usd_index_daily", first, end, requires=("fx_daily",)),
         Step("yc_cb", recent, end),
         Step("cn_credit_curve", recent, end),
-        *(Step(key, month_start, previous_month) for key in ("cn_m", "cn_cpi", "cn_ppi", "cn_pmi")),
+        *(Step(key, month_start, previous_month) for key in MONTHLY_FIELDS),
         Step("cn_repo_fixing", end - 100 * DAY, end),
         Step("global_asset_daily", first, end),
         Step("moneyflow_ind_dc", end - 60 * DAY, end, requires=("trade_cal",)),
@@ -60,6 +64,7 @@ def initial(steps, previous):
     prior = (previous or {}).get("repair") or {}
     return {"done": list(prior.get("done", ())), "generation": dict(prior.get("generation", {})),
             "revisions": dict(prior.get("revisions", {})),
+            "resume": bool(previous and previous.get("status") in {"cancelled", "interrupted", "failed"}),
             "notified": list(prior.get("notified", ())),
             "total": len(steps) + 1, "checked": False, "issues": [], "current": "等待任务开始"}
 
@@ -86,7 +91,15 @@ def view(job, profiles):
     result = {name: job.get(name) for name in ("id", "status", "started_at", "finished_at", "message", "start", "end")}
     if status == "starting":
         result["status"] = "queued"
-    return dict(result, total=total, completed=completed, current=current, issues=list(data["issues"]),
+    issues = list(data["issues"])
+    warnings = data.get("warnings")
+    if warnings is None:
+        # Pre-upgrade checkpoints combined warnings and blocking findings in one list.
+        warnings = [msg for msg in issues if status == "complete" or msg.startswith(
+            ("五只股票指数均有收盘，黄金 GMT 日期未对齐", "五只股票指数均有收盘，中证全债交易日未对齐"))]
+    return dict(result, total=total, completed=completed, current=current, issues=issues,
+                blockers=[msg for msg in issues if msg not in warnings], warnings=list(warnings),
+                waiting_for_source=data.get("waiting_for_source") if status == "partial" else None,
                 progress=100 if status == "complete" else min(99, int(100 * (completed + fraction) / total)))
 
 
@@ -156,11 +169,24 @@ def prepare_step(store, profiles, step, generation, cancelled, *, targeted=False
         return profiles, options
     version = f"{OPERATION}:{step.end}:{generation}:{request.get('version', 1)}"
     overrides = {"version": version}
+    if key == "cn_m":
+        # The repair client requests the original full field list. Sparse
+        # results must not null out other measures in an existing month.
+        overrides["optional_response_fields"] = [f for f in profile["fields"] if f not in ("month", "m2_yoy")]
     if key == "yc_cb":
         overrides["dimensions"] = {"curve_type": ["0"]}
     if key in ("index_global", "index_daily", "fx_daily"):
         overrides["required_row_fields"] = ["bid_close" if key == "fx_daily" else "close"]
     return {**profiles, key: {**profile, "request": {**request, **overrides}}}, options
+
+
+def _month_gaps(store, step, cancelled):
+    from .dashboard_repair_checks import monthly_coverage
+
+    _check_cancelled(cancelled)
+    field = MONTHLY_FIELDS[step.dataset][1]
+    rows = store.scan_rows(step.dataset, (field,), start=step.start, end=step.end)
+    return monthly_coverage(rows, field, step.start, step.end)
 
 
 def notify_dashboard(store, spans):
@@ -186,25 +212,30 @@ def notify_dashboard(store, spans):
 
 def execute(store, profiles, job, *, collect, update, cancelled):
     """Run inputs before derived tables. Carry completed stages across failed or stopped attempts."""
-    from .dashboard_repair_checks import verify_dashboard_repair
+    from .dashboard_repair_checks import confirmed_release, verify_dashboard_repair
 
     end = date.fromisoformat(job["end"])
     steps = plan(end)
     done = set(job["repair"]["done"])
+    resume = job["repair"].get("resume", False)
     generation = dict(job["repair"]["generation"])
     revisions = dict(job["repair"]["revisions"])
     notified = set(job["repair"]["notified"])
     issues = []
+    warnings = []
+    empty_months = set()
+    waiting = None
 
     def publish(current, *, save=False, checked=False):
         update(dict(done=sorted(done), generation=dict(generation), revisions=dict(revisions), notified=sorted(notified),
                     total=len(steps) + 1, checked=checked,
-                    issues=issues.copy(), current=current), save=save)
+                    issues=issues + warnings, warnings=warnings.copy(), waiting_for_source=waiting,
+                    current=current), save=save)
 
     for step in steps:
         _check_cancelled(cancelled)
         key = step.dataset
-        if key in done:
+        if key in done and not (resume and key in MONTHLY_FIELDS):
             continue
         title = profiles[key]["title"]
         missing = set(step.requires) - done
@@ -212,33 +243,65 @@ def execute(store, profiles, job, *, collect, update, cancelled):
             issues.append(f"{title}等待上游完成（{'、'.join(sorted(missing))}）")
             continue
         publish(f"正在核对{title}")
-        scoped, options = prepare_step(store, profiles, step, generation.get(key, 0), cancelled)
-        _check_cancelled(cancelled)
-        report = collect(step, scoped, options)
-        _check_cancelled(cancelled)
-        if report["status"] == "complete":
-            done.add(key)
-            notified.discard(key)
-            revisions[key] = uuid4().hex
-        else:
-            issues.append(f"{title}未完成，请查看运行日志")
+        version = generation.get(key, 0)
+        selection = None
+        if key in MONTHLY_FIELDS and (resume or version > 0):
+            # An interruption can leave a completed-but-empty receipt before
+            # validation. Select gaps by month start and use fresh receipts.
+            absent, invalid = _month_gaps(store, step, cancelled)
+            if key in done:
+                latest = step.end.isoformat()[:7]
+                if not confirmed_release(latest, end):
+                    absent.discard(latest)
+                if not (absent or invalid):
+                    continue
+                done.remove(key)
+            selection = {(date.fromisoformat(month + "-01"), None) for month in absent | invalid}
+            version = job["id"]
+        if selection is None or selection:
+            scoped, options = prepare_step(store, profiles, step, version, cancelled)
+            if selection:
+                options["history_selection"] = {key: selection}
+                publish(f"正在补采{title}（{len(selection)} 个月）")
+            _check_cancelled(cancelled)
+            report = collect(step, scoped, options)
+            _check_cancelled(cancelled)
+            if report["status"] != "complete":
+                issues.append(f"{title}未完成，请查看运行日志")
+                publish(title, save=True)
+                continue
+            if key == "cn_m":
+                empty_months.update(report.get("empty_months", ()))
+        # Also revalidate and notify when another job filled the gap.
+        done.add(key)
+        notified.discard(key)
+        revisions[key] = uuid4().hex
         publish(title, save=True)
 
     publish("校验交易日、组合、宏观和估值覆盖")
     findings = verify_dashboard_repair(store, start=date.fromisoformat(job["start"]), end=end,
                                        cancelled=cancelled)
     _check_cancelled(cancelled)
-    for messages in findings.values():
-        issues.extend(messages)
+    for dataset, messages in findings.items():
+        if dataset == "warnings":
+            warnings.extend(messages)
+        else:
+            issues.extend(messages)
     # A 'complete' receipt can cover only some of the expected rows. Re-query that scope
     # on explicit retry, invalidating dependent calculations even when the latest day stays put.
+    all_collected = len(done) == len(steps)
     invalid = set(findings) - {"warnings"}
     for step in steps:
         if invalid.intersection(step.requires):
             invalid.add(step.dataset)
-        if step.dataset in invalid and step.dataset in done:
+        if step.dataset in invalid and (step.dataset in done or step.dataset in MONTHLY_FIELDS):
             generation[step.dataset] = generation.get(step.dataset, 0) + 1
-            done.remove(step.dataset)
+            done.discard(step.dataset)
+    if all_collected and invalid == {"cn_m"} and empty_months:
+        money = next(step for step in steps if step.dataset == "cn_m")
+        latest = money.end.isoformat()[:7]
+        if latest in empty_months and _month_gaps(store, money, cancelled) == ({latest}, set()):
+            waiting = {"dataset": "cn_m", "month": latest}
     publish("正在通知看板刷新", save=True)
     notice = {step.dataset: {"id": revisions[step.dataset], "start": step.start.isoformat(),
                              "end": step.end.isoformat()}
@@ -246,6 +309,10 @@ def execute(store, profiles, job, *, collect, update, cancelled):
                   "trade_cal", "us_tradecal", "stock_basic", "daily_basic", "index_weight", "index_member_all"}}
     notify_dashboard(store, notice)
     notified.update(notice)
+    if waiting:
+        publish("等待上游数据")
+        return "partial", (f"{waiting['month']} 的 M2 同比仍缺失。Tushare 单月、区间和历史查询均未返回当月记录。"
+                           "请等数据源更新后再复核，无需连续重试。")
     if len(done) != len(steps) or invalid:
         publish("部分数据待补齐")
         return ("partial" if done else "failed"), "部分数据未通过校验，请查看详情后重试。"

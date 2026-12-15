@@ -144,6 +144,14 @@ class RecentInspectionTest(unittest.TestCase):
         self.assertFalse(gaps)
         self.assertIn("2026-11 M2 同比", warnings)
 
+    def test_invalid_month_is_a_gap_even_if_publication_date_is_unknown(self):
+        self.rows["cn_m"][-1]["m2_yoy"] = None
+        self.rows["cn_m"][-2]["m2_yoy"] = 0
+        gaps, warnings = self.inspect(end=date(2026, 11, 30))
+        self.assertEqual({("cn_m", "2026-11", "")}, gaps.keys())
+        self.assertIn("指标无效", gaps["cn_m", "2026-11", ""])
+        self.assertNotIn("M2 同比", warnings)
+
     def test_stop(self):
         with self.assertRaises(IngestCancelled):
             inspect_recent(self.store, start=START, end=END, cancelled=lambda: True,

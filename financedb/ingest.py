@@ -3173,8 +3173,8 @@ def run_ingestion(
         raise ValueError("按表指定代码仅支持指定日期范围的历史采集")
     if history_selection and (mode != "history" or recent_history or any(
             profiles[key]["request"]["strategy"] != "date"
-            or profiles[key]["request"].get("unit", "day") != "day" for key in history_selection)):
-        raise ValueError("指定交易日仅支持按日分片的历史任务")
+            or profiles[key]["request"].get("unit", "day") not in ("day", "month") for key in history_selection)):
+        raise ValueError("指定日期仅支持按日或按月分片的历史任务")
     start_date = _date(start) if start else None
     end_date = _date(end) if end else None
     clock = datetime.now(SHANGHAI)
@@ -3489,6 +3489,7 @@ def run_ingestion(
                     allow_range_probes=max_partitions is None and selection is None,
                 )
                 if selection is not None:
+                    # Date partitions use their start date, including the first day of a month.
                     partitions = [item for item in partitions if (item.start.date(), item.code) in selection]
                     meter.set_planned(len(partitions))
                 planned, _ = runner.pull_all(partitions, table_fetch_workers(profile, workers, settings))
