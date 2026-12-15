@@ -369,9 +369,15 @@ class WorkflowTest(unittest.TestCase):
     def test_history_plans_every_configured_dataset_without_dates(self):
         class InstrumentStore:
             def instrument_codes(self, dataset_id):
+                if dataset_id == "fund_basic":
+                    return ["000012.OF"]
                 return ["TEST", "801003.SI", "600000.SH"]
 
-            def instrument_values(self, dataset_id, field=None, *, event_date=None):
+            def instrument_values(self, dataset_id, field=None, *, event_date=None, filters=None):
+                if filters:
+                    fund = {"status": "L", "fund_type": "货币型"}
+                    if dataset_id != "fund_basic" or any(fund.get(k) not in v for k, v in filters.items()):
+                        return []
                 return self.instrument_codes(dataset_id)
 
         profiles = {name: profile for name, profile in load_profiles().items() if runnable(profile)}
