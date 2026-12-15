@@ -401,24 +401,81 @@
   }
 
   /* ============ 宏观 ============ */
+  const macroGroups = [
+    ['利率与资金面', ['y10', 'spread', 'credit', 'dr007']],
+    ['汇率', ['dxy', 'usdcnh']],
+    ['物价、景气与货币', ['cpi', 'ppi', 'pmi', 'm2']],
+  ];
+  const macroNames = {
+    y10: '10 年国债收益率', spread: '期限利差 · 10 年减 2 年', dr007: '资金面 · FDR007',
+    dxy: '美元指数', usdcnh: '美元兑离岸人民币', pmi: '制造业 PMI',
+  };
+  const readingDate = (day, monthly) => monthly ? day?.slice(0, 7) : day;
+  function describeChange(c) {
+    if (c.changeMismatch) return '';
+    const delta = c.monthly ? c.delta : num(c.deltaBp) ? c.deltaBp : c.chg;
+    if (!num(delta)) return '';
+    const period = c.monthly ? '上月' : '前值';
+    if (delta === 0) return '与' + period + '持平';
+    const actions = {
+      spread: ['走阔', '收窄'], credit: ['走阔', '收窄'], dr007: ['上行', '下行'],
+      y10: ['上行', '下行'], pmi: ['回升', '回落'], m2: ['增速加快', '增速放缓'],
+    };
+    const verb = (actions[c.id] || ['上升', '下降'])[delta > 0 ? 0 : 1];
+    const unit = c.monthly ? ' 个百分点' : num(c.deltaBp) ? ' bp' : '%';
+    return '较' + period + verb + ' ' + Math.abs(delta) + unit;
+  }
+  function macroReading(c) {
+    switch (c.id) {
+      case 'pmi': return c.v > 50 ? '高于 50，制造业处于扩张区间' :
+        c.v < 50 ? '低于 50，制造业处于收缩区间' : '位于 50 荣枯线';
+      case 'spread': return c.v < 0 ? '长短端利率倒挂' : c.v === 0 ? '长短端利率相同' : '10 年期收益率高于 2 年期';
+      case 'credit': return c.label === 'AA+' ? 'AAA 暂无共同日，改用 AA+ 中票' : '同期限中票相对国债的收益率差';
+      case 'dr007': return '7 天银银间回购定盘利率';
+      case 'y10': return '国债收益率与债券价格通常反向变动';
+      case 'usdcnh': return !num(c.chg) || !c.chg ? '每 1 美元可兑换的离岸人民币' :
+        c.chg > 0 ? '美元兑离岸人民币上涨，人民币贬值' : '美元兑离岸人民币下跌，人民币升值';
+      case 'dxy': return '按六种货币同日收盘价复算';
+      default: return c.note || '';
+    }
+  }
   function macroCard(c) {
-    if (c.placeholder) return pendingCard(c.name, c.reason);
-    const [, color] = bandOf(c.pct);
-    return `<div class="mcard"><div class="mcard-title"><span class="mcard-tag">${esc(c.name)}</span>${band(c.pct)}</div>
-      <div class="mcard-main"><div><div class="big">${esc(c.v)}<small>${esc(c.unit)}</small></div><div class="sub">${esc(c.note)}</div></div>${donut(c.pct, color)}</div>
-      <div class="mrows">${num(c.prev) ? `<div class="mrow"><span class="mrow-label">前值</span><span class="mrow-val">${c.prev}${esc(c.unit)}</span></div>` : ''}
-        ${num(c.chg) ? `<div class="mrow"><span class="mrow-label">日涨跌</span><span class="mrow-val ${chgCls(c.chg)}">${fmtChg(c.chg)}</span></div>` : ''}
-        <div class="mrow"><span class="mrow-label">历史分位（${esc(c.window)}）</span><span class="mrow-val">${show(c.pct, '%')}</span></div></div>
-      ${sampleLine(c, c.monthly ? '期' : '天')}${timingNote(c)}<div class="mcard-foot"><span>${esc(c.src)}</span><span>${esc(c.date)}</span></div></div>`;
+    const title = macroNames[c.id] || c.name;
+    if (c.placeholder) return pendingCard(title, c.reason);
+    const change = describeChange(c);
+    const gaps = c.gaps || [];
+    const period = c.monthly ? c.period || c.date : c.date;
+    const prevStamp = readingDate(c.prevDate, c.monthly);
+    const unit = c.unit === 'bp' ? ' bp' : c.unit || '';
+    const prev = num(c.prev) && prevStamp ? `<div class="mrow"><span class="mrow-label">${c.monthly && !c.previousAdjacent ? '上次有效值' : '前值'} · ${esc(prevStamp)}</span><span class="mrow-val">${esc(c.prevRate ?? c.prev)}${esc(unit)}</span></div>` : '';
+    const rank = num(c.pct) ? `<div class="mrow"><span class="mrow-label">${esc(c.window)}分位</span><span class="mrow-val">${show(c.pct,'%')}</span></div>` : '';
+    const missing = gaps.length ? `<div class="reading-warning">缺 ${gaps.length} 期，最近缺 ${esc(gaps.at(-1))}。${c.previousAdjacent ? '分位仅按有效月份计算。' : '暂停上月比较。'}</div>` : '';
+    return `<article class="mcard macro-card" data-indicator="${esc(c.id)}">
+      <div class="mcard-title"><span class="mcard-tag">${esc(title)}</span><time>${esc(period)}</time></div>
+      <div class="mcard-main"><div><div class="big">${esc(c.rate ?? c.v)}<small>${esc(unit)}</small></div>
+        ${change ? `<div class="macro-change">${esc(change)}</div>` : ''}</div>
+        ${num(c.pct) ? donut(c.pct, '#4861f2', 1) : ''}</div>
+      <div class="macro-reading">${esc(macroReading(c))}</div>
+      <div class="mrows">${prev}${rank}${sampleLine(c, c.monthly ? '期' : '天')}</div>
+      ${timingNote(c)}${missing}
+      <div class="mcard-foot">${esc(c.src)}</div></article>`;
+  }
+  function macroGrid(cards) {
+    const byId = new Map(cards.map(c => [c.id, c]));
+    return macroGroups.map(([label, ids]) => {
+      const group = ids.map(id => byId.get(id)).filter(Boolean);
+      if (!group.length) return '';
+      return `<section class="macro-section"><h2>${label}</h2><div class="cards${ids.length === 2 ? ' fx-cards' : ''}">${group.map(macroCard).join('')}</div></section>`;
+    }).join('');
   }
   async function loadMacro(box) {
     const d = await getJSON('/api/macro');
     if (!Array.isArray(d.cards) || !d.cards.length) throw new Error(d.reason || '宏观数据尚未就绪');
     const stamp = Date.parse(d.updatedAt);
     const label = Number.isFinite(stamp) ? '同步于 ' + beijing(stamp).slice(5, 16) : '同步时间待确认';
-    const content = d.cards.map(macroCard).join('');
-    box.innerHTML = `<div class="section-sub">宏观与流动性 · 各卡标明数据日期或所属月份，时间为北京时间</div>
-      <div class="grid">${content}</div>`;
+    const content = macroGrid(d.cards);
+    box.innerHTML = `<div class="section-sub">分位表示历史有效读数中不高于当前值的比例。月度分位回看 5 年，含首尾两个月，最多 61 期。时间为北京时间。</div>
+      ${content}`;
     $('#macro-date').textContent = label;
     $('#macro-error').hidden = true;
   }

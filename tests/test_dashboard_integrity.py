@@ -112,3 +112,27 @@ const flush=()=>new Promise(r=>setImmediate(r));
 """
         result = subprocess.run(["node", "-e", checks, str(script)], text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_macro_explanation_matches_the_indicator_and_period(self):
+        script = Path(__file__).resolve().parents[1] / "financedb/dashboard_static/dashboard.js"
+        checks = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs');
+const js=fs.readFileSync(process.argv[1],'utf8').replace('  let industryWindow', '  api.card=macroCard; return; let industryWindow');
+const api={};
+new Function('marketQuotes','api',js)({createFeed:()=>({})},api);
+const pmi = {id:'pmi',v:49.4,monthly:true,period:'2026-11',prev:49.3,prevDate:'2026-10-01',
+  previousAdjacent:true,delta:0.1,pct:44.3,count:61,start:'2021-11-01',window:'近5年'};
+const rendered=api.card(pmi);
+assert.match(rendered,/收缩区间/);assert.match(rendered,/回升 0.1 个百分点/);
+assert.match(rendered,/2026-10/);assert.match(rendered,/61 期/);assert.doesNotMatch(rendered,/偏冷|炙热|中性/);
+assert.match(api.card({...pmi,id:'m2',delta:0}),/与上月持平/);
+const gap = api.card({...pmi,prevDate:'2026-08-01',previousAdjacent:false,delta:null,gaps:['2026-09','2026-10']});
+assert.match(gap,/上次有效值 · 2026-08/);assert.doesNotMatch(gap,/较上月/);
+assert.match(api.card({id:'usdcnh',chg:-0.01}),/人民币升值/);
+assert.match(api.card({id:'usdcnh',chg:0.01}),/人民币贬值/);
+assert.match(api.card({id:'spread',deltaBp:-2.5,v:-1}),/收窄 2.5 bp/);
+assert.match(api.card({id:'credit',deltaBp:2.5,label:'AA+'}),/AA\+ 中票/);
+assert.match(api.card({id:'dr007'}),/定盘利率/);
+"""
+        result = subprocess.run(["node", "-e", checks, str(script)], text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
