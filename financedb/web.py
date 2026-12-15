@@ -457,9 +457,38 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         swagger_ui_parameters={"tryItOutEnabled": False},
     )
 
+    last_slow_poll = {}
+
+    def log_slow_poll(request, started):
+        # call_next has received response headers, so FastAPI has already encoded the JSON.
+        finished = time.perf_counter()
+        path = request.url.path
+        if finished - started < 2 or finished - last_slow_poll.get(path, float("-inf")) < 60:
+            return
+        last_slow_poll[path] = finished
+        entered, authorized, assembled, target_id = request.state.ops_timing
+        detail = {"path": path, "dispatch_ms": round((entered - started) * 1000),
+                  "auth_ms": round((authorized - entered) * 1000), "snapshot_ms": round((assembled - authorized) * 1000),
+                  "encode_dispatch_ms": round((finished - assembled) * 1000)}
+        duration = round((finished - started) * 1000)
+        log = getattr(request.app.state.jobs, "ops_log", None)
+        if log is not None:
+            log.emit("ops.slow_poll", "WARN", kind="system", target_id=target_id, duration_ms=duration,
+                     message=f"运营状态查询耗时 {duration} 毫秒", detail=detail)
+        else:
+            AUDIT.warning("Slow operations poll duration_ms=%d detail=%s", duration, detail)
+
     @app.middleware("http")
     async def response_headers(request: Request, call_next):
+        poll = not published and request.method == "GET" and request.url.path in {"/ops/state", "/ops/progress"}
+        started = time.perf_counter() if poll else None
         response = await call_next(request)
+        if started is not None and response.status_code == 200:
+            try:
+                log_slow_poll(request, started)
+            except Exception:
+                # Monitoring must never turn a successful poll into a failed one.
+                AUDIT.warning("Failed to record operations poll timing")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -877,20 +906,39 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             except RuntimeError as error:
                 raise HTTPException(409, str(error)) from None
 
+        def operations_snapshot(request: Request, *, progress):
+            entered = time.perf_counter() if request.method == "GET" else None
+            require_user(request, admin=True)
+            authorized = time.perf_counter() if entered is not None else None
+            jobs = request.app.state.jobs
+            if jobs is None:
+                state = {"ops_target_id": "demo", "job": None, "active_jobs": [], "offline_job": None,
+                         "incremental_job": None, "table_refresh_jobs": [], "data_audit": None}
+                if not progress:
+                    target = {"kind": "sqlite", "status": "ready", "sqlite_path": fixed_store.engine.url.database,
+                              "mysql": None, "read_only": True}
+                    state.update(has_token=False, schedule={}, history=[], target=target,
+                                 database=list(fixed_store.dataset_count_summaries().values()),
+                                 data_audit_categories=[], table_schedules=[], code_migrations=[], retired_datasets=[])
+            else:
+                state = jobs.progress() if progress else jobs.state()
+            if entered is not None:
+                request.state.ops_timing = (entered, authorized, time.perf_counter(), state.get("ops_target_id"))
+            return state if progress else {**state, "catalog_coverage": coverage}
+
         @app.get("/ops/state", include_in_schema=False)
         def ops_state(request: Request):
-            require_user(request, admin=True)
-            if request.app.state.jobs is None:
-                target = {"kind": "sqlite", "status": "ready", "sqlite_path": fixed_store.engine.url.database,
-                          "mysql": None, "read_only": True}
-                state = {"has_token": False, "job": None, "active_jobs": [], "offline_job": None,
-                         "incremental_job": None, "schedule": {}, "history": [],
-                         "database": fixed_store.list_stats(), "target": target, "data_audit": None,
-                         "data_audit_categories": [], "table_refresh_jobs": [], "table_schedules": [],
-                         "code_migrations": [], "retired_datasets": []}
-            else:
-                state = request.app.state.jobs.state()
-            return {**state, "catalog_coverage": coverage}
+            return operations_snapshot(request, progress=False)
+
+        @app.get("/ops/progress", include_in_schema=False)
+        def ops_progress(request: Request):
+            return operations_snapshot(request, progress=True)
+
+        def job_response(request, job):
+            if any(value.strip().lower() == "return=minimal"
+                   for header in request.headers.getlist("prefer") for value in header.split(",")):
+                return {"accepted": True, "job_id": job["id"]}
+            return ops_state(request)
 
         def editable_operations(request: Request):
             require_browser_origin(request)
@@ -901,8 +949,7 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
         @app.post("/ops/realtime/refresh", status_code=202, include_in_schema=False)
         def ops_refresh_realtime(request: Request):
-            run_operation(editable_operations(request).refresh_realtime)
-            return ops_state(request)
+            return job_response(request, run_operation(editable_operations(request).refresh_realtime))
 
         @app.post("/ops/database-target", include_in_schema=False)
         def ops_database_target(input_data: DatabaseTargetInput, request: Request):
@@ -944,8 +991,8 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
         @app.post("/ops/jobs", status_code=202, include_in_schema=False)
         def ops_start_job(input_data: JobInput, request: Request):
-            run_operation(editable_operations(request).start_job, **input_data.model_dump())
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_job, **input_data.model_dump())
+            return job_response(request, job)
 
         @app.put("/ops/full-history/initialized-categories", include_in_schema=False)
         def ops_mark_initialized(input_data: InitializedCategoriesInput, request: Request):
@@ -967,23 +1014,23 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
         @app.post("/ops/jobs/history-backfill", status_code=202, include_in_schema=False)
         def ops_history_backfill(input_data: HistoryBackfillInput, request: Request):
-            run_operation(editable_operations(request).start_history_backfill, **input_data.model_dump())
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_history_backfill, **input_data.model_dump())
+            return job_response(request, job)
 
         @app.post("/ops/jobs/dashboard-repair", status_code=202, include_in_schema=False)
         def ops_dashboard_repair(request: Request):
-            run_operation(editable_operations(request).start_dashboard_repair)
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_dashboard_repair)
+            return job_response(request, job)
 
         @app.post("/ops/jobs/dashboard-check", status_code=202, include_in_schema=False)
         def ops_dashboard_check(request: Request):
-            run_operation(editable_operations(request).start_dashboard_check)
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_dashboard_check)
+            return job_response(request, job)
 
         @app.post("/ops/jobs/dashboard-fix", status_code=202, include_in_schema=False)
         def ops_dashboard_fix(input_data: DashboardFixInput, request: Request):
-            run_operation(editable_operations(request).start_dashboard_check, check_id=input_data.check_id)
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_dashboard_check, check_id=input_data.check_id)
+            return job_response(request, job)
 
         @app.get("/ops/freshness", include_in_schema=False)
         def ops_freshness(request: Request):
@@ -996,8 +1043,8 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
         @app.post("/ops/jobs/table-refresh", status_code=202, include_in_schema=False)
         def ops_start_table_refresh(input_data: TableRefreshInput, request: Request):
-            run_operation(editable_operations(request).start_table_refresh, dataset_id=input_data.dataset_id)
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_table_refresh, dataset_id=input_data.dataset_id)
+            return job_response(request, job)
 
         @app.put("/ops/table-schedules", include_in_schema=False)
         def ops_table_schedule(input_data: TableScheduleInput, request: Request):
@@ -1006,14 +1053,15 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
         @app.post("/ops/table-jobs", status_code=202, include_in_schema=False)
         def ops_table_job(input_data: TableRefreshInput, request: Request):
-            run_operation(editable_operations(request).start_table_job, dataset_id=input_data.dataset_id)
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_table_job, dataset_id=input_data.dataset_id)
+            return job_response(request, job)
 
         @app.post("/ops/table-jobs/batch", status_code=202, include_in_schema=False)
         def ops_table_jobs(input_data: TableJobsInput, request: Request):
             batch = run_operation(editable_operations(request).start_table_jobs, dataset_ids=input_data.dataset_ids)
-            return ops_state(request) | {"batch": {"started": batch["started"], "skipped": batch["skipped"],
-                                                   "job_ids": [job["id"] for job in batch["jobs"]]}}
+            summary = {"started": batch["started"], "skipped": batch["skipped"],
+                       "job_ids": [job["id"] for job in batch["jobs"]]}
+            return job_response(request, batch["jobs"][0]) | {"batch": summary}
 
         @app.post("/ops/jobs/stop", include_in_schema=False)
         def ops_stop_job(request: Request, job_id: str | None = Query(default=None, min_length=1, max_length=64)):
@@ -1032,18 +1080,18 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
         @app.post("/ops/category-jobs", status_code=202, include_in_schema=False)
         def ops_category_job(input_data: CategoryJobInput, request: Request):
-            run_operation(editable_operations(request).start_category_job, **input_data.model_dump())
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_category_job, **input_data.model_dump())
+            return job_response(request, job)
 
         @app.post("/ops/data-audits", status_code=202, include_in_schema=False)
         def ops_data_audit(input_data: CategoryJobInput, request: Request):
-            run_operation(editable_operations(request).start_data_audit, category=input_data.category)
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_data_audit, category=input_data.category)
+            return job_response(request, job)
 
         @app.post("/ops/data-audits/{audit_id}/repair", status_code=202, include_in_schema=False)
         def ops_data_audit_repair(audit_id: str, request: Request):
-            run_operation(editable_operations(request).start_data_repair, audit_id)
-            return ops_state(request)
+            job = run_operation(editable_operations(request).start_data_repair, audit_id)
+            return job_response(request, job)
 
         @app.post("/ops/data-audits/{audit_id}/stop", include_in_schema=False)
         def ops_data_audit_stop(audit_id: str, request: Request):
@@ -1057,9 +1105,9 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
 
         @app.post("/ops/code-migrations/{migration_id}/start", status_code=202, include_in_schema=False)
         def ops_code_migration_start(migration_id: str, input_data: CodeMigrationInput, request: Request):
-            run_operation(editable_operations(request).start_code_migration, migration=migration_id,
-                          preview_id=input_data.preview_id)
-            return ops_state(request)
+            views = run_operation(editable_operations(request).start_code_migration, migration=migration_id,
+                                  preview_id=input_data.preview_id)
+            return job_response(request, next(item["run"] for item in views if item["id"] == migration_id))
 
         @app.post("/ops/date-resets/preview", include_in_schema=False)
         def ops_date_reset_preview(input_data: DateResetPreviewInput, request: Request):

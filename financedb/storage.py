@@ -2,7 +2,8 @@
 
 import base64
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import sqlite3
 from threading import Lock, RLock
+from time import monotonic_ns
 
 from sqlalchemy import (
     BigInteger, Column, Index, Integer, MetaData, String, Table, Text,
@@ -40,6 +42,20 @@ DEFAULT_MYSQL_READ_TIMEOUT = 120
 DEFAULT_MYSQL_WRITE_TIMEOUT = 120
 SCHEMA_VERSION = 3
 LOGGER = logging.getLogger(__name__)
+_OPS_READS = ContextVar("ops_read_timings", default=None)
+
+
+@contextmanager
+def measure_ops_reads():
+    """Measure summary and calendar reads in the current refresh, without recording SQL or values."""
+    metrics = {"connect_ms": 0.0, "query_ms": 0.0, "queries": 0}
+    token = _OPS_READS.set(metrics)
+    try:
+        yield metrics
+    finally:
+        _OPS_READS.reset(token)
+        for key in ("connect_ms", "query_ms"):
+            metrics[key] = round(metrics[key], 3)
 
 
 def _positive_timeout(name, default, *, maximum, minimum=1):
@@ -575,6 +591,27 @@ class Store:
                 yield conn
         finally:
             self._release_ref(suppress_errors=True)
+
+    @contextmanager
+    def _ops_read_connection(self):
+        """Each caller executes one query and consumes its rows before releasing the connection."""
+        metrics = _OPS_READS.get()
+        if metrics is None:
+            with self._read_connection() as conn:
+                yield conn
+            return
+        with ExitStack() as stack:
+            started = monotonic_ns()
+            try:
+                conn = stack.enter_context(self._read_connection())
+            finally:
+                acquired = monotonic_ns()
+                metrics["connect_ms"] += (acquired - started) / 1_000_000
+            metrics["queries"] += 1
+            try:
+                yield conn
+            finally:
+                metrics["query_ms"] += (monotonic_ns() - acquired) / 1_000_000
 
     @contextmanager
     def _write_transaction(self, *, control=False):
@@ -1266,7 +1303,7 @@ class Store:
         query = select(dataset_counts)
         if dataset_id is not None:
             query = query.where(dataset_counts.c.dataset_id == dataset_id)
-        with self._read_connection() as conn:
+        with self._ops_read_connection() as conn:
             return {row["dataset_id"]: dict(row) for row in conn.execute(query).mappings()}
 
     def dataset_date_coverage(self, dataset_id):
@@ -1461,7 +1498,7 @@ class Store:
             query = query.where(candidates)
         if exchange is not None:
             query = query.where(table.c.exchange == exchange)
-        with self._read_connection() as conn:
+        with self._ops_read_connection() as conn:
             sessions = {}
             for day, status in conn.execute(query):
                 try:

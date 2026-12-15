@@ -119,6 +119,7 @@
         <div>
           <h1>数据运营</h1>
           <p>管理上游凭证、离线采集、数据走查和定时增量。</p>
+          <p class="fine" id="ops-last-refresh">正在读取运营状态…</p>
         </div>
         <div class="page-header-actions">
           <button type="button" id="ops-settings-toggle" class="button" aria-controls="settings-panel" aria-expanded="false">参数配置</button>
@@ -126,6 +127,7 @@
         </div>
       </header>
       <p class="notice" id="ops-demo" hidden>当前为演示库。请打开正式本地数据库以配置 Token 和运行采集。</p>
+      <p id="ops-poll-status" class="feedback" role="status"></p>
       <p id="ops-status" class="feedback" role="status"></p>
       <div id="ops-alert-banner" class="ops-alert-banner" role="alert" hidden>
         <div>
