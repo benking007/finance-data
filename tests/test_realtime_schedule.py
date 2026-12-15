@@ -94,8 +94,9 @@ class RealtimeScheduleTest(unittest.TestCase):
                 self.wait_for_closed(manager, checks, 2)
                 self.assertEqual(calls, [])
                 initialize.assert_not_called()
-                manager.refresh_realtime()
+                submitted = manager.refresh_realtime()
                 self.assertTrue(started.wait(2))
+                self.assertEqual(manager.progress()["realtime"]["run_id"], submitted["id"])
                 self.assertEqual(calls, [(manager.store, "test-token", None, None)])
                 with self.assertRaisesRegex(RuntimeError, "已有实时刷新任务"):
                     manager.refresh_realtime()
@@ -103,6 +104,7 @@ class RealtimeScheduleTest(unittest.TestCase):
                 finish.set()
                 state = self.wait_for_closed(manager, checks, previous_checks + 2)
                 self.assertEqual(len(calls), 1)
+                self.assertEqual(state["run_id"], submitted["id"])
                 self.assertEqual(state["trigger"], "manual")
                 self.assertEqual(state["datasets"][0]["rows"], 1)
             finally:

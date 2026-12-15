@@ -14,9 +14,9 @@ from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeoutError
 
-from . import ops_alerts, ops_log, ops_settings
+from . import ops_alerts, ops_log, ops_settings, ops_status
 from . import code_migrations, dashboard_check, dashboard_repair, date_reset
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
@@ -36,7 +36,7 @@ from .realtime_tencent import global_index_open, tencent_enabled, update_global_
 from .realtime_sessions import realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
-from .storage import timestamp
+from .storage import measure_ops_reads, timestamp
 from .targets import WORKBENCH_JOB, DatabaseTargets
 
 LOCAL_ZONE = ZoneInfo("Asia/Shanghai")
@@ -309,6 +309,8 @@ class JobManager:
             if runnable(profile, "incremental"):
                 self._category_datasets.setdefault(profile.get("category", "其他"), []).append(dataset_id)
         self._category_datasets = {category: datasets for category, datasets in self._category_datasets.items() if datasets}
+        self._table_policies = {key: table_schedule_policy(profile)
+                                for key, profile in self._incremental_profiles().items()}
         self._targets = DatabaseTargets(database_url)
         self.settings = self._targets.collection
         self._limiter = RateLimiter(self.settings.startup["tushare_requests_per_minute"])
@@ -383,7 +385,7 @@ class JobManager:
             audit = store.read_operation(DATA_AUDIT_OPERATION, {}) or {}
             initialized = store.read_operation(INITIALIZED_CATEGORIES_OPERATION)
             table_schedule = store.read_operation(TABLE_SCHEDULE_OPERATION)
-        return {"store": store, "_runs": {}, "_stats": [], "_stats_at": float("-inf"),
+        return {"store": store, "_runs": {}, "_status_cache": ops_status.StatusCache(),
                 "_schedule": schedule, "_category_plans": category_plans, "_full_job": full_job, "_backfill_job": backfill_job,
                 "_initialized_categories": initialized, "_dashboard_repair": repair_job, "_dashboard_check": recent_job,
                 "_table_schedule": table_schedule,
@@ -473,7 +475,7 @@ class JobManager:
             self.ops_log.emit("target.switched" if previous is not None else "target.connected", "INFO",
                               message=f"已连接目标数据库（{kind}）", detail={"kind": kind})
             self._target_reachable = True
-            self._stats_at = float("-inf")
+            self._status_cache = ops_status.StatusCache()
             self._wake.set()
             if previous is not None:
                 self._reset_realtime()
@@ -503,7 +505,10 @@ class JobManager:
                 workers.append(self._migration_worker)
             if self._realtime_worker is not None:
                 workers.append(self._realtime_worker)
+            refresh = self._status_cache.worker
         self._scheduler.join(timeout=2)
+        if refresh is not None:
+            refresh.join(timeout=2)
         for worker in workers:
             if worker.is_alive():
                 worker.join(timeout=3)
@@ -1267,7 +1272,7 @@ class JobManager:
                 except (OSError, SQLAlchemyError):
                     self._code_migrations = self._code_migrations | {migration: updated}
                     LOGGER.warning("Could not save code migration state", extra=QUIET)
-                self._stats_at = float("-inf")
+                self._status_cache.invalidate(calendar=True)
             self.ops_log.emit(
                 "migration.finished", JOB_LEVELS.get(status, "INFO"), **fields, status=status,
                 rows_written=(progress or {}).get("moved"), message=f"代码迁移结束：{message}",
@@ -1346,7 +1351,7 @@ class JobManager:
                     del self._dataset_owners[dataset_id]
                 self._slots.notify_all()
             with self._lock:
-                self._stats_at = float("-inf")
+                self._status_cache.invalidate(calendar=True)
         self.ops_log.emit(
             "data.dates_cleared", "WARN", **fields, status="complete",
             message=(f"{user} 清除了 {dataset_id} {first.isoformat()}～{last.isoformat()} 的数据：删除 "
@@ -1452,7 +1457,7 @@ class JobManager:
                 except (OSError, SQLAlchemyError):
                     report.update(status="failed", message="无法保存走查状态，请检查目标数据库连接后重新走查。")
                     self._data_audit, self._audit_plan = report, []
-                self._stats_at = float("-inf")
+                self._status_cache.invalidate(calendar=True)
                 self._wake.set()
 
     def _progress(self, run, progress):
@@ -2017,7 +2022,8 @@ class JobManager:
                 if entry["status"] in {"queued", "running"}:
                     entry["status"] = "unstarted" if entry["status"] == "queued" else final_status
             job.update(status=final_status, message=message, finished_at=timestamp(), current_dataset=None)
-            self._stats_at = float("-inf")
+            calendars = {p["calendar"] for p in self._table_policies.values() if p["calendar"]}
+            self._status_cache.invalidate(calendar=bool(calendars.intersection(run.datasets)))
             job_state = self._job_state(run)
             record = next(item for item in self._history if item["id"] == job["id"])
             record.update(job)
@@ -2089,8 +2095,7 @@ class JobManager:
     def _table_schedule_config(self, dataset_id, state=None):
         state = self._table_schedule if state is None else state
         plan = (state or {}).get("plans", {}).get(dataset_id, DEFAULT_TABLE_PLAN)
-        profile = self.profiles[dataset_id]
-        policy = table_schedule_policy(profile)
+        policy = self._table_policies[dataset_id]
         effective = max(plan.get("time") or policy["default_time"], policy.get("earliest_time") or "00:00")
         return policy | plan | {"time": effective, "configured_time": plan.get("time")}
 
@@ -2417,20 +2422,34 @@ class JobManager:
                 state["next_run"] = next_run.isoformat() if plan["enabled"] else None
         return state
 
-    def _table_calendar(self, now):
-        sessions = {}
+    def _calendar_keys(self, state):
+        return {(policy["calendar"], policy["exchange"])
+                for key, plan in state["plans"].items() if plan["enabled"]
+                and (policy := self._table_policies.get(key)) and policy["calendar"]}
 
-        def session_open(calendar, exchange, market_date):
-            if self.store is None or not self._target_reachable:
+    def _schedule_calendars(self, now, *, require_token):
+        """Load the calendar before entering the scheduler's critical section."""
+        with self._lock:
+            if (self._shutdown.is_set() or self.store is None or self._table_schedule is None
+                    or (require_token and (not self._token or self._repair_active()))):
                 return None
-            key = calendar, exchange
-            if key not in sessions:
-                day = now.date()
-                sessions[key] = self.store.calendar_sessions(day - timedelta(days=31), day + timedelta(days=31),
-                                                             exchange=exchange, dataset_id=calendar)
-            return sessions[key].get(market_date)
+            cache = self._status_cache.calendars
+            keys = self._calendar_keys(self._table_schedule)
+            if cache.current.covers(now.date(), keys):
+                return cache
+            store = self.store._acquire_borrow()
+            target = self.target_id()
+        try:
+            with self._time_status_reads("schedule", target):
+                cache.ensure(store, now.date(), keys)
+            return cache
+        finally:
+            store._release_ref(suppress_errors=True)
 
-        return session_open
+    def _calendar_ready(self, cache, now):
+        # The target, plans or calendar data may have changed during the read.
+        return (cache is self._status_cache.calendars
+                and cache.current.covers(now.date(), self._calendar_keys(self._table_schedule)))
 
     def _table_retry_at(self, now, plan, run, target):
         if (not target or run.get("last_target") != target.date().isoformat()
@@ -2452,12 +2471,12 @@ class JobManager:
         retry_at = self._table_retry_at(now, plan, run, target)
         return (target, None) if retry_at and now >= retry_at else (None, retry_at)
 
-    def _table_schedule_rows(self, now, jobs):
-        state = self._table_schedule if self._table_schedule is not None else self._inherited_table_schedules()
+    def _table_schedule_rows(self, now, jobs, state):
         weekly, weekly_plan = self._weekly_recheck(state)
         active = {key: (job, item) for job in jobs if job["mode"] == "incremental" and job["status"] in ACTIVE
                   for item in job["datasets"] if not item["dependency"] for key in (item["dataset_id"],)}
-        session_open = self._table_calendar(now)
+        sessions = self._status_cache.calendars.current
+        session_open = sessions.is_open
         rows = []
         for key, profile in self._incremental_profiles().items():
             plan = self._table_schedule_config(key, state)
@@ -2466,9 +2485,13 @@ class JobManager:
             row = plan | run | {"dataset_id": key, "title": profile.get("title", key), "category": profile["category"],
                                 "lane": lane, "start_blocked": self._conflicting_run(lane, set(), {key}, independent=True)
                                 is not None, "timezone": LOCAL_ZONE.key, "queued": False, "next_run": None}
-            due, retry_at = self._table_due(now, plan, run, session_open)
+            # A cold or expired cache must not make a holiday look like a due job.
+            pending = bool(plan["enabled"] and plan["calendar"] and not sessions.covers(
+                now.date(), {(plan["calendar"], plan["exchange"])}))
+            row["calendar_pending"] = pending
+            due, retry_at = (None, None) if pending else self._table_due(now, plan, run, session_open)
             target = due
-            if plan["enabled"]:
+            if plan["enabled"] and not pending:
                 target = due or table_schedule_target(now, plan["time"], plan, next_run=True, session_open=session_open)
                 if retry_at:
                     target = min(target, retry_at) if target else retry_at
@@ -2484,7 +2507,7 @@ class JobManager:
                            last_started_at=item.get("started_at") or run.get("last_started_at"),
                            last_progress_at=item.get("last_progress_at") or run.get("last_progress_at"),
                            last_message=item.get("message") or job["message"])
-                if job.get("table_targets", {}).get(key) and plan["enabled"]:
+                if job.get("table_targets", {}).get(key) and plan["enabled"] and not pending:
                     upcoming = table_schedule_target(now, plan["time"], plan, next_run=True, session_open=session_open)
                     row["next_run"] = upcoming.isoformat() if upcoming else None
             elif due:
@@ -2511,7 +2534,7 @@ class JobManager:
         if weekly_target and not self._conflicting_run(SLOW_INCREMENTAL, {US_FINANCIAL_WEEKLY}, set(weekly)):
             self._launch_categories({US_FINANCIAL_WEEKLY: weekly}, "category_schedule",
                                     scheduled_categories={US_FINANCIAL_WEEKLY: weekly_target.date().isoformat()})
-        session_open = self._table_calendar(now)
+        session_open = self._status_cache.calendars.current.is_open
         ready = {FAST_INCREMENTAL: {}, SLOW_INCREMENTAL: {}}
         for key, config in self._table_schedule["plans"].items():
             if not config["enabled"] or not runnable(self.profiles.get(key, {}), "incremental"):
@@ -2581,17 +2604,20 @@ class JobManager:
                               message=f"{dataset_id} 已恢复为最新")
 
     def _overdue_schedules(self, now):
-        """Return (subject, due, reason, filters) for plans that are due but have not started."""
+        """None means no reliable check was possible. Only [] resolves all missed schedules."""
+        calendars = self._schedule_calendars(now, require_token=False)
         with self._lock:
             if self._shutdown.is_set() or self.store is None:
-                return []
+                return None
             reason = ("未设置 Tushare Token。" if not self._token
                       else "补齐任务正在运行。" if self._repair_active() else "")
             active = {key for run in self._active_runs() for key in run.datasets}
             overdue = []
             if self._table_schedule is not None:
+                if not self._calendar_ready(calendars, now):
+                    return None
                 weekly, _ = self._weekly_recheck(self._table_schedule)
-                session_open = self._table_calendar(now)
+                session_open = self._status_cache.calendars.current.is_open
                 for key, config in self._table_schedule["plans"].items():
                     if key in active or not config["enabled"] or not runnable(self.profiles.get(key, {}), "incremental"):
                         continue
@@ -2614,11 +2640,15 @@ class JobManager:
 
     def _check_alerts(self):
         try:
-            target = self.target_id()
             with self._lock:
+                workspace = self._status_cache
+                target = self.target_id()
+            overdue = self._overdue_schedules(datetime.now(LOCAL_ZONE))
+            with self._lock:
+                if overdue is None or workspace is not self._status_cache:
+                    return
                 stale = dict(self._stale_since.get(target, {}))
-            self.alerts.check(target_id=target, overdue=self._overdue_schedules(datetime.now(LOCAL_ZONE)),
-                              stale_since=stale)
+            self.alerts.check(target_id=target, overdue=overdue, stale_since=stale)
         except Exception as exc:
             LOGGER.warning("Alert check failed (%s)", type(exc).__name__, extra=QUIET)
             self.ops_log.exception("alert.check_failed", exc, level="WARN", kind="system",
@@ -2641,8 +2671,10 @@ class JobManager:
                 raise RuntimeError("请先连接目标数据库并设置 Tushare Token")
             if self._realtime_state["status"] in {"queued", "running"}:
                 raise RuntimeError("已有实时刷新任务在运行或排队")
-            self._realtime_state.update(status="queued", trigger="manual", message=None)
+            run_id = uuid4().hex
+            self._realtime_state.update(status="queued", trigger="manual", message=None, run_id=run_id)
             self._realtime_wake.set()
+            return {"id": run_id}
 
     def _watch_realtime(self):
         WORKBENCH_JOB.set(True)
@@ -2657,12 +2689,12 @@ class JobManager:
                 store = self.store._acquire_borrow() if self.store is not None and self._token else None
                 token, generation = self._token, self._realtime_generation
                 manual = self._realtime_state["status"] == "queued"
+                cycle = self._realtime_state["run_id"] if manual else uuid4().hex
             if store is None:
                 self._realtime_wake.wait(REALTIME_INTERVAL)
                 continue
 
             start = monotonic()
-            cycle = uuid4().hex
             ops_log.enter(log=self.ops_log, run_id=cycle, trigger="manual" if manual else "automatic", source=None)
 
             def cancelled():
@@ -2699,10 +2731,16 @@ class JobManager:
                 with self._lock:
                     if cancelled():
                         continue
+                    if calendars:
+                        self._status_cache.invalidate(calendar=True)
                     manual = self._realtime_state["status"] == "queued"
+                    # A manual refresh may have arrived while we checked the calendars.
+                    if manual and cycle != self._realtime_state["run_id"]:
+                        cycle = self._realtime_state["run_id"]
+                        ops_log.enter(log=self.ops_log, run_id=cycle, trigger="manual", source=None)
                     if manual or scopes or precious or global_indexes or global_quotes or sector_flow:
                         self._realtime_state.update(status="running", started_at=timestamp(),
-                                                    trigger="manual" if manual else "automatic", message=None)
+                                                    trigger="manual" if manual else "automatic", message=None, run_id=cycle)
                     elif missing_calendars:
                         self._realtime_state.update(status="calendar_unavailable", message="交易日历待同步，可手动刷新。")
                     else:
@@ -2785,12 +2823,14 @@ class JobManager:
                                   if item.get("failed_segments") else None)
 
     def _check_schedule(self):
+        calendars = self._schedule_calendars(datetime.now(LOCAL_ZONE), require_token=True)
         with self._lock:
             if self._shutdown.is_set() or self.store is None or not self._token or self._repair_active():
                 return
             now = datetime.now(LOCAL_ZONE)
             if self._table_schedule is not None:
-                self._check_table_schedules(now)
+                if self._calendar_ready(calendars, now):
+                    self._check_table_schedules(now)
                 return
             plans = self._plans_for_display()
             if self._category_plans["plans"] is None and any(
@@ -2836,10 +2876,14 @@ class JobManager:
             self._schedule.update(last_target=target.date().isoformat(), last_started_at=timestamp(), last_status="running", last_message=None)
             self._write_op("schedule", self._schedule)
 
-    def _job_state(self, run):
+    def _job_state(self, run, *, compact=False):
         if run is None:
             return None
         job, datasets = run.job, run.datasets
+        if compact and "recent" in job:
+            # The report can contain thousands of gaps. Progress polling only
+            # needs the task identity and counters, even while the report is being saved.
+            job = job | {"recent": {k: v for k, v in job["recent"].items() if k not in ("gaps", "freshness")}}
         categories = defaultdict(list)
         visible = [item for item in datasets.values() if not item["dependency"]]
         for item in visible:
@@ -2886,71 +2930,185 @@ class JobManager:
         return deepcopy(job | {"categories": summary, "datasets": visible,
                                      "current_dataset": current, "current_dependency": dependency})
 
-    def state(self):
-        with self._lock:
-            if self.store is not None and monotonic() - self._stats_at >= 10:
-                reachable = self._target_reachable
-                try:
-                    self._stats = self.store.list_stats()
-                    self._target_reachable = True
-                except SQLAlchemyError as error:
-                    self._stats = []
+    @contextmanager
+    def _time_status_reads(self, source, target):
+        started = monotonic()
+        try:
+            with measure_ops_reads() as metrics:
+                yield
+        finally:
+            elapsed = int((monotonic() - started) * 1000)
+            if elapsed >= 1000 and not self._shutdown.is_set():
+                self.ops_log.emit("ops.read_slow", "WARN", kind="system", target_id=target,
+                                  duration_ms=elapsed, detail={"source": source, **metrics},
+                                  message=f"运营数据读取耗时 {elapsed} 毫秒，详见连接和查询耗时。")
+
+    def _refresh_status(self, cache, store, target, day, keys, calendars, revision, counts_due):
+        """Only the owner of the current workspace can publish a refresh."""
+        phase = "statistics" if counts_due else "calendar"
+        try:
+            if counts_due:
+                with self._time_status_reads(phase, target):
+                    counts = store.dataset_count_summaries()
+                    rows = [counts[key] for key in sorted(counts)]
+                with self._lock:
+                    if self._shutdown.is_set() or self._status_cache is not cache:
+                        return
+                    if revision == cache.revision:
+                        cache.counts = rows
+                        cache.updated_at = timestamp()
+                        cache.expires = monotonic() + ops_status.STATS_SECONDS
+                    if not self._target_reachable:
+                        self._target_reachable = True
+                        self.ops_log.emit("target.connected", "INFO", kind="target", target_id=target,
+                                          message="目标数据库已恢复连接")
+            phase = "calendar"
+            with self._time_status_reads(phase, target):
+                calendars.ensure(store, day, keys)
+        except Exception as error:
+            with self._lock:
+                if self._shutdown.is_set() or self._status_cache is not cache:
+                    return
+                cache.retry_after = monotonic() + ops_status.RETRY_SECONDS
+                if (phase == "statistics" and isinstance(error, SQLAlchemyError)
+                        and not isinstance(error, PoolTimeoutError)):
+                    if not self._target_reachable:
+                        return
                     self._target_reachable = False
-                    if reachable:
-                        self.ops_log.exception("target.unreachable", error, kind="target",
-                                               message="目标数据库连接中断，读取运营统计失败")
-                if self._target_reachable and not reachable:
-                    self.ops_log.emit("target.connected", "INFO", kind="target", message="目标数据库已恢复连接")
-                self._stats_at = monotonic()
-            now = datetime.now(LOCAL_ZONE)
-            jobs = {kind: self._job_state(run) for kind, run in reversed(self._runs.items())}
-            offline = jobs.get("offline")
-            incremental_jobs = [job for job in jobs.values()
-                                if job["mode"] == "incremental" and job["lane"] != TABLE_REFRESH]
-            incremental = next((job for job in incremental_jobs if job["status"] in ACTIVE),
-                               incremental_jobs[0] if incremental_jobs else None)
-            active_jobs = [job for job in jobs.values() if job["status"] in ACTIVE]
-            job = active_jobs[0] if active_jobs else next(iter(jobs.values()), None)
-            full_job = offline if offline and offline.get("is_full") else deepcopy(self._full_job)
-            backfill_job = jobs.get(HISTORY_BACKFILL) or deepcopy(self._backfill_job)
-            repair = dashboard_repair.view(jobs.get(dashboard_repair.LANE) or self._dashboard_repair, self.profiles)
-            recent = dashboard_check.view(jobs.get(dashboard_check.LANE) or self._dashboard_check)
-            if dashboard_check.LANE in jobs:
-                # Keep the large freshness report in only one place in the polling response.
-                jobs[dashboard_check.LANE].pop("recent", None)
-            table_refresh_jobs = {job["dataset_id"]: job for job in jobs.values() if job["lane"] == TABLE_REFRESH}
-            for record in self._history:
-                if record.get("lane") == TABLE_REFRESH and record["dataset_id"] not in table_refresh_jobs:
-                    table_refresh_jobs[record["dataset_id"]] = deepcopy(record)
-            category_jobs = {(active["lane"], group["name"]): active for active in active_jobs
-                             if active["mode"] == "incremental" for group in active["categories"]}
-            category_schedules = [self._category_state(category, plan, now, category_jobs.get((_category_lane(category), category)))
-                                  for category, plan in self._plans_for_display().items()]
-            categories = self._full_history_categories()
-            initialized = [name for name in categories if name in (self._initialized_categories or {})]
-            return {"has_token": bool(self._token), "token_saved": self._token_saved, "job": job, "full_job": full_job,
-                    "history_backfill": backfill_job, "active_jobs": active_jobs, "dashboard_repair": repair,
-                    "dashboard_check": deepcopy(recent),
-                    "job_slots": {"limit": self._job_limit, "running": len(self._admitted), "queued": len(self._waiting)},
-                    "pending_writes": sorted(self._pending_ops),
-                    "table_refresh_jobs": list(table_refresh_jobs.values()),
-                    "offline_job": offline, "incremental_job": incremental, "incremental_jobs": incremental_jobs,
-                    "schedule": self._schedule_state(now, self._schedule), "category_schedules": category_schedules,
-                    "table_schedules": self._table_schedule_rows(now, jobs.values()),
-                    "history": deepcopy(self._history), "database": deepcopy(self._stats), "target": self.target_state(),
-                    "realtime": deepcopy(self._realtime_state) | {"interval_seconds": REALTIME_INTERVAL,
-                                                                "sector_flow_enabled": sector_flow_enabled()},
-                    "ops_log": self.ops_log.status() | {"target_id": self.target_id()},
-                    "alerts": self.alerts.summary(self.target_id()),
-                    "data_audit": self._audit_state(), "data_audit_categories": list(self._category_datasets),
-                    "code_migrations": self._migration_views(), "retired_datasets": self._retired_datasets(),
-                    "fund_sources": [
-                        {"dataset_id": key, "title": profile["title"], "description": profile["description"],
-                         "enabled": runnable(profile), "category": profile["category"],
-                         "trial_codes": profile["request"].get("code_source_filters", {}).get("ts_code"),
-                         "strategy": profile["request"]["strategy"], "backfill": historical_table(profile)}
-                        for key, profile in self.profiles.items() if profile.get("fund_review")
-                    ],
-                    "full_history_categories": list(categories), "initialized_categories": initialized,
-                    "all_categories_initialized": bool(categories) and len(initialized) == len(categories),
-                    "initialization_batch_categories": [name for name in INITIALIZATION_BATCH if name in categories]}
+                    self.ops_log.exception("target.unreachable", error, kind="target", target_id=target,
+                                           message="目标数据库连接中断，保留上次运营统计。")
+                else:
+                    self.ops_log.exception("ops.refresh_failed", error, kind="system", target_id=target,
+                                           detail={"source": phase}, message="运营统计或交易日历刷新失败。")
+        finally:
+            store._release_ref(suppress_errors=True)
+            with self._lock:
+                cache.worker = None
+
+    def _status_refresh(self, now, plans):
+        cache = self._status_cache
+        keys = self._calendar_keys(plans)
+        clock = monotonic()
+        counts_due = clock >= cache.expires
+        stale = counts_due or not cache.calendars.current.covers(now.date(), keys)
+        if (stale and self.store is not None and not self._shutdown.is_set()
+                and cache.worker is None and clock >= cache.retry_after):
+            store = self.store._acquire_borrow()
+            try:
+                cache.worker = Thread(target=self._refresh_status, name="finance-ops-status", daemon=True,
+                                      args=(cache, store, self.target_id(), now.date(), keys,
+                                            cache.calendars, cache.revision, counts_due))
+                cache.worker.start()
+            except RuntimeError as error:
+                cache.worker = None
+                store._release_ref(suppress_errors=True)
+                cache.retry_after = clock + ops_status.RETRY_SECONDS
+                self.ops_log.exception("ops.refresh_failed", error, kind="system", message="无法启动运营统计刷新。")
+        return {"refreshing": cache.worker is not None, "stale": stale, "updated_at": cache.updated_at}
+
+    def _live_state(self, jobs, *, compact):
+        offline = jobs.get("offline")
+        incremental_jobs = [job for job in jobs.values()
+                            if job["mode"] == "incremental" and job["lane"] != TABLE_REFRESH]
+        incremental = next((job for job in incremental_jobs if job["status"] in ACTIVE),
+                           incremental_jobs[0] if incremental_jobs else None)
+        active_jobs = [job for job in jobs.values() if job["status"] in ACTIVE]
+        job = active_jobs[0] if active_jobs else next(iter(jobs.values()), None)
+        full_job = offline if offline and offline.get("is_full") else deepcopy(self._full_job)
+        backfill_job = jobs.get(HISTORY_BACKFILL) or deepcopy(self._backfill_job)
+        repair = dashboard_repair.view(jobs.get(dashboard_repair.LANE) or self._dashboard_repair, self.profiles)
+        recent = dashboard_check.view(jobs.get(dashboard_check.LANE) or self._dashboard_check)
+        if dashboard_check.LANE in jobs:
+            # Keep the large freshness report in only one place in the polling response.
+            jobs[dashboard_check.LANE].pop("recent", None)
+        table_refresh_jobs = {job["dataset_id"]: job for job in jobs.values() if job["lane"] == TABLE_REFRESH}
+        for record in self._history:
+            if record.get("lane") == TABLE_REFRESH and record["dataset_id"] not in table_refresh_jobs:
+                table_refresh_jobs[record["dataset_id"]] = deepcopy(record)
+        # The active table, category, backfill and offline panels already own
+        # their dataset details. Do not transmit them again under every alias.
+        if compact:
+            def summary(entry):
+                return {k: entry[k] for k in ("id", "lane", "status", "mode") if k in entry} if entry else None
+
+            job, incremental = summary(job), summary(incremental)
+            active_jobs = [summary(item) for item in active_jobs]
+            history = [{"id": entry["id"]} for entry in self._history[:1]]
+            if recent["status"] not in ACTIVE:
+                recent = {"id": recent["id"], "status": recent["status"]}
+            if full_job is offline:
+                full_job = None
+        else:
+            history = deepcopy(self._history)
+            # Admission and stopping update the live job before the final
+            # history write. Keep the displayed status in sync without a write.
+            live = {item["id"]: item for item in active_jobs}
+            for record in history:
+                current = live.get(record["id"])
+                if current:
+                    record.update(status=current["status"], message=current["message"])
+        with self._ops_lock:
+            pending = sorted(self._pending_ops)
+        return {"has_token": bool(self._token), "token_saved": self._token_saved, "job": job, "full_job": full_job,
+                "history_backfill": backfill_job, "active_jobs": active_jobs, "dashboard_repair": repair,
+                "dashboard_check": deepcopy(recent),
+                "job_slots": {"limit": self._job_limit, "running": len(self._admitted), "queued": len(self._waiting)},
+                "pending_writes": pending,
+                "table_refresh_jobs": list(table_refresh_jobs.values()),
+                "offline_job": offline, "incremental_job": incremental, "incremental_jobs": incremental_jobs,
+                "history": history, "ops_target_id": self.target_id(),
+                "data_audit": self._audit_state(), "code_migrations": self._migration_views(),
+                "realtime": deepcopy(self._realtime_state) | {"interval_seconds": REALTIME_INTERVAL,
+                                                            "sector_flow_enabled": sector_flow_enabled()}}
+
+    def _full_state(self, now, jobs, active_jobs):
+        plans = self._table_schedule if self._table_schedule is not None else self._inherited_table_schedules()
+        refresh = self._status_refresh(now, plans)
+        category_jobs = {(active["lane"], group["name"]): active for active in active_jobs
+                         if active["mode"] == "incremental" for group in active["categories"]}
+        category_schedules = [self._category_state(category, plan, now, category_jobs.get((_category_lane(category), category)))
+                              for category, plan in self._plans_for_display().items()]
+        categories = self._full_history_categories()
+        initialized = [name for name in categories if name in (self._initialized_categories or {})]
+        return {"schedule": self._schedule_state(now, self._schedule), "category_schedules": category_schedules,
+                "table_schedules": self._table_schedule_rows(now, jobs.values(), plans),
+                "database": deepcopy(self._status_cache.counts), "status_refresh": refresh, "target": self.target_state(),
+                "data_audit_categories": list(self._category_datasets), "retired_datasets": self._retired_datasets(),
+                "fund_sources": [
+                    {"dataset_id": key, "title": profile["title"], "description": profile["description"],
+                     "enabled": runnable(profile), "category": profile["category"],
+                     "trial_codes": profile["request"].get("code_source_filters", {}).get("ts_code"),
+                     "strategy": profile["request"]["strategy"], "backfill": historical_table(profile)}
+                    for key, profile in self.profiles.items() if profile.get("fund_review")
+                ],
+                "full_history_categories": list(categories), "initialized_categories": initialized,
+                "all_categories_initialized": bool(categories) and len(initialized) == len(categories),
+                "initialization_batch_categories": [name for name in INITIALIZATION_BATCH if name in categories]}
+
+    def progress(self):
+        """Memory only. Never borrow a database connection for a progress poll."""
+        return self._read_state(compact=True)
+
+    def state(self):
+        return self._read_state(compact=False)
+
+    def _read_state(self, *, compact):
+        started = monotonic()
+        with self._lock:
+            acquired = monotonic()
+            jobs = {kind: self._job_state(run, compact=compact) for kind, run in reversed(self._runs.items())}
+            state = self._live_state(jobs, compact=compact)
+            if not compact:
+                state.update(self._full_state(datetime.now(LOCAL_ZONE), jobs, state["active_jobs"]))
+        finished = monotonic()
+        target = state["ops_target_id"]
+        if finished - started >= 1:
+            self.ops_log.emit("ops.state_slow", "WARN", kind="system", target_id=target,
+                              duration_ms=int((finished - started) * 1000), message="运营状态读取较慢。",
+                              detail={"source": "progress" if compact else "state",
+                                      "lock_wait_ms": int((acquired - started) * 1000),
+                                      "build_ms": int((finished - acquired) * 1000)})
+        if not compact:
+            state["ops_log"] = self.ops_log.status() | {"target_id": target}
+            state["alerts"] = self.alerts.summary(target)
+        return state

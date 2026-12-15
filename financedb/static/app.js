@@ -23,8 +23,6 @@ const app = {
   page: 0,
   rows: [],
   ops: null,
-  opsRequest: 0,
-  opsPolling: false,
   opsBusy: false,
   targetDirty: false,
   targetSubmitting: false,
@@ -44,6 +42,10 @@ const app = {
   tableBatch: [],
   scheduleCards: new Map(),
 };
+
+const opsPoll = {controller: null, fullDue: 0, retryAt: 0, failures: 0, submitted: new Map()};
+const OPS_PROGRESS_MS = 2000;
+const OPS_FULL_MS = 10000;
 
 const jobModes = {sample: "样本验证", history: "历史回补", incremental: "增量采集"};
 const statuses = {
@@ -711,7 +713,7 @@ function switchView() {
     else link.removeAttribute("aria-current");
   });
   if (requestedOps) {
-    void pollOperations();
+    void pollOperations(true);
     void loadHistoryDatasets();
   } else drawChart(app.rows);
   void connectCatalog();
@@ -739,10 +741,13 @@ function incrementalJobs(state) {
   return legacy ? [legacy] : [];
 }
 
-function collectionActive(state) {
-  const jobs = state?.active_jobs ?? [collectionJob(state, "offline"), state?.history_backfill,
+function collectionJobs(state) {
+  return state?.active_jobs ?? [collectionJob(state, "offline"), state?.history_backfill,
     state?.dashboard_repair, state?.dashboard_check, ...incrementalJobs(state), ...(state?.table_refresh_jobs || [])];
-  return jobs.some((job) => jobActive(job?.status));
+}
+
+function collectionActive(state) {
+  return collectionJobs(state).some((job) => jobActive(job?.status));
 }
 
 function scheduleLaneLabel(lane) {
@@ -767,6 +772,9 @@ function collectionUnavailableReason(state, needsToken = true) {
 
 function jobBlockedReason(state, lane, startBlocked) {
   const audit = state.data_audit;
+  if ((lane === "dashboard_check" || lane === "dashboard_repair") && opsPoll.submitted.has("dashboard")) {
+    return "正在核对已提交的任务，请稍候。";
+  }
   if (audit?.status === "repairing" || (audit?.status === "stopping" && audit.repair)) return "当前补齐结束后可启动。";
   if (lane === "backfill") {
     return jobActive(state.history_backfill?.status) ? "当前单表回刷结束后可启动。" : collectionUnavailableReason(state);
@@ -1631,7 +1639,7 @@ function updateTableScheduleRow(row, schedule, jobs) {
     .filter(Boolean).join(" · ");
   const adjustedTime = saved.time && schedule.time && schedule.time !== saved.time;
   row.recommendation.textContent = [`默认 ${schedule.default_time}`, adjustedTime && `实际 ${schedule.time}`].filter(Boolean).join(" · ");
-  row.next.textContent = displayTime(schedule.next_run);
+  row.next.textContent = schedule.calendar_pending ? "等待读取日历" : displayTime(schedule.next_run);
   row.recheck.hidden = !schedule.weekly_recheck;
   row.recheck.textContent = schedule.weekly_recheck ? `周度回查 ${displayTime(schedule.weekly_recheck)}` : "";
   row.activeJob = jobs.get(schedule.active_job_id) || (schedule.active_job_id
@@ -1750,11 +1758,19 @@ function submitTableBatch(datasetIds) {
   }, "table-schedule-feedback");
 }
 
-function renderTableSchedules(state) {
+function renderTableSchedules(state, progressOnly = false) {
   const table = element("table-schedule-panel");
   const schedules = state?.table_schedules || [];
   table.hidden = !schedules.length;
   if (!schedules.length) return;
+  const jobs = new Map([...(state.active_jobs || []), ...incrementalJobs(state)].map((job) => [job.id, job]));
+  const body = element("table-schedule-rows");
+  if (progressOnly) {
+    for (const row of app.tableScheduleRows.values()) {
+      if (row.line.parentNode === body && row.schedule.active_job_id) updateTableScheduleRow(row, row.schedule, jobs);
+    }
+    return;
+  }
 
   const category = element("table-schedule-category");
   const categories = [...new Set(schedules.map((schedule) => schedule.category))];
@@ -1780,8 +1796,6 @@ function renderTableSchedules(state) {
   element("table-schedule-results").hidden = !visible.length;
   updateTableBatchControl(state, visible);
 
-  const jobs = new Map([...(state.active_jobs || []), ...incrementalJobs(state)].map((job) => [job.id, job]));
-  const body = element("table-schedule-rows");
   let next = body.firstChild;
   for (const schedule of visible) {
     let row = app.tableScheduleRows.get(schedule.dataset_id);
@@ -1901,7 +1915,8 @@ function renderFreshness(state) {
   asTable(target, columns, [...rows.values()].map((row) => {
     const id = row.dataset_id;
     const job = jobs.get(id);
-    const pending = app.tableRefreshPending.has(id);
+    const pending = app.tableRefreshPending.has(id)
+      || opsPoll.submitted.has(jobStartKey("/ops/jobs/table-refresh", {dataset_id: id}));
     const active = jobActive(job?.status);
     const status = pending && !active ? "starting" : job?.status;
     const progress = node("div", undefined, "stage-result");
@@ -1959,8 +1974,11 @@ async function loadFreshness() {
 
 async function startTableRefresh(id) {
   const state = app.ops;
+  const path = "/ops/jobs/table-refresh";
+  const body = {dataset_id: id};
+  const key = jobStartKey(path, body);
   if (!state || jobBlockedReason(state, "table-refresh") || app.targetSubmitting
-      || app.tableRefreshPending.has(id)
+      || app.tableRefreshPending.has(id) || opsPoll.submitted.has(key)
       || state.table_refresh_jobs?.some((job) => job.dataset_id === id && jobActive(job.status))) return;
   const target = targetIdentity(state.target);
   app.tableRefreshPending.add(id);
@@ -1968,15 +1986,23 @@ async function startTableRefresh(id) {
   renderFreshness(state);
   updateDatabaseTargetControls(state);
   try {
-    await request("/ops/jobs/table-refresh", {method: "POST", body: JSON.stringify({dataset_id: id})});
-    await pollOperations();
+    const result = await requestJobStart(path, {method: "POST", body: JSON.stringify(body)});
+    if (target !== targetIdentity(app.ops?.target)) return;
+    opsPoll.submitted.set(key, null);
+    feedback("freshness-feedback", acceptedMessage(result, `${id} 刷新任务已提交。`));
   } catch (error) {
-    if (target === targetIdentity(app.ops?.target)) app.tableRefreshErrors.set(id, error.message);
+    if (target !== targetIdentity(app.ops?.target)) return;
+    if (error.status && error.status < 500) app.tableRefreshErrors.set(id, error.message);
+    else unknownSubmission(key, "freshness-feedback");
   } finally {
     app.tableRefreshPending.delete(id);
     if (app.ops) {
       renderFreshness(app.ops);
       updateDatabaseTargetControls(app.ops);
+    }
+    if (opsPoll.submitted.has(key)) {
+      invalidateOpsRead();
+      void pollOperations(true);
     }
   }
 }
@@ -2164,6 +2190,11 @@ function renderCodeMigration(state) {
     migration.mapping.map((item) => [node("code", item.legacy), node("code", item.code), item.name]), "");
 }
 
+function databaseStats(state, stat = {}) {
+  if (state.status_refresh && !state.status_refresh.updated_at) return ["等待统计", "等待统计"];
+  return [number.format(stat.row_count || 0), codeSpan(stat.min_date, stat.max_date)];
+}
+
 function renderFundSources(state) {
   const rows = state.fund_sources || [];
   element("fund-source-panel").hidden = !rows.length;
@@ -2171,12 +2202,11 @@ function renderFundSources(state) {
   const stats = new Map((state.database || []).map((item) => [item.dataset_id, item]));
   asTable(element("fund-sources"), ["数据表", "采集", "粒度", "采集范围", "已入库记录", "已入库日期范围", "来源与口径"],
     rows.map((row) => {
-      const stat = stats.get(row.dataset_id) || {};
       return [freshnessTableName(row), row.enabled ? "已启用" : "未启用",
         row.strategy.endsWith("snapshot") ? "观察快照" : "历史",
         row.trial_codes?.length ? `限 ${row.trial_codes.length} 个代码` :
           row.strategy.startsWith("code_") ? "按主档逐代码" : "整批",
-        number.format(stat.row_count || 0), codeSpan(stat.min_date, stat.max_date), row.description];
+        ...databaseStats(state, stats.get(row.dataset_id)), row.description];
     }), "");
 }
 
@@ -2187,11 +2217,10 @@ function renderRetiredDatasets(state) {
   const stats = new Map((state.database || []).map((item) => [item.dataset_id, item]));
   asTable(element("retired-datasets"), ["数据表", "状态", "停用日期", "已入库记录", "已入库日期范围", "原因"],
     rows.map((row) => {
-      const stat = stats.get(row.dataset_id) || {};
       const tag = node("span", undefined, "state-pill");
       pill(tag, "已停用");
-      return [freshnessTableName(row), tag, displayDate(row.since), number.format(stat.row_count || 0),
-        codeSpan(stat.min_date, stat.max_date), row.reason];
+      return [freshnessTableName(row), tag, displayDate(row.since),
+        ...databaseStats(state, stats.get(row.dataset_id)), row.reason];
     }), "");
 }
 
@@ -2540,12 +2569,13 @@ function renderRealtime(state) {
   }
 }
 
-function renderOperations(state) {
+function renderOperations(state, progressOnly = false) {
   const previousTarget = targetIdentity(app.ops?.target);
   const previousBackfill = app.ops?.history_backfill;
   const previousRefreshJobs = app.ops?.table_refresh_jobs || [];
   const previouslySavedToken = app.ops?.token_saved;
-  const targetChanged = previousTarget && previousTarget !== targetIdentity(state.target);
+  const targetChanged = (previousTarget && previousTarget !== targetIdentity(state.target))
+    || (app.ops?.ops_target_id && app.ops.ops_target_id !== state.ops_target_id);
   if (targetChanged) {
     resetForDatabaseTarget(state);
     opsLog.loaded = false;
@@ -2565,7 +2595,9 @@ function renderOperations(state) {
   for (const control of document.querySelectorAll("#token-form input, #token-form button[type=submit]")) {
     control.disabled = app.config.demo || jobRunning || auditsRunning;
   }
-  renderDashboardCheck(state);
+  if (!progressOnly || jobActive(state.dashboard_check?.status) || previouslySavedToken !== state.token_saved) {
+    renderDashboardCheck(state);
+  }
   renderDashboardRepair(state);
   renderRealtime(state);
   renderDataAudit(state);
@@ -2577,10 +2609,11 @@ function renderOperations(state) {
   }
   renderFullJob(state);
   renderHistoryBackfill(state);
-  renderTableSchedules(state);
+  renderTableSchedules(state, progressOnly);
+  renderScheduleCards(state);
+  if (progressOnly) return;
   renderFundSources(state);
   renderRetiredDatasets(state);
-  renderScheduleCards(state);
   asTable(element("job-history"), ["任务", "开始时间", "结束时间", "状态", "结果", "日志"],
     (state.history || []).map((entry) => [
       jobHistoryTitle(entry),
@@ -2600,45 +2633,176 @@ function renderOperations(state) {
     ]), "暂无目录覆盖信息。");
 }
 
-async function pollOperations() {
-  if (!app.config?.operations || app.opsPolling || app.opsBusy || element("operations-view").hidden) return;
-  app.opsPolling = true;
-  const revision = ++app.opsRequest;
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 15000);
-  try {
-    const state = await request("/ops/state", {signal: controller.signal});
-    if (revision === app.opsRequest) renderOperations(state);
-  } catch (error) {
-    if (revision === app.opsRequest) {
-      const message = controller.signal.aborted ? "读取运营状态超时，正在等待重试。" : error.message;
-      feedback("ops-status", message, true);
-      if (!app.ops) pill("realtime-state", "读取失败", "error");
+// A task entering or leaving the active set can change schedule eligibility and table metadata.
+function activeOperations(state) {
+  if (!state) return "";
+  const ids = collectionJobs(state).filter(job => jobActive(job?.status))
+    .map(job => `${job.id || job.lane || "job"}:${job.status}`);
+  if (dataAuditActive(state.data_audit)) ids.push(`audit:${state.data_audit.id}`);
+  if (jobActive(state.realtime?.status)) ids.push("realtime");
+  for (const item of state.code_migrations || []) if (codeMigrationActive(item)) ids.push(`migration:${item.id}`);
+  return ids.sort().join("|");
+}
+
+function invalidateOpsRead() {
+  opsPoll.controller?.abort();
+  opsPoll.controller = null;
+  opsPoll.fullDue = 0;
+}
+
+function mergeProgress(previous, progress) {
+  // The progress response sends a history cursor and short job aliases, not replacement records.
+  const state = {...previous, ...progress, history: previous.history};
+  if (!jobActive(progress.dashboard_check?.status)) state.dashboard_check = previous.dashboard_check;
+  if (isFullJob(state.offline_job)) state.full_job = state.offline_job;
+  const details = new Map([...incrementalJobs(state), state.offline_job, state.history_backfill,
+    ...(state.table_refresh_jobs || [])].filter(Boolean).map(job => [job.id, job]));
+  state.active_jobs = state.active_jobs?.map(job => details.get(job.id) || job);
+  state.job = details.get(state.job?.id) || state.job;
+  state.incremental_job = details.get(state.incremental_job?.id) || state.incremental_job;
+  return state;
+}
+
+const UNCONFIRMED = "未收到提交结果，正在核对任务状态。请勿重复提交。";
+
+function unknownSubmission(key, target) {
+  const field = typeof target === "string" ? element(target) : target;
+  opsPoll.submitted.set(key, field);
+  feedback(field, UNCONFIRMED, true);
+}
+
+function applyOperations(state, progressOnly = false) {
+  const firstStats = !app.ops?.status_refresh || app.ops.ops_target_id !== state.ops_target_id;
+  if (!progressOnly) {
+    for (const field of opsPoll.submitted.values()) {
+      if (field?.textContent === UNCONFIRMED) {
+        feedback(field, "状态已刷新。上次提交结果未知，请核对运行记录后再操作。", true);
+      }
     }
-  } finally {
-    window.clearTimeout(timeout);
-    app.opsPolling = false;
+    opsPoll.submitted.clear();
+  }
+  renderOperations(state, progressOnly);
+  opsPoll.failures = opsPoll.retryAt = 0;
+  feedback("ops-poll-status");
+  const stats = state.status_refresh;
+  const parts = [`上次刷新 ${displayTime(new Date(), "medium")}`];
+  if (stats?.refreshing) parts.push("数据库统计更新中");
+  else if (stats?.stale || (stats && !stats.updated_at)) parts.push("数据库统计待更新");
+  if (stats?.updated_at) parts.push(`统计时间 ${displayTime(stats.updated_at, "medium")}`);
+  element("ops-last-refresh").textContent = parts.join(" · ");
+  if (!progressOnly) {
+    opsPoll.fullDue = Date.now() + (firstStats && stats?.refreshing && !stats.updated_at ? OPS_PROGRESS_MS : OPS_FULL_MS);
   }
 }
 
+async function pollOperations(force = false) {
+  if (!app.config?.operations || element("operations-view").hidden) return;
+  if (force) opsPoll.fullDue = 0;
+  if (opsPoll.controller || app.opsBusy || (!force && Date.now() < opsPoll.retryAt)) return;
+  const active = activeOperations(app.ops);
+  const fullDue = !app.ops || Date.now() >= opsPoll.fullDue;
+  if (!fullDue && !active) return;
+  const controller = new AbortController();
+  opsPoll.controller = controller;
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    if (!fullDue && app.ops.ops_target_id) {
+      const progress = await request("/ops/progress", {signal: controller.signal});
+      if (opsPoll.controller !== controller) return;
+      if (opsPoll.fullDue && progress.ops_target_id === app.ops.ops_target_id
+          && progress.dashboard_check?.id === app.ops.dashboard_check?.id
+          && progress.dashboard_check?.status === app.ops.dashboard_check?.status
+          && (progress.has_token === undefined || progress.has_token === app.ops.has_token)
+          && activeOperations(progress) === active && progress.history?.[0]?.id === app.ops.history?.[0]?.id) {
+        applyOperations(mergeProgress(app.ops, progress), true);
+        return;
+      }
+    }
+    const state = await request("/ops/state", {signal: controller.signal});
+    if (opsPoll.controller === controller) applyOperations(state);
+  } catch (error) {
+    if (opsPoll.controller !== controller) return;
+    const delay = Math.min(30000, OPS_PROGRESS_MS * 2 ** opsPoll.failures++);
+    opsPoll.retryAt = Date.now() + delay;
+    opsPoll.fullDue = 0;
+    const reason = controller.signal.aborted ? "读取运营状态超时" : `读取运营状态失败（${error.message}）`;
+    feedback("ops-poll-status", `${reason}，${delay / 1000} 秒后自动重试。`, true);
+    if (!app.ops) {
+      element("ops-last-refresh").textContent = "尚未取得运营状态";
+      pill("realtime-state", "读取失败", "error");
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (opsPoll.controller === controller) opsPoll.controller = null;
+  }
+}
+
+function jobStartKey(path, body) {
+  if (path.startsWith("/ops/jobs/dashboard-")) return "dashboard";
+  if (path === "/ops/data-audits" || (path.startsWith("/ops/data-audits/") && path.endsWith("/repair"))) return "audit";
+  if (path.startsWith("/ops/code-migrations/") && path.endsWith("/start")) return "migration";
+  if (path === "/ops/jobs" || (path.startsWith("/ops/jobs/") && !path.startsWith("/ops/jobs/stop"))
+      || ["/ops/category-jobs", "/ops/table-jobs", "/ops/table-jobs/batch", "/ops/realtime/refresh"].includes(path)) {
+    return `${path}:${body?.dataset_id || body?.category || ""}`;
+  }
+  return null;
+}
+
+async function requestJobStart(path, options) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  try {
+    return await request(path, {...options, headers: {Prefer: "return=minimal"}, signal: controller.signal});
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function acceptedMessage(result, message) {
+  const ids = result.batch?.job_ids || (result.job_id ? [result.job_id] : []);
+  const label = ids.length > 3 ? `${ids.slice(0, 3).join("、")} 等 ${ids.length} 个` : ids.join("、");
+  return (message || "任务已受理。") + (label ? `任务编号 ${label}` : "");
+}
+
 async function performOperation(path, method, body, success, target = "ops-status") {
-  if (app.opsBusy) return false;
+  const key = method === "POST" && jobStartKey(path, body);
+  if (app.opsBusy || opsPoll.submitted.has(key)) return false;
   app.opsBusy = true;
-  app.opsRequest += 1;
+  invalidateOpsRead();
   feedback(target, "正在提交…");
+  let refresh = false;
   try {
     const options = {method};
     if (body !== undefined) options.body = JSON.stringify(body);
-    const result = await request(path, options);
-    const state = result.has_token === undefined ? await request("/ops/state") : result;
-    renderOperations(state);
-    feedback(target, typeof success === "function" ? success(result) : success);
+    const result = key ? await requestJobStart(path, options) : await request(path, options);
+    const message = typeof success === "function" ? success(result) : success;
+    if (result.accepted) {
+      opsPoll.submitted.set(key, null);
+      feedback(target, acceptedMessage(result, message));
+      refresh = true;
+    } else {
+      // Older servers and configuration writes can still return a complete snapshot.
+      if (result.has_token !== undefined) {
+        app.opsBusy = false;
+        if (path === "/ops/database-target") app.targetSubmitting = false;
+        applyOperations(result);
+      } else refresh = true;
+      feedback(target, message);
+    }
     return true;
   } catch (error) {
-    feedback(target, error.message, true);
+    if (key && (!error.status || error.status >= 500)) {
+      unknownSubmission(key, target);
+      refresh = true;
+    } else feedback(target, error.message, true);
     return false;
   } finally {
     app.opsBusy = false;
+    if (key === "dashboard" && refresh && app.ops) {
+      renderDashboardCheck(app.ops);
+      renderDashboardRepair(app.ops);
+    }
+    if (refresh) void pollOperations(true);
   }
 }
 
@@ -2859,7 +3023,7 @@ element("settings-reset-all").addEventListener("click", () => {
 });
 element("refresh").addEventListener("click", loadCatalog);
 element("ops-refresh").addEventListener("click", () => {
-  void pollOperations();
+  void pollOperations(true);
   if (!element("settings-panel").hidden) void loadSettings();
 });
 element("ops-log-form").addEventListener("submit", (event) => {
@@ -3141,7 +3305,7 @@ element("job-stop").addEventListener("click", () => {
 });
 window.addEventListener("hashchange", switchView);
 window.addEventListener("resize", () => drawChart(app.rows));
-window.setInterval(() => { if (!document.hidden) pollOperations(); }, 2000);
+window.setInterval(() => { if (!document.hidden) void pollOperations(); }, OPS_PROGRESS_MS);
 
 async function initialize() {
   try {
