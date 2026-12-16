@@ -121,6 +121,7 @@ class PublicSiteTest(unittest.TestCase):
             self.assertEqual(schema["servers"], [{"url": API}])
             self.assertEqual(set(schema["paths"]), {
                 "/v1/datasets", "/v1/datasets/{dataset_id}", "/v1/datasets/{dataset_id}/rows",
+                "/v1/datasets/sina_flash_news/latest",
                 "/v1/realtime", "/v1/realtime/{dataset_id}",
             })
             self.assertTrue(any(scheme.get("name") == "X-API-Key" and scheme.get("in") == "header"

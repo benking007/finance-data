@@ -87,6 +87,13 @@
 .pm-detail .pm-chart { min-height:172px; padding-right:74px; margin:15px 0 6px; }
 .pm-detail small { display:block; line-height:1.6; }
 .pm-news { margin-top:18px; }
+.pm-news-actions,.pm-news-meta { display:flex; align-items:center; flex-wrap:wrap; gap:6px 16px; }
+.pm-news-meta { margin:9px 0 5px; }
+.pm-news-meta small:empty { display:none; }
+.pm-news .pm-news-actions a { color:#3854d1; font-size:13px; }
+.pm-news .pm-news-actions a:hover { text-decoration:underline; }
+#pm-news-refresh:disabled { color:var(--pm-text); cursor:wait; }
+#pm-news-message { margin-top:8px; }
 .pm-news ul { list-style:none; padding:0; margin:10px 0 0; }
 .pm-news li { border-top:1px solid var(--line); display:grid; grid-template-columns:120px 50px 1fr; align-items:baseline; gap:12px; padding:10px 0; line-height:1.5; }
 .pm-news li:last-child { padding-bottom:0; }

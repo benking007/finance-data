@@ -35,10 +35,11 @@ DEVIATION_YEARS = 3
 
 
 class UpstreamError(RuntimeError):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, *, retry_after=None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -232,6 +233,15 @@ class PublicApiClient:
 
     def datasets(self):
         return {item["id"]: item for item in self.get("/v1/datasets").get("datasets", [])}
+
+    def latest_headlines(self):
+        """One bounded request. The news poller handles 429s without sleeping in a web worker."""
+        self.requests += 1
+        response = self.client.get("/v1/datasets/sina_flash_news/latest", headers=self.headers, timeout=6)
+        if response.status_code != 200:
+            raise UpstreamError(response.status_code, "headlines_unavailable", "暂时无法读取快讯",
+                                retry_after=_number(response.headers.get("Retry-After")))
+        return response.json()
 
     def rows(self, dataset, *, code=None, start=None, end=None, fields=None):
         params = {"limit": 1000}

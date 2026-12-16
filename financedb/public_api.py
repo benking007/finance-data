@@ -23,6 +23,7 @@ from .accounts import Accounts, QuotaExceeded
 from .api_reference import API_KEY_HEADER
 from .catalog import load_profiles
 from .ingest import RateLimiter, TushareClient
+from .live_headlines import HeadlinesUnavailable, LiveHeadlines
 from .public_query import PublicQuery, PublicQueryError
 from .public_transport import matches_public_origin, public_authority
 from .realtime import (
@@ -57,6 +58,20 @@ class RealtimeResponse(BaseModel):
     rows: list[RealtimeQuoteResponse]
     missing_codes: list[str]
     platform_refresh_seconds: int
+
+
+class FlashHeadline(BaseModel):
+    news_id: str
+    pub_date: str
+    pub_time: str = Field(description="新浪发布时间，北京时间")
+    title: str
+    url: str | None = Field(description="新浪原文链接，不可用时为 null")
+
+
+class LatestHeadlines(BaseModel):
+    dataset_id: Literal["sina_flash_news"]
+    checked_at: str = Field(description="最近一次成功读取上游的时间，UTC")
+    rows: list[FlashHeadline]
 
 
 def _problem(request, status, code, message, retry_after=None):
@@ -144,6 +159,20 @@ def _routes(app):
         _query_params(request, {"code", "start", "end", "fields", "cursor", "limit", "format"})
         return request.app.state.query.rows(dataset_id, policy, code=code, start=start, end=end,
                                            fields=fields, cursor=cursor, limit=limit, file_format=file_format)
+
+    @app.get("/v1/datasets/sina_flash_news/latest", summary="新浪财经 7×24 最新焦点快讯",
+             response_model=LatestHeadlines,
+             description="需有 sina_flash_news 读取权限。按发布时间倒序返回最新一页，最多 100 条。"
+                         "每条包含编号、日期、发布时间、标题和原文链接。"
+                         "服务端缓存 20 秒，每次调用均计入账号额度。")
+    async def latest_headlines(request: Request, policy=Depends(authenticated)):
+        _query_params(request, set())
+        if "sina_flash_news" not in policy.scopes:
+            raise PublicQueryError("dataset_forbidden", "此账号未获授权读取该数据集", 403)
+        try:
+            return await request.app.state.live_headlines.latest()
+        except HeadlinesUnavailable:
+            raise PublicQueryError("headlines_unavailable", "新浪焦点快讯暂时不可用，请稍后重试", 503) from None
 
     @app.get("/v1/realtime", summary="已开放的实时行情目录", tags=["实时行情"])
     def realtime_datasets(request: Request, policy=Depends(authenticated)):
@@ -237,6 +266,7 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
             app.state.requests_per_minute = requests_per_minute
             app.state.unlimited_minute_users = unlimited_minute_users
             app.state.query = resources.enter_context(closing(PublicQuery(store, load_profiles(), token_bytes(32))))
+            app.state.live_headlines = LiveHeadlines()
             app.state.realtime_datasets = realtime_datasets
             internet = tushare = None
             if realtime_datasets:

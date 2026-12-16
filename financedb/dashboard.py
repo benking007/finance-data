@@ -1,7 +1,7 @@
 """Public market dashboard (serve-public dashboard).
 
 The browser reads market prices directly. The server uses a dedicated public API account for
-incrementally cached offline slices, sector flows and the legacy ``/api/live`` endpoint.
+incrementally cached offline slices, headlines, sector flows and the legacy ``/api/live`` endpoint.
 """
 
 from contextlib import asynccontextmanager
@@ -28,6 +28,7 @@ from .dashboard_data import (
 from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDOWS as INDUSTRY_WINDOWS, industry_item
 from .dashboard_market import crowding_calendar, daily_leader, due_dates, market_coverage, verified_crowding
 from .dashboard_metals import build_metals, metal_specs
+from .dashboard_news import MetalNews
 from .dashboard_valuation import index_valuation, sync_index_samples
 from .dashboard_readings import month_context, paired_spread, portfolio_coverage, reading
 from .public_transport import matches_public_origin, public_authority
@@ -145,6 +146,7 @@ class DashboardService:
         self._flow_live = None
         self._flow_live_at = 0.0
         self._flow_lock = Lock()
+        self.metal_news = MetalNews(self)
         self.rebuild()
 
     # ------------------------------------------------------------ offline sync
@@ -235,14 +237,21 @@ class DashboardService:
                 if spec.key in MACRO_RECHECK_FIELDS and checked_tail:
                     self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
         state = self.cache.state(spec.key)
+        # News is keyed by item, not by day. Another run can append or correct today's
+        # headlines without advancing max_date. Re-read only the rolling two-day tail.
+        recheck_news = (spec.key == "news" and last == latest and not pending and
+                        (info.get("row_count") != state.get("gap_row_count")
+                         or now - (state.get("attempted_at") or 0) >= DEFAULT_REFRESH_SECONDS))
         if last == latest and spec.key in MACRO_RECHECK_FIELDS:
             if not pending:
                 self._recheck_macro_tail(spec, floor, latest, state, now)
             return
-        if (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now):
+        if not recheck_news and ((last >= latest and not state.get("error")) or self._recently_seen(state, latest, now)):
             return
         since = max(floor, (date.fromisoformat(last) - timedelta(days=spec.lookback_days)).isoformat())
-        self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
+        rows = self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
+        if spec.key == "news" and rows is not None:
+            self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
 
     def _recheck_macro_tail(self, spec, floor, latest, state, now):
         """Bound both successful probes and failed retries across process restarts."""
@@ -327,6 +336,8 @@ class DashboardService:
     def _fetch(self, spec, start, end, latest, now, *, replace_from, floor):
         try:
             rows = self._read(spec, start, end)
+            if spec.key == "news" and not any(day >= latest for day, _, _ in rows):
+                raise UpstreamError(502, "missing_headlines", "快讯未返回目录最新日，保留原记录")
             if spec.key in MACRO_RECHECK_FIELDS:
                 required = latest if end == latest or spec.date_field == "month" else None
                 rows = self._macro_updates(spec, rows, start, end or OPEN_END, required_day=required)
@@ -1023,7 +1034,7 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     @app.get("/assets/{name}", include_in_schema=False)
     def asset(name: str):
         types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript", "quotes.js": "text/javascript",
-                 "metals.css": "text/css", "metals.js": "text/javascript",
+                 "metals.css": "text/css", "metals.js": "text/javascript", "metals-news.js": "text/javascript",
                  "jin-frame.html": "text/html", "jin-frame.js": "text/javascript"}
         if name not in types:
             return JSONResponse({"error_code": "not_found", "message": "资源不存在"}, status_code=404)
@@ -1034,7 +1045,11 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
 
     @app.get("/api/assets")
     def assets(request: Request):
-        return payload(request, "assets")
+        body = payload(request, "assets")
+        if request.app.state.service.metal_news.blocked and body.get("assets"):
+            denied = {"items": [], "reason": "看板暂时无权读取新浪快讯 sina_flash_news"}
+            return {**body, "assets": [{**item, "news": denied} for item in body["assets"]]}
+        return body
 
     @app.get("/api/macro")
     def macro(request: Request):
@@ -1042,7 +1057,14 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
 
     @app.get("/api/metals")
     def metals(request: Request):
-        return payload(request, "metals")
+        body = payload(request, "metals")
+        if request.app.state.service.metal_news.blocked:
+            return {**body, "news": [], "newsReason": "看板暂时无权读取新浪快讯"}
+        return body
+
+    @app.get("/api/metals/news")
+    def metals_news(request: Request):
+        return request.app.state.service.metal_news.read()
 
     @app.get("/api/industry")
     def industry(request: Request):
