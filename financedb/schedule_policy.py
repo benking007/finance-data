@@ -55,7 +55,13 @@ def table_schedule_policy(profile):
     )
     kind = "current" if retention != "history" else "daily" if day_data else "history"
     default = release or (time(7) if dataset_id in US_FINANCIAL_TABLES else DEFAULT_POLL_TIME)
+    interval = request.get("incremental_interval_minutes")
+    if interval is not None:
+        if type(interval) is not int or not 15 <= interval <= 720 or 1440 % interval or scheduled != "daily":
+            raise ValueError(f"{dataset_id} 的间隔须按整天等分且不短于 15 分钟")
+        scheduled = "interval"
     return {
+        **({"interval_minutes": interval} if interval else {}),
         "default_time": default.strftime("%H:%M"),
         "earliest_time": release.strftime("%H:%M") if release else None,
         "cadence": scheduled,
@@ -67,6 +73,12 @@ def table_schedule_policy(profile):
     }
 
 
+def table_target_key(target, plan):
+    if plan.get("cadence") == "interval":
+        return target.astimezone(SHANGHAI).replace(tzinfo=None).isoformat(timespec="minutes")
+    return target.date().isoformat()
+
+
 def table_schedule_target(now, clock, policy, *, next_run=False, session_open=None):
     """Return the next future schedule target, or the most recent due target.
 
@@ -76,6 +88,10 @@ def table_schedule_target(now, clock, policy, *, next_run=False, session_open=No
     """
     local_now = now.astimezone(SHANGHAI)
     target_clock = time.fromisoformat(clock)
+    if policy["cadence"] == "interval":
+        anchor = datetime.combine(local_now.date(), target_clock, SHANGHAI)
+        step = timedelta(minutes=policy["interval_minutes"])
+        return anchor + ((local_now - anchor) // step + int(next_run)) * step
     direction = 1 if next_run else -1
     target_day = local_now.date()
     if (next_run and local_now.time() >= target_clock) or (not next_run and local_now.time() < target_clock):

@@ -17,7 +17,7 @@ PR #1，合并提交 `9f533d7`。
 | `treasury_avg_rate` | 美国未偿债务平均利率 |
 | `dol_ui_claims` | 美国每周失业金申请 |
 | `bls_u6` | 美国 U-6 失业率 |
-| `bls_release_calendar` | BLS 发布日程。按自然年读取 `https://www.bls.gov/schedule/{year}/`；非 200 仍按 HTTP 状态报错 |
+| `bls_release_calendar` | BLS 发布日程。按自然年读取 `https://www.bls.gov/schedule/{year}/`；增量含未来 90 天。当年读取成功但次年页 404 时告警，其余非 200 报错 |
 | `cn_credit_curve` | 中债信用曲线与利差 |
 | `fred_us_macro` | 美国 CPI、GDP 与联储资产负债表 |
 
@@ -187,7 +187,15 @@ PR #2，合并提交 `06628736`。
 
 ## 行情看板读的表
 
-专题 `dashboard_studies` 不新增业务表。美联储观察台读取 `nyfed_reference_rate` 的 EFFR 和同日目标上下限、`us_tycr`、`us_trycr`、`fred_us_macro`（CPIAUCSL、CPILFESL、WALCL）及 `bls_u6`（LNS13327709）。中国黄金储备复用 `gold_reserves.gold_oz`。全 A 拥挤度读取 `a_turnover_concentration.top_share` 和 `total_amount`，配合 `index_daily` 与 `trade_cal` 核对交易日。红利擂台按参考页快照估算，不用个股股息率代替跨市场指数股息率。
+专题 `dashboard_studies` 新增下列三表，授权、回刷和验收见 README「行情看板专题」。增量同时给 `bls_release_calendar` 和 `eco_cal` 增加前瞻窗口。
+
+| 数据集 | 业务键 | 增量 |
+| --- | --- | --- |
+| `imf_gold_reserves` | `month, country_code` | 每日回看 366 天。IRFCL 优先，IL 仅取实物。持有量和变化均为吨 |
+| `us_event_calendar` | `event_id` | 每 6 小时回看 40 天、前瞻 90 天。按美东日历核对改期 |
+| `fed_official_speeches` | `speech_id` | 按官方 URL 去重。理事会 RSS 每 15 分钟，地区联储每小时，回看 30 天 |
+
+美联储观察台读取 `nyfed_reference_rate` 的 EFFR 和同日目标上下限、`us_tycr`、`us_trycr`、`fred_us_macro`（CPIAUCSL、CPILFESL、WALCL）及 `bls_u6`（LNS13327709）。中国黄金储备复用 `gold_reserves.gold_oz`。全 A 拥挤度读取 `a_turnover_concentration.top_share` 和 `total_amount`，配合 `index_daily` 与 `trade_cal` 核对交易日。红利擂台按参考页快照估算，不用个股股息率代替跨市场指数股息率。
 
 「汪汪队跟踪器」从公开 API 按名单取 `fund_daily` 近 90 天（成交额千元）和 `etf_share_size` 近 13 个月（总份额万份），用 `trade_cal` 核对交易日，日历不完整时参考 `index_daily` 和实际观测日。盘中报价由浏览器直连腾讯。可选 `rt_etf_k` 只在看板本地积累日内成交进度，不新增业务表。参考快照只用于复盘和标明来源的历史基准，不回灌业务库。
 

@@ -80,13 +80,14 @@ class FullOfflineExclusionTest(unittest.TestCase):
         self.assertEqual(self.calls[-1][0], "incremental")
         self.assertIn("ccass_hold_detail", self.calls[-1][1])
 
-    def test_full_offline_leaves_out_ccass_detail_and_the_fund_gap_tables(self):
+    def test_full_offline_leaves_out_ccass_detail_fund_gap_and_study_feeds(self):
         profiles = load_profiles()
         excluded = sorted(key for key, profile in profiles.items()
                           if profile.get("full_offline_enabled") is False)
         fund = sorted(key for key, profile in profiles.items() if profile.get("fund_review"))
         self.assertTrue(fund)
-        self.assertEqual(excluded, sorted(["ccass_hold_detail", *fund]))
+        self.assertEqual(excluded, sorted(["ccass_hold_detail", *fund, "imf_gold_reserves",
+                                           "us_event_calendar", "fed_official_speeches"]))
 
 
 if __name__ == "__main__":

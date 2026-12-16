@@ -889,7 +889,7 @@
       "provider": "official",
       "source_url": "https://www.bls.gov/schedule/{year}/",
       "doc_url": "https://www.bls.gov/schedule/{year}/",
-      "description": "BLS 官方发布日和美东时间。按自然年读取 https://www.bls.gov/schedule/{year}/，窗口跨年时逐年请求。某年页面返回非 200 时按该 HTTP 状态报错。BLS does not endorse any derived product or this redistribution. retrieved_on is the retrieval date. Unregistered access is limited to 25 requests a day, 25 series a request and 10 years a request; an identical request is reused for one hour.",
+      "description": "BLS 官方发布日和美东时间。按自然年读取 https://www.bls.gov/schedule/{year}/，窗口跨年时逐年请求。增量前瞻 90 天。当年日程有效且次年页面返回 404 时告警并保留当年记录，其他非 200 响应按 HTTP 状态报错。BLS does not endorse any derived product or this redistribution. retrieved_on is the retrieval date. Unregistered access is limited to 25 requests a day, 25 series a request and 10 years a request; an identical request is reused for one hour.",
       "api_name": "bls_release_calendar",
       "mode": "history",
       "offline_enabled": true,
@@ -944,7 +944,10 @@
         "date_format": "%Y-%m-%d",
         "incremental_days": 40,
         "sample_days": 5,
-        "clip_out_of_window": true
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "00:00",
+        "incremental_forward_days": 90
       },
       "date_field": "release_date",
       "history_start": "2020-01-01"
@@ -3631,6 +3634,268 @@
       },
       "date_field": "pub_date",
       "history_start": "2026-10-01"
+    },
+    {
+      "id": "imf_gold_reserves",
+      "title": "全球官方黄金储备（吨）",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://data.imf.org/Datasets/IRFCL",
+      "doc_url": "https://data.imf.org/Datasets/IRFCL",
+      "description": "IMF 实物黄金储备月报。按经济体、月份取一条官方记录，统一换算为吨，保留序列和部门。迟报不补零。商业使用及再分发须事先核实授权。",
+      "api_name": "imf_gold_reserves",
+      "mode": "history",
+      "offline_enabled": true,
+      "full_offline_enabled": false,
+      "key": [
+        "month",
+        "country_code"
+      ],
+      "fields": [
+        "month",
+        "country_code",
+        "country_name",
+        "tonnes",
+        "source",
+        "sector",
+        "retrieved_on"
+      ],
+      "field_info": {
+        "month": {
+          "type": "str",
+          "default": true,
+          "description": "报告月（YYYYMM）"
+        },
+        "country_code": {
+          "type": "str",
+          "default": true,
+          "description": "经济体代码"
+        },
+        "country_name": {
+          "type": "str",
+          "default": true,
+          "description": "经济体名称"
+        },
+        "tonnes": {
+          "type": "float",
+          "default": true,
+          "description": "黄金储备（吨）"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "IMF 数据集"
+        },
+        "sector": {
+          "type": "str",
+          "default": true,
+          "description": "报告部门"
+        },
+        "retrieved_on": {
+          "type": "str",
+          "default": true,
+          "description": "采集日期"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 732,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 366,
+        "sample_days": 120,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "00:00"
+      },
+      "date_field": "month",
+      "history_start": "2015-06-01",
+      "code_field": "country_code"
+    },
+    {
+      "id": "us_event_calendar",
+      "title": "美国经济事件日历",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.newyorkfed.org/research/calendars",
+      "doc_url": "https://www.newyorkfed.org/research/calendars",
+      "description": "纽约联储、美国经济分析局及美联储的官方日程。取美东当地时间，未注明时刻时仅提供日期。每 6 小时回看 40 天并前瞻 90 天。日程会调整，以来源最新公告为准。",
+      "api_name": "us_event_calendar",
+      "mode": "history",
+      "offline_enabled": true,
+      "full_offline_enabled": false,
+      "key": [
+        "event_id"
+      ],
+      "fields": [
+        "release_date",
+        "event_id",
+        "release_time_et",
+        "event_name",
+        "period",
+        "category",
+        "source",
+        "source_url",
+        "status",
+        "retrieved_on"
+      ],
+      "field_info": {
+        "release_date": {
+          "type": "str",
+          "default": true,
+          "description": "美东日期"
+        },
+        "event_id": {
+          "type": "str",
+          "default": true,
+          "description": "事件标识"
+        },
+        "release_time_et": {
+          "type": "str",
+          "default": true,
+          "description": "美东当地时间"
+        },
+        "event_name": {
+          "type": "str",
+          "default": true,
+          "description": "事件名称"
+        },
+        "period": {
+          "type": "str",
+          "default": true,
+          "description": "统计期"
+        },
+        "category": {
+          "type": "str",
+          "default": true,
+          "description": "分类"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "发布机构"
+        },
+        "source_url": {
+          "type": "str",
+          "default": true,
+          "description": "来源链接"
+        },
+        "status": {
+          "type": "str",
+          "default": true,
+          "description": "日程状态（scheduled、cancelled、unconfirmed）"
+        },
+        "retrieved_on": {
+          "type": "str",
+          "default": true,
+          "description": "采集日期"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 150,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 40,
+        "sample_days": 7,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "00:00",
+        "incremental_forward_days": 90,
+        "incremental_interval_minutes": 360,
+        "history_lookback_days": 180
+      },
+      "date_field": "release_date",
+      "history_start": "2025-01-01"
+    },
+    {
+      "id": "fed_official_speeches",
+      "title": "美联储官员公开发言",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://www.federalreserve.gov/feeds/feeds.htm",
+      "doc_url": "https://www.federalreserve.gov/feeds/feeds.htm",
+      "description": "美联储理事会及地区联储的公开演讲、证词和访谈。仅保存原文标题、发言人、日期和官方链接等元数据。缺少发布时间时不推算。按表增量每 15 分钟检查理事会 RSS，每小时核对各机构公开列表。",
+      "api_name": "fed_official_speeches",
+      "mode": "history",
+      "offline_enabled": true,
+      "full_offline_enabled": false,
+      "key": [
+        "speech_id"
+      ],
+      "fields": [
+        "speech_date",
+        "speech_id",
+        "published_at",
+        "institution",
+        "speaker",
+        "title",
+        "kind",
+        "source_url",
+        "retrieved_on"
+      ],
+      "field_info": {
+        "speech_date": {
+          "type": "str",
+          "default": true,
+          "description": "发言日期"
+        },
+        "speech_id": {
+          "type": "str",
+          "default": true,
+          "description": "发言标识"
+        },
+        "published_at": {
+          "type": "str",
+          "default": true,
+          "description": "来源标注的发布时间（UTC）"
+        },
+        "institution": {
+          "type": "str",
+          "default": true,
+          "description": "机构"
+        },
+        "speaker": {
+          "type": "str",
+          "default": true,
+          "description": "发言人"
+        },
+        "title": {
+          "type": "str",
+          "default": true,
+          "description": "原文标题"
+        },
+        "kind": {
+          "type": "str",
+          "default": true,
+          "description": "类型"
+        },
+        "source_url": {
+          "type": "str",
+          "default": true,
+          "description": "官方原文链接"
+        },
+        "retrieved_on": {
+          "type": "str",
+          "default": true,
+          "description": "采集日期"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 180,
+        "date_format": "%Y-%m-%d",
+        "incremental_days": 30,
+        "sample_days": 7,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "00:00",
+        "incremental_interval_minutes": 15,
+        "history_lookback_days": 180,
+        "optional_response_fields": [
+          "published_at"
+        ]
+      },
+      "date_field": "speech_date",
+      "history_start": "2025-01-01"
     }
   ]
 }

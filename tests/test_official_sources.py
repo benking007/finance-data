@@ -158,7 +158,7 @@ class OfficialSourceTest(unittest.TestCase):
         self.assertEqual(snapshot["offline_excluded_count"], 19)
         self.assertEqual(len(snapshot["categories"]), 15)
         official = [self.profiles[name] for name in OFFICIAL_DATASET_IDS]
-        self.assertEqual(len(official), 46)
+        self.assertEqual(len(official), 49)
         for profile in official:
             self.assertEqual(profile["provider"], "official")
             self.assertEqual(profile["category"], "官方公开数据")
@@ -263,6 +263,40 @@ class OfficialSourceTest(unittest.TestCase):
         with self.assertRaisesRegex(RequestError, "BLS 发布日程 HTTP 404"):
             client.query(profile, {"start_date": "2026-01-01", "end_date": "2026-01-31"})
         self.assertIn("/schedule/2026/", seen)
+
+    @patch.object(official_sources, "_today", return_value=date(2026, 12, 16))
+    def test_bls_new_year_404_requires_a_valid_current_year(self, _today):
+        page = SCHEDULE.replace("January 10, 2024", "December 10, 2026")
+        responses = {2026: (200, page), 2027: (404, "")}
+
+        def respond(request):
+            year = int(request.url.path.strip("/").split("/")[-1])
+            status, body = responses[year]
+            return httpx.Response(status, text=body)
+
+        client = OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+        self.addCleanup(client.close)
+        profile = self.profiles["bls_release_calendar"]
+        window = {"start_date": "2026-12-01", "end_date": "2027-01-31"}
+        rows = client.query(profile, window)
+        self.assertEqual([row["release_date"] for row in rows], ["2026-12-10"])
+        self.assertIn("2027", rows.warnings[0])
+        self.assertIn("HTTP 404", rows.warnings[0])
+        with self.assertRaisesRegex(RequestError, "HTTP 404"):
+            client.query(profile, {**window, "start_date": "2027-01-01"})
+        for body in ("<html>loading</html>", SCHEDULE):
+            responses[2026] = (200, body)
+            with self.assertRaisesRegex(RequestError, "BLS 2026"):
+                client.query(profile, window)
+        responses[2026], responses[2027] = (200, page), (403, "")
+        with self.assertRaisesRegex(RequestError, "403"):
+            client.query(profile, window)
+        responses[2025] = (404, "")
+        with self.assertRaisesRegex(RequestError, "HTTP 404"):
+            client.query(profile, {"start_date": "2025-12-01", "end_date": "2026-01-31"})
+        responses[2025], responses[2026] = (200, page.replace("2026", "2025")), (404, "")
+        with self.assertRaisesRegex(RequestError, "HTTP 404"):
+            client.query(profile, {"start_date": "2025-12-01", "end_date": "2026-01-31"})
 
     def test_history_can_resume_and_incremental_can_start_from_fixtures(self):
         calls = []

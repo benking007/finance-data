@@ -4,7 +4,9 @@ from bisect import bisect_left, bisect_right, insort
 from datetime import date
 from math import isfinite
 
+from . import dashboard_feeds as feeds
 from .dashboard_calendars import read_calendars
+from .dashboard_metal_drivers import reserve_tonnes
 from .dashboard_data import SeriesSpec, _number
 
 TOPICS = ("fedscope", "reserves", "crowding", "dividend")
@@ -24,9 +26,9 @@ SPECS = (
                keep=lambda row: row.get("series_id") == "LNS13327709",
                date_field="obs_date", keep_months=36, lookback_days=130),
 )
-DATASETS = {spec.dataset for spec in SPECS}
+DATASETS = {spec.dataset for spec in SPECS + feeds.FEEDS}
 INPUTS = DATASETS | {"index_daily", "gold_reserves", "us_tycr", "us_trycr", "trade_cal"}
-CODE_REQUIRED = {"nyfed_reference_rate", "bls_u6", "fred_us_macro", "index_daily", "trade_cal"}
+CODE_REQUIRED = {feeds.GOLD, "nyfed_reference_rate", "bls_u6", "fred_us_macro", "index_daily", "trade_cal"}
 WINDOW = 750
 
 
@@ -95,7 +97,16 @@ def readings(service, topic):
                         dict(points("close:sse", "index_daily", "close")), calendar)
     if topic == "reserves":
         history = points("metal:reserves", "gold_reserves", "gold_oz")
-        return {"drivers": [{"id": "reserves", "points": [[d, v] for d, v in history if v > 0]}]}
+        result = {"drivers": [{"id": "reserves", "unit": "吨", "points": reserve_tonnes(history)}]}
+        rows = allowed("study:" + feeds.GOLD, feeds.GOLD)
+        if rows:
+            from .dashboard_gold_reserves import build
+            ranking = build([row for _, row in rows])
+            if ranking:
+                result["global"] = ranking
+                result["synced"] = feeds.synced(service, feeds.GOLD)
+                result["warning"] = service.cache.state("study:" + feeds.GOLD).get("error")
+        return result
     if topic != "fedscope":
         return {}
 
@@ -128,4 +139,5 @@ def readings(service, topic):
     add("us10", "10 年期美债收益率", points("metal:nominal", "us_tycr", "y10"), "美国财政部")
     add("real10", "10 年期美债实际收益率", points("metal:real", "us_trycr", "y10"), "美国财政部")
     from .official_sources import NYFED_NOTICE
-    return {"observed": observed, "nyfedNotice": NYFED_NOTICE if effr or low else None}
+    return {"observed": observed, "nyfedNotice": NYFED_NOTICE if effr or low else None,
+            **feeds.fed_readings(allowed, service)}

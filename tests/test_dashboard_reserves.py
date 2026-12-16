@@ -1,4 +1,4 @@
-"""Reference holdings, independent China feed, calendar gaps and navigation."""
+"""IMF and reference holdings, independent China feed, calendar gaps and navigation."""
 import json
 from pathlib import Path
 import shutil
@@ -44,8 +44,12 @@ class ReserveDataTest(unittest.TestCase):
         self.assertEqual({code for code, series in history.items() if not series}, {"TWN", "UZB"})
         self.assertAlmostEqual(history["CHN"][-1][1] - history["CHN"][0][1], 777)
         for row in rows:
+            self.assertNotIn("share", row)
+            self.assertNotIn("value_usd", row)
             series = history[row["code"]]
             if not series:
+                self.assertTrue(row["estimated"])
+                self.assertIsNone(row["diff"])
                 continue
             self.assertEqual(series[-1][0], row["month"])
             self.assertAlmostEqual(series[-1][1], row["tonnes"], delta=.051)
@@ -61,22 +65,54 @@ class ReserveChartsTest(unittest.TestCase):
 
     def test_domestic_updates_cannot_change_reference_or_bridge_gaps(self):
         self.check(r"""
-inject([['2026-10-01',7000],['2026-11-01',7010]]);
+inject([['2026-10-01',2177.243376],['2026-11-01',2180.353724]]);
 assert.match(pick('rv-local').text(),/2026-11.*2,180.35.*\+3.11 吨/);
+assert.match(root.text(),/参考快照 2026-10/);
+assert.doesNotMatch(root.text(),/黄金市值|占储备|盎司/);
 assert.match(pick('rv-metrics').text(),/\+85.7.*2,435.4.*24 个月.*\+777.0/);
 assert.equal(root.find('rv-bar').length,15);
 assert.equal(root.find('rv-link').length,15);
 assert.match(pick('rv-readout').text(),/2026-10.*2,435.4.*\+25.8/);
 const board=pick('rv-board');
-inject([['2026-10-01',7000],['2026-12-01',7010]]);
+inject([['2026-10-01',2177.243376],['2026-12-01',2180.353724]]);
 assert.match(pick('rv-local').text(),/缺少可比/);
 assert.equal(pick('rv-board'),board);
 assert.equal(root.find('rv-link')[4].attrs['aria-pressed'],'true');
 inject([]);
 assert.match(pick('rv-local').text(),/暂无中国月度/);
 assert.equal(pick('rv-board'),board);
-window.renderReserves(root, null, {drivers:[{id:'reserves',points:[['2026-10-01',7000]]}]});
+window.renderReserves(root, null, {drivers:[{id:'reserves',points:[['2026-10-01',2177.243376]]}]});
 assert.match(pick('rv-local').text(),/2,177.24/);
+""")
+
+    def test_imf_switches_coverage_breaks_warnings_and_fallback(self):
+        self.check(r"""
+const live=structuredClone(data);
+Object.assign(live,{reporting_count:73,reported_count:72,reported_net:38.145577,breaks:{CHN:['2026-10']}});
+for (const r of live.bars) {
+  r.source='IRFCL';
+  if (r.estimated) {
+    delete r.estimated;
+    r.source='IL';
+    live.hist[r.code]=[[r.month,r.tonnes]];
+  }
+}
+Object.assign(live.bars.find(r=>r.code==='CHN'),{diff:null,streak:0});
+window.renderReserves(root,data,{global:live,warning:'unavailable'});
+assert.match(root.text(),/全球黄金储备 · IMF/);
+assert.match(pick('rv-metrics').text(),/2026-10 净变动.*38\.15 吨.*72 \/ 73.*上月不可比/);
+assert.doesNotMatch(root.text(),/黄金市值|占储备|估算|盎司|增持 0 个月/);
+assert.match(pick('rv-readout').text(),/环比 —/);
+assert.match(pick('rv-warning').text(),/上次保存/);
+assert.match(pick('rv-detail').text(),/IMF IL/);
+root.find('rv-link')[13].onclick();
+assert.match(pick('rv-empty').text(),/乌兹别克斯坦.*430\.78/);
+window.renderReserves(root,null,{global:live});
+assert.equal(root.find('rv-warning').length,0);
+assert.equal(root.find('rv-link')[13].attrs['aria-pressed'],'true');
+window.renderReserves(root,data,{global:{bars:live.bars.slice(0,4)}});
+assert.match(root.text(),/参考快照 2026-10/);
+assert.match(pick('rv-empty').text(),/估算/);
 """)
 
     def test_switch_issuers_without_inventing_zero_histories(self):
@@ -94,6 +130,29 @@ assert.ok(root.find('path').filter(x=>x.attrs.stroke).length>1);
 window.renderReserves(root,JSON.parse(JSON.stringify(data)));
 assert.equal(root.find('rv-bar')[10].attrs['aria-pressed'],'true');
 assert.equal(pick('rv-periods').children.at(-1).attrs['aria-pressed'],'true');
+""")
+
+    def test_source_toggle_updates_badge_and_uses_latest_refresh_when_switching_back(self):
+        self.check(r"""
+const live=structuredClone(data), badge=new Node('span');
+Object.assign(live,{latest_month:'2026-11',reporting_count:73,reported_count:72,reported_net:38});
+live.bars[4]={code:'AUS',name:'澳大利亚',tonnes:2435,month:'2026-11',diff:0,streak:0,source:'IL'};
+live.hist.AUS=[['2026-11',2435]];
+delete live.hist.CHN;
+window.renderReserves(root,data,{global:live},badge);
+assert.equal(root.find('rv-bar')[0].attrs['aria-pressed'],'true');
+assert.equal(badge.textContent,'2026-11 净变动');
+pick('rv-source').children[1].onclick();
+assert.equal(badge.textContent,'全球快照 2026-10');
+assert.match(pick('rv-metrics').text(),/85\.7/);
+window.renderReserves(root,data,{global:{...live,latest_month:'2026-12',reported_net:27}},badge);
+assert.equal(pick('rv-source').children[1].attrs['aria-pressed'],'true');
+pick('rv-source').children[0].onclick();
+assert.equal(badge.textContent,'2026-12 净变动');
+assert.match(pick('rv-metrics').text(),/\+27\.00 吨/);
+window.renderReserves(root,data,{},badge);
+assert.equal(root.find('rv-source').length,0);
+assert.equal(badge.textContent,'全球快照 2026-10');
 """)
 
     def test_chart_touch_wheel_keyboard_and_slider(self):

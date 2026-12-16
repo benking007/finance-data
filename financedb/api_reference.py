@@ -220,6 +220,25 @@ _OFFICIAL_SAMPLES = {
             "high": "79", "low": "75.72", "close": "75.89", "vol": "2000", "source": "新浪财经",
         },
     },
+    "imf_gold_reserves": {
+        "query": {"code": "CHN", "start": "2026-10-01", "end": "2026-10-31"},
+        "row": {"month": "202610", "country_code": "CHN", "country_name": "中国", "tonnes": 2400.0,
+                "source": "IRFCL", "sector": "S1XS1311", "retrieved_on": "2026-12-16"},
+    },
+    "us_event_calendar": {
+        "query": {"start": "2026-12-17", "end": "2026-12-17"},
+        "row": {"release_date": "2026-12-17", "event_id": "nyfed:example", "release_time_et": "08:30",
+                "event_name": "费城联储制造业调查", "period": "2026-12", "category": "增长", "source": "NYFed",
+                "source_url": "https://www.newyorkfed.org/research/calendars", "status": "scheduled",
+                "retrieved_on": "2026-12-16"},
+    },
+    "fed_official_speeches": {
+        "query": {"start": "2026-12-10", "end": "2026-12-10"},
+        "row": {"speech_id": "example", "speech_date": "2026-12-10", "published_at": None,
+                "institution": "Federal Reserve Board", "speaker": "Example", "title": "Economic Outlook",
+                "kind": "speech", "source_url": "https://www.federalreserve.gov/newsevents/speeches.htm",
+                "retrieved_on": "2026-12-10"},
+    },
     "sina_flash_news": {
         "query": {"start": "2026-12-11", "end": "2026-12-11"},
         "row": {

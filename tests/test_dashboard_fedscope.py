@@ -55,11 +55,15 @@ assert.deepEqual(ui.eventStamp({d:'2026-12-31',t:'16:00',off:13},'bj'), ['2027-0
 assert.deepEqual(ui.eventStamp({d:'2026-10-10',t:'08:30',off:12},'bj'), ['2026-10-10','20:30']);
 assert.deepEqual(ui.eventStamp({d:'2026-01-01',t:'',off:13},'bj'), ['2026-01-01','未注明时间']);
 const archive=ui.timeline(d,'bj');
-assert.equal(archive.filter(e=>e.past).length,127);
-assert.equal(archive.filter(e=>e.week).length,10);
-assert.equal(ui.timeline(d,'ny').filter(e=>e.week).length,10);
+assert.equal(archive.filter(e=>e.past).length,128);
+assert.equal(archive.find(e=>e.ev==='12 月费城联储制造业指数').time,'21:30');
+assert.equal(archive.find(e=>e.ev==='11 月成屋签约销售指数').day,'2026-12-17');
+assert.equal(archive.find(e=>e.ev==='11 月成屋销售（年化）').day,'2026-12-09');
+assert.equal(archive.find(e=>e.ev==='12 月 CPI').day,'2027-01-13');
+assert.equal(archive.filter(e=>e.week).length,9);
+assert.equal(ui.timeline(d,'ny').filter(e=>e.week).length,9);
 assert.equal(count(ui.calendar(d,state), /class="fs-event"/g),146);
-assert.equal(count(ui.calendar(d,{...state,range:'week'}), /class="fs-event"/g),10);
+assert.equal(count(ui.calendar(d,{...state,range:'week'}), /class="fs-event"/g),9);
 const rate=ui.calendar(d,{...state,range:'2027-01',category:'美联储',stars:true});
 assert.equal(count(rate,/class="fs-event"/g),1);
 assert.match(rate,/03:00/);
@@ -92,6 +96,28 @@ assert.match(ui.brief(d),/参考快照/);
 assert.match(ui.brief(d),/2026-12-16/);
 assert.match(ui.brief(d),/80.4%/);
 assert.equal(JSON.stringify(d),copy);
+""")
+
+    def test_rolling_feed_dates_isolation_and_safe_links(self):
+        self.run_js(r"""
+const s={...state,now:Date.parse('2026-12-16T08:30:00Z'),search:'',group:'',period:'upcoming',view:'official',
+  macro:{
+    calendar:[{d:'2026-12-16',t:'14:00',off:13,ev:'联储声明',cat:'美联储',src:'FOMC',checked:'2026-12-16',
+      url:'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm'},
+      {d:'2026-12-17',t:'',off:null,ev:'仅有日期',cat:'增长',src:'NYFed',url:'javascript:document.write(1)'}],
+    speeches:[{speech_date:'2026-12-12',title:'<img src=x>',source_url:'https://fakefed.org/x',speaker:'Bowman'}],
+    announcements:[{day:'2026-12-15',name:'就业',actual:'0',forecast:'12',prior:'10'}]}};
+const schedule=ui.pages.calendar(d,s);
+assert.match(schedule,/2026-12-17 <b>03:00/);
+assert.match(schedule,/未注明时间/);
+assert.equal(count(schedule,/rel="noopener noreferrer"/g),1);
+assert.doesNotMatch(schedule,/javascript:|快照时的后续日程/);
+assert.match(ui.pages.calendar(d,{...s,zone:'ny'}),/14:00/);
+assert.match(ui.pages.calendar(d,{...s,view:'actual'}),/<b>0<\/b>/);
+assert.match(ui.pages.calendar(d,{...s,view:'archive'}),/快照时的后续日程/);
+assert.doesNotMatch(ui.pages.speakers(d,s),/<img|fakefed\.org/);
+assert.match(ui.pages.speakers(d,s),/Bowman/);
+assert.doesNotMatch(ui.pages.speakers(d,{...s,search:'other'}),/Bowman/);
 """)
 
     def test_market_observations_have_their_own_date_and_notice(self):

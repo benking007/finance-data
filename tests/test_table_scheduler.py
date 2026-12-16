@@ -64,6 +64,29 @@ class TableSchedulerTest(unittest.TestCase):
             sleep(0.02)
         self.fail(str(self.row(manager, name)))
 
+    def test_speech_schedule_persists_slots_and_keeps_manual_runs_complete(self):
+        key = "fed_official_speeches"
+        self.profiles[key] = load_profiles()[key]
+        calls = []
+
+        def runner(store, profiles, datasets, **options):
+            calls.append(bool(profiles[key].get("_rss_only")))
+            return self.finish(datasets, options)
+
+        manager = self.manager(runner)
+        manager.set_token(TOKEN)
+        manager.set_table_schedule(dataset_id=key, enabled=True, time="00:03")
+        for minute in (3, 18):
+            Clock.current = Clock.current.replace(minute=minute)
+            manager._check_schedule()
+            row = self.wait_for_table(manager, key, "complete")
+            self.assertEqual(row["last_target"], f"2026-12-03T15:{minute:02d}")
+            manager._check_schedule()
+        manager.start_table_job(dataset_id=key)
+        self.wait_for_table(manager, key, "complete")
+        self.assertEqual(calls, [False, True, False])
+        self.assertNotIn("_rss_only", manager.profiles[key])
+
     def test_independent_times_run_without_waiting_for_another_stock_table(self):
         entered, release, hot = Event(), Event(), Event()
         self.addCleanup(release.set)

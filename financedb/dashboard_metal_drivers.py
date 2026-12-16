@@ -8,6 +8,11 @@ from .dashboard_data import SeriesSpec, within
 from .official_market import SINA_ARTICLE_URL
 
 
+def reserve_tonnes(points):
+    """SAFE publishes units of ten thousand troy ounces. Convert exactly once at the API boundary."""
+    return [[d, round(value * 0.311034768, 6)] for d, value in points if value > 0]
+
+
 def driver_specs():
     """One nominal curve read covers both the policy proxy and the inflation calculation."""
 
@@ -97,7 +102,7 @@ def build_drivers(service):
 
     def read(key, field, *, positive=False):
         dataset = datasets[key]
-        if not service._granted(dataset):
+        if not service._granted(dataset) or dataset in getattr(service, "study_denied", set()):
             return [], f"看板未获授权读取 {dataset}"
         points = [[day, value] for day, value in service._points(key, field) if not positive or value > 0]
         if points:
@@ -138,8 +143,9 @@ def build_drivers(service):
         add(key, f"COMEX {metal}非商业净多", "手", 0, "week", "CFTC",
             "按报告日计算期货非商业多头减空头。负值表示净空头，报告滞后公布。",
             read("metal:" + key, "noncomm_net"))
-    add("reserves", "中国黄金储备", "万盎司", 2, "month", "国家外汇管理局", "按统计月展示官方持金量，剔除金价波动对市值的影响。",
-        read("metal:reserves", "gold_oz", positive=True))
+    reserves, reserve_reason = read("metal:reserves", "gold_oz", positive=True)
+    add("reserves", "中国黄金储备", "吨", 2, "month", "国家外汇管理局", "按统计月展示实物黄金储备量。",
+        (reserve_tonnes(reserves), reserve_reason))
 
     group = "消费与景气"
     add("retail", "中国城镇社零同比", "%", 1, "month", "国家统计局",

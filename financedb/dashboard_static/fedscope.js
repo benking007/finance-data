@@ -37,9 +37,20 @@
     const wall=new Date(instant).toISOString();
     return [wall.slice(0,10),wall.slice(11,16)];
   }
+  // Keep the original reference intact. Overlay only the four verified ET slots.
+  const corrections=new Map([
+    ['2026-12-17|12 月费城联储制造业指数',['2026-12-17','08:30','纽约联储']],
+    ['2026-12-18|11 月成屋签约销售指数',['2026-12-17','10:00','纽约联储']],
+    ['2026-12-22|11 月成屋销售（年化）',['2026-12-09','10:00','纽约联储']],
+    ['2027-01-14|12 月 CPI',['2027-01-13','08:30','美国劳工统计局']],
+  ]);
   function timeline(d, zone) {
     const anchor=Date.parse(d.updatedAt.replace(' ','T')+':00+08:00');
     return d.calendar.map((e,i)=>{
+      const change=corrections.get(e.d+'|'+e.ev);
+      if (change && d.asOf==='2026-12-16') {
+        e={...e,d:change[0],t:change[1],note:'按'+change[2]+'日程校正。原快照为美东 '+e.d+' '+e.t+'。'};
+      }
       const [day,time]=eventStamp(e,zone);
       const [bj,bt]=eventStamp(e,'bj');
       const ts=e.t ? Date.parse(bj+'T'+bt+':00+08:00') : null;
@@ -70,6 +81,7 @@
       }).join('');
     }
     return `<div class="fs-card">
+      ${d.asOf==='2026-12-16'?note('费城联储制造业调查、成屋签约、成屋销售与 12 月 CPI 已按官方日程校正。展开事件可查看原时间。'):''}
       <div class="fs-buttons">${categories}${button('stars','3','仅看 ★★★',s.stars)}</div>
       <div class="fs-buttons">${periods}</div>
       <div class="fs-split"><p class="fs-sub">${visible.length} 条 · ${s.zone==='bj'?'北京时间':'美东时间'} · 未注明时间的事件保留原日期</p>
@@ -134,7 +146,8 @@
   }
   function overview(d,s) {
     const p=d.policy,i=d.inflation,j=d.jobs.nov;
-    const recent=timeline(d,s.zone).filter(e=>!e.past && e.imp>=2).slice(0,5);
+    const live=!!s.macro?.calendar?.length;
+    const recent=(live?liveEvents(s):timeline(d,s.zone)).filter(e=>!e.past && (live||e.imp>=2)).slice(0,5);
     return tiles([
       ['联邦基金目标区间',p.range,p.last.date+' · '+p.last.action+' · '+p.last.vote],
       ['11 月核心 CPI 同比',fmt(i.nov.coreYoy),'预期 '+fmt(i.nov.fcCoreYoy)+' · 环比 '+fmt(i.nov.coreMom,'%',true)],
@@ -145,7 +158,7 @@
         <p>11 月 PPI 同比 ${fmt(i.ppi.yoy)}，低于预期的 ${fmt(i.ppi.fcYoy)}。环比 ${fmt(i.ppi.mom,'%',true)}，核心 PPI 环比 ${fmt(i.ppi.coreMom,'%',true)}。</p>
         <p>11 月非农就业比预期少 ${fmt(j.fc-j.nfp,' 万人')}，失业率则从 ${fmt(d.jobs.oct.unemp)} 降至 ${fmt(j.unemp)}。</p>
         <details class="fs-read"><summary>展开完整简报</summary><p class="fs-brief">${esc(brief(d))}</p></details>`)}
-      ${card('快照时的后续日程', recent.map(e=>`<div class="fs-focus"><time>${esc(date(e.day))} · ${esc(e.time)}</time><b>${esc(e.ev)}</b></div>`).join('')+
+      ${card(live?'近期官方日程':'快照时的后续日程', (recent.length?'':note('暂无后续日程。'))+recent.map(e=>`<div class="fs-focus"><time>${esc(date(e.day))} · ${esc(e.time)}</time><b>${esc(e.ev)}</b></div>`).join('')+
         `<button type="button" class="fs-link" data-fs-tab="calendar">查看经济日历 →</button>`,s.zone==='bj'?'北京时间':'美东时间')}
     </div>`;
   }
@@ -257,10 +270,96 @@
         return card(x.n,`<p>${esc(x.p)}</p>${link}`);
       }).join('')}</div>`;
   }
-  const pages={overview,calendar,policy,inflation,jobs:employment,speakers,committee,impacts,sources};
+  const districtHosts=new Set(['newyorkfed.org','chicagofed.org','minneapolisfed.org','stlouisfed.org','bostonfed.org',
+    'philadelphiafed.org','clevelandfed.org','richmondfed.org','atlantafed.org','kansascityfed.org','dallasfed.org','frbsf.org']);
+  function officialLink(address, label) {
+    try {
+      const u=new URL(address);
+      if (u.protocol==='https:' && !u.username && !u.password && !u.port &&
+          (hosts.has(u.hostname) || districtHosts.has(u.hostname.replace(/^www\./,'')))) {
+        return `<a href="${esc(u.href)}" rel="noopener noreferrer" target="_blank">${esc(label)} ↗</a>`;
+      }
+    } catch { /* Invalid source links are never navigable. */ }
+    return esc(label);
+  }
+  const names={NYFed:'纽约联储',BLS:'美国劳工统计局',BEA:'美国经济分析局',FOMC:'美联储'};
+  function liveEvents(s) {
+    const now=s.now??Date.now();
+    const nyToday=new Intl.DateTimeFormat('sv-SE',{timeZone:'America/New_York'}).format(now);
+    return (s.macro?.calendar||[]).map(e=>{
+      const [day,time]=eventStamp(e,s.zone);
+      const ts=e.t?Date.parse(e.d+'T'+e.t+':00Z')+(e.off-8)*3600000:null;
+      const past=ts===null?e.d<nyToday:ts<now;
+      const week=!past && (ts===null?Date.parse(e.d)-Date.parse(nyToday):ts-now)<7*86400000;
+      return {...e,day,time,past,week};
+    }).sort((a,b)=>(a.day+a.time).localeCompare(b.day+b.time));
+  }
+  function liveCalendar(s) {
+    const all=liveEvents(s);
+    if (!all.length) return note('暂未收到官方日程，可查看已收录的公布值或参考快照。');
+    const filters=['',...new Set(all.map(e=>e.cat))].map(c=>button('group',c,c||'全部',s.group===c)).join('');
+    const periods=[['upcoming','接下来'],['week','未来 7 天'],['past','往期日程'],['all','全部日期']];
+    const selected=all.filter(e=>(!s.group || s.group===e.cat) &&
+      (s.period==='all'||(s.period==='past'?e.past:s.period==='week'?e.week:!e.past)));
+    if (s.period==='past') selected.reverse();
+    const checked=[...new Set(all.map(e=>e.checked).filter(Boolean))].sort();
+    const sourceDays=Object.entries(names).map(([id,label])=>{
+      const last=all.filter(e=>e.src===id).map(e=>e.checked).sort().at(-1);
+      return last?label+' '+last:'';
+    }).filter(Boolean);
+    return `<section class="fs-card"><div class="fs-buttons">${filters}</div>
+      <div class="fs-buttons">${periods.map(([k,n])=>button('period',k,n,s.period===k)).join('')}</div>
+      <p class="fs-sub">${selected.length} 项 · ${s.zone==='bj'?'北京时间':'美东时间'} · 无时刻的日程保留美东日期。时间已过不代表数据已公布。</p>
+      ${checked.length?note('各来源最近采集日 · '+sourceDays.join('　')):''}
+      ${selected.map(e=>`<div class="fs-release"><time>${esc(e.day)} <b>${esc(e.time)}</b></time>
+        <span><b>${esc(e.ev)}</b> <small>${esc([e.period,e.cat].filter(Boolean).join(' · '))}</small></span>
+        ${officialLink(e.url,names[e.src]||e.src)}</div>`).join('') || note('这个范围暂未收录日程，可调整日期或分类。')}
+      </section>`;
+  }
+  function announcements(s) {
+    const items=s.macro?.announcements||[];
+    if (!items.length) return note('近期暂无美国经济指标公布值。');
+    return card('美国经济指标公布值',note('日期和单位沿用 Tushare 全球财经事件。预测值由数据源提供。时间口径未核实，不与官方日程自动配对。')+
+      `<div class="fs-reports"><div class="fs-report"><span>日期 · 事件</span><span>前值</span><span>预测</span><span>公布值</span></div>
+       ${items.map(x=>`<div class="fs-report"><div><time>${esc([x.day,x.time].filter(Boolean).join(' '))}</time> ${esc(x.name)}</div><span>${esc(x.prior??'—')}</span>
+        <span>${esc(x.forecast??'—')}</span><b>${x.conflict?'多条值待核对':esc(x.actual)}</b></div>`).join('')}</div>`);
+  }
+  function syncNote(s,datasets) {
+    const titles={us_event_calendar:'官方日程',bls_release_calendar:'BLS',eco_cal:'公布值',fed_official_speeches:'官员发言'};
+    const stamps=datasets.filter(k=>s.macro?.synced?.[k]).map(k=>titles[k]+' '+s.macro.synced[k]);
+    return stamps.length?note('看板上次同步（北京时间） · '+stamps.join('　')):'';
+  }
+  function calendarPage(d,s) {
+    if (!s.macro?.calendar?.length && !s.macro?.announcements?.length) {
+      return note('尚无可用的库中日程。以下为历史快照，请勿用作当前发布安排。')+calendar(d,s);
+    }
+    return `<div class="fs-buttons">${[['official','官方日程'],['actual','公布值'],['archive','参考快照 · '+d.asOf]]
+      .map(([k,n])=>button('view',k,n,s.view===k)).join('')}</div>`+
+      (s.view==='archive'?calendar(d,s):s.view==='actual'?syncNote(s,['eco_cal'])+announcements(s):
+        syncNote(s,['us_event_calendar','bls_release_calendar'])+liveCalendar(s));
+  }
+  function speechList(s) {
+    const q=s.search.trim().toLowerCase();
+    const list=s.macro.speeches.filter(x=>[x.speaker,x.institution,x.title,x.kind].some(v=>String(v||'').toLowerCase().includes(q)));
+    return syncNote(s,['fed_official_speeches'])+note(list.length+' 条 · 按发言日期倒序，收录公开演讲、证词和访谈。')+
+      list.map(x=>`<article class="fs-card"><div class="fs-split">
+        <h4>${esc(x.speaker||x.institution)}</h4><time>${esc(x.speech_date)}</time></div>
+        <small>${esc([x.institution,x.kind].filter(Boolean).join(' · '))}</small>
+        <p class="fs-original">${officialLink(x.source_url,x.title)}</p>
+        <small>${esc([x.published_at?'发布于 '+x.published_at+' UTC':'',x.retrieved_on?'采集于 '+x.retrieved_on:''].filter(Boolean).join(' · '))}</small></article>`).join('');
+  }
+  function speakersPage(d,s) {
+    if (!s.macro?.speeches?.length) return note('尚无可用的官方发言。以下仅为历史快照。')+speakers(d,s);
+    const toggle=`<div class="fs-buttons">${button('feed','official','官方原文',!s.archive)}${button('feed','archive','参考快照 · '+d.asOf,s.archive)}</div>`;
+    if (s.archive) return toggle+speakers(d,s);
+    return `<div class="fs-split">${toggle}<input class="fs-search fs-official-search" type="search" value="${esc(s.search)}"
+      aria-label="搜索官方发言" placeholder="搜发言人、机构或原文标题"></div><div class="fs-speakers">${speechList(s)}</div>`;
+  }
+  const pages={overview,calendar:calendarPage,policy,inflation,jobs:employment,speakers:speakersPage,committee,impacts,sources};
 
   function mount(root) {
-    const state={tab:'overview',zone:'bj',indicator:null,category:'',stars:false,range:'',open:new Set(),speaker:'',query:''};
+    const state={tab:'overview',zone:'bj',indicator:null,category:'',stars:false,range:'',open:new Set(),speaker:'',query:'',
+      view:'official',group:'',period:'upcoming',archive:false,search:''};
     const el=document.createElement('section');
     el.className='fs-shell';
     root.replaceChildren(el);
@@ -275,17 +374,31 @@
     function sync() {
       const d=state.data;
       find('.fs-current').hidden=state.tab!=='overview';
-      find('.fs-snapshot').innerHTML=`<b>参考快照 · ${esc(d.updatedAt)} 北京时间</b><span>会议、概率、发言和票委均按原页记录，未实时更新。</span>`;
+      const warn=state.macro?.feedWarnings?.length?'部分来源本次未更新，请核对各项日期。':'';
+      const live=['calendar','speakers'].includes(state.tab);
+      find('.fs-snapshot').hidden=live&&!warn;
+      find('.fs-snapshot').innerHTML=(live?'':`<b>参考快照 · ${esc(d.updatedAt)} 北京时间</b><span>会议概率、票委资料与简报沿用快照。日程和发言可在对应栏目查看。</span>`)+esc(warn);
       find('.fs-zone').innerHTML=button('zone','bj','北京',state.zone==='bj')+button('zone','ny','美东',state.zone==='ny');
       find('.fs-tabs').innerHTML=Object.entries(tabs).map(([key,title])=>button('tab',key,title,state.tab===key)).join('');
       find('.fs-body').innerHTML=pages[state.tab](d,state);
     }
     function update(d,macro) {
       const changed=state.data?.updatedAt!==d.updatedAt;
+      const search=find('.fs-search');
+      const focused=search && search===document.activeElement;
+      const caret=focused && search.selectionStart;
       state.data=d;
       state.macro=macro;
       find('.fs-current').innerHTML=observations(macro,state);
-      if (changed) { state.open.clear(); sync(); }
+      if (changed) state.open.clear();
+      if (changed || ['overview','calendar','speakers'].includes(state.tab)) {
+        sync();
+        if (focused) {
+          const input=find('.fs-search');
+          input?.focus({preventScroll:true});
+          input?.setSelectionRange(caret,caret);
+        }
+      }
     }
     async function copy() {
       const message=find('.fs-feedback');
@@ -310,7 +423,10 @@
       }
     },true);
     el.addEventListener('input',e=>{
-      if (e.target.matches('.fs-search')) {
+      if (e.target.matches('.fs-official-search')) {
+        state.search=e.target.value;
+        find('.fs-speakers').innerHTML=speechList(state);
+      } else if (e.target.matches('.fs-search')) {
         state.query=e.target.value;
         find('.fs-speakers').innerHTML=speakerList(state.data,state);
       }
@@ -332,7 +448,12 @@
       if ('fsStars' in key) state.stars=!state.stars;
       if ('fsRange' in key) state.range=key.fsRange;
       if ('fsSpeaker' in key) state.speaker=key.fsSpeaker;
+      if ('fsGroup' in key) state.group=key.fsGroup;
+      if ('fsPeriod' in key) state.period=key.fsPeriod;
+      if ('fsView' in key) state.view=key.fsView;
+      if ('fsFeed' in key) state.archive=key.fsFeed==='archive';
       if ('fsMember' in key) {
+        state.archive=true;
         state.tab='speakers';
         state.query=key.fsMember;
         state.speaker='';
@@ -373,5 +494,5 @@
     view.update(data,macro);
   }
   if (typeof window!=='undefined') window.renderFedScope=renderFedScope;
-  if (typeof module!=='undefined') module.exports={eventStamp,timeline,brief,calendar,observations,pages,matches};
+  if (typeof module!=='undefined') module.exports={eventStamp,timeline,brief,calendar,observations,pages,matches,liveEvents};
 })();

@@ -35,7 +35,7 @@ from .realtime_sector_flow import sector_flow_enabled, sector_flow_open, update_
 from .realtime_sina import global_quote_enabled, update_global_quote
 from .realtime_tencent import global_index_open, tencent_enabled, update_global_index
 from .realtime_sessions import active_cash_dataset, realtime_schedule
-from .schedule_policy import table_schedule_policy, table_schedule_target
+from .schedule_policy import table_schedule_policy, table_schedule_target, table_target_key
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
 from .storage import measure_ops_reads, timestamp
 from .targets import WORKBENCH_JOB, DatabaseTargets
@@ -1818,7 +1818,14 @@ class JobManager:
             if job["lane"] in (dashboard_repair.LANE, dashboard_check.LANE):
                 final_status, message = self._run_dashboard_task(run, client, today, options)
                 return
-            result = self._runner(self.store, self.profiles, datasets, client=client, mode=job["mode"], start=first, end=last,
+            profiles = self.profiles
+            # Only automated quarter-hour checks can take the RSS shortcut. Manual runs,
+            # backfills and the first slot of each hour also check the full regional listings.
+            speeches = "fed_official_speeches"
+            target = (job.get("table_targets") or {}).get(speeches)
+            if job["trigger"] == "table_schedule" and target and datetime.fromisoformat(target).minute >= 15:
+                profiles = profiles | {speeches: {**profiles[speeches], "_rss_only": True}}
+            result = self._runner(self.store, profiles, datasets, client=client, mode=job["mode"], start=first, end=last,
                                   progress=lambda event: self._progress(run, event), cancelled=run.stop.is_set,
                                   today=today, **options)
             with self._lock:
@@ -2135,7 +2142,7 @@ class JobManager:
     def _launch_table_jobs(self, targets, lane, *, manual=False):
         groups = {key: self._table_job_category(key) for key in targets}
         category = next(iter(groups.values())) if len(set(groups.values())) == 1 else None
-        scheduled = {} if manual else {groups[key]: value for key, value in targets.items()}
+        scheduled = {} if manual else {groups[key]: value[:10] for key, value in targets.items()}
         snapshot_times = {key: datetime.combine(_date_input(day), clock_time.fromisoformat(
             self._table_schedule_config(key)["time"]), LOCAL_ZONE).isoformat()
             for key, day in targets.items() if day and tracks_snapshot(self.profiles[key])}
@@ -2344,7 +2351,7 @@ class JobManager:
     def _due(self, now, target, plan):
         since = plan.get("enabled_since")
         last_target = plan.get("last_target") or ""
-        return (now >= target and last_target < target.date().isoformat()
+        return (now >= target and last_target < table_target_key(target, plan)
                 and (not since or datetime.fromisoformat(since.replace("Z", "+00:00")) <= target))
 
     def _due_category_target(self, now, plan):
@@ -2466,7 +2473,7 @@ class JobManager:
                 and cache.current.covers(now.date(), self._calendar_keys(self._table_schedule)))
 
     def _table_retry_at(self, now, plan, run, target):
-        if (not target or run.get("last_target") != target.date().isoformat()
+        if (not target or run.get("last_target") != table_target_key(target, plan)
                 or run.get("last_status") not in TABLE_RETRY_STATUSES
                 or run.get("attempts", 0) != 1 or not run.get("last_finished_at")
                 or not self._due(now, target, plan | {"last_target": None})):
@@ -2560,7 +2567,7 @@ class JobManager:
                 continue
             lane = _category_lane(self._table_job_category(key))
             if not self._conflicting_run(lane, set(), {key}, independent=True):
-                ready[lane][key] = due.date().isoformat()
+                ready[lane][key] = table_target_key(due, plan)
         for lane, targets in ready.items():
             if targets:
                 self._launch_table_jobs(targets, lane)

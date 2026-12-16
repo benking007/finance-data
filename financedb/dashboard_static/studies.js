@@ -4,8 +4,11 @@
 // Never load the downloaded HTML or execute scripts embedded in it.
 (() => {
   const topics = {
-    fedscope: {render:'renderFedScope', label:r=>'快照 '+r.asOf},
-    reserves: {render:'renderReserves', label:r=>'全球快照 '+r.latest_month},
+    fedscope: {render:'renderFedScope', label:(r,c)=>{
+      const latest=Object.values(c?.synced||{}).filter(Boolean).sort().at(-1);
+      return latest?'看板同步 '+latest:'快照 '+r.asOf;
+    }},
+    reserves: {render:'renderReserves', label:(r,c)=>c?.global?.latest_month?c.global.latest_month+' 净变动':'全球快照 '+r.latest_month},
     dividend: {render:'renderDividend', label:r=>'股息率 '+r.yieldDate, archiveOnly:true},
     crowding: {render:'renderCrowding'},
   };
@@ -27,8 +30,8 @@
 
   function loadModule(state, name) {
     const path='/assets/'+name;
-    state.script ??= asset(path+'.js?v=1','script').catch(e=>{state.script=null; throw e;});
-    state.style ??= asset(path+'.css?v=1','link').catch(e=>{state.style=null; throw e;});
+    state.script ??= asset(path+'.js?v=2','script').catch(e=>{state.script=null; throw e;});
+    state.style ??= asset(path+'.css?v=2','link').catch(e=>{state.style=null; throw e;});
     return Promise.all([state.script,state.style]);
   }
 
@@ -71,7 +74,7 @@
       state.body.className='placeholder';
       state.body.textContent='正在加载…';
       title.textContent='数据加载中…';
-    } else if (state.label) title.textContent=state.label(state.ref);
+    } else if (state.label) title.textContent=state.label(state.ref,state.current);
 
     const request=new AbortController();
     pending=request;
@@ -84,7 +87,8 @@
       if (pending!==request) return;
       state.ref=ref;
       notify(state, current===null?'本次未能读取库中数据，仅显示参考快照。':'');
-      if (state.label) title.textContent=state.label(ref);
+      state.current=current;
+      if (state.label) title.textContent=state.label(ref,current);
       state.body.className='';
       if (!state.ready) state.body.replaceChildren();
       window[state.render](state.body,ref,current||{},title);

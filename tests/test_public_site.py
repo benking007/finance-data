@@ -11,6 +11,9 @@ from financedb.realtime import realtime_catalog
 
 
 SOURCE_MARKS = {
+    "imf_gold_reserves": "IMF",
+    "us_event_calendar": "纽约联储",
+    "fed_official_speeches": "美联储",
     "sec_filing_index": "FINANCEDB_SEC_CONTACT",
     "sec_company_facts": "FINANCEDB_SEC_CONTACT",
     "sec_form4_trade": "FINANCEDB_SEC_CONTACT",

@@ -69,8 +69,8 @@ class MetalDriversTest(unittest.TestCase):
         for key, expected in {"effr": 3.70, "us2": 4.07, "real10": 1.98, "breakeven": 2.27,
                               "silverCOT": -6, "comex": 0, "gld": 95, "slv": 67.4}.items():
             self.assertEqual(cards[key]["points"], [[DAY, expected]], key)
-        self.assertEqual(cards["reserves"]["points"], [["2026-11-01", 7000]])
-        self.assertEqual(cards["reserves"]["unit"], "万盎司")
+        self.assertEqual(cards["reserves"]["points"], [["2026-11-01", 2177.243376]])
+        self.assertEqual(cards["reserves"]["unit"], "吨")
         self.assertEqual(cards["retail"]["points"], [["2026-02-28", 2.1]])
         self.assertEqual(result["nyfedNotice"], NYFED_NOTICE)
         self.assertEqual([call.kwargs["code"] for call in self.service.client.rows.call_args_list

@@ -1657,11 +1657,11 @@ function updateTableScheduleRow(row, schedule, jobs) {
     row.time.value = saved.time ?? schedule.default_time;
   }
   const weeklyDay = ["一", "二", "三", "四", "五", "六", "日"][schedule.weekday ?? 4];
-  const cadence = schedule.cadence === "weekly" && weeklyDay ? `每周${weeklyDay}` : tableScheduleCadence[schedule.cadence];
+  const cadence = schedule.interval_minutes ? `每 ${schedule.interval_minutes} 分钟` : schedule.cadence === "weekly" && weeklyDay ? `每周${weeklyDay}` : tableScheduleCadence[schedule.cadence];
   row.type.textContent = [tableScheduleRetention[schedule.retention] || tableScheduleKind[schedule.kind], cadence]
     .filter(Boolean).join(" · ");
   const adjustedTime = saved.time && schedule.time && schedule.time !== saved.time;
-  row.recommendation.textContent = [`默认 ${schedule.default_time}`, adjustedTime && `实际 ${schedule.time}`].filter(Boolean).join(" · ");
+  row.recommendation.textContent = [schedule.interval_minutes ? "按所选时间循环" : `默认 ${schedule.default_time}`, adjustedTime && `实际 ${schedule.time}`].filter(Boolean).join(" · ");
   row.next.textContent = schedule.calendar_pending ? "等待读取日历" : displayTime(schedule.next_run);
   row.recheck.hidden = !schedule.weekly_recheck;
   row.recheck.textContent = schedule.weekly_recheck ? `周度回查 ${displayTime(schedule.weekly_recheck)}` : "";

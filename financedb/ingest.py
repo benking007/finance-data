@@ -738,9 +738,11 @@ def _range(
     current_time: time_of_day,
 ) -> tuple[date, date]:
     request = profile["request"]
+    forward = 0
     if end is None:
         end = today - DAY
         if mode == "incremental":
+            forward = int(request.get("incremental_forward_days", 0))
             same_release, next_release = incremental_release_times(profile)
             if request.get("incremental_include_today") and current_time >= (same_release or time_of_day(21, 30)):
                 end = today
@@ -768,6 +770,9 @@ def _range(
                 default = 5 if mode == "sample" else 2
             days = int(request.get(f"{mode}_days", default))
             start = end - timedelta(days=max(days, 1) - 1)
+    # Look ahead without moving the lookback. Explicit end dates still bound manual repairs.
+    if forward:
+        end = today + forward * DAY
     if first:
         start = max(start, _date(first))
     lookback = request.get("lookback_years")
@@ -3483,7 +3488,9 @@ def run_ingestion(
                 runner = _DatasetPull(
                     store, client, profile, verified_universe,
                     dataset_scope, meter, limits, should_stop, verified_date_universe, auditor,
-                    force_refresh=dataset_id in {refresh_dataset, membership_refresh_source},
+                    # Calendars and speeches can change within the same daily checkpoint.
+                    force_refresh=(dataset_id in {refresh_dataset, membership_refresh_source}
+                                   or (periodic_refresh and bool(request.get("incremental_interval_minutes")))),
                     snapshot_release=snapshot_release,
                     snapshot_observed_at=snapshot_observed_at,
                     current_membership_observed_at=current_membership_observed_at,
