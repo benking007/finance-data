@@ -1,0 +1,18 @@
+.study-nav {
+  display: inline-flex; padding: 3px; margin-bottom: 20px;
+  gap: 2px; border-radius: 10px; background: #e9ebf2; max-width: 100%;
+}
+.study-nav button {
+  padding: 8px 16px; border-radius: 8px; border: none; color: #596174;
+  background: none; cursor: pointer; font: inherit; font-size: 14px;
+}
+.study-nav [aria-pressed="true"] {
+  font-weight: 650; color: var(--accent); background: #fff; box-shadow: 0 1px 3px #16254b0a;
+}
+.study-nav button:focus-visible { outline: 2px solid var(--accent); }
+#study-date { font-size: 12px; color: #5f6776; }
+@media (max-width: 650px) {
+  .study-nav { display: flex; margin-bottom: 14px; }
+  .study-nav button { flex: 1; font-size: 13px; padding: 8px 4px; }
+  #study-date { font-size: 11px; }
+}

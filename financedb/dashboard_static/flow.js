@@ -181,6 +181,10 @@
   function paint() {
     if (!active) return;
     const warn = $('fund-error');
+    if (panel === 'crowding') {
+      warn.hidden = true;
+      return;
+    }
     const error = errors.get(panel === 'main' && period === 'live' ? 'live' : 'daily');
     warn.textContent = error || '';
     warn.hidden = !error;
@@ -196,6 +200,7 @@
       $('fund-' + b.dataset.fund).hidden = b.dataset.fund !== panel;
       b.setAttribute('aria-pressed', b.dataset.fund === panel);
     });
+    window.studyPages?.active(panel==='crowding' ? panel : '');
     paint();
   }
   async function read(part) {
@@ -234,6 +239,8 @@
     if (!b) return;
     if (b.dataset.fund) {
       choose(b.dataset.fund);
+      b.scrollIntoView?.({block:'nearest',inline:'nearest'});
+      if (panel!=='crowding' && !daily) read('daily');
       if (panel==='main' && period==='live') read('live');
     }
     if (b.dataset.period || b.hasAttribute('data-open-close')) {
@@ -252,6 +259,7 @@
       document.querySelector('#fund-'+panel+' [data-order="'+b.dataset.order+'"]').focus({preventScroll:true});
     }
     if (b.id==='flow-refresh') {
+      if (panel==='crowding') return window.studyPages?.refresh();
       read('daily');
       if (panel==='main' && period==='live') read('live');
     }
@@ -261,6 +269,7 @@
       if (active===on) return;
       active=on;
       if (!active) {
+        if (panel==='crowding') window.studyPages?.leaveCrowding();
         clearInterval(poll);
         clearInterval(dailyPoll);
         inflight.forEach(r=>r.abort());
@@ -269,11 +278,12 @@
       }
       // The previous view may have slept through a session boundary.
       live = null;
+      window.studyPages?.active(panel==='crowding' ? panel : '');
       paint();
-      read('daily');
+      if (panel!=='crowding') read('daily');
       if (panel==='main' && period==='live') read('live');
       poll=setInterval(()=>{ if (panel==='main' && period==='live') read('live'); },60000);
-      dailyPoll=setInterval(()=>read('daily'),600000);
+      dailyPoll=setInterval(()=>{ if (panel!=='crowding') read('daily'); },600000);
     }
   };
 })();

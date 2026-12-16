@@ -10,17 +10,19 @@
 <script src="/assets/quotes.js?v=3" defer></script>
 <script src="/assets/metals-news.js?v=1" defer></script>
 <script src="/assets/metals.js?v=2" defer></script>
-<link rel="stylesheet" href="/assets/flow.css?v=1">
+<link rel="stylesheet" href="/assets/flow.css?v=2">
 <link rel="stylesheet" href="/assets/flow-etf.css?v=1">
 <script src="/assets/flow-etf.js?v=1" defer></script>
-<script src="/assets/flow.js?v=1" defer></script>
+<link rel="stylesheet" href="/assets/studies.css?v=1">
+<script src="/assets/studies.js?v=1" defer></script>
+<script src="/assets/flow.js?v=2" defer></script>
 <link rel="stylesheet" href="/assets/tracker.css?v=1">
 <link rel="stylesheet" href="/assets/tracker-charts.css?v=1">
 <script src="/assets/tracker-model.js?v=1" defer></script>
 <script src="/assets/tracker-quotes.js?v=1" defer></script>
 <script src="/assets/tracker-charts.js?v=1" defer></script>
 <script src="/assets/tracker.js?v=1" defer></script>
-<script src="/assets/dashboard.js?v=11" defer></script>
+<script src="/assets/dashboard.js?v=12" defer></script>
 </head>
 <body>
 <header class="top">
@@ -35,6 +37,7 @@
     <span class="asof" id="flow-date" hidden>数据加载中…</span>
     <span class="asof" id="metals-date" hidden>日线加载中…</span>
     <span class="asof" id="tracker-date" hidden>行情加载中…</span>
+    <span class="asof" id="study-date" hidden></span>
   </div>
   <nav class="tabs" aria-label="看板分类">
     <div class="tabs-in">
@@ -54,10 +57,22 @@
     <div id="rows"></div>
   </section>
   <section id="view-macro" hidden>
-    <div id="macro-error" class="reading-warning" role="status" hidden></div>
-    <div id="macro-results"></div>
+    <div class="study-nav" role="group" aria-label="宏观分析" data-study-view="macro">
+      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-macro">宏观概览</button>
+      <button type="button" data-study="fedscope" aria-pressed="false" aria-controls="study-fedscope">美联储观察台</button>
+    </div>
+    <div id="overview-macro">
+      <div id="macro-error" class="reading-warning" role="status" hidden></div>
+      <div id="macro-results"></div>
+    </div>
+    <section id="study-fedscope" aria-label="美联储观察台" hidden></section>
   </section>
-  <section id="view-industry" hidden aria-labelledby="industry-title">
+  <section id="view-industry" hidden aria-label="行业数据读数">
+    <div class="study-nav" role="group" aria-label="估值与红利" data-study-view="industry">
+      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-industry">申万行业估值</button>
+      <button type="button" data-study="dividend" aria-pressed="false" aria-controls="study-dividend">红利擂台</button>
+    </div>
+    <div id="overview-industry">
     <div class="industry-head">
       <div>
         <h2 id="industry-title">申万一级行业估值</h2>
@@ -77,13 +92,16 @@
       <p>整体法 PE-TTM 分位低于 10% 为冰点，达到 10%、30%、70%、90% 依次为偏冷、中性、偏暖、炙热。当天缺少有效读数或区间内不足 244 个有效交易日的行业不参与排名。分档只描述估值位置，不预测涨跌。</p>
     </details>
     <div id="industry-results"></div>
+    </div>
+    <section id="study-dividend" aria-label="红利擂台" hidden></section>
   </section>
   <section id="view-flow" aria-label="资金与行业轮动" hidden>
     <div class="fund-nav">
       <div class="fund-switch" role="group" aria-label="分析维度">
         <button type="button" data-fund="main" aria-pressed="true">主力资金</button>
         <button type="button" data-fund="rotation" aria-pressed="false">行业轮动</button>
-        <button type="button" data-fund="crowd" aria-pressed="false">交易拥挤度</button>
+        <button type="button" data-fund="crowding" aria-pressed="false">A 股拥挤度</button>
+        <button type="button" data-fund="crowd" aria-pressed="false">行业拥挤度</button>
         <button type="button" data-fund="etf" aria-pressed="false">ETF 申赎</button>
       </div>
       <button type="button" class="refresh-btn" id="flow-refresh">↻ 刷新</button>
@@ -104,9 +122,15 @@
     </section>
     <section id="fund-rotation" hidden></section>
     <section id="fund-crowd" hidden></section>
+    <section id="fund-crowding" aria-label="A 股拥挤度" hidden></section>
     <section id="fund-etf" hidden></section>
   </section>
-  <section id="view-metals" hidden aria-labelledby="metals-title">
+  <section id="view-metals" hidden aria-label="金银读数">
+    <div class="study-nav" role="group" aria-label="贵金属分析" data-study-view="metals">
+      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-metals">金银行情</button>
+      <button type="button" data-study="reserves" aria-pressed="false" aria-controls="study-reserves">央行黄金储备</button>
+    </div>
+    <div id="overview-metals">
     <div class="pm-head">
       <h2 id="metals-title">金银读数</h2>
       <span id="pm-live"></span>
@@ -141,6 +165,8 @@
     </details>
     <p class="pm-credit" id="pm-notice" lang="en" hidden></p>
     <p class="pm-credit">仅供市场观察，不构成投资建议。</p>
+    </div>
+    <section id="study-reserves" aria-label="央行黄金储备监测" hidden></section>
   </section>
   <section id="view-tracker" aria-labelledby="tk-title" hidden>
     <div class="tk-header">

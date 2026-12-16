@@ -302,6 +302,11 @@ class SeriesCache:
                             (series, since, keep_from))
             self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)", self._encoded(series, rows))
 
+    def upsert_observations(self, series, rows):
+        """Apply only returned (date, identifier) pairs for independently released series."""
+        with self._lock, self.db:
+            self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)", self._encoded(series, rows))
+
     def replace_flow_days(self, series, rows):
         """Replace individual snapshots atomically. A partial poll must not erase an earlier complete batch."""
         dates = {}

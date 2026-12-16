@@ -19,6 +19,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
+from . import dashboard_studies as studies
 from .dashboard_calendars import read_calendars, sync_calendars
 from .dashboard_data import (
     ANNUAL_DAYS, BOND_MONTHS, CHART_MONTHS, CREDIT_CURVES, INDUSTRY_FIELDS, MACRO_MONTHS, NEWS_KEYWORDS,
@@ -155,6 +156,8 @@ class DashboardService:
         self.tracker_curves = None
         self._tracker_catalog_ok = False
         self._tracker_denied = set()
+        self.study_denied = set()
+        self.study_readings = {}
         self.rebuild()
         self._publish_tracker()
 
@@ -170,17 +173,26 @@ class DashboardService:
             except (UpstreamError, httpx.HTTPError) as exc:
                 self.refresh_error = str(exc)
                 if isinstance(exc, UpstreamError) and exc.status in (401, 403):
+                    self.study_readings = {}
+                    self.study_denied.update(studies.INPUTS)
                     self._tracker_catalog_ok = False
                     self._deny_tracker(*TRACKER_DATASETS)
                 LOGGER.warning("dashboard catalog refresh failed: %s", exc)
                 return False
             self._tracker_catalog_ok = True
+            self.study_denied = {
+                k for k, info in self.catalog.items() if k in studies.INPUTS and
+                (not info.get("date_field", True) or (k in studies.CODE_REQUIRED and not info.get("code_field", True)))
+            }
+            previous = set(self._last_grants or ())
+            if self.study_denied or (previous & studies.INPUTS) - self.catalog.keys():
+                self.study_readings = {}
             self._tracker_denied.clear()
             for dataset in TRACKER_DATASETS:
                 info = self.catalog.get(dataset)
                 if info and (not info.get("date_field", True) or not info.get("code_field", True)):
                     self._deny_tracker(dataset)
-            grants = sorted((set(OFFLINE_DATASETS) | METAL_DATASETS | FLOW_DATASETS | TRACKER_DATASETS)
+            grants = sorted((set(OFFLINE_DATASETS) | METAL_DATASETS | FLOW_DATASETS | TRACKER_DATASETS | studies.DATASETS)
                             & (self.catalog.keys() - self._tracker_denied))
             if grants != self._last_grants:
                 if set(self._last_grants or ()) - set(grants):
@@ -203,6 +215,7 @@ class DashboardService:
             if "flow" not in self.payloads:
                 self.payloads = {**self.payloads, "flow": self._flow()}
             self._publish_flow_extras()
+            self._sync_studies()
             # Keep tracker backfills out of the other pages' first paint and out of browser requests.
             for spec in TRACKER_SPECS:
                 info = self.catalog.get(spec.dataset)
@@ -212,6 +225,27 @@ class DashboardService:
             return True
         finally:
             self._refresh_lock.release()
+
+    def _sync_studies(self):
+        # Optional columns and dated archives must not delay the first paint of the main views.
+        for spec in studies.SPECS:
+            info = self.catalog.get(spec.dataset)
+            if not info:
+                continue
+            if spec.dataset in self.study_denied:
+                self.cache.reset(spec.key, spec.version)
+                continue
+            try:
+                self._sync(spec)
+            except Exception:
+                LOGGER.exception("dashboard optional study sync failed: %s", spec.key)
+        results = {}
+        for topic in studies.TOPICS:
+            try:
+                results[topic] = studies.readings(self, topic)
+            except Exception:
+                LOGGER.exception("dashboard study unavailable: %s", topic)
+        self.study_readings = results
 
     def _publish_tracker(self):
         try:
@@ -317,19 +351,20 @@ class DashboardService:
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
             self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
             return
-        recheck_flow = (spec.key in FLOW_TAILS and last == latest and not pending and
+        # A balance sheet observation can predate a CPI revision while sharing the same table.
+        recheck_tail = ((spec.key in FLOW_TAILS or spec.key == "study:fred") and last == latest and not pending and
                         (info.get("row_count") != state.get("gap_row_count") or
                          now - (state.get("attempted_at") or 0) >= MACRO_RECHECK_SECONDS))
         if last == latest and spec.key in MACRO_RECHECK_FIELDS:
             if not pending:
                 self._recheck_macro_tail(spec, floor, latest, state, now)
             return
-        if not (recheck_news or recheck_flow) and (
+        if not (recheck_news or recheck_tail) and (
                 (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now)):
             return
         since = max(floor, (date.fromisoformat(last) - timedelta(days=spec.lookback_days)).isoformat())
         rows = self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
-        if (spec.key == "news" or spec.key in FLOW_TAILS) and rows is not None:
+        if (spec.key in {"news", "study:fred"} or spec.key in FLOW_TAILS) and rows is not None:
             self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
 
     def _recheck_macro_tail(self, spec, floor, latest, state, now):
@@ -405,6 +440,11 @@ class DashboardService:
             return self._read_page_rows(spec, start, end)
         except UpstreamError as exc:
             denied = exc.status in (401, 403) or (exc.status == 422 and "未开放字段" in str(exc))
+            if denied and (exc.status == 401 or spec.dataset in studies.INPUTS):
+                self.study_readings = {}
+                self.study_denied.update(studies.INPUTS if exc.status == 401 else {spec.dataset})
+                if spec.key.startswith("study:"):
+                    self.cache.reset(spec.key, spec.version)
             if denied and spec.dataset in TRACKER_DATASETS:
                 if exc.status == 401:
                     self._tracker_catalog_ok = False
@@ -434,6 +474,8 @@ class DashboardService:
     def _fetch(self, spec, start, end, latest, now, *, replace_from, floor):
         try:
             rows = self._read(spec, start, end)
+            if spec.key.startswith("study:") and end is None and not rows:
+                raise UpstreamError(502, "missing_study_tail", "专题读数未返回有效记录，保留上次数据")
             if (spec.key in FLOW_TAILS or spec.key.startswith("tracker:")) and end is None and not any(day >= latest for day, _, _ in rows):
                 raise UpstreamError(502, "missing_flow_tail", "未读到目录最新日，保留上次数据")
             if spec.key == "news" and not any(day >= latest for day, _, _ in rows):
@@ -445,7 +487,10 @@ class DashboardService:
             LOGGER.warning("dashboard sync %s failed: %s", spec.key, exc)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
             return None
-        if end is None:
+        if spec.key.startswith("study:"):
+            self.cache.upsert_observations(spec.key, rows)
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
+        elif end is None:
             if spec.key in FLOW_TAILS or spec.key.startswith("tracker:"):
                 self.cache.replace_flow_days(spec.key, rows)
             else:
@@ -480,7 +525,9 @@ class DashboardService:
         day back and the next one resumes there.
         """
         for first, last, rows in self._read_windows(spec, start, end, spec.window_days):
-            if spec.key in FLOW_TAILS or spec.key.startswith("tracker:"):
+            if spec.key.startswith("study:"):
+                self.cache.upsert_observations(spec.key, rows)
+            elif spec.key in FLOW_TAILS or spec.key.startswith("tracker:"):
                 self.cache.replace_flow_days(spec.key, rows)
             else:
                 self.cache.merge_rows(spec.key, rows, start=first, end=last or OPEN_END, keep_from=floor)
@@ -1021,7 +1068,7 @@ class DashboardService:
 
     def status(self):
         series = {}
-        specs = [*series_specs(), *METAL_SPECS, *FLOW_SPECS, *TRACKER_SPECS]
+        specs = [*series_specs(), *METAL_SPECS, *FLOW_SPECS, *TRACKER_SPECS, *studies.SPECS]
         roster = self.cache.snapshot("industry_roster") or {}
         specs.extend(self._industry_spec(item["code"]) for item in roster.get("items", []))
         for spec in specs:
@@ -1049,6 +1096,9 @@ class DashboardService:
                                               "max_date": self.catalog.get(dataset, {}).get("max_date")}
                                     for dataset in sorted(TRACKER_DATASETS)},
                 "trackerIntraday": self.tracker_curves is not None,
+                "studyDatasets": {k: {"granted": k in self.catalog and k not in self.study_denied,
+                                      "max_date": self.catalog.get(k, {}).get("max_date")}
+                                  for k in sorted(studies.INPUTS)},
                 "flowDatasets": {dataset: {"granted": dataset in self.catalog,
                                            "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                                  for dataset in sorted(FLOW_DATASETS)},
@@ -1188,6 +1238,9 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
                  "tracker-model.js": "text/javascript", "tracker.js": "text/javascript",
                  "tracker-charts.js": "text/javascript", "tracker-quotes.js": "text/javascript",
                  "flow.css": "text/css", "flow.js": "text/javascript",
+                 "studies.css": "text/css", "studies.js": "text/javascript",
+                 **{topic + ".css": "text/css" for topic in studies.TOPICS},
+                 **{topic + ".js": "text/javascript" for topic in studies.TOPICS},
                  "flow-etf.css": "text/css", "flow-etf.js": "text/javascript",
                  "metals.css": "text/css", "metals.js": "text/javascript", "metals-news.js": "text/javascript",
                  "jin-frame.html": "text/html", "jin-frame.js": "text/javascript"}
@@ -1235,6 +1288,18 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
         if body.get("placeholder"):
             return body
         return {**body, "live": request.app.state.service.flow_live()}
+
+    @app.get("/api/studies/{topic}/reference")
+    def study_reference(topic: str):
+        if topic not in studies.TOPICS:
+            return JSONResponse({"error_code": "not_found"}, status_code=404)
+        return FileResponse(ASSETS / (topic + ".json"), media_type="application/json")
+
+    @app.get("/api/studies/{topic}")
+    def study_current(topic: str, request: Request):
+        if topic not in studies.TOPICS:
+            return JSONResponse({"error_code": "not_found"}, status_code=404)
+        return request.app.state.service.study_readings.get(topic, {})
 
     @app.get("/api/tracker")
     def tracker(request: Request):

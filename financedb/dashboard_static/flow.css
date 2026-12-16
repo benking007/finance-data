@@ -8,6 +8,7 @@
 }
 .fund-nav, .fund-heading { justify-content: space-between; }
 .fund-nav { margin-bottom: 20px; }
+.fund-switch { max-width: 100%; min-width: 0; overflow-x: auto; }
 .fund-switch, .fund-period { display: inline-flex; padding: 3px; background: #e9ebf2; border-radius: 10px; gap: 2px; }
 .fund-period { font-size: 12px; }
 .fund-switch button, .fund-period button {
