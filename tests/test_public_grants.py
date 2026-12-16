@@ -66,7 +66,7 @@ class PublicGrantsTest(unittest.TestCase):
         self.assertEqual(catalog, grantable_datasets(load_profiles()))
         restricted = [item["id"] for item in catalog if item.get("restricted")]
         self.assertEqual(restricted, ["rt_precious", "gold_cross_spread", "rt_global_idx", "rt_us_k", "rt_global_quote",
-                                      "rt_sector_flow"])
+                                      "rt_sector_flow", "rt_sw_participation"])
         official = [item["id"] for item in catalog if item["category"] == "官方公开数据"]
         self.assertTrue(official)
         self.assertEqual(self.site.get(self.grants_path(self.reader)).json(),

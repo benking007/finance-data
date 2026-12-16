@@ -53,7 +53,7 @@ def compact(day):
     return day.strftime("%Y%m%d")
 
 
-def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_days=800, fx_gaps=None):
+def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_days=800, fx_gaps=None, sector_time=None):
     """``fx_gaps`` maps an ``fx_daily`` code to an inclusive (first, last) range left out of the table."""
     fx_gaps = fx_gaps or {}
     end = end or date.today()
@@ -181,6 +181,8 @@ def seed_dashboard(database_url, *, end=None, years=4.2, realtime=True, curve_da
                        "source_time": stamp, "collected_at": stamp}
                 for code, change in (("OIL", 0.73), ("BTCUSD", -1.84))})
             # The last board has no intraday row, so the dashboard reports it as missing.
+            if sector_time is not None:
+                stamp = sector_time.isoformat()
             write_realtime(store, "rt_sector_flow", {
                 f"{code}.DC": {"ts_code": f"{code}.DC", "name": name, "net_amount": net, "net_amount_rate": net / 1e9,
                                "pct_change": round(net / 1e9, 2), "flow_rank": rank, "source": "fixture",

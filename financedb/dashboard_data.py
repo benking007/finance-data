@@ -302,6 +302,25 @@ class SeriesCache:
                             (series, since, keep_from))
             self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)", self._encoded(series, rows))
 
+    def replace_flow_days(self, series, rows):
+        """Replace individual snapshots atomically. A partial poll must not erase an earlier complete batch."""
+        dates = {}
+        for day, ident, _ in rows:
+            dates.setdefault(day, set()).add(ident)
+        if not dates:
+            return
+        with self._lock, self.db:
+            previous = self.db.execute(
+                "SELECT day, COUNT(*) FROM series_rows WHERE series = ? AND day BETWEEN ? AND ? GROUP BY day",
+                (series, min(dates), max(dates))).fetchall()
+            for day, size in previous:
+                if day in dates and len(dates[day]) < size:
+                    del dates[day]
+            self.db.executemany("DELETE FROM series_rows WHERE series = ? AND day = ?",
+                                [(series, day) for day in dates])
+            self.db.executemany("INSERT OR REPLACE INTO series_rows VALUES (?, ?, ?, ?)",
+                                self._encoded(series, (row for row in rows if row[0] in dates)))
+
     def merge_rows(self, series, rows, *, start, end, keep_from):
         """Replace the cached rows dated ``start``..``end`` (inclusive), leaving later rows alone."""
         with self._lock, self.db:

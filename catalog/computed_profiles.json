@@ -1014,6 +1014,151 @@
       "history_start": "2015-01-01"
     },
     {
+      "id": "sw_industry_rotation",
+      "title": "申万一级行业轮动",
+      "category": "派生指标",
+      "provider": "computed",
+      "mode": "history",
+      "offline_enabled": true,
+      "description": "按 index_member_all 当日有效区间确定申万一级归属，区间重叠时取较晚纳入的一段。用 daily、daily_basic、adj_factor 计算成交额占比、等权换手率和复权均线上方股票占比。成交额为正且有行业归属的 A 股数低于在册股票数或全部交易 A 股数的 90% 时跳过当天。连续 5 个交易日均有成交的股票为候选，按日均成交额取前 5% 为活跃股，家数向上取整，同额按代码升序。候选股少于已分类交易股票的 90% 时不计算活跃股分布、集中度和轮动速度。交易活跃度不能推断资金净流入。",
+      "api_name": "sw_industry_rotation",
+      "key": [
+        "trade_date",
+        "ind_code"
+      ],
+      "fields": [
+        "trade_date",
+        "ind_code",
+        "ind_name",
+        "n_members",
+        "n_traded",
+        "coverage_pct",
+        "change_count",
+        "advancers",
+        "amount_share",
+        "turnover_count",
+        "turnover_rate",
+        "breadth_count",
+        "above_ma20",
+        "eligible_count",
+        "active_count",
+        "active_share",
+        "excess_share",
+        "hhi",
+        "rotation_speed"
+      ],
+      "field_info": {
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日"
+        },
+        "ind_code": {
+          "type": "str",
+          "default": true,
+          "description": "申万一级行业代码"
+        },
+        "ind_name": {
+          "type": "str",
+          "default": true,
+          "description": "申万一级行业名称"
+        },
+        "n_members": {
+          "type": "int",
+          "default": true,
+          "description": "按当日生效的成分区间统计的在册 A 股数"
+        },
+        "n_traded": {
+          "type": "int",
+          "default": true,
+          "description": "行业中当日成交额为正的股票数"
+        },
+        "coverage_pct": {
+          "type": "float",
+          "default": true,
+          "description": "当日有申万一级行业归属的交易股票占全部交易 A 股的比例（%，各行相同）"
+        },
+        "change_count": {
+          "type": "int",
+          "default": true,
+          "description": "当日有成交且涨跌幅有效的行业股票数"
+        },
+        "advancers": {
+          "type": "int",
+          "default": true,
+          "description": "其中当日涨幅大于 0 的家数，涨跌幅样本为空时留空"
+        },
+        "amount_share": {
+          "type": "float",
+          "default": true,
+          "description": "行业成交额占所有已分类交易股票成交额的比例（%）"
+        },
+        "turnover_count": {
+          "type": "int",
+          "default": true,
+          "description": "有成交且换手率有效的行业股票数"
+        },
+        "turnover_rate": {
+          "type": "float",
+          "default": true,
+          "description": "行业等权平均换手率（%），有效样本少于行业交易股票数的 90% 时留空"
+        },
+        "breadth_count": {
+          "type": "int",
+          "default": true,
+          "description": "行业中连续 20 个交易日有成交且收盘价和复权因子均有效的股票数"
+        },
+        "above_ma20": {
+          "type": "float",
+          "default": true,
+          "description": "复权收盘价高于 20 日均线的股票占有效样本的比例（%），有效样本少于行业交易股票数的 90% 时留空"
+        },
+        "eligible_count": {
+          "type": "int",
+          "default": true,
+          "description": "行业中连续 5 个交易日成交额为正的股票数"
+        },
+        "active_count": {
+          "type": "int",
+          "default": true,
+          "description": "近 5 日平均成交额在全部候选股中排名前 5% 且属于本行业的股票数"
+        },
+        "active_share": {
+          "type": "float",
+          "default": true,
+          "description": "本行业活跃股数占全部活跃股数的比例（%）"
+        },
+        "excess_share": {
+          "type": "float",
+          "default": true,
+          "description": "活跃股中该行业的家数占比减去全部候选股中该行业的家数占比（百分点）"
+        },
+        "hhi": {
+          "type": "float",
+          "default": true,
+          "description": "全市场活跃股的行业集中度，各行业活跃股占比（0 至 1）的平方和，各行相同"
+        },
+        "rotation_speed": {
+          "type": "float",
+          "default": true,
+          "description": "相邻两个交易日各行业活跃股占比变动绝对值之和的一半（百分点），各行相同。前一交易日数据不足时留空"
+        }
+      },
+      "request": {
+        "strategy": "window",
+        "window_days": 31,
+        "date_format": "%Y%m%d",
+        "incremental_days": 10,
+        "sample_days": 3,
+        "clip_out_of_window": true,
+        "incremental_include_today": true,
+        "incremental_release_time": "22:30"
+      },
+      "date_field": "trade_date",
+      "history_start": "2021-12-13",
+      "code_field": "ind_code"
+    },
+    {
       "id": "fund_premium_daily",
       "title": "场内基金日折溢价率",
       "category": "派生指标",

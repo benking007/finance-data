@@ -526,6 +526,16 @@ _OFFICIAL_SAMPLES = {
             "top_amount": "2650.3", "top_share": "36.91",
         },
     },
+    "sw_industry_rotation": {
+        "query": {"code": "801780.SI", "start": "2024-01-02", "end": "2024-01-02"},
+        "row": {
+            "trade_date": "20240102", "ind_code": "801780.SI", "ind_name": "银行",
+            "n_members": 42, "n_traded": 41, "coverage_pct": "99.4", "change_count": 41, "advancers": 21,
+            "amount_share": "4.2", "turnover_count": 41, "turnover_rate": "0.64", "breadth_count": 40,
+            "above_ma20": "55", "eligible_count": 40, "active_count": 5, "active_share": "2",
+            "excess_share": "1.2", "hhi": "0.085", "rotation_speed": "4",
+        },
+    },
     "fund_premium_daily": {
         "query": {"code": "510300.SH", "start": "2024-01-02", "end": "2024-01-02"},
         "row": {

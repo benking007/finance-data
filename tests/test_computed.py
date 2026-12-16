@@ -422,6 +422,25 @@ class TurnoverConcentrationTest(unittest.TestCase):
         self.assertAlmostEqual(row["total_amount"], total / 1e5)
 
 
+class RotationTest(unittest.TestCase):
+    def test_ranking_ties_break_by_code_and_missing_samples_stay_separate_from_true_zeros(self):
+        snapshot = computed._RotationDay()
+        # The whole market has 20 eligible stocks. Exactly one enters the top 5%.
+        for i in reversed(range(20)):
+            group = ("B", "乙") if i >= 10 else ("A", "甲")
+            rate = None if i in (1, 11, 12) else 0
+            prices = [10] * (19 if rate is None else 20)
+            snapshot.add(f"{i:06d}.SZ", group, 30, 0, rate, [30] * 5, prices)
+        snapshot.add("400000.SZ", None, 100, 1, 1, [100] * 5, [10] * 20)
+        (a, b), shares = snapshot.summarize("2024-01-02", None)
+        self.assertEqual(shares, {"A": 1, "B": 0})
+        self.assertAlmostEqual(a["coverage_pct"], 100 * 20 / 21)
+        self.assertEqual((a["above_ma20"], a["turnover_rate"], a["advancers"]), (0, 0, 0))
+        self.assertEqual((b["above_ma20"], b["turnover_rate"]), (None, None))
+        self.assertEqual((b["active_count"], b["active_share"], b["excess_share"]), (0, 0, -50))
+        self.assertEqual((a["amount_share"], b["amount_share"]), (50, 50))
+
+
 class ComputedIngestTest(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -437,7 +456,7 @@ class ComputedIngestTest(unittest.TestCase):
     def test_profiles_are_computed_and_do_not_need_tushare(self):
         for dataset_id in ("equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
                            "usd_index_daily", "eps_consensus", "industry_peer_valuation", "index_ew_pe",
-                           "a_turnover_concentration", "fund_premium_daily"):
+                           "a_turnover_concentration", "sw_industry_rotation", "fund_premium_daily"):
             profile = self.profiles[dataset_id]
             self.assertEqual(profile["category"], "派生指标")
             self.assertFalse(needs_tushare(profile))
@@ -699,6 +718,105 @@ class ComputedIngestTest(unittest.TestCase):
         self.assertEqual(float(row["pe_median"]), 5.5)
         self.assertEqual(float(row["roe_median"]), 11.0)
         self.assertEqual(self.store.row_count("industry_peer_valuation"), 2)
+
+    def test_rotation_same_for_backfill_and_incremental_across_a_holiday_and_membership_change(self):
+        dataset = "sw_industry_rotation"
+        profile = self.profiles[dataset]
+        dates = trading_days(date(2024, 1, 2), 21)
+        holiday = dates.pop(12)
+        self.seed("trade_cal", [{"exchange": "SSE", "cal_date": holiday.strftime("%Y%m%d"), "is_open": "0"}])
+        days = [d.strftime("%Y%m%d") for d in dates]
+        last = days[-1]
+        codes = [f"{n:06d}.SZ" for n in range(1, 22)]
+        banks, tech = "801780.SI", "801080.SI"
+        self.seed("index_member_all", [
+            {"ts_code": stock, "in_date": "20230101", "l1_code": banks if i < 10 else tech,
+             "l1_name": "银行" if i < 10 else "电子"}
+            for i, stock in enumerate(codes)
+        ] + [{"ts_code": codes[19], "in_date": last, "l1_code": banks, "l1_name": "银行"}])
+        self.seed("daily", [
+            {"ts_code": code, "trade_date": day, "amount": (1000 if i == 20 and day == last
+                                                          else {0: 100, 1: 80}.get(i, 10)),
+             "close": {0: 60, 1: 49}.get(i, 100) if day == last else 100,
+             "pct_chg": {0: 5, 1: -1, 2: None}.get(i, 0)}
+            for i, code in enumerate(codes) for day in days
+        ])
+        self.seed("daily_basic", [
+            {"ts_code": code, "trade_date": last, "turnover_rate": 12 if i == 0 else 1}
+            for i, code in enumerate(codes)
+        ])
+        self.seed("adj_factor", [
+            {"ts_code": code, "trade_date": day, "adj_factor": 2 if day == last and i < 2 else 1}
+            for i, code in enumerate(codes) for day in days
+        ])
+
+        client = SimpleNamespace(query=lambda *args, **kwargs: self.fail("unexpected upstream"))
+        with patch.object(computed, "EW_CODE_BATCH", 4), patch.object(
+                self.store, "scan_rows", wraps=self.store.scan_rows) as scans:
+            result = run_ingestion(self.store, self.profiles, [dataset], client=client, mode="history",
+                                   start=dates[0], end=dates[-1], today="2024-02-01")
+            self.assertEqual(result["datasets"][0]["status"], "complete", result)
+            for call in scans.call_args_list:
+                if call.args[0] in {"daily", "daily_basic", "adj_factor"}:
+                    self.assertLessEqual(len(call.kwargs["codes"]), 4)
+        self.assertEqual(self.store.row_count(dataset), 40)
+        history = self.store.query_rows(profile, code=banks, limit=30)["rows"]
+        previous, row = sorted(history, key=lambda r: r["trade_date"])[-2:]
+        self.assertEqual((previous["n_members"], previous["active_count"]), (10, 2))
+        self.assertIsNone(previous.get("above_ma20"))
+        self.assertIsNone(previous.get("turnover_rate"))
+        self.assertEqual((row["n_members"], row["n_traded"]), (11, 11))
+        self.assertEqual((row["advancers"], row["change_count"]), (1, 10))
+        self.assertAlmostEqual(float(row["amount_share"]), 100 * 270 / 1360)
+        self.assertEqual(float(row["turnover_rate"]), 2)
+        self.assertEqual((row["breadth_count"], row["eligible_count"], row["active_count"]), (11, 11, 1))
+        self.assertAlmostEqual(float(row["above_ma20"]), 100 / 11)
+        self.assertEqual(float(row["active_share"]), 50)
+        self.assertAlmostEqual(float(row["excess_share"]), 50 - 1100 / 21)
+        self.assertEqual((float(row["hhi"]), float(row["rotation_speed"])), (0.5, 50))
+
+        # Replace the output row so a skipped incremental cannot masquerade as success.
+        self.seed(dataset, [{"trade_date": last, "ind_code": banks, "n_traded": 0}])
+        result = run_ingestion(self.store, self.profiles, [dataset], client=client, mode="incremental",
+                               start=dates[-1], end=dates[-1], today="2024-02-01")
+        self.assertEqual(result["datasets"][0]["status"], "complete", result)
+        self.assertEqual(self.store.query_rows(profile, code=banks, limit=1)["rows"], [row])
+        service = PublicQuery(self.store, self.profiles, b"x" * 32)
+        self.addCleanup(service.close)
+        with self.assertRaises(PublicQueryError) as error:
+            service.rows(dataset, SimpleNamespace(scopes={"industry_peer_valuation": None}, csv=False))
+        self.assertEqual(error.exception.status, 403)
+        allowed = SimpleNamespace(scopes={dataset: None}, csv=False)
+        actual, = service.rows(dataset, allowed, code=banks, start=last)["rows"]
+        self.assertEqual((actual["ind_name"], actual["rotation_speed"]), ("银行", "50"))
+
+    def test_rotation_gaps_do_not_turn_into_zero_or_a_shorter_lookback(self):
+        profile = self.profiles["sw_industry_rotation"]
+        client = computed.ComputedClient(self.store)
+        dates = trading_days(date(2024, 1, 2), 26)
+        days = [d.strftime("%Y%m%d") for d in dates]
+        stocks = ("000001.SZ", "000002.SZ")
+        params = {"start_date": days[0], "end_date": days[-1]}
+        self.seed("daily", [
+            {"ts_code": stock, "trade_date": day, "amount": 10, "close": 10}
+            for stock in stocks for i, day in enumerate(days) if i != 20 and (i != 4 or stock == stocks[0])
+        ])
+        self.seed("index_member_all", [{"ts_code": stocks[0], "in_date": "20230101", "l1_code": "801780.SI"}])
+        self.assertFalse(any(row["trade_date"] == days[9] for row in client.query(profile, params)))
+        self.seed("index_member_all", [{"ts_code": stocks[1], "in_date": "20230101", "l1_code": "801780.SI"}])
+        rows = {row["trade_date"]: row for row in client.query(profile, params)}
+        self.assertNotIn(days[4], rows)  # partial market
+        self.assertNotIn(days[20], rows)  # missing open session
+        self.assertIsNone(rows[days[8]]["active_share"])
+        self.assertEqual(rows[days[9]]["active_count"], 1)
+        self.assertEqual(rows[days[19]]["rotation_speed"], 0)
+        self.assertIsNone(rows[days[19]]["advancers"])
+        self.assertIsNone(rows[days[19]]["above_ma20"])  # adj_factor missing
+        self.assertIsNone(rows[days[19]]["turnover_rate"])
+        self.assertIsNone(rows[days[24]]["active_count"])
+        self.assertIsNone(rows[days[24]]["hhi"])
+        self.assertEqual(rows[days[25]]["active_share"], 100)
+        self.assertIsNone(rows[days[25]]["rotation_speed"])
 
     def test_equal_weight_pe_and_concentration_read_local_tables_in_code_batches(self):
         days = ["20240102", "20240103"]
