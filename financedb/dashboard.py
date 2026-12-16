@@ -6,6 +6,7 @@ incrementally cached offline slices, headlines, sector flows and the legacy ``/a
 
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+import json
 import logging
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from .dashboard_data import (
     within,
 )
 from .dashboard_etf import etf_flow
+from .dashboard_etf_tracker import TRACKER_DATASETS, tracker_history, tracker_specs
 from .dashboard_flow import (
     FLOW_DATASETS, FLOW_SPECS, FLOW_TAILS, FLOW_TOTAL_TOP, flow_block, live_participation, live_sector,
     rotation_readings,
@@ -44,6 +46,10 @@ from .realtime_sector_flow import sector_flow_open
 
 LOGGER = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("dashboard_static")
+# The reviewed reference contains only numeric observations, instrument metadata and dates.
+TRACKER_REFERENCE = json.loads((ASSETS / "tracker-snapshot.json").read_text(encoding="utf8"))
+TRACKER_CODES = tuple(f"{item['code']}.{item['tcode'][:2].upper()}" for item in TRACKER_REFERENCE["items"])
+TRACKER_SPECS = tracker_specs(TRACKER_CODES)
 LIVE_SECONDS = 55
 RETRY_LAGGING_SECONDS = 3600
 HEAD_RECHECK_SECONDS = 86400
@@ -73,7 +79,7 @@ WINDOW_MONTHS = {"chart": CHART_MONTHS, "position": POSITION_MONTHS, "volatility
                  "bond": BOND_MONTHS, "repo": REPO_MONTHS, "macro": MACRO_MONTHS}
 METAL_SPECS = metal_specs()
 METAL_DATASETS = set(spec.dataset for spec in METAL_SPECS) - set(OFFLINE_DATASETS)
-SERIES_DATASETS = {spec.key: spec.dataset for spec in [*series_specs(), *METAL_SPECS, *FLOW_SPECS]}
+SERIES_DATASETS = {spec.key: spec.dataset for spec in [*series_specs(), *METAL_SPECS, *FLOW_SPECS, *TRACKER_SPECS]}
 DEFAULT_REFRESH_SECONDS = 600
 INDUSTRY_VERSION = 2
 INDUSTRY_REPAIR_SECONDS = 6 * 3600
@@ -146,7 +152,11 @@ class DashboardService:
         self._flow_live_at = 0.0
         self._flow_lock = Lock()
         self.metal_news = MetalNews(self)
+        self.tracker_curves = None
+        self._tracker_catalog_ok = False
+        self._tracker_denied = set()
         self.rebuild()
+        self._publish_tracker()
 
     # ------------------------------------------------------------ offline sync
 
@@ -159,12 +169,22 @@ class DashboardService:
                 self.refresh_error = None
             except (UpstreamError, httpx.HTTPError) as exc:
                 self.refresh_error = str(exc)
+                if isinstance(exc, UpstreamError) and exc.status in (401, 403):
+                    self._tracker_catalog_ok = False
+                    self._deny_tracker(*TRACKER_DATASETS)
                 LOGGER.warning("dashboard catalog refresh failed: %s", exc)
                 return False
-            grants = sorted((set(OFFLINE_DATASETS) | METAL_DATASETS | FLOW_DATASETS) & self.catalog.keys())
+            self._tracker_catalog_ok = True
+            self._tracker_denied.clear()
+            for dataset in TRACKER_DATASETS:
+                info = self.catalog.get(dataset)
+                if info and (not info.get("date_field", True) or not info.get("code_field", True)):
+                    self._deny_tracker(dataset)
+            grants = sorted((set(OFFLINE_DATASETS) | METAL_DATASETS | FLOW_DATASETS | TRACKER_DATASETS)
+                            & (self.catalog.keys() - self._tracker_denied))
             if grants != self._last_grants:
                 if set(self._last_grants or ()) - set(grants):
-                    self.payloads = {k: v for k, v in self.payloads.items() if k not in {"metals", "flow"}}
+                    self.payloads = {k: v for k, v in self.payloads.items() if k not in {"metals", "flow", "tracker"}}
                     self._flow_codes = ()
                     self._flow_live = None
                 self._last_grants = grants
@@ -178,14 +198,46 @@ class DashboardService:
             self.rebuild(sync_metals=True)
             # Delay optional histories until prices, existing flow and metals are published.
             for spec in FLOW_SPECS:
-                if spec.dataset in self.catalog:
+                if spec.dataset in self.catalog and spec.dataset not in self._tracker_denied:
                     self._sync(spec)
             if "flow" not in self.payloads:
                 self.payloads = {**self.payloads, "flow": self._flow()}
             self._publish_flow_extras()
+            # Keep tracker backfills out of the other pages' first paint and out of browser requests.
+            for spec in TRACKER_SPECS:
+                info = self.catalog.get(spec.dataset)
+                if info and spec.dataset not in self._tracker_denied:
+                    self._sync(spec)
+            self._publish_tracker()
             return True
         finally:
             self._refresh_lock.release()
+
+    def _publish_tracker(self):
+        try:
+            history = tracker_history(self, TRACKER_CODES)
+        except Exception:
+            LOGGER.exception("ETF tracker history unavailable")
+            history = {"warnings": ["暂时无法读取 ETF 历史数据。"]}
+        self.payloads = {**self.payloads, "tracker": history}
+
+    def _deny_tracker(self, *datasets):
+        denied = set(datasets) - self._tracker_denied
+        if not denied:
+            return
+        self._tracker_denied.update(denied)
+        # Revoke the published values before clearing any of their cached inputs.
+        # The flow tab shares the ETF balances but its other sections are independent.
+        published = {k: v for k, v in self.payloads.items() if k != "tracker"}
+        if "etf_share_size" in denied and "flow" in published:
+            published["flow"] = {**published["flow"], "etf": {"asOf": None, "reason": "看板暂无 ETF 份额读取权限。"}}
+        self.payloads = published
+        if self._last_grants is not None:
+            self._last_grants = sorted(set(self._last_grants) - denied)
+            self.cache.save_snapshot("reading_grants", self._last_grants)
+        for spec in (*TRACKER_SPECS, *FLOW_SPECS):
+            if spec.dataset in denied:
+                self.cache.reset(spec.key, spec.version)
 
     def _sync(self, spec):
         info = self.catalog.get(spec.dataset)
@@ -353,7 +405,13 @@ class DashboardService:
             return self._read_page_rows(spec, start, end)
         except UpstreamError as exc:
             denied = exc.status in (401, 403) or (exc.status == 422 and "未开放字段" in str(exc))
-            if spec.key in FLOW_TAILS and denied:
+            if denied and spec.dataset in TRACKER_DATASETS:
+                if exc.status == 401:
+                    self._tracker_catalog_ok = False
+                    self._deny_tracker(*TRACKER_DATASETS)
+                else:
+                    self._deny_tracker(spec.dataset)
+            elif spec.key in FLOW_TAILS and denied:
                 self.cache.reset(spec.key, spec.version)
                 self.payloads = {k: v for k, v in self.payloads.items() if k != "flow"}
                 if spec.key == "flow:industry":
@@ -376,7 +434,7 @@ class DashboardService:
     def _fetch(self, spec, start, end, latest, now, *, replace_from, floor):
         try:
             rows = self._read(spec, start, end)
-            if spec.key in FLOW_TAILS and end is None and not any(day >= latest for day, _, _ in rows):
+            if (spec.key in FLOW_TAILS or spec.key.startswith("tracker:")) and end is None and not any(day >= latest for day, _, _ in rows):
                 raise UpstreamError(502, "missing_flow_tail", "未读到目录最新日，保留上次数据")
             if spec.key == "news" and not any(day >= latest for day, _, _ in rows):
                 raise UpstreamError(502, "missing_headlines", "快讯未返回目录最新日，保留原记录")
@@ -388,7 +446,7 @@ class DashboardService:
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
             return None
         if end is None:
-            if spec.key in FLOW_TAILS:
+            if spec.key in FLOW_TAILS or spec.key.startswith("tracker:"):
                 self.cache.replace_flow_days(spec.key, rows)
             else:
                 self.cache.replace_rows(spec.key, rows, since=replace_from, keep_from=floor)
@@ -422,7 +480,7 @@ class DashboardService:
         day back and the next one resumes there.
         """
         for first, last, rows in self._read_windows(spec, start, end, spec.window_days):
-            if spec.key in FLOW_TAILS:
+            if spec.key in FLOW_TAILS or spec.key.startswith("tracker:"):
                 self.cache.replace_flow_days(spec.key, rows)
             else:
                 self.cache.merge_rows(spec.key, rows, start=first, end=last or OPEN_END, keep_from=floor)
@@ -578,6 +636,8 @@ class DashboardService:
 
     def _granted(self, dataset):
         # On restart honour the last successful catalog, including an explicitly empty one.
+        if dataset in self._tracker_denied:
+            return False
         if self.catalog:
             return dataset in self.catalog
         return self._last_grants is None or dataset in self._last_grants
@@ -961,7 +1021,7 @@ class DashboardService:
 
     def status(self):
         series = {}
-        specs = [*series_specs(), *METAL_SPECS, *FLOW_SPECS]
+        specs = [*series_specs(), *METAL_SPECS, *FLOW_SPECS, *TRACKER_SPECS]
         roster = self.cache.snapshot("industry_roster") or {}
         specs.extend(self._industry_spec(item["code"]) for item in roster.get("items", []))
         for spec in specs:
@@ -985,6 +1045,10 @@ class DashboardService:
                                        "min_date": (self.catalog.get(dataset) or {}).get("min_date"),
                                        "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                              for dataset in OFFLINE_DATASETS},
+                "trackerDatasets": {dataset: {"granted": self._granted(dataset) and dataset in self.catalog,
+                                              "max_date": self.catalog.get(dataset, {}).get("max_date")}
+                                    for dataset in sorted(TRACKER_DATASETS)},
+                "trackerIntraday": self.tracker_curves is not None,
                 "flowDatasets": {dataset: {"granted": dataset in self.catalog,
                                            "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                                  for dataset in sorted(FLOW_DATASETS)},
@@ -1049,8 +1113,14 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
         cache = SeriesCache(cache_path)
         service = DashboardService(api, cache, history_start=history_start)
         app.state.service = service
-        worker = None
+        worker = sampler = None
         if refresh_seconds > 0:
+            if os.getenv("FINANCEDB_TRACKER_INTRADAY", "").strip() == "1":
+                from .tracker_curves import TrackerCurves
+                service.tracker_curves = TrackerCurves(api, cache, TRACKER_CODES)
+                sampler = Thread(target=service.tracker_curves.run, args=(stop,), name="etf-progress", daemon=True)
+                sampler.start()
+
             def loop():
                 while not stop.is_set():
                     try:
@@ -1067,6 +1137,8 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
             stop.set()
             if worker is not None:
                 worker.join(timeout=5)
+            if sampler is not None:
+                sampler.join(timeout=5)
             if client is None:
                 api.close()
             cache.close()
@@ -1112,6 +1184,9 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     @app.get("/assets/{name}", include_in_schema=False)
     def asset(name: str):
         types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript", "quotes.js": "text/javascript",
+                 "tracker.css": "text/css", "tracker-charts.css": "text/css",
+                 "tracker-model.js": "text/javascript", "tracker.js": "text/javascript",
+                 "tracker-charts.js": "text/javascript", "tracker-quotes.js": "text/javascript",
                  "flow.css": "text/css", "flow.js": "text/javascript",
                  "flow-etf.css": "text/css", "flow-etf.js": "text/javascript",
                  "metals.css": "text/css", "metals.js": "text/javascript", "metals-news.js": "text/javascript",
@@ -1160,6 +1235,12 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
         if body.get("placeholder"):
             return body
         return {**body, "live": request.app.state.service.flow_live()}
+
+    @app.get("/api/tracker")
+    def tracker(request: Request):
+        service = request.app.state.service
+        return {"reference": TRACKER_REFERENCE, "history": service.payloads.get("tracker", {}),
+                "curves": service.tracker_curves.data() if service._tracker_catalog_ok and service.tracker_curves else {}}
 
     @app.get("/api/live")
     def live(request: Request):

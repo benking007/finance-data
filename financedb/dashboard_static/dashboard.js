@@ -663,11 +663,16 @@
   }
   function switchView(key) {
     current = key;
+    document.querySelectorAll('.tab').forEach((t) => {
+      const active = t.dataset.view === key;
+      t.classList.toggle('active', active);
+      if (active) t.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+    });
+    ['market', 'flow', 'tracker', ...Object.keys(loaders)].forEach((v) => { document.getElementById('view-' + v).hidden = v !== key; });
+    $('.top-meta').hidden = ['industry', 'macro', 'metals', 'flow', 'tracker'].includes(key);
+    $('#market-foot').hidden = ['metals', 'flow', 'tracker'].includes(key);
+    $('#tracker-date').hidden = key !== 'tracker';
     syncFeed();
-    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === key));
-    ['market', 'flow', ...Object.keys(loaders)].forEach((v) => { document.getElementById('view-' + v).hidden = v !== key; });
-    $('.top-meta').hidden = ['industry', 'macro', 'metals', 'flow'].includes(key);
-    $('#market-foot').hidden = ['metals', 'flow'].includes(key);
     $('#flow-date').hidden = key !== 'flow';
     $('#metals-date').hidden = key !== 'metals';
     $('#macro-date').hidden = key !== 'macro';
@@ -681,6 +686,7 @@
     if (current === 'market' && !document.hidden) feed.start();
     else feed.stop();
     window.flowPage?.active(current === 'flow' && !document.hidden);
+    window.trackerPage?.active(current === 'tracker' && !document.hidden);
     window.metalsPage?.active(current === 'metals' && !document.hidden, () => load('metals'));
   }
   function refreshReadings() {
@@ -689,6 +695,7 @@
   document.addEventListener('visibilitychange', () => { syncFeed(); refreshReadings(); });
   window.addEventListener('pagehide', feed.stop);
   window.addEventListener('pagehide', () => window.flowPage?.active(false));
+  window.addEventListener('pagehide', () => window.trackerPage?.active(false));
   window.addEventListener('pagehide', () => window.metalsPage?.active(false));
   window.addEventListener('pageshow', () => { syncFeed(); refreshReadings(); });
   loadMarket();

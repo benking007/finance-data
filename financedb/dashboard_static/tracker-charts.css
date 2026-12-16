@@ -1,0 +1,95 @@
+.tc-layout {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,420px),1fr));
+  gap: var(--gap,clamp(12px,2vw,24px));
+  min-width: 0;
+}
+.tc-card {
+  min-width: 0;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid #f0f0f1;
+  border-radius: 16px;
+  background: #fff;
+  color: #333;
+  display: flex;
+  flex-direction: column;
+  font-variant-numeric: tabular-nums;
+}
+.tc-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.tc-header h3 { margin: 0; color: inherit; font-size: 16px; font-weight: 600; line-height: 1.6; }
+.tc-periods {
+  display: inline-flex;
+  flex: none;
+  border-radius: 8px;
+  padding: 2px;
+  background: #f7f7f8;
+  gap: 2px;
+}
+.tc-periods button {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  padding: 4px 10px;
+  margin: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #666;
+  cursor: pointer;
+}
+.tc-periods button:hover { color: #333; }
+.tc-periods button[aria-pressed=true] {
+  background: #fff;
+  color: #e62323;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 9%);
+}
+.tc-periods button:focus-visible, .tc-plot:focus-visible { outline: 2px solid #0274f4; outline-offset: 1px; }
+.tc-sub, .tc-note { font-size: 12px; color: #757575; line-height: 1.65; }
+.tc-sub { margin: 4px 0 8px; }
+.tc-note { margin-top: auto; padding-top: 9px; border-top: 1px solid #efeff1; }
+.tc-note strong { display: block; color: #50545c; margin-bottom: 2px; font-weight: 600; }
+.tc-plot { position: relative; min-width: 0; margin-bottom: 10px; }
+.tc-plot[role=slider] { cursor: crosshair; touch-action: pan-y pinch-zoom; user-select: none; }
+.tc-plot svg { display: block; width: 100%; height: auto; overflow: visible; }
+.tc-plot svg text { fill: #767676; font-family: inherit; font-size: 11px; }
+.tc-empty {
+  min-height: 192px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #747474;
+  text-align: center;
+}
+.tc-tip {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: #fff;
+  border: 1px solid #dedede;
+  color: #333;
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-line;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  border-radius: 8px;
+  padding: 6px 10px;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 10%);
+}
+.tc-tip[hidden] { display: none; }
+@media (max-width: 767px) {
+  .tc-card { padding: 12px; border-radius: 12px; }
+  .tc-header h3 { font-size: 14px; }
+  .tc-periods button { font-size: 11px; padding: 5px 7px; }
+  .tc-sub, .tc-note { font-size: 11px; }
+}
