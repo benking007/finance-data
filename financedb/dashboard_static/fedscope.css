@@ -164,3 +164,26 @@
 @media (max-width: 380px) {
   .fs-shell .fs-members { grid-template-columns: minmax(0,1fr); }
 }
+
+.fs-shell .fs-release, .fs-shell .fs-report {
+  display: grid;
+  align-items: baseline;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--fs-border);
+  font-size: 14px;
+}
+.fs-shell .fs-release { grid-template-columns: 170px minmax(0,1fr) auto; }
+.fs-shell .fs-release small { margin-left: 8px; }
+.fs-shell .fs-release a, .fs-shell .fs-original a { color: var(--fs-accent); text-decoration: none; }
+.fs-shell :is(.fs-release,.fs-original) a:hover { text-decoration: underline; }
+.fs-shell .fs-original { margin: 8px 0; font-size: 16px; font-weight: 600; }
+.fs-shell .fs-report { grid-template-columns: minmax(0,4fr) repeat(3,minmax(0,1fr)); text-align: right; }
+.fs-shell .fs-report :first-child { text-align: left; }
+.fs-shell .fs-report:first-child { color: var(--fs-muted); }
+.fs-shell .fs-snapshot[hidden] { display: none; }
+@media (max-width: 680px) {
+  .fs-shell .fs-release { grid-template-columns: 1fr; gap: 4px; }
+  .fs-shell .fs-report { grid-template-columns: 1.9fr 1fr 1fr 1fr; gap: 6px; font-size: 12px; }
+  .fs-shell .fs-report time { display: block; }
+}

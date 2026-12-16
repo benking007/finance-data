@@ -262,7 +262,7 @@ class PublicApiClient:
         return self.get(f"/v1/realtime/{dataset}", {"codes": ",".join(codes)}, paced=False)
 
 
-STATE_COLUMNS = {"head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL", "head_error": "TEXT",
+STATE_COLUMNS = {"last_success": "REAL", "head_floor": "TEXT", "head_catalog_min": "TEXT", "head_checked_at": "REAL", "head_error": "TEXT",
                  "gap_checked_at": "REAL", "gap_row_count": "INTEGER", "gap_error": "TEXT", "version": "INTEGER",
                  "repair_id": "TEXT", "repair_checked_at": "REAL", "repair_error": "TEXT"}
 
@@ -373,10 +373,11 @@ class SeriesCache:
 
     def set_state(self, series, *, attempted_at, seen_max, error=None):
         with self._lock, self.db:
-            self.db.execute("INSERT INTO series_state (series, attempted_at, seen_max, error) VALUES (?, ?, ?, ?) "
-                            "ON CONFLICT(series) DO UPDATE SET attempted_at = excluded.attempted_at, "
-                            "seen_max = excluded.seen_max, error = excluded.error",
-                            (series, attempted_at, seen_max, error))
+            self.db.execute("INSERT INTO series_state (series, attempted_at, seen_max, error, last_success) "
+                            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(series) DO UPDATE SET "
+                            "last_success = coalesce(excluded.last_success, series_state.last_success), "
+                            "attempted_at = excluded.attempted_at, seen_max = excluded.seen_max, error = excluded.error",
+                            (series, attempted_at, seen_max, error, None if error else attempted_at))
 
     def set_head(self, series, *, floor, catalog_min, checked_at, error=None):
         """Remember how far back the cache was last filled, what the catalog said then and why it failed."""

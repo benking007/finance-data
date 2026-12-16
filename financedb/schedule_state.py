@@ -30,6 +30,8 @@ def _enabled_since(value):
 
 def _target(value):
     try:
+        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", value):
+            return datetime.fromisoformat(value).isoformat(timespec="minutes")
         return date.fromisoformat(value).isoformat()
     except (TypeError, ValueError):
         return None

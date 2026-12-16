@@ -28,6 +28,7 @@
 .rv-origin { margin-left:auto; }
 .rv-metrics, .rv-pair { display:grid; gap:12px; }
 .rv-metrics { grid-template-columns:repeat(5,minmax(0,1fr)); }
+.rv-metrics:has(> :nth-child(2):last-child) { grid-template-columns:repeat(2,minmax(0,1fr)); }
 .rv-metrics .rv-card { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--rv-muted); }
 .rv-metrics strong { font-size:clamp(19px,1.9vw,25px); line-height:1.35; color:#232936; }
 .rv-pair { grid-template-columns:minmax(0, .85fr) minmax(0, 1.15fr); }
@@ -101,6 +102,7 @@
 .rv-board .rv-link { padding:0; font-weight:600; }
 .rv-link[aria-pressed=true], .rv-link:hover { color:var(--rv-gold); text-decoration:underline; }
 .rv-est { font-size:11px; color:var(--rv-muted); margin-left:6px; }
+.rv-warning { border-left:3px solid #db9e37; color:var(--rv-gold); padding:8px 12px; background:var(--rv-tint); font-size:13px; }
 .rv-foot { line-height:1.8; }
 @media (max-width:1020px) {
   .rv-pair { grid-template-columns:minmax(0,1fr); }
@@ -116,7 +118,7 @@
   .rv-local b { width:100%; }
   .rv-local strong { font-size:16px; }
   .rv-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .rv-metrics .rv-card:first-child { grid-column:1/-1; }
+  .rv-metrics:has(> :nth-child(5)) .rv-card:first-child { grid-column:1/-1; }
   .rv-board .rv-bar { gap:6px; min-height:29px; }
   .rv-choices button { padding:6px 8px; }
   .rv-plot { min-height:170px; margin-left:53px; }

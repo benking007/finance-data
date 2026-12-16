@@ -34,7 +34,7 @@ import httpx
 from . import ops_log
 from .business_tables import business_tables
 from .ingest import (
-    SHANGHAI, STREAMED_SEC_DATASETS, HourlyQuotaError, IngestError, RequestError, _check_cancelled, _wait,
+    SHANGHAI, STREAMED_SEC_DATASETS, HourlyQuotaError, IngestError, RequestError, SourceRows, _check_cancelled, _wait,
 )
 
 
@@ -80,7 +80,14 @@ SEC_NOTICE = (
     "请注明数据来自 SEC EDGAR。"
 )
 
+STUDY_ADAPTERS = {
+    "imf_gold_reserves": "official_gold_reserves",
+    "us_event_calendar": "official_us_calendar",
+    "fed_official_speeches": "official_fed_speeches",
+}
+
 OFFICIAL_DATASET_IDS = (
+    *STUDY_ADAPTERS,
     "sec_filing_index",
     "sec_company_facts",
     "sec_form4_trade",
@@ -1705,6 +1712,11 @@ class OfficialClient:
         if batched is not None:
             return batched
         start, end = _window(profile, params)
+        if api_name in STUDY_ADAPTERS:
+            adapter = import_module("." + STUDY_ADAPTERS[api_name], __package__)
+            if api_name == "fed_official_speeches" and profile.get("_rss_only"):
+                return adapter.fetch(self, dataset_id, start, end, cancelled, rss_only=True)
+            return adapter.fetch(self, dataset_id, start, end, cancelled)
         if api_name == "sec_filing_index":
             return self._master_index(dataset_id, start, cancelled)
         if api_name in STREAMED_SEC_DATASETS:
@@ -1749,16 +1761,27 @@ class OfficialClient:
             rows = parse_bls_series(payload, retrieved_on=_today().isoformat())
             return _clip(rows, "obs_date", start, end)
         if api_name == "bls_release_calendar":
-            rows = []
+            today = _today()
+            rows, warnings = [], []
             for year in range(start.year, end.year + 1):
                 response = self._send(
                     dataset_id, "GET", bls_schedule_url(year), cancelled=cancelled,
                     headers={"User-Agent": "finance-data/1.0 (BLS schedule)"},
                 )
+                # The next annual page may not exist yet. Never hide an unavailable
+                # current year, a single-year query failure or an access error.
+                if response.status_code == 404 and year == end.year == today.year + 1 and start.year <= today.year:
+                    warnings.append(f"BLS {year} 年日程页暂不可用（HTTP 404），已保留本年日程")
+                    continue
                 if response.status_code != 200:
                     raise RequestError(f"BLS 发布日程 HTTP {response.status_code}", retryable=True, stop_dataset=True)
-                rows.extend(parse_bls_schedule(response.text, retrieved_on=_today().isoformat()))
-            return _clip(_unique(rows, ("release_date", "release_time_et", "release_name")), "release_date", start, end)
+                page = parse_bls_schedule(response.text, retrieved_on=today.isoformat())
+                yearly = [row for row in page if row["release_date"].startswith(f"{year}-")]
+                if not yearly:
+                    raise RequestError(f"BLS {year} 年日程页未找到该年的发布日期", retryable=True, stop_dataset=True)
+                rows.extend(yearly)
+            rows = _unique(rows, ("release_date", "release_time_et", "release_name"))
+            return SourceRows(_clip(rows, "release_date", start, end), warnings)
         if api_name == "cn_credit_curve":
             if start.weekday() >= 5:
                 return []

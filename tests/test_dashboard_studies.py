@@ -182,6 +182,67 @@ class StudyEndpointTest(unittest.TestCase):
                     self.assertNotIn("private-study-key", asset.text)
             self.assertFalse(self.requests)
 
+    def test_issuer_feeds_replacements_revoke_permissions_before_ttl_and_keep_last_good(self):
+        event = dict(event_id="one", release_date="2026-12-17", release_time_et="08:30",
+                     event_name="初请失业金人数", category="就业", status="scheduled", source="NYFed",
+                     source_url="https://www.newyorkfed.org/research/calendars/i-dec26", retrieved_on="2026-12-16")
+        self.add("us_event_calendar", "release_date", [event])
+        self.add("fed_official_speeches", "speech_date", [
+            dict(speech_id="one", speech_date="2026-12-15", speaker="Bowman", title="Testimony", kind="证词",
+                 source_url="https://www.federalreserve.gov/newsevents/testimony/bowman20261215a.htm"),
+            dict(speech_id="two", speech_date="2026-12-15", speaker="Fake", title="Ignore", source_url="javascript:1"),
+        ])
+        self.add("eco_cal", "date", [
+            dict(date="20261216", event="美国零售", country="美国", currency="USD", value="0.1%"),
+            dict(date="20261216", event="其他指标", country="法国", currency="EUR", value="0.1%")])
+        with self.dashboard() as browser:
+            service = self.sync(browser)
+            original = self.read(browser, "fedscope")
+            self.assertEqual([e["off"] for e in original["calendar"]], [13])
+            self.assertEqual([e["speaker"] for e in original["speeches"]], ["Bowman"])
+            self.assertEqual([e["name"] for e in original["announcements"]], ["美国零售"])
+            self.catalog["fed_official_speeches"]["visible_fields"] = ["speech_date", "speech_id"]
+            self.sync(browser)
+            self.assertFalse(self.read(browser, "fedscope")["speeches"])
+            self.assertIsNone(service.cache.first_day("study:fed_official_speeches"))
+            now = service.clock()
+            service.clock = lambda: now + 1900
+            self.rows["us_event_calendar"][0]["release_time_et"] = "09:45"
+            self.sync(browser)
+            revised = self.read(browser, "fedscope")
+            self.assertEqual([e["t"] for e in revised["calendar"]], ["09:45"])
+            service.clock = lambda: now + 3900
+            self.errors["us_event_calendar"] = 503
+            self.sync(browser)
+            previous = self.read(browser, "fedscope")
+            self.assertEqual(previous["calendar"], revised["calendar"])
+            self.assertEqual(previous["synced"]["us_event_calendar"], revised["synced"]["us_event_calendar"])
+            self.assertEqual(previous["feedWarnings"], ["us_event_calendar"])
+            service.clock = lambda: now + 4400
+            self.errors["us_event_calendar"] = 422
+            self.sync(browser)
+            self.assertFalse(self.read(browser, "fedscope")["calendar"])
+
+    def test_global_gold_monthly_history_expansion_and_rights(self):
+        from financedb.official_gold_reserves import REPORTERS
+        def month(period):
+            return [dict(month=period, country_code=code, country_name=name, tonnes=100+i,
+                         source="IL", sector="", retrieved_on="2026-12-16")
+                    for i, (code, name) in enumerate(REPORTERS.items())]
+        self.add("imf_gold_reserves", "month", month("202610")+month("202609"), "country_code")
+        with self.dashboard() as browser:
+            service = self.sync(browser)
+            first = self.read(browser, "reserves")["global"]
+            self.assertEqual((first["latest_month"], first["reported_net"]), ("2026-10", 0))
+            self.add("imf_gold_reserves", "month", self.rows["imf_gold_reserves"] + month("201506"), "country_code")
+            self.sync(browser)
+            self.assertEqual(service.cache.first_day("study:imf_gold_reserves"), "2015-06-01")
+            self.assertTrue(any(p.params.get("start") == "20150601" for p in self.requests))
+            self.catalog["imf_gold_reserves"]["visible_fields"] = ["month", "country_code"]
+            self.sync(browser)
+            self.assertNotIn("global", self.read(browser, "reserves"))
+            self.assertIsNone(service.cache.first_day("study:imf_gold_reserves"))
+
     def financial_data(self):
         self.add("nyfed_reference_rate", "effective_date", [
             dict(effective_date="2026-12-09", rate_code="EFFR", percent_rate="3.82",
@@ -247,7 +308,7 @@ class StudyEndpointTest(unittest.TestCase):
         ], "ts_code")
         with self.dashboard() as browser:
             self.sync(browser)
-            self.assertEqual(self.read(browser, "reserves")["drivers"][0]["points"], [["2026-10-01", 7010]])
+            self.assertEqual(self.read(browser, "reserves")["drivers"][0]["points"], [["2026-10-01", 2180.353724]])
             self.assertEqual(self.read(browser, "crowding")["rows"], [
                 ["2026-12-10", 36.1, None, 15000, 3610], ["2026-12-11", None, None, None, None],
                 ["2026-12-14", 42, None, None, 3518], ["2026-12-15", 41, None, 23000, None],

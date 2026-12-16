@@ -264,6 +264,8 @@ class PublicQuery:
             "history_start": profile.get("history_start") if date_field in columns else None,
             "date_field": date_field if date_field in columns else None,
             "code_field": code_field if code_field in columns else None,
+            # A column restriction can change without moving the latest observation.
+            **({"visible_fields": list(columns)} if columns != self.business_fields[dataset_id] else {}),
             "row_count": stats.get("row_count", 0),
             "min_date": stats.get("min_date") if date_field in columns else None,
             "max_date": stats.get("max_date") if date_field in columns else None,

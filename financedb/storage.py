@@ -870,11 +870,33 @@ class Store:
                 self._replace_fund_snapshot(conn, table, profile, params, current, status)
             else:
                 self._write_business_rows(conn, table, profile, key_fields, current, history)
+                if dataset_id == "us_event_calendar" and status == "complete" and current:
+                    self._reconcile_calendar(conn, table, params, current)
             # A timed snapshot can renew its empty check while preserving verified data.
             self._save_partition(conn, batch, keep_complete=status in {"empty", "partial"}, row_limit=profile.get("row_limit"),
                                  split_scope=split_scope_message(profile, params),
                                  keep_empty=status != "empty" or checkpoint_observed_at is None)
         return {**batch, "params": params}
+
+    @staticmethod
+    def _reconcile_calendar(conn, table, params, current):
+        """Withdraw vanished dates only in a re-read source/month, never across a failed feed."""
+        start = normalize_date(params.get("start_date"))
+        end = normalize_date(params.get("end_date"))
+        if not start or not end:
+            return
+        seen = defaultdict(set)
+        for _, row in current.values():
+            day = row["release_date"]
+            if start <= day <= end:
+                seen[row["source"], day[:7]].add(row["event_id"])
+        c = table.c
+        for (source, month), ids in seen.items():
+            # Absence is not proof of cancellation. Keep the last observation for audit.
+            conn.execute(table.update().where(
+                c.source == source, c.status == "scheduled", c.release_date.between(start, end),
+                c.release_date.like(month + "-%"), c.event_id.not_in(sorted(ids)),
+            ).values(status="unconfirmed"))
 
     def _replace_fund_snapshot(self, conn, table, profile, params, current, status):
         """Only whole-market, current-only snapshots delete vanished entries."""
@@ -1054,6 +1076,13 @@ class Store:
                     before[identity].append(dict(existing))
         for identity, (priority, new) in current.items():
             old_rows = before.get(identity, ())
+            # RSS can abbreviate the same speaker to a surname after the annual index
+            # has already supplied a full name. Keep the full attribution on this URL.
+            if table.name == "fed_official_speeches" and len(old_rows) == 1:
+                old = old_rows[0]
+                if (old.get("source_url") == new.get("source_url") and new.get("speaker")
+                        and (old.get("speaker") or "").endswith(" " + new["speaker"])):
+                    new = {**new, "speaker": old["speaker"]}
             sparse = len(new) < len(table.c)
             if not old_rows:
                 yield identity, None, new

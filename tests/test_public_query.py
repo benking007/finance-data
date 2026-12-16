@@ -65,6 +65,8 @@ class PublicQueryTest(unittest.TestCase):
         self.assertIsNone(limited["min_date"])
         self.assertEqual([field["name"] for field in limited["fields"]], ["ts_code", "close"])
         self.assertEqual(service.datasets(LIMITED)["datasets"][0]["can_export"], False)
+        self.assertEqual(service.datasets(LIMITED)["datasets"][0]["visible_fields"], ["ts_code", "close"])
+        self.assertNotIn("visible_fields", service.datasets(FULL)["datasets"][0])
         with self.assertRaises(PublicQueryError) as error:
             service.rows("daily", LIMITED, fields="open")
         self.assertEqual(error.exception.status, 422)

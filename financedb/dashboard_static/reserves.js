@@ -1,9 +1,7 @@
-// The global ranking and its month-by-month observations are a dated reference.
-// The domestic data feed has its own reporting clock and cannot update a global ranking.
+// The domestic series and IMF observations are both in tonnes, on independent reporting clocks.
 (() => {
   'use strict';
   const views = new WeakMap();
-  const TONNES_PER_TEN_THOUSAND_OZT = 0.311034768;
   const valid = Number.isFinite;
   const fmt = (v,n=1) => valid(v) ? v.toLocaleString('zh-CN',{minimumFractionDigits:n,maximumFractionDigits:n}) : '—';
   const signed = (v,n=1) => (v>0 ? '+' : '') + fmt(v,n);
@@ -35,59 +33,64 @@
   }
 
   // A gap occupies its real place on the time axis. Never bridge it for a change or a line.
-  function calendar(points, scale=1) {
+  function calendar(points, breaks=[]) {
     const months=new Map();
     for (const [date,value] of points) {
       if (!/^\d{4}-(0[1-9]|1[0-2])(-\d{2})?$/.test(date)) continue;
       const m=numericMonth(date);
       if (months.has(m) || !valid(value) || value<=0) months.set(m,null);
-      else months.set(m,value*scale);
+      else months.set(m,value);
     }
     if (!months.size) return [];
     const start=Math.min(...months.keys()), end=Math.max(...months.keys());
     if (end-start>1200) return [];
     return Array.from({length:end-start+1},(_,i)=>{
       const m=start+i, value=months.get(m), prev=months.get(m-1);
-      return {month:dateLabel(m),value,delta:valid(value)&&valid(prev) ? value-prev : null};
+      const month=dateLabel(m), boundary=breaks.includes(month);
+      return {month,value,boundary,delta:!boundary&&valid(value)&&valid(prev) ? value-prev : null};
     });
   }
 
   function china(strip, metals) {
     const source=metals?.drivers?.find(i=>i.id==='reserves');
-    const records=calendar(source?.points || [],TONNES_PER_TEN_THOUSAND_OZT);
+    const records=calendar(source?.points || []);
     const last=records.at(-1);
     strip.replaceChildren(tag('b','','中国黄金储备 · 金融数据库'));
     if (!valid(last?.value)) {
-      strip.append(tag('span','',source?.reason || '暂无中国月度数据。下方仍可查看全球快照。'));
+      strip.append(tag('span','',source?.reason || '暂无中国月度数据。'));
       return;
     }
     strip.append(tag('span','',last.month),
       tag('strong','',fmt(last.value,2)+' 吨'),
       tag('span',tone(last.delta), valid(last.delta) ? '较上月 '+signed(last.delta,2)+' 吨' : '缺少可比上月数据'),
-      tag('span','rv-origin','国家外汇管理局 · '+fmt(last.value/TONNES_PER_TEN_THOUSAND_OZT,2)+' 万金衡盎司'));
+      tag('span','rv-origin','国家外汇管理局'));
   }
 
-  function highlights(data) {
+  function highlights(data,live) {
     const grid=tag('div','rv-metrics');
-    const first=data.bars[0], cn=data.bars.find(r=>r.code==='CHN'), base=data.hist.CHN[0];
+    const first=data.bars[0], cn=data.bars.find(r=>r.code==='CHN'), base=data.hist.CHN?.[0];
     const metric=(title,value,note,cls='')=>{
       const item=tag('div','rv-card');
       item.append(tag('span','',title),tag('strong',cls,value),tag('span','',note));
       grid.append(item);
     };
-    metric('报告国净变动',signed(data.reported_net)+' 吨','快照汇总 · 全部报告国',tone(data.reported_net));
-    metric('第一大持有国',fmt(first.tonnes)+' 吨',first.name+' · '+first.month);
-    metric('中国持有量',fmt(cn.tonnes)+' 吨',cn.month+' · 环比 '+signed(cn.diff)+' 吨',tone(cn.diff));
-    metric('中国连续'+(cn.diff>=0?'增持':'减持'),cn.streak+' 个月','截至 '+cn.month,tone(cn.diff));
-    metric('中国累计变化',signed(cn.tonnes-base[1])+' 吨',base[0]+' 至 '+cn.month,tone(cn.tonnes-base[1]));
+    const coverage=live ? data.reported_count+' / '+data.reporting_count+' 个报告主体可比' : '参考快照 · 覆盖数未披露';
+    metric(data.latest_month+' 净变动',signed(data.reported_net,live?2:1)+' 吨',coverage,tone(data.reported_net));
+    metric('持有量第一',fmt(first.tonnes)+' 吨',first.name+' · '+first.month);
+    if (!cn || !base) return grid;
+    metric(live?'中国持有量 · IMF':'中国持有量',fmt(cn.tonnes,live?2:1)+' 吨',cn.month+' · '+(valid(cn.diff)?'环比 '+signed(cn.diff,2)+' 吨':'上月不可比'),tone(cn.diff));
+    const title=cn.diff>0?'连续增持':cn.diff<0?'连续减持':'环比';
+    metric('中国'+title,cn.streak?cn.streak+' 个月':cn.diff===0?'持平':'上月不可比','截至 '+cn.month,tone(cn.diff));
+    const change=base[0]!==cn.month && !data.breaks?.CHN?.length ? cn.tonnes-base[1] : null;
+    metric('中国累计变化',valid(change)?signed(change)+' 吨':'—',base[0]+' 至 '+cn.month,tone(change));
     return grid;
   }
 
   function ranking(rows, select, controls) {
     const card=tag('section','rv-card rv-ranking');
-    const note=tag('div','rv-sub','单位为吨 · 红色增持，蓝色减持，灰色持平');
+    const note=tag('div','rv-sub','单位为吨 · 红色增持，蓝色减持，灰色持平或上月不可比');
     const list=tag('div','rv-bars'), info=tag('div','rv-info');
-    const details=r=>r.name+' · '+r.month+'　较上月 '+signed(r.diff,2)+' 吨　占储备 '+fmt(r.share,2)+'%';
+    const details=r=>r.name+' · '+r.month+'　'+(valid(r.diff)?'较上月 '+signed(r.diff,2)+' 吨':'上月不可比');
     let selected;
     card.append(tag('h3','','黄金持有量前 15 名'),note,list,info);
     for (const row of rows) {
@@ -114,17 +117,17 @@
     scroll.append(grid);
     grid.append(head,body);
     head.append(header);
-    for (const s of ['排名 · 国家或机构','报告月','持有量（吨）','环比（吨）','连续增减','黄金市值（亿美元）','占储备比']) {
+    for (const s of ['排名 · 报告主体','报告月','持有量（吨）','环比（吨）','连续增减','数据来源']) {
       header.append(tag('th','',s));
     }
     rows.forEach((r,i)=>{
       const tr=tag('tr'), name=tag('td'), b=button(r.name,'rv-link',()=>select(r.code,true));
       name.append(tag('span','rv-rank',i+1),b);
-      if (['TWN','UZB'].includes(r.code)) name.append(tag('span','rv-est','估算'));
-      const streak=r.streak>1 ? (r.diff>0?'增持 ':'减持 ')+r.streak+' 个月' : '—';
+      if (r.estimated) name.append(tag('span','rv-est','估算'));
+      const streak=r.streak ? (r.diff>0?'增持 ':'减持 ')+r.streak+' 个月' : '—';
       tr.append(name,tag('td','',r.month),tag('td','',fmt(r.tonnes,2)),
         tag('td',tone(r.diff),r.diff===0?'持平':signed(r.diff,2)),tag('td',tone(r.diff),streak),
-        tag('td','',fmt(r.value_usd/1e8)),tag('td','',fmt(r.share,2)+'%'));
+        tag('td','',r.source?'IMF '+r.source:'参考快照'));
       body.append(tr);
       controls.push([b,r.code]);
     });
@@ -175,7 +178,7 @@
       marker.hidden=!valid(row.value);
       if (!marker.hidden) marker.style.top=boxY(row.value)+'%';
       const text=valid(row.value) ? fmt(row.value)+' 吨' : '当月缺数';
-      const change=valid(row.delta) ? '较上月 '+signed(row.delta)+' 吨' : '环比 —';
+      const change=valid(row.delta) ? '较上月 '+signed(row.delta,2)+' 吨' : '环比 —';
       readout.replaceChildren(tag('span','',row.month),tag('strong','',text),tag('span',tone(row.delta),change));
       box.setAttribute('aria-valuenow',cursor);
       box.setAttribute('aria-valuetext',row.month+'，'+text+'，'+change);
@@ -224,6 +227,7 @@
       };
       for (let i=start;i<=end;i++) {
         if (!valid(data[i].value)) {flush();continue;}
+        if (data[i].boundary) flush();
         last=((i-start)*1000/(count-1)).toFixed(2);
         if (!path.length) first=last;
         path.push((path.length?'L':'M')+last+' '+(boxY(data[i].value)*2.15).toFixed(2));
@@ -260,8 +264,8 @@
       const steps={ArrowLeft:cursor-1,ArrowRight:cursor+1,Home:start,End:start+count-1};
       if (Object.hasOwn(steps,e.key)) {e.preventDefault();inspect(steps[e.key]);}
     };
-    return {card, show(row,points) {
-      data=calendar(points);
+    return {card, show(row,points,breaks) {
+      data=calendar(points || [],breaks);
       drag=null;
       const ready=data.length>1;
       title.textContent=row.name+' · 历史持有量';
@@ -270,39 +274,59 @@
       if (ready) setWindow(data.length-36,36);
       else {
         box.replaceChildren();
-        empty.textContent=row.name+'的快照仅提供估算值，缺少可核实的月度持有量。'+row.month+' 估算为 '+fmt(row.tonnes,2)+' 吨。';
+        empty.textContent=row.name+' · '+row.month+(row.estimated?' 估算值 ':' 持有量 ')+fmt(row.tonnes,2)+' 吨。暂无足够的历史数据绘图。';
       }
     }};
   }
 
-  window.renderReserves = (root,data,metals) => {
+  window.renderReserves = (root,ref,metals,badge,archive=views.get(root)?.archive) => {
     if (!root) return;
     const previous=views.get(root);
-    if (!data?.bars?.length || !data.hist?.CHN?.length) {
+    const available=d=>d?.bars?.length===15 && d.bars.every(r=>Array.isArray(d.hist?.[r.code]));
+    const switchable=available(metals?.global) && available(ref);
+    const live=available(metals?.global) && !(switchable && archive);
+    const data=live?metals.global:ref;
+    if (!available(data)) {
       const strip=tag('div','rv-card rv-local');
       china(strip,metals);
       root.replaceChildren(strip,tag('p','rv-sub','全球黄金储备快照暂不可用。'));
       views.delete(root);
       return;
     }
-    if (previous && previous.board.parentNode===root && (previous.source===data ||
+    if (badge) badge.textContent=live?data.latest_month+' 净变动':'全球快照 '+data.latest_month;
+    const warning=live && metals.warning;
+    const synced=live && metals.synced;
+    const changeSource=mode=>window.renderReserves(root,ref,metals,badge,mode);
+    if (previous && previous.switchable===switchable && previous.live===live &&
+        previous.warning===warning && previous.synced===synced && previous.board.parentNode===root && (previous.source===data ||
         JSON.stringify(previous.source)===JSON.stringify(data))) {
+      previous.changeSource=changeSource;
       china(previous.strip,metals);
       return;
     }
     const board=tag('div','rv-board'), strip=tag('div','rv-card rv-local'), header=tag('div','rv-head');
-    const rows=data.bars, controls=[], view={board,strip,source:data};
-    header.append(tag('h2','','央行黄金储备监测'),tag('span','rv-sub','月度统计 · 各国报告通常滞后约两个月'));
+    const rows=data.bars, controls=[], view={board,strip,source:data,warning,synced,live,switchable,changeSource,
+      archive:switchable&&!live};
+    header.append(tag('h2','','央行黄金储备监测'),tag('span','rv-sub','月度统计 · 单位为吨'));
     const snapshot=tag('div','rv-head');
     const months=rows.map(r=>r.month).sort();
-    snapshot.append(tag('b','','全球快照 · '+data.latest_month),
-      tag('span','rv-sub','各行报告期从 '+months[0]+' 到 '+months.at(-1)+'，非同月排名。'));
+    snapshot.append(tag('b','',live?'全球黄金储备 · IMF':'全球黄金储备 · 参考快照 '+data.latest_month),
+      tag('span','rv-sub','按各主体最近一次报告排名 · 报告月 '+months[0]+' 至 '+months.at(-1)));
+    if (switchable) {
+      const choices=tag('div','rv-choices rv-source');
+      for (const [mode,label] of [[false,'IMF 月报'],[true,'历史参考']]) {
+        const b=button(label,'',()=>view.changeSource(mode));
+        b.setAttribute('aria-pressed',view.archive===mode);
+        choices.append(b);
+      }
+      snapshot.append(choices);
+    }
     function select(code,scroll) {
       const selected=rows.find(r=>r.code===code);
       view.selected=code;
       for (const [b,key] of controls) b.setAttribute('aria-pressed',key===code);
       rank.show(selected);
-      chart.show(selected,data.hist[code]);
+      chart.show(selected,data.hist[code],data.breaks?.[code]);
       if (scroll && (chart.card.getBoundingClientRect().top<100 || chart.card.getBoundingClientRect().top>innerHeight*.6)) {
         chart.card.scrollIntoView({block:'start'});
       }
@@ -311,12 +335,21 @@
     const pair=tag('div','rv-pair');
     pair.append(rank.card,chart.card);
     const notes=tag('div','rv-sub rv-foot');
-    notes.append(tag('p','','全球数据来自《央行黄金储备监测》快照，原页标注来源为 IMF IRFCL / IL。报告国净变动沿用原页汇总，覆盖范围不限于榜单，不能代表所有国家。各国市值按报告期估值，黄金占比为黄金市值除以含黄金的官方总储备。'),
-      tag('p','','乌兹别克斯坦和中国台湾的持有量由参考页按官方估值折算，原页历史序列均为零，暂不绘图。中国数据库读数按每万金衡盎司 0.311034768 吨换算，仅展示相邻月份的变化，不改写全球快照。'));
-    board.append(header,strip,snapshot,highlights(data),pair,table(rows,select,controls),notes);
+    if (live) {
+      notes.append(tag('p','','全球榜取 IMF IRFCL 的合计实物量，缺数时取 IMF IL 同月实物量。各主体独立报送，榜单只收录最近 6 个报告月内有有效数据的主体。'),
+        tag('p','','净变动取至少 60 个主体报告、45 个主体可比的最近月份，汇总全部可比主体的环比变化。缺月或来源变更时，图线断开，环比和连续增减重新计算。'));
+    } else {
+      notes.append(tag('p','','当前显示《央行黄金储备监测》参考快照。净变动沿用原页汇总。乌兹别克斯坦和中国台湾的持有量为原页估算值，无可核实的月度历史。'));
+    }
+    notes.append(tag('p','','国家外汇管理局与 IMF 的发布时间可能不同。上方中国数据单独更新，不改写全球榜。'));
+    board.append(header,strip,snapshot);
+    if (synced) board.append(tag('p','rv-sub','看板上次同步 '+synced+' 北京时间 · 持有量按各行报告月统计。'));
+    if (warning) board.append(tag('p','rv-warning','本次同步未完成，仍显示上次保存的 IMF 月报。'));
+    board.append(highlights(data,live),pair,table(rows,select,controls),notes);
     root.replaceChildren(board);
     china(strip,metals);
-    select(rows.some(r=>r.code===previous?.selected)?previous.selected:'CHN');
+    const preferred=previous?.selected || 'CHN';
+    select(rows.some(r=>r.code===preferred)?preferred:rows[0].code);
     views.set(root,view);
   };
 })();

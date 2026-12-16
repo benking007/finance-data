@@ -184,6 +184,15 @@ class DashboardService:
                 k for k, info in self.catalog.items() if k in studies.INPUTS and
                 (not info.get("date_field", True) or (k in studies.CODE_REQUIRED and not info.get("code_field", True)))
             }
+            for spec in (*studies.SPECS, *studies.feeds.FEEDS, *METAL_SPECS):
+                if spec.dataset not in studies.INPUTS:
+                    continue
+                visible = self.catalog.get(spec.dataset, {}).get("visible_fields")
+                if visible is not None and not set(spec.fields.split(",")).issubset(visible):
+                    self.study_denied.add(spec.dataset)
+            if "gold_reserves" in self.study_denied:
+                self.payloads.pop("metals", None)
+                self.cache.reset("metal:reserves", 1)
             previous = set(self._last_grants or ())
             if self.study_denied or (previous & studies.INPUTS) - self.catalog.keys():
                 self.study_readings = {}
@@ -239,6 +248,8 @@ class DashboardService:
                 self._sync(spec)
             except Exception:
                 LOGGER.exception("dashboard optional study sync failed: %s", spec.key)
+        for spec in studies.feeds.FEEDS:
+            studies.feeds.sync(self, spec, studies.INPUTS)
         results = {}
         for topic in studies.TOPICS:
             try:
@@ -764,7 +775,7 @@ class DashboardService:
         try:
             if sync_metals:
                 for spec in METAL_SPECS:
-                    if spec.dataset in self.catalog:
+                    if spec.dataset in self.catalog and spec.dataset not in self.study_denied:
                         self._sync(spec)
             self.payloads = {**self.payloads, "metals": build_metals(self)}
         except Exception:
@@ -1068,14 +1079,18 @@ class DashboardService:
 
     def status(self):
         series = {}
-        specs = [*series_specs(), *METAL_SPECS, *FLOW_SPECS, *TRACKER_SPECS, *studies.SPECS]
+        specs = [*series_specs(), *METAL_SPECS, *FLOW_SPECS, *TRACKER_SPECS, *studies.SPECS, *studies.feeds.FEEDS]
         roster = self.cache.snapshot("industry_roster") or {}
         specs.extend(self._industry_spec(item["code"]) for item in roster.get("items", []))
         for spec in specs:
             state = self.cache.state(spec.key)
             keeps = (f"rolling {spec.years} years" if spec.years is not None
                      else "full" if spec.keep_months is None else f"{spec.keep_months} months")
+            if spec in studies.feeds.FEEDS and spec.dataset != studies.feeds.GOLD:
+                past, future, _ = studies.feeds.WINDOWS[spec.dataset]
+                keeps = f"-{past} to +{future} days"
             series[spec.key] = {"dataset": spec.dataset, "code": spec.code, "keep": keeps,
+                                "last_success": state.get("last_success"),
                                 "first_day": self.cache.first_day(spec.key),
                                 "last_day": self.cache.last_day(spec.key), "error": state.get("error"),
                                 "head_checked_at": state.get("head_checked_at"),
@@ -1097,7 +1112,8 @@ class DashboardService:
                                     for dataset in sorted(TRACKER_DATASETS)},
                 "trackerIntraday": self.tracker_curves is not None,
                 "studyDatasets": {k: {"granted": k in self.catalog and k not in self.study_denied,
-                                      "max_date": self.catalog.get(k, {}).get("max_date")}
+                                      "max_date": self.catalog.get(k, {}).get("max_date"),
+                                      "error": self.cache.state("study:" + k).get("error")}
                                   for k in sorted(studies.INPUTS)},
                 "flowDatasets": {dataset: {"granted": dataset in self.catalog,
                                            "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
