@@ -1,0 +1,108 @@
+#view-flow { font-variant-numeric: tabular-nums; }
+#view-flow button { font-family: inherit; cursor: pointer; }
+#view-flow button:disabled { cursor: wait; opacity: .6; }
+#view-flow button:focus-visible, .fund-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#view-flow .reading-warning { margin: 10px 0 14px; }
+.fund-nav, .fund-heading, .fund-meta, .fund-cap, .fund-counts {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px;
+}
+.fund-nav, .fund-heading { justify-content: space-between; }
+.fund-nav { margin-bottom: 20px; }
+.fund-switch { max-width: 100%; min-width: 0; overflow-x: auto; }
+.fund-switch, .fund-period { display: inline-flex; padding: 3px; background: #e9ebf2; border-radius: 10px; gap: 2px; }
+.fund-period { font-size: 12px; }
+.fund-switch button, .fund-period button {
+  background: transparent; border: 0; padding: 8px 16px; font-size: inherit;
+  font-weight: 500; border-radius: 7px; color: #50596d; white-space: nowrap;
+}
+.fund-period button { padding: 6px 12px; }
+.fund-nav .refresh-btn { padding: 7px 14px; }
+.fund-switch button[aria-pressed=true], .fund-period button[aria-pressed=true] {
+  color: var(--accent); background: white; font-weight: 650; box-shadow: 0 1px 3px #16254b0a;
+}
+.fund-heading { margin-bottom: 12px; }
+.fund-heading h2 { margin: 0; font-size: 18px; }
+.fund-meta, .fund-heading > span, .fund-muted, .fund-help, .fund-center small, .fund-stats small {
+  font-size: 12px; color: var(--muted); line-height: 1.7;
+}
+.fund-meta { margin: -4px 0 14px; gap: 4px 13px; }
+.fund-meta strong { font-weight: 550; color: #465269; }
+.fund-columns { display: grid; grid-template-columns: minmax(0,1fr) 180px minmax(0,1fr); align-items: start; gap: 20px; }
+.fund-ranking { padding: 17px 20px 5px; }
+.fund-in { --direction: var(--up); }
+.fund-out { --direction: var(--down); }
+.fund-cap { color: var(--direction); font-weight: 680; gap: 7px; margin-bottom: 7px; }
+.fund-cap::before { content: ""; display: inline-block; height: 14px; width: 3px; border-radius: 4px; background: currentColor; }
+.fund-cap span { font-size: 12px; }
+.fund-ranking ol { margin: 0; padding: 0; list-style: none; }
+.fund-ranking li { display: grid; grid-template-columns: 20px 1fr auto; align-items: center; gap: 10px; padding: 11px 0; min-height: 61px; }
+.fund-ranking li + li { border-top: 1px solid #eef0f4; }
+.fund-rank { font-size: 12px; color: #8490a5; }
+.fund-name { font-weight: 600; overflow-wrap: anywhere; }
+.fund-name span { display: inline-block; margin-left: 4px; font-size: 12px; font-weight: 500; }
+.fund-track { margin-top: 8px; height: 4px; border-radius: 4px; background: #f1f3f7; }
+.fund-track i { display: block; height: 100%; background: var(--direction); border-radius: inherit; }
+.fund-money { min-width: 110px; text-align: right; font-size: 16px; }
+.fund-money small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.fund-center { align-self: center; display: grid; gap: 7px; text-align: center; justify-items: center; }
+.fund-center > b { font-size: 21px; }
+.fund-ring { width: 152px; height: 152px; border-radius: 50%; padding: 8px; background: conic-gradient(var(--up) var(--share), #e0e5ee 0); margin-bottom: 10px; }
+.fund-ring > div { width: 100%; height: 100%; background: #fff; border-radius: 50%; display: grid; place-content: center; gap: 3px; }
+.fund-ring b { font-size: 26px; }
+.fund-counts { font-size: 13px; }
+.fund-help { margin-top: 16px; }
+.fund-help summary { color: var(--accent); cursor: pointer; }
+.fund-help p { max-width: 92ch; margin: 6px 0; }
+.fund-empty { padding: 36px 16px; color: var(--muted); text-align: center; font-size: 14px; margin-bottom: 10px; }
+.fund-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 18px 0; margin: 14px 0 20px; }
+.fund-stats > div { padding: 0 20px; }
+.fund-stats > div + div { border-left: 1px solid var(--line); }
+.fund-stats strong { display: block; font-size: 21px; margin: 4px 0; }
+.fund-scroll { overflow: auto; max-height: min(72vh, 920px); }
+.fund-scroll table { width: 100%; border-spacing: 0; font-size: 12px; white-space: nowrap; text-align: right; }
+.fund-scroll th, .fund-scroll td { border-bottom: 1px solid #eff1f6; padding: 11px 9px; }
+.fund-scroll thead th { position: sticky; top: 0; background: #f9faff; color: #5d6982; z-index: 2; font-weight: 550; }
+.fund-scroll tr > th:first-child { text-align: left; padding-left: 16px; position: sticky; left: 0; box-shadow: 1px 0 var(--line); }
+.fund-scroll tbody th { background: #fff; z-index: 1; font-size: 13px; }
+.fund-scroll thead th:first-child { z-index: 3; }
+.fund-scroll tbody tr:hover { background: #f5f7fb; }
+.fund-tile { text-align: center; padding: 11px 3px !important; border-left: 2px solid white; color: #2a3449; }
+.fund-meter { min-width: 58px; position: relative; padding: 3px 4px; }
+.fund-meter div { background: #e4e9ff; position: absolute; inset: 0 auto 0 0; border-radius: 3px; }
+.fund-meter span { position: relative; color: #2d429b; }
+@media (max-width: 1000px) {
+  .fund-columns { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+  .fund-center { grid-row: 1; grid-column: 1/-1; display: flex; justify-content: center; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+  .fund-ring { padding: 0; width: auto; height: auto; background: none; margin: 0; }
+  .fund-ring > div { display: flex; align-items: baseline; background: none; gap: 6px; }
+  .fund-ring b, .fund-center > b { font-size: 17px; }
+  .fund-ranking { padding: 13px 14px 4px; }
+}
+@media (max-width: 700px) {
+  .fund-columns { grid-template-columns: 1fr; }
+  .fund-ranking li { min-height: 52px; padding: 8px 0; }
+  .fund-nav { gap: 10px; margin-bottom: 14px; }
+  .fund-nav .refresh-btn { margin-left: auto; padding: 5px 8px; }
+  .fund-switch { display: flex; flex: 1 1 auto; }
+  .fund-switch button, .fund-period button { flex: 1; padding: 8px 5px; font-size: 12px; }
+  .fund-period { max-width: 100%; flex-wrap: wrap; }
+  .fund-heading h2 { font-size: 16px; }
+  .fund-meta { gap: 3px 8px; }
+  .fund-stats { padding: 13px 0; }
+  .fund-stats > div { padding: 0 8px; }
+  .fund-stats strong { font-size: 16px; }
+  .fund-stats small { display: block; font-size: 11px; line-height: 1.5; }
+  .fund-scroll th, .fund-scroll td { padding: 10px 8px; }
+  .fund-scroll tr > th:first-child { padding-left: 10px; }
+}
+#fund-participation details { font-size: 13px; padding: 12px 16px; margin-bottom: 14px; }
+#fund-participation summary { font-weight: 600; color: var(--accent); cursor: pointer; }
+#fund-participation summary span, #fund-participation p, .fund-part-grid small { font-weight: 400; font-size: 12px; color: var(--muted); }
+#fund-participation summary span { margin-left: 8px; }
+.fund-part-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(155px,1fr)); gap: 8px; max-height: 260px; overflow: auto; }
+.fund-part-grid div { display: grid; grid-template-columns: 1fr auto; gap: 4px; padding: 10px; background: var(--bg); border-radius: 6px; }
+.fund-part-grid small { grid-column: 1/-1; }
+.fund-jump { display: none; }
+@media (max-width: 1080px) {
+  .fund-jump { display: inline-block; color: var(--accent); background: none; border: 0; padding: 0 6px 0 0; font-size: 12px; }
+}

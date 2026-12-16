@@ -29,11 +29,12 @@ from .ingest import (
     run_ingestion, table_size, wide_table,
 )
 from .realtime import REALTIME_DATASETS, REALTIME_INTERVAL, RESTRICTED_REALTIME, initialize_realtime, realtime_request_settings, update_realtime
+from .realtime_participation import Participation, participation_enabled
 from .realtime_precious import precious_enabled, precious_open, update_precious
 from .realtime_sector_flow import sector_flow_enabled, sector_flow_open, update_sector_flow
 from .realtime_sina import global_quote_enabled, update_global_quote
 from .realtime_tencent import global_index_open, tencent_enabled, update_global_index
-from .realtime_sessions import realtime_schedule
+from .realtime_sessions import active_cash_dataset, realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
 from .storage import measure_ops_reads, timestamp
@@ -2692,6 +2693,7 @@ class JobManager:
     def _watch_realtime(self):
         WORKBENCH_JOB.set(True)
         initialized_store = None
+        participation = Participation()
         calendar_window = None
         calendar_attempts = {}
         while not self._shutdown.is_set():
@@ -2767,8 +2769,13 @@ class JobManager:
                 if manual or scopes:
                     if client is None:
                         client = self._realtime_client_factory(token, start + self._realtime_budget)
+                    collect = participation_enabled() and (active_cash_dataset("rt_k", now) if manual else "rt_k" in scopes)
+                    capture = {"rt_k_batch": {}} if collect else {}
                     reports = update_realtime(store, client, cancelled=cancelled,
-                                              scopes=None if manual else scopes, market_time=None if manual else now)
+                                              scopes=None if manual else scopes, market_time=None if manual else now,
+                                              **capture)
+                    if collect and not cancelled():
+                        reports.append(participation.update(store, capture.pop("rt_k_batch"), generation, cancelled))
                 if (precious or (manual and precious_enabled())) and not cancelled():
                     reports += update_precious(store)
                 if (global_indexes or (manual and tencent_enabled())) and not cancelled():
@@ -3072,7 +3079,8 @@ class JobManager:
                 "history": history, "ops_target_id": self.target_id(),
                 "data_audit": self._audit_state(), "code_migrations": self._migration_views(),
                 "realtime": deepcopy(self._realtime_state) | {"interval_seconds": REALTIME_INTERVAL,
-                                                            "sector_flow_enabled": sector_flow_enabled()}}
+                                                            "sector_flow_enabled": sector_flow_enabled(),
+                                                            "sw_participation_enabled": participation_enabled()}}
 
     def _full_state(self, now, jobs, active_jobs):
         plans = self._table_schedule if self._table_schedule is not None else self._inherited_table_schedules()

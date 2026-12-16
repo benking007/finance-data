@@ -8199,9 +8199,12 @@
       "category": "美股数据",
       "doc_id": 506,
       "doc_url": "https://tushare.pro/document/2?doc_id=506",
-      "description": "美股 ETF 日线，与美股普通证券日线分别跟踪。",
+      "description": "美股 ETF 日线。单次响应中如仅一个代码在同一天有多条记录，且差异仅涉及昨收价、涨跌额、涨跌幅、总市值或换手率，则跳过该代码当天的全部记录并告警，保留已有值。其他字段冲突或多组冲突时整片不写入。",
       "api_name": "us_etf_daily",
       "mode": "history",
+      "drop_conflicting_keys": true,
+      "drop_conflict_fields": ["pre_close", "change", "pct_change", "total_mv", "turnover_ratio"],
+      "max_conflicting_keys": 1,
       "key": [
         "ts_code",
         "trade_date"

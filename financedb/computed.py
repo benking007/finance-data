@@ -12,7 +12,9 @@ follow fin-data ``gold_factors/factor_core.py`` (ai-agent-platform ``58e9272c``)
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import groupby, pairwise
@@ -29,7 +31,7 @@ from .storage import normalize_date
 COMPUTED_DATASET_IDS = frozenset({
     "equity_tech_indicator", "metal_indicator_daily", "gold_factor_daily", "bullion_holding_change",
     "usd_index_daily", "eps_consensus", "industry_peer_valuation", "index_ew_pe", "a_turnover_concentration",
-    "fund_premium_daily", "fund_exposure", "fund_exposure_reverse", *FUND_HANDLERS,
+    "sw_industry_rotation", "fund_premium_daily", "fund_exposure", "fund_exposure_reverse", *FUND_HANDLERS,
 })
 NAN = float("nan")
 
@@ -1209,6 +1211,169 @@ def _turnover_concentration_rows(store, profile, params, cancelled):
     return turnover_concentration_rows(daily, first=_iso(first), last=_iso(last))
 
 
+# --- sw_industry_rotation --------------------------------------------------
+
+# Screen incomplete market loads in both directions. Suspensions, recent listings
+# and stocks awaiting classification make exact agreement unrealistic.
+ROTATION_MIN_COVERAGE = 0.90
+
+
+@dataclass
+class _IndustryDay:
+    name: str
+    members: int = 0
+    traded: int = 0
+    amount: float = 0
+    comparable: int = 0
+    advancers: int = 0
+    rates: list = field(default_factory=list)
+    breadth: int = 0
+    above: int = 0
+    eligible: int = 0
+
+
+@dataclass
+class _RotationDay:
+    traded: int = 0
+    industries: dict = field(default_factory=dict)
+    scores: list = field(default_factory=list)
+
+    def add(self, stock, industry, amount, change, rate, five, prices):
+        if amount > 0:
+            self.traded += 1
+        if not industry or not industry[0]:
+            return
+        code, name = industry
+        if code not in self.industries:
+            self.industries[code] = _IndustryDay(name)
+        group = self.industries[code]
+        group.members += 1
+        if amount <= 0:
+            return
+        group.traded += 1
+        group.amount += amount
+        if change is not None:
+            group.comparable += 1
+            group.advancers += change > 0
+        if rate is not None and rate >= 0:
+            group.rates.append(rate)
+        if len(five) == 5 and min(five) > 0:
+            group.eligible += 1
+            # All candidates have five sessions. Sorting by sum yields the same
+            # order as by mean. Break ties by code, independent of batch size.
+            self.scores.append((-math.fsum(five), stock, code))
+        if len(prices) == 20 and min(prices) > 0:
+            group.breadth += 1
+            mean = fmean(prices)
+            group.above += prices[-1] > mean and not math.isclose(prices[-1], mean, rel_tol=1e-12)
+
+    def summarize(self, day, previous):
+        groups = self.industries
+        matched = sum(g.traded for g in groups.values())
+        roster = sum(g.members for g in groups.values())
+        if not matched or matched < ROTATION_MIN_COVERAGE * max(roster, self.traded):
+            return [], None
+        total = math.fsum(g.amount for g in groups.values())
+        shares = hhi = speed = None
+        counts = Counter()
+        if len(self.scores) >= ROTATION_MIN_COVERAGE * matched:
+            size = math.ceil(len(self.scores) * TOP_SHARE)
+            counts.update(code for _, _, code in sorted(self.scores)[:size])
+            shares = {code: counts[code] / size for code in groups}
+            hhi = math.fsum(part ** 2 for part in shares.values())
+            if previous is not None:
+                speed = 50 * math.fsum(abs(shares.get(k, 0) - previous.get(k, 0))
+                                       for k in shares.keys() | previous.keys())
+        rows = []
+        for code, g in sorted(groups.items()):
+            active = shares is not None and g.eligible > 0
+            minimum_sample = ROTATION_MIN_COVERAGE * g.traded
+            rows.append({
+                "trade_date": _compact(day), "ind_code": code, "ind_name": g.name,
+                "n_members": g.members, "n_traded": g.traded, "coverage_pct": _out(100 * matched / self.traded),
+                "change_count": g.comparable, "advancers": g.advancers if g.comparable else None,
+                "amount_share": _out(100 * g.amount / total) if g.traded else None,
+                "turnover_count": len(g.rates),
+                "turnover_rate": _out(fmean(g.rates)) if g.rates and len(g.rates) >= minimum_sample else None,
+                "breadth_count": g.breadth,
+                "above_ma20": _out(100 * g.above / g.breadth) if g.breadth and g.breadth >= minimum_sample else None,
+                "eligible_count": g.eligible, "active_count": counts[code] if active else None,
+                "active_share": _out(100 * shares[code]) if active else None,
+                "excess_share": _out(100 * (shares[code] - g.eligible / len(self.scores))) if active else None,
+                "hhi": _out(hhi), "rotation_speed": _out(speed),
+            })
+        return rows, shares
+
+
+def _rotation_sessions(store, first, last):
+    # Unknown weekdays count as potential sessions, so missing open days cannot
+    # silently compress MA20, the 5-day ranking or the day-over-day comparison.
+    start = first - timedelta(days=60)
+    calendar = {row["_date"]: str(row["is_open"]) for row in store.scan_rows(
+        "trade_cal", ("exchange", "cal_date", "is_open"), start=start, end=last)
+        if row["exchange"] == "SSE" and str(row["is_open"]) in ("0", "1")}
+    days = (start + timedelta(days=i) for i in range((last - start).days + 1))
+    sessions = [_iso(d) for d in days if calendar.get(_iso(d), "1" if d.weekday() < 5 else "0") == "1"]
+    return sessions[max(0, bisect_left(sessions, _iso(first)) - 19):]
+
+
+def _rotation_rows(store, profile, params, cancelled):
+    _check_cancelled(cancelled)
+    first, last = _window(profile, params)
+    sessions = _rotation_sessions(store, first, last)
+    start = bisect_left(sessions, _iso(first))
+    if start == len(sessions):
+        return []
+    members = _memberships(store.scan_rows(
+        "index_member_all", ("ts_code", "in_date", "out_date", "l1_code", "l1_name", "l2_code", "l3_code")))
+    if not members:
+        return []
+    _check_cancelled(cancelled)
+    # Include one earlier session to calculate rotation on the first requested
+    # date, even for a one-day rerun. No dependency on stored derived rows.
+    days = {day: _RotationDay() for day in sessions[max(0, start - 1):] if day >= profile["history_start"]}
+    if not days:
+        return []
+    codes = sorted(code for code in set(store.instrument_values("daily")) | members.keys() if _is_a_share(code))
+    for offset in range(0, len(codes), EW_CODE_BATCH):
+        _check_cancelled(cancelled)
+        batch = codes[offset:offset + EW_CODE_BATCH]
+        # Drain each stream before the next query. Only keep this code batch's
+        # inputs, plus per-day aggregates and five-session candidate scores.
+        quotes = defaultdict(dict)
+        for row in store.scan_rows("daily", ("ts_code", "trade_date", "amount", "close", "pct_chg"),
+                                   start=sessions[0], end=last, codes=batch):
+            amount = _float(row["amount"])
+            if amount and amount > 0:
+                quotes[row["ts_code"]][row["_date"]] = (amount, _float(row["close"]), _float(row["pct_chg"]))
+        _check_cancelled(cancelled)
+        factors = {(r["ts_code"], r["_date"]): _float(r["adj_factor"]) for r in store.scan_rows(
+            "adj_factor", ("ts_code", "trade_date", "adj_factor"), start=sessions[0], end=last, codes=batch)}
+        _check_cancelled(cancelled)
+        rates = {(r["ts_code"], r["_date"]): _float(r["turnover_rate"]) for r in store.scan_rows(
+            "daily_basic", ("ts_code", "trade_date", "turnover_rate"), start=first, end=last, codes=batch)}
+        for stock in batch:
+            spans = members.get(stock, ())
+            amounts, prices = [], []
+            for day in sessions:
+                amount, close, change = quotes[stock].get(day, (0, None, None))
+                factor = factors.get((stock, day))
+                amounts.append(amount)
+                # Comparing close * factor with its mean is invariant to the
+                # common positive divisor (the as-of adjustment factor).
+                prices.append(close * factor if close and close > 0 and factor and factor > 0 else 0)
+                if day in days:
+                    industry = (_industry_on(spans, day) or {}).get("L1")
+                    days[day].add(stock, industry, amount, change, rates.get((stock, day)), amounts[-5:], prices[-20:])
+    output, previous = [], None
+    for day, snapshot in days.items():
+        _check_cancelled(cancelled)
+        rows, previous = snapshot.summarize(day, previous)
+        if day >= _iso(first):
+            output.extend(rows)
+    return output
+
+
 # --- fund_premium_daily ---------------------------------------------------
 
 # Exact matches only, following ifund's unit-NAV eligibility list. Unknown
@@ -1276,6 +1441,7 @@ HANDLERS = {
     "fund_premium_daily": _fund_premium_rows,
     "index_ew_pe": _index_ew_pe_rows,
     "a_turnover_concentration": _turnover_concentration_rows,
+    "sw_industry_rotation": _rotation_rows,
     "metal_indicator_daily": _metal_rows,
     "gold_factor_daily": _gold_factor_rows,
     "bullion_holding_change": _bullion_rows,

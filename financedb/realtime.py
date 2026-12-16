@@ -101,10 +101,10 @@ realtime_tables = {
     ) for dataset_id, dataset in REALTIME_DATASETS.items()
 }
 
-# Snapshots from non-Tushare sources. They stay out of the public docs and the
+# Restricted snapshots and derived readings. They stay out of the public docs and the
 # FINANCEDB_REALTIME_PUBLISHED_DATASETS switch; /v1/realtime serves them only to
 # accounts holding a dataset grant. Collection lives in realtime_precious,
-# realtime_tencent, realtime_sina and realtime_sector_flow.
+# realtime_tencent, realtime_sina, realtime_sector_flow and realtime_participation.
 PRECIOUS_FIELDS = ("current_price", "last_close", "change", "change_percent", "open", "high", "low")
 CROSS_SPREAD_FIELDS = ("spread_pct", "spread_usd_per_oz", "au9999_cny_per_g", "xau_usd_per_oz", "fx_rate",
                        "fut_spread_usd_per_oz", "au_close_cny_per_g", "gc_usd_per_oz")
@@ -116,6 +116,7 @@ RESTRICTED_REALTIME = {
     "rt_us_k": "美股实时日线",
     "rt_global_quote": "布伦特原油、比特币实时价",
     "rt_sector_flow": "行业板块盘中主力资金流",
+    "rt_sw_participation": "申万一级行业盘中成交与上涨家数",
 }
 # rt_us_k is read from the upstream per request and never stored.
 DIRECT_RESTRICTED_FIELDS = {
@@ -157,6 +158,14 @@ realtime_tables["rt_sector_flow"] = _restricted_table(
     Column("pct_change", Double),
     Column("close", Double),
     Column("flow_rank", Integer),
+    Column("source", String(64)),
+)
+realtime_tables["rt_sw_participation"] = _restricted_table(
+    "rt_sw_participation",
+    Column("name", String(64)),
+    *(Column(field, Integer) for field in ("n_members", "n_traded", "advancers", "change_count")),
+    Column("amount_share", Double),
+    Column("coverage_pct", Double),
     Column("source", String(64)),
 )
 realtime_tables["gold_cross_spread"] = _restricted_table(
@@ -481,7 +490,8 @@ def _reserve_bond_market(store, market_count):
         return market, ready_at
 
 
-def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=None, market_time=None):
+def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=None, market_time=None,
+                     capture=None):
     result = {"id": dataset_id, "title": dataset.title}
     rows = {}
     warnings = []
@@ -614,15 +624,21 @@ def _refresh_dataset(store, client, dataset_id, dataset, cancelled, exchanges=No
         ops_log.exception("realtime.storage_failed", exc, kind="realtime", dataset_id=dataset_id,
                           message=f"{dataset_id} 实时快照写库失败：{type(exc).__name__}")
         status, detail, rows = "failed", "实时快照数据库操作失败", {}
+    if capture is not None and status == "complete":
+        capture.update(rows)
     return result | {"status": status, "rows": len(rows), "message": detail}
 
 
-def update_realtime(store, client, *, cancelled=None, scopes=None, market_time=None):
+def update_realtime(store, client, *, cancelled=None, scopes=None, market_time=None, rt_k_batch=None):
+    """Optionally retain just this cycle's complete A-share batch for the local industry calculation."""
+    if rt_k_batch is not None:
+        rt_k_batch.clear()
     if scopes is None:
         scopes = dict.fromkeys(REALTIME_DATASETS)
     if not scopes:
         return []
     with ThreadPoolExecutor(max_workers=len(scopes), thread_name_prefix="realtime") as pool:
-        futures = [pool.submit(ops_log.carry(_refresh_dataset), store, client, key, REALTIME_DATASETS[key], cancelled, exchanges, market_time)
+        futures = [pool.submit(ops_log.carry(_refresh_dataset), store, client, key, REALTIME_DATASETS[key],
+                               cancelled, exchanges, market_time, rt_k_batch if key == "rt_k" else None)
                    for key, exchanges in scopes.items()]
         return [future.result() for future in futures]

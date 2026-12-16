@@ -62,7 +62,7 @@ def _tencent_time(value):
     return None
 
 
-def _tencent_rows(payload, symbols, observed_at):
+def _tencent_rows(payload, symbols, observed_at, *, dataset_id=None):
     rows = {}
     for match in TENCENT_ASSIGNMENT.finditer(payload):
         code = symbols.get(match[1])
@@ -77,6 +77,8 @@ def _tencent_rows(payload, symbols, observed_at):
                   if (price := _positive_number(fields[index])) is not None}
         if not reported_at or reported_at > observed_at or "close" not in prices:
             continue
+        if dataset_id == "rt_etf_k" and len(fields) > 37 and re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]+)?", fields[37]):
+            prices["amount"] = float(fields[37]) * 10000  # Tencent 万元 -> rt_etf_k 元
         rows[code] = {"ts_code": code, **prices, "source_time": _utc_text(reported_at),
                       "collected_at": _utc_text(observed_at), "source": "tencent"}
     return rows
@@ -109,7 +111,7 @@ class InternetQuotes:
             except (httpx.HTTPError, UnicodeError):
                 continue
             batch_symbols = {symbol: symbols[symbol] for symbol in batch}
-            rows.update(_tencent_rows(payload, batch_symbols, datetime.now(timezone.utc)))
+            rows.update(_tencent_rows(payload, batch_symbols, datetime.now(timezone.utc), dataset_id=dataset_id))
         return rows
 
     def _fetch_text(self, url):

@@ -165,7 +165,9 @@ class DashboardServiceTest(unittest.TestCase):
         self.accounts_path = directory / "accounts.sqlite3"
         self.cache_path = directory / "dashboard-cache.sqlite3"
         self.end = date(2026, 12, 10)
-        self.days = seed_dashboard(self.database_url, end=self.end)
+        # Shanghai 10:30 on a trading day, independent of when CI runs.
+        self.sector_time = datetime(2026, 12, 10, 2, 30, 0, 500000, tzinfo=timezone.utc)
+        self.days = seed_dashboard(self.database_url, end=self.end, sector_time=self.sector_time)
         accounts = Accounts(self.accounts_path)
         user, _ = accounts.register("hangqing", "fixture-only-password")
         self.key, _ = accounts.generate_api_key(user["id"])
@@ -319,6 +321,7 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertEqual(reads["pe"]["days"], len(self.days))
             self.assertEqual(reads["pb"]["end"], industry["asOf"])
 
+            service.clock = self.sector_time.timestamp
             with patch("financedb.dashboard.FLOW_LIVE_BATCH", 4):
                 before = service.client.requests
                 flow = browser.get("/api/flow").json()
@@ -713,6 +716,41 @@ class DashboardServiceTest(unittest.TestCase):
             browser.get("/api/live")
             self.assertEqual(service.client.requests, before)
 
+    def test_flow_optional_datasets_pass_through_public_api_and_cache(self):
+        profiles = load_profiles()
+        dates = [compact(d) for d in self.days[-2:]]
+        codes = ("880355.TDX", "880423.TDX")
+        data = {
+            "tdx_index": [dict(trade_date=dates[-1], ts_code=c, idx_type="行业板块", name=c) for c in codes],
+            "tdx_daily": [dict(trade_date=dates[-1], ts_code=c, bm_net=1, amount=100, bm_ratio=1,
+                               pct_change=1.2) for c in codes],
+            "sw_industry_rotation": [
+                dict(trade_date=dates[-1], ind_code=f"{801000+i}.SI", ind_name=f"行业{i}",
+                     n_members=30, amount_share=100/31, hhi=0.1, rotation_speed=2, above_ma20=50, coverage_pct=98)
+                for i in range(31)],
+            "etf_share_size": [dict(trade_date=d, ts_code=c, etf_name="示例", exchange=ex,
+                                    total_share=1000+10*i, nav=2)
+                               for i,d in enumerate(dates) for c,ex in (("510300.SH","SSE"),("159919.SZ","SZSE"))],
+            "fund_adj": [dict(trade_date=d, ts_code=c, adj_factor=1)
+                         for d in dates for c in ("510300.SH", "159919.SZ")],
+        }
+        with closing(Store(self.database_url)) as store:
+            for dataset, rows in data.items():
+                store.commit_partition(profiles[dataset], "funds", {}, rows)
+        self.accounts.set_dataset_grants("hangqing", [*DASHBOARD_GRANTS, *data])
+        with patch.dict("os.environ", {"FINANCEDB_SECTOR_FLOW_TDX_CODES": ",".join(codes),
+                                       "FINANCEDB_TDX_DAILY_NET_UNIT": "wan"}), self.dashboard() as browser:
+            service = browser.app.state.service
+            service.today = lambda: self.end
+            service.clock = self.sector_time.timestamp
+            service.refresh()
+            body = browser.get("/api/flow?part=daily").json()
+            self.assertEqual(body["tdx"]["board"]["totalNet"], 20000)
+            self.assertEqual(len(body["rotation"]["items"]), 31)
+            self.assertEqual(body["etf"]["checked"], 2)
+            self.assertEqual(body["etf"]["totals"]["net"], 40)
+            self.assertTrue(all(entry["granted"] for entry in browser.get("/api/status").json()["flowDatasets"].values()))
+
     def test_restricted_realtime_needs_a_grant(self):
         self.accounts.set_dataset_grants("hangqing", list(OFFLINE_DATASETS))
         with self.dashboard() as browser:
@@ -725,9 +763,8 @@ class DashboardServiceTest(unittest.TestCase):
                              {"placeholder": True, "reason": "看板账号未授权 rt_sector_flow"})
 
     def test_live_flow_uses_only_one_persisted_round_not_old_boards_or_their_price_change(self):
-        # The fixture's quote has microseconds; f124 is in whole seconds. The new
-        # quote must be later even when this test starts in the same second.
-        now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+        # The fixture's quote has microseconds, f124 is in whole seconds.
+        now = self.sector_time.replace(microsecond=0) + timedelta(seconds=1)
         items = [{"f12": "BK0428", "f14": "电力", "f62": -1e8, "f184": -2, "f3": 8,
                   "f124": int(now.timestamp())},
                  {"f12": "BK0427", "f14": "板块甲", "f62": 3e8, "f184": 5, "f3": -4,
@@ -739,6 +776,7 @@ class DashboardServiceTest(unittest.TestCase):
         with self.dashboard() as browser:
             service = browser.app.state.service
             service.refresh()
+            service.clock = now.timestamp
             live = browser.get("/api/flow").json()["live"]
             self.assertEqual((live["total"], live["missing"], live["totalNet"]), (2, 8, 2e8))
             self.assertEqual(live["inflow"][0]["pct"], 5)

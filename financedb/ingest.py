@@ -1215,6 +1215,11 @@ def _split(
             response_field = request.get("partition_code_field", profile.get("code_field"))
             if response_field and request.get("validate_code", True):
                 observed = _cap_groups(profile, partition, raw, response_field, verify_rows=verify_rows)
+                if profile.get("drop_conflict_fields"):
+                    # A per-code retry may return just one of two conflicting
+                    # bars in the day sample. Never let it pick a winner.
+                    quarantined = {row[response_field] for row in raw} - observed.keys()
+                    values = [code for code in values if code not in quarantined]
                 outside = set(observed) - set(values)
                 if outside and dated_sources and request.get("cap_recheck_contract_lifetimes"):
                     expanded_sources = {}
@@ -1404,10 +1409,15 @@ def _key_fallback_events(profile, partition, fallbacks, filled, unidentified):
     return f"已丢弃 {len(unidentified)} 行 {columns} 都为空、无法识别的记录（见运行日志 data.unidentified_row_dropped）"
 
 
+def _conflict_fields(previous, row):
+    missing = object()
+    return {name for name in previous.keys() | row.keys() if previous.get(name, missing) != row.get(name, missing)}
+
+
 def _same_key_conflict(keys, identity, previous, row):
     """Only key values and column names: the message lands in checkpoints and the ops log."""
     key_text = ", ".join(f"{name}={str(value)[:64]}" for name, value in zip(keys, identity))
-    differing = sorted(name for name in set(previous) | set(row) if previous.get(name) != row.get(name))
+    differing = sorted(_conflict_fields(previous, row))
     return f"同一分片内有内容不同且业务键相同的记录（{key_text}；不同字段：{', '.join(differing)}）"
 
 
@@ -1493,6 +1503,7 @@ def _validated_rows(
     versioned = profile.get("versioned") or profile.get("revision_field")
     retain_conflicts = profile.get("retain_conflicting_rows", False)
     drop_conflicts = profile.get("drop_conflicting_keys", False)
+    allowed_differences = profile.get("drop_conflict_fields")
     conflicts = {}
     name_fields = tuple(profile.get("merge_name_variants", ()))
     dimension_names = [*request.get("cap_dimensions", {}), *request.get("cap_observed_dimensions", ())]
@@ -1561,7 +1572,8 @@ def _validated_rows(
                 if previous != row:
                     if name_fields and _merge_name_variants(profile, previous, row, name_fields):
                         continue
-                    if not drop_conflicts:
+                    if not drop_conflicts or (allowed_differences is not None and
+                                              not _conflict_fields(previous, row).issubset(allowed_differences)):
                         raise IngestError(_same_key_conflict(keys, identity, previous, row))
                     conflicts.setdefault(identity, [dict(previous)]).append(row)
                     continue
@@ -1831,6 +1843,10 @@ def _verified_capped_pages(client, profile, partition, first_page, cancelled):
         try:
             _validated_rows(profile, partition, rows, announce=False)
         except IngestError:
+            if profile.get("drop_conflict_fields"):
+                # Verified pages exposed a disallowed conflict or invalid
+                # bar. Splitting the first page could hide it on a retry.
+                raise
             continue
         return rows
     if explicit:

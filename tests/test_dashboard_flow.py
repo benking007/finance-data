@@ -1,0 +1,207 @@
+"""The funds page must work on either side of a collection or permission change."""
+from datetime import date, datetime, timedelta
+import unittest
+from unittest.mock import Mock, patch
+
+from fastapi.testclient import TestClient
+
+from financedb.dashboard import DashboardService, create_dashboard
+from financedb.dashboard_data import SeriesCache, UpstreamError
+from financedb.dashboard_flow import FLOW_SPECS, SHANGHAI, rotation_readings, tdx_check
+
+
+def at(hour=10, minute=0, day=16):
+    return datetime(2026, 12, day, hour, minute, tzinfo=SHANGHAI)
+
+
+def snapshot(code, timestamp, *, net=150000000, batch=None):
+    return {"ts_code": code, "name": code, "net_amount": net, "net_amount_rate": None, "pct_change": 1.5,
+            "source_time": timestamp.isoformat() if timestamp else None, "collected_at": (batch or at()).isoformat()}
+
+
+def industries(day, count=31, value=5):
+    for i in range(count):
+        yield day, dict(ind_code=f"{801000+i}.SI", ind_name=f"行业{i}", amount_share=value, turnover_rate=1,
+                        above_ma20=0 if i else 35, excess_share=-0.5, hhi=0.05, rotation_speed=None, coverage_pct=99)
+
+
+class DashboardFlowTest(unittest.TestCase):
+    def setUp(self):
+        self.cache = SeriesCache(":memory:")
+        self.addCleanup(self.cache.close)
+        self.api = Mock()
+        self.now = at()
+        self.api.realtime.side_effect = lambda dataset, codes: {"rows": [self.rows[c] for c in codes if c in self.rows]}
+        self.service = DashboardService(self.api, self.cache, clock=lambda: self.now.timestamp(),
+                                        today=lambda: self.now.date())
+        self.service._flow_codes = ("BK0001.DC", "BK0002.DC")
+        self.service._tdx_codes = ("880001.TDX", "880002.TDX")
+        self.rows = {c: snapshot(c, self.now) for c in self.service._flow_codes + self.service._tdx_codes}
+
+    def test_whole_source_fallback_and_recovery(self):
+        self.rows["BK0001.DC"] = snapshot("BK0001.DC", at(11, 3, 15))
+        backup = self.service.flow_live()
+        self.assertTrue(backup["fallback"])
+        self.assertEqual((backup["source"], backup["total"], backup["state"]), ("通达信", 2, "live"))
+        self.assertTrue(all(r["code"].endswith(".TDX") for r in backup["inflow"]))
+        self.assertIsNone(backup["inflow"][0]["pct"])
+        self.rows["BK0001.DC"] = snapshot("BK0001.DC", self.now)
+        self.service._flow_live_at = -1000
+        self.assertEqual(self.service.flow_live()["source"], "东财")
+
+    def test_missing_or_dated_tdx_rows_cannot_fill_eastmoney_gaps(self):
+        self.rows.pop("BK0002.DC")
+        self.rows["880002.TDX"] = snapshot("880002.TDX", at(), batch=at(9, 58))
+        view = self.service.flow_live()
+        self.assertEqual((view["state"], view["missing"], view["total"]), ("partial", 1, 1))
+        self.assertEqual(view["source"], "东财")
+        self.rows["880002.TDX"] = snapshot("880002.TDX", None)
+        self.assertEqual(self.service._read_flow_live()["source"], "东财")
+
+    def test_cross_date_rechecks_cache_and_missing_clock_never_implies_current(self):
+        self.service._tdx_codes = ()
+        self.assertFalse(self.service.flow_live()["stale"])
+        self.now += timedelta(days=1)
+        view = self.service.flow_live()
+        self.assertEqual(self.api.realtime.call_count, 1)
+        self.assertEqual((view["stale"], view["state"], view["asOf"]), (True, "archived", "2026-12-16 10:00"))
+        self.rows["BK0002.DC"]["source_time"] = None
+        self.service._flow_live_at = -1000
+        self.assertTrue(self.service.flow_live()["timeIsCollection"])
+        self.assertTrue(self.service.flow_live()["stale"])
+
+    def test_lunch_close_and_holiday(self):
+        self.service._tdx_codes = ()
+        for now, when, expected in [(at(12), at(11, 30), "lunch"), (at(12), at(11, 3), "archived"),
+                                    (at(13, 2), at(11, 30), "archived"), (at(18), at(15), "close"),
+                                    (at(16), at(14,59), "archived"), (at(16), at(12), "archived"), (at(10), at(10, 5), "archived")]:
+            self.now = now
+            self.service._flow_live_at = -1000
+            self.rows = {c: snapshot(c, when) for c in self.service._flow_codes}
+            self.assertEqual(self.service.flow_live()["state"], expected)
+        self.cache.save_snapshot("market_calendar_v1:SSE", {"2026-12-16": False})
+        self.rows = {c: snapshot(c, self.now) for c in self.service._flow_codes}
+        self.service._flow_live_at = -1000
+        self.assertTrue(self.service.flow_live()["stale"])
+
+    def test_denial_stops_backup_reads(self):
+        self.api.realtime.side_effect = UpstreamError(403, "dataset_forbidden", "no")
+        self.assertIn("未授权", self.service.flow_live()["reason"])
+        self.api.realtime.assert_called_once()
+
+    def test_guarded_tdx_daily_comparison(self):
+        codes = self.service._tdx_codes
+        day = "2026-12-15"
+        roster = [(day, dict(ts_code=c, name=c, idx_type="行业板块")) for c in codes]
+        quotes = [(day, dict(ts_code=c, bm_net=-1500, bm_ratio=-1.5, bm_buy_net=4, amount=100000)) for c in codes]
+        self.assertNotIn("board", tdx_check(roster, quotes, codes))
+        self.assertNotIn("board", tdx_check(roster, quotes, codes, "yuan"))
+        self.assertNotIn("board", tdx_check(roster, quotes[:1], codes, "wan"))
+        self.assertNotIn("board", tdx_check(roster, quotes, (), "wan"))
+        view = tdx_check(roster, quotes, codes, "wan")["board"]
+        self.assertEqual(view["outflow"][0]["net"], -15000000)
+        self.assertEqual(view["positive"], 0)
+
+    def test_rotation_rejects_incomplete_days_and_caps_history(self):
+        day = date(2026, 12, 15)
+        earlier = list(industries("2022-01-01", value=0))
+        previous = [r for i in range(243) for r in industries((day - timedelta(days=i+1)).isoformat(), value=i)]
+        partial = list(industries(day.isoformat(), count=30))
+        report = rotation_readings(earlier + previous + partial)
+        self.assertIn(day.isoformat(), report["notice"])
+        self.assertIsNone(report["items"][0]["amount_share_pct"])
+        view = rotation_readings(earlier + previous + list(industries(day.isoformat())))
+        self.assertEqual(view["items"][0]["amount_share_n"], 244)
+        self.assertEqual(view["items"][0]["amount_share_pct"], round(700/244, 1))
+        self.assertEqual(len(view["dates"]), 10)
+        self.assertEqual(view["items"][1]["breadth"][-1], 0)
+        self.assertIsNone(view["speed"])
+        self.assertIn("reason", rotation_readings(partial))
+
+    def test_new_permissions_are_optional_and_revoke_cached_rows(self):
+        day = "2026-12-15"
+        self.cache.replace_rows("flow:rotation", [(d, row["ind_code"], row) for d, row in industries(day)],
+                                since=day, keep_from=day)
+        self.service.catalog = {"sw_industry_rotation": {"max_date": day}}
+        self.service.rebuild()
+        self.assertEqual(self.service.payloads["flow"]["rotation"]["asOf"], day)
+        self.assertIsNone(self.service.payloads["flow"]["latest"])
+        self.api.datasets.return_value = {}
+        self.service.refresh()
+        restarted = DashboardService(self.api, self.cache)
+        for service in (self.service, restarted):
+            self.assertNotIn("items", service.payloads["flow"]["rotation"])
+            self.assertIn("未获授权", service.payloads["flow"]["rotation"]["reason"])
+
+    def test_same_day_partial_release_and_empty_tail(self):
+        spec = next(s for s in FLOW_SPECS if s.key == "flow:etf")
+        info = {"max_date": "2026-12-15", "row_count": 1}
+        self.service.catalog = {spec.dataset: info}
+        row = {"ts_code":"510300.SH","trade_date":"20261215","total_share":10000}
+        self.api.rows.return_value = [row]
+        self.service._sync(spec)
+        self.api.rows.return_value = [row, dict(row, ts_code="159919.SZ")]
+        info["row_count"] = 2
+        self.service._sync(spec)
+        self.assertEqual(len(self.cache.rows(spec.key)), 2)
+        self.api.rows.return_value = []
+        info["row_count"] = 3
+        self.service._sync(spec)
+        self.assertEqual(len(self.cache.rows(spec.key)), 2)
+
+    def test_retained_rotation_history_rechecks_backfill_and_protects_complete_days(self):
+        spec = next(s for s in FLOW_SPECS if s.key == "flow:rotation")
+        days = ["2026-01-01", "2026-02-01", "2026-12-14", "2026-12-15"]
+        info = {"max_date": days[-1], "min_date": days[0], "row_count": 93}
+        self.service.catalog = {spec.dataset: info}
+        def rows(dataset, *, start, end, **kw):
+            return [dict(r, trade_date=d) for day in available
+                    for d, r in industries(day, count=sample)
+                    if start <= d.replace("-", "") <= (end or "99999999")]
+
+        available, sample = [days[0], *days[2:]], 31
+        self.api.rows.side_effect = rows
+        self.service._sync(spec)
+        self.assertEqual(self.cache.days(spec.key), available)
+        available = days
+        info["row_count"] = 124
+        self.service._sync(spec)
+        self.assertEqual(self.cache.days(spec.key), days)
+        self.now += timedelta(hours=7)
+        available, sample = [days[-1]], 1
+        self.service._sync(spec)
+        self.assertEqual(len(self.cache.rows(spec.key)), 124)
+        self.api.rows.side_effect = UpstreamError(422, "invalid_query", "fields 包含未开放字段")
+        self.now += timedelta(hours=7)
+        self.service._sync(spec)
+        self.assertEqual(self.cache.rows(spec.key), [])
+
+    def test_optional_sw_table_requires_complete_same_batch_and_fresh_clock(self):
+        roster = [{"code": str(i + 801000) + ".SI"} for i in range(31)]
+        self.service.payloads["industry"] = {"items": roster}
+        self.service._participation = True
+        for item in roster:
+            self.rows[item["code"]] = dict(snapshot(item["code"], self.now), amount_share=100/31,
+                                            advancers=0, change_count=9)
+        report = self.service.flow_live()
+        self.assertEqual(len(report["participation"]["items"]), 31)
+        self.assertEqual(self.api.realtime.call_count, 3)
+        self.now += timedelta(minutes=5)
+        self.assertNotIn("items", self.service.flow_live()["participation"])
+        self.now -= timedelta(minutes=5)
+        self.rows[roster[1]["code"]]["collected_at"] = at(9,59).isoformat()
+        self.service._flow_live_at = -100
+        self.assertIn("不完整", self.service.flow_live()["participation"]["reason"])
+
+    def test_separate_endpoints_and_assets(self):
+        app = create_dashboard(origin="https://view.example.test", api_url="https://api.example.test",
+                               api_key="fixture", cache_path=":memory:", refresh_seconds=0)
+        with TestClient(app, base_url="https://view.example.test") as browser:
+            service = app.state.service
+            with patch.object(service, "flow_live", return_value={"placeholder": True}) as read:
+                self.assertNotIn("live", browser.get("/api/flow?part=daily").json())
+                read.assert_not_called()
+                self.assertEqual(set(browser.get("/api/flow?part=live").json()), {"live"})
+            self.assertIn("资金与行业轮动", browser.get("/").text)
+            for name in ("flow.css","flow.js","flow-etf.js","flow-etf.css"):
+                self.assertEqual(browser.get("/assets/" + name).status_code, 200)

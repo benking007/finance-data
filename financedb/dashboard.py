@@ -6,7 +6,9 @@ incrementally cached offline slices, headlines, sector flows and the legacy ``/a
 
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+import json
 import logging
+import os
 from pathlib import Path
 from threading import Event, Lock, Thread
 import time
@@ -17,6 +19,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
+from . import dashboard_studies as studies
 from .dashboard_calendars import read_calendars, sync_calendars
 from .dashboard_data import (
     ANNUAL_DAYS, BOND_MONTHS, CHART_MONTHS, CREDIT_CURVES, INDUSTRY_FIELDS, MACRO_MONTHS, NEWS_KEYWORDS,
@@ -24,6 +27,13 @@ from .dashboard_data import (
     UpstreamError, _number, deviation_block, holding_block, iso_day, months_before, news_matches,
     now_text, portfolio, position_block, series_specs, spark, trend_block, volatility_block,
     within,
+)
+from .dashboard_etf import etf_flow
+from .dashboard_etf_tracker import TRACKER_DATASETS, tracker_history, tracker_specs
+from .dashboard_flow import (
+    FLOW_DATASETS, FLOW_SPECS, FLOW_TAILS, FLOW_TOTAL_TOP, flow_block, live_participation, live_sector,
+    rotation_readings,
+    snapshot_state, tdx_check, tdx_unit,
 )
 from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDOWS as INDUSTRY_WINDOWS, industry_item
 from .dashboard_market import crowding_calendar, daily_leader, due_dates, market_coverage, verified_crowding
@@ -37,6 +47,10 @@ from .realtime_sector_flow import sector_flow_open
 
 LOGGER = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("dashboard_static")
+# The reviewed reference contains only numeric observations, instrument metadata and dates.
+TRACKER_REFERENCE = json.loads((ASSETS / "tracker-snapshot.json").read_text(encoding="utf8"))
+TRACKER_CODES = tuple(f"{item['code']}.{item['tcode'][:2].upper()}" for item in TRACKER_REFERENCE["items"])
+TRACKER_SPECS = tracker_specs(TRACKER_CODES)
 LIVE_SECONDS = 55
 RETRY_LAGGING_SECONDS = 3600
 HEAD_RECHECK_SECONDS = 86400
@@ -59,7 +73,6 @@ MIN_FETCH_WINDOW_DAYS = 7
 OPEN_END = "9999-12-31"
 # Floor for a full-history series when the catalog gives no min_date.
 FULL_HISTORY_FLOOR = "1990-01-01"
-FLOW_TOTAL_TOP = 100
 # Months before each series' latest day that a card's statistic covers; None is the series' full history.
 WINDOW_MONTHS = {"chart": CHART_MONTHS, "position": POSITION_MONTHS, "volatility": None, "momentum": None,
                  "deviation": None, "index_pe": None, "industry_pe": INDUSTRY_WINDOWS[DEFAULT_WINDOW],
@@ -67,7 +80,7 @@ WINDOW_MONTHS = {"chart": CHART_MONTHS, "position": POSITION_MONTHS, "volatility
                  "bond": BOND_MONTHS, "repo": REPO_MONTHS, "macro": MACRO_MONTHS}
 METAL_SPECS = metal_specs()
 METAL_DATASETS = set(spec.dataset for spec in METAL_SPECS) - set(OFFLINE_DATASETS)
-SERIES_DATASETS = {spec.key: spec.dataset for spec in [*series_specs(), *METAL_SPECS]}
+SERIES_DATASETS = {spec.key: spec.dataset for spec in [*series_specs(), *METAL_SPECS, *FLOW_SPECS, *TRACKER_SPECS]}
 DEFAULT_REFRESH_SECONDS = 600
 INDUSTRY_VERSION = 2
 INDUSTRY_REPAIR_SECONDS = 6 * 3600
@@ -95,24 +108,6 @@ ASSET_SOURCES = {
 }
 
 
-def flow_block(entries, *, top=None, **meta):
-    """Largest inflows and outflows; ``totalNet`` adds only the ``top`` largest of each side when given."""
-    ordered = sorted(entries, key=lambda item: item["net"])
-    inflow = [item for item in reversed(ordered) if item["net"] > 0]
-    outflow = [item for item in ordered if item["net"] < 0]
-    counted = entries if top is None else inflow[:top] + outflow[:top]
-    return {**meta, "total": len(entries), "totalNet": sum(item["net"] for item in counted),
-            "totalTop": top, "inflow": inflow[:8], "outflow": outflow[:8]}
-
-
-def _local_clock(stamp):
-    try:
-        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return moment.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M") if moment.tzinfo else None
-
-
 def _round(value, digits=2):
     return None if value is None else round(value, digits)
 
@@ -123,6 +118,15 @@ def _compact(day):
 
 def _month_label(day):
     return f"{day[:4]}年{int(day[5:7])}月"
+
+
+def _tdx_codes():
+    from .realtime_sector_tdx import configured_codes
+    try:
+        return configured_codes()
+    except ValueError:
+        LOGGER.warning("通达信行业代码列表配置无效，已停用备用源")
+        return ()
 
 
 class DashboardService:
@@ -143,11 +147,19 @@ class DashboardService:
         self._live = None
         self._live_at = 0.0
         self._flow_codes = ()
+        self._tdx_codes = _tdx_codes()
+        self._participation = os.getenv("FINANCEDB_SW_PARTICIPATION_REALTIME", "").strip() == "1"
         self._flow_live = None
         self._flow_live_at = 0.0
         self._flow_lock = Lock()
         self.metal_news = MetalNews(self)
+        self.tracker_curves = None
+        self._tracker_catalog_ok = False
+        self._tracker_denied = set()
+        self.study_denied = set()
+        self.study_readings = {}
         self.rebuild()
+        self._publish_tracker()
 
     # ------------------------------------------------------------ offline sync
 
@@ -160,12 +172,33 @@ class DashboardService:
                 self.refresh_error = None
             except (UpstreamError, httpx.HTTPError) as exc:
                 self.refresh_error = str(exc)
+                if isinstance(exc, UpstreamError) and exc.status in (401, 403):
+                    self.study_readings = {}
+                    self.study_denied.update(studies.INPUTS)
+                    self._tracker_catalog_ok = False
+                    self._deny_tracker(*TRACKER_DATASETS)
                 LOGGER.warning("dashboard catalog refresh failed: %s", exc)
                 return False
-            grants = sorted((set(OFFLINE_DATASETS) | METAL_DATASETS) & self.catalog.keys())
+            self._tracker_catalog_ok = True
+            self.study_denied = {
+                k for k, info in self.catalog.items() if k in studies.INPUTS and
+                (not info.get("date_field", True) or (k in studies.CODE_REQUIRED and not info.get("code_field", True)))
+            }
+            previous = set(self._last_grants or ())
+            if self.study_denied or (previous & studies.INPUTS) - self.catalog.keys():
+                self.study_readings = {}
+            self._tracker_denied.clear()
+            for dataset in TRACKER_DATASETS:
+                info = self.catalog.get(dataset)
+                if info and (not info.get("date_field", True) or not info.get("code_field", True)):
+                    self._deny_tracker(dataset)
+            grants = sorted((set(OFFLINE_DATASETS) | METAL_DATASETS | FLOW_DATASETS | TRACKER_DATASETS | studies.DATASETS)
+                            & (self.catalog.keys() - self._tracker_denied))
             if grants != self._last_grants:
                 if set(self._last_grants or ()) - set(grants):
-                    self.payloads = {k: v for k, v in self.payloads.items() if k != "metals"}
+                    self.payloads = {k: v for k, v in self.payloads.items() if k not in {"metals", "flow", "tracker"}}
+                    self._flow_codes = ()
+                    self._flow_live = None
                 self._last_grants = grants
                 self.cache.save_snapshot("reading_grants", grants)
             for spec in series_specs():
@@ -175,9 +208,70 @@ class DashboardService:
             sync_index_samples(self)
             self.refreshed_at = now_text()
             self.rebuild(sync_metals=True)
+            # Delay optional histories until prices, existing flow and metals are published.
+            for spec in FLOW_SPECS:
+                if spec.dataset in self.catalog and spec.dataset not in self._tracker_denied:
+                    self._sync(spec)
+            if "flow" not in self.payloads:
+                self.payloads = {**self.payloads, "flow": self._flow()}
+            self._publish_flow_extras()
+            self._sync_studies()
+            # Keep tracker backfills out of the other pages' first paint and out of browser requests.
+            for spec in TRACKER_SPECS:
+                info = self.catalog.get(spec.dataset)
+                if info and spec.dataset not in self._tracker_denied:
+                    self._sync(spec)
+            self._publish_tracker()
             return True
         finally:
             self._refresh_lock.release()
+
+    def _sync_studies(self):
+        # Optional columns and dated archives must not delay the first paint of the main views.
+        for spec in studies.SPECS:
+            info = self.catalog.get(spec.dataset)
+            if not info:
+                continue
+            if spec.dataset in self.study_denied:
+                self.cache.reset(spec.key, spec.version)
+                continue
+            try:
+                self._sync(spec)
+            except Exception:
+                LOGGER.exception("dashboard optional study sync failed: %s", spec.key)
+        results = {}
+        for topic in studies.TOPICS:
+            try:
+                results[topic] = studies.readings(self, topic)
+            except Exception:
+                LOGGER.exception("dashboard study unavailable: %s", topic)
+        self.study_readings = results
+
+    def _publish_tracker(self):
+        try:
+            history = tracker_history(self, TRACKER_CODES)
+        except Exception:
+            LOGGER.exception("ETF tracker history unavailable")
+            history = {"warnings": ["暂时无法读取 ETF 历史数据。"]}
+        self.payloads = {**self.payloads, "tracker": history}
+
+    def _deny_tracker(self, *datasets):
+        denied = set(datasets) - self._tracker_denied
+        if not denied:
+            return
+        self._tracker_denied.update(denied)
+        # Revoke the published values before clearing any of their cached inputs.
+        # The flow tab shares the ETF balances but its other sections are independent.
+        published = {k: v for k, v in self.payloads.items() if k != "tracker"}
+        if "etf_share_size" in denied and "flow" in published:
+            published["flow"] = {**published["flow"], "etf": {"asOf": None, "reason": "看板暂无 ETF 份额读取权限。"}}
+        self.payloads = published
+        if self._last_grants is not None:
+            self._last_grants = sorted(set(self._last_grants) - denied)
+            self.cache.save_snapshot("reading_grants", self._last_grants)
+        for spec in (*TRACKER_SPECS, *FLOW_SPECS):
+            if spec.dataset in denied:
+                self.cache.reset(spec.key, spec.version)
 
     def _sync(self, spec):
         info = self.catalog.get(spec.dataset)
@@ -187,6 +281,8 @@ class DashboardService:
             return
         latest = iso_day(info.get("max_date"))
         if latest is None:
+            if spec.key in FLOW_TAILS and "date_field" in info and not info["date_field"]:
+                self.cache.reset(spec.key, spec.version)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=None, error="数据集暂无数据")
             return
         if (self.cache.state(spec.key).get("version") or 1) != spec.version:
@@ -222,7 +318,8 @@ class DashboardService:
             return
         if not pending:
             self._fill_head(spec, floor, catalog_min, latest, now)
-            self._fill_gaps(spec, floor, info.get("row_count"), latest, now)
+            if spec.key != "flow:rotation":
+                self._fill_gaps(spec, floor, info.get("row_count"), latest, now)
         elif not waiting:
             # A prior receipt can be missing (offline, newly granted) or record a failed read.
             # Only a successful direct predecessor permits replaying just the latest change.
@@ -242,15 +339,32 @@ class DashboardService:
         recheck_news = (spec.key == "news" and last == latest and not pending and
                         (info.get("row_count") != state.get("gap_row_count")
                          or now - (state.get("attempted_at") or 0) >= DEFAULT_REFRESH_SECONDS))
+        # Backfills can fill any historical session without moving the newest date.
+        # Only a changed catalog count, not a routine six-hour probe, re-reads the retained history.
+        if (spec.key == "flow:rotation" and last == latest and not pending
+                and info.get("row_count") != state.get("gap_row_count")):
+            try:
+                self._fetch_range(spec, floor, None, floor=floor)
+            except (UpstreamError, httpx.HTTPError) as error:
+                self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(error))
+                return
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
+            self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
+            return
+        # A balance sheet observation can predate a CPI revision while sharing the same table.
+        recheck_tail = ((spec.key in FLOW_TAILS or spec.key == "study:fred") and last == latest and not pending and
+                        (info.get("row_count") != state.get("gap_row_count") or
+                         now - (state.get("attempted_at") or 0) >= MACRO_RECHECK_SECONDS))
         if last == latest and spec.key in MACRO_RECHECK_FIELDS:
             if not pending:
                 self._recheck_macro_tail(spec, floor, latest, state, now)
             return
-        if not recheck_news and ((last >= latest and not state.get("error")) or self._recently_seen(state, latest, now)):
+        if not (recheck_news or recheck_tail) and (
+                (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now)):
             return
         since = max(floor, (date.fromisoformat(last) - timedelta(days=spec.lookback_days)).isoformat())
         rows = self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
-        if spec.key == "news" and rows is not None:
+        if (spec.key in {"news", "study:fred"} or spec.key in FLOW_TAILS) and rows is not None:
             self.cache.set_gap(spec.key, checked_at=now, row_count=info.get("row_count"))
 
     def _recheck_macro_tail(self, spec, floor, latest, state, now):
@@ -322,6 +436,30 @@ class DashboardService:
         return months_before(self.cache.last_day(spec.key) or latest, spec.keep_months)
 
     def _read(self, spec, start, end):
+        try:
+            return self._read_page_rows(spec, start, end)
+        except UpstreamError as exc:
+            denied = exc.status in (401, 403) or (exc.status == 422 and "未开放字段" in str(exc))
+            if denied and (exc.status == 401 or spec.dataset in studies.INPUTS):
+                self.study_readings = {}
+                self.study_denied.update(studies.INPUTS if exc.status == 401 else {spec.dataset})
+                if spec.key.startswith("study:"):
+                    self.cache.reset(spec.key, spec.version)
+            if denied and spec.dataset in TRACKER_DATASETS:
+                if exc.status == 401:
+                    self._tracker_catalog_ok = False
+                    self._deny_tracker(*TRACKER_DATASETS)
+                else:
+                    self._deny_tracker(spec.dataset)
+            elif spec.key in FLOW_TAILS and denied:
+                self.cache.reset(spec.key, spec.version)
+                self.payloads = {k: v for k, v in self.payloads.items() if k != "flow"}
+                if spec.key == "flow:industry":
+                    self._flow_codes = ()
+                    self._flow_live = None
+            raise
+
+    def _read_page_rows(self, spec, start, end):
         rows = []
         for row in self.client.rows(spec.dataset, code=spec.code, start=_compact(start),
                                     end=None if end is None else _compact(end), fields=spec.fields):
@@ -336,6 +474,10 @@ class DashboardService:
     def _fetch(self, spec, start, end, latest, now, *, replace_from, floor):
         try:
             rows = self._read(spec, start, end)
+            if spec.key.startswith("study:") and end is None and not rows:
+                raise UpstreamError(502, "missing_study_tail", "专题读数未返回有效记录，保留上次数据")
+            if (spec.key in FLOW_TAILS or spec.key.startswith("tracker:")) and end is None and not any(day >= latest for day, _, _ in rows):
+                raise UpstreamError(502, "missing_flow_tail", "未读到目录最新日，保留上次数据")
             if spec.key == "news" and not any(day >= latest for day, _, _ in rows):
                 raise UpstreamError(502, "missing_headlines", "快讯未返回目录最新日，保留原记录")
             if spec.key in MACRO_RECHECK_FIELDS:
@@ -345,8 +487,14 @@ class DashboardService:
             LOGGER.warning("dashboard sync %s failed: %s", spec.key, exc)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
             return None
-        if end is None:
-            self.cache.replace_rows(spec.key, rows, since=replace_from, keep_from=floor)
+        if spec.key.startswith("study:"):
+            self.cache.upsert_observations(spec.key, rows)
+            self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
+        elif end is None:
+            if spec.key in FLOW_TAILS or spec.key.startswith("tracker:"):
+                self.cache.replace_flow_days(spec.key, rows)
+            else:
+                self.cache.replace_rows(spec.key, rows, since=replace_from, keep_from=floor)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
         else:
             self.cache.merge_rows(spec.key, rows, start=start, end=end, keep_from=floor)
@@ -377,7 +525,12 @@ class DashboardService:
         day back and the next one resumes there.
         """
         for first, last, rows in self._read_windows(spec, start, end, spec.window_days):
-            self.cache.merge_rows(spec.key, rows, start=first, end=last or OPEN_END, keep_from=floor)
+            if spec.key.startswith("study:"):
+                self.cache.upsert_observations(spec.key, rows)
+            elif spec.key in FLOW_TAILS or spec.key.startswith("tracker:"):
+                self.cache.replace_flow_days(spec.key, rows)
+            else:
+                self.cache.merge_rows(spec.key, rows, start=first, end=last or OPEN_END, keep_from=floor)
 
     def _read_windows(self, spec, start, end, days):
         windows = self._windows(start, end, days) if days else [(start, end)]
@@ -530,6 +683,8 @@ class DashboardService:
 
     def _granted(self, dataset):
         # On restart honour the last successful catalog, including an explicitly empty one.
+        if dataset in self._tracker_denied:
+            return False
         if self.catalog:
             return dataset in self.catalog
         return self._last_grants is None or dataset in self._last_grants
@@ -598,9 +753,12 @@ class DashboardService:
     def rebuild(self, *, sync_metals=False):
         try:
             bonds = self._bond_reads()
-            # Publish the existing pages before the optional metal histories' first backfill.
+            previous = self.payloads.get("flow", {})
+            extras = {k: previous[k] for k in ("rotation", "etf", "tdx") if k in previous}
             self.payloads = {**self.payloads, "assets": self._assets(bonds), "macro": self._macro(bonds),
-                             "industry": self._industry(), "flow": self._flow()}
+                             "industry": self._industry(), "flow": {**self._flow(), **extras}}
+            if not sync_metals:
+                self._publish_flow_extras()
         except Exception:
             LOGGER.exception("dashboard rebuild failed")
         try:
@@ -770,8 +928,37 @@ class DashboardService:
                 "method": INDUSTRY_METHOD, "defaultWindow": DEFAULT_WINDOW,
                 "ranked": sum(item["pct"] is not None for item in items)}
 
+    def _publish_flow_extras(self):
+        def allowed(key):
+            return self.cache.rows(key) if self._granted(SERIES_DATASETS[key]) else []
+
+        def etfs():
+            return etf_flow(allowed("flow:etf"), self.cache.days("close:sse") if self._granted("index_daily") else [],
+                            factor_rows=allowed("flow:etf_adj"),
+                            calendar=read_calendars(self.cache).get("SSE") if self._granted("trade_cal") else None,
+                            reason=self._missing_reason("flow:etf", "etf_share_size"))
+
+        build = {
+            "rotation": lambda: rotation_readings(allowed("flow:rotation"),
+                                                 self._missing_reason("flow:rotation", "sw_industry_rotation")),
+            "etf": etfs,
+            "tdx": lambda: tdx_check(allowed("flow:tdx_roster"), allowed("flow:tdx_daily"),
+                                     self._tdx_codes, tdx_unit()),
+        }
+        flow = dict(self.payloads.get("flow", {}))
+        for key, render in build.items():
+            try:
+                flow[key] = render()
+            except Exception:
+                LOGGER.exception("flow section %s unavailable", key)
+                flow[key] = {"reason": "本项数据暂不可用"}
+        self.payloads = {**self.payloads, "flow": flow}
+
     def _flow(self):
         days = {}
+        if not self._granted("moneyflow_ind_dc"):
+            self._flow_codes = ()
+            return {"latest": None, "month": None, "reason": self._missing_reason("flow:industry", "moneyflow_ind_dc")}
         for day, row in self.cache.rows("flow:industry"):
             net = _number(row.get("net_amount"))
             if net is not None:
@@ -780,13 +967,17 @@ class DashboardService:
                     "pct": _round(_number(row.get("net_amount_rate"))), "chg": _round(_number(row.get("pct_change"))),
                     "close": _number(row.get("close"))}
         if not days:
+            self._flow_codes = ()
             return {"latest": None, "month": None,
                     "reason": self._missing_reason("flow:industry", "moneyflow_ind_dc")}
         ordered_days = sorted(days)
         latest_day = ordered_days[-1]
         # rt_sector_flow stores Tushare-style codes (BK1032.DC) whatever form the daily rows use.
-        self._flow_codes = tuple(sorted({code if code.endswith(".DC") else f"{code}.DC"
-                                         for code in days[latest_day] if code}))
+        codes = tuple(sorted({code if code.endswith(".DC") else f"{code}.DC"
+                              for code in days[latest_day] if code}))
+        if self._flow_codes != codes:
+            self._flow_live_at = 0
+            self._flow_codes = codes
         month_days = ordered_days[-30:]
         # The month's price change runs from the close on the session before the window to the last close.
         before = days[ordered_days[-31]] if len(ordered_days) > 30 else {}
@@ -809,49 +1000,38 @@ class DashboardService:
     # ------------------------------------------------------------ realtime
 
     def flow_live(self):
-        """Intraday board flow from rt_sector_flow, read in batches of 20 codes (the API's limit) for the
-        boards of the latest after-close day. Shared by all visitors like ``live``."""
-        if not self._flow_lock.acquire(blocking=self._flow_live is None):
-            return self._flow_live
+        now = datetime.fromtimestamp(self.clock(), SHANGHAI)
+        calendar = self.cache.snapshot("market_calendar_v1:SSE") or {}
+        cached = self._flow_live
+        if not self._flow_lock.acquire(blocking=cached is None):
+            return snapshot_state(cached, now, calendar)
         try:
-            ttl = LIVE_SECONDS if sector_flow_open(datetime.now(timezone.utc)) else FLOW_IDLE_SECONDS
-            if self._flow_live is not None and time.monotonic() - self._flow_live_at < ttl:
-                return self._flow_live
-            self._flow_live = self._read_flow_live()
-            self._flow_live_at = time.monotonic()
-            return self._flow_live
+            ttl = LIVE_SECONDS if sector_flow_open(now) else FLOW_IDLE_SECONDS
+            if self._flow_live is None or time.monotonic() - self._flow_live_at >= ttl:
+                fresh = self._read_flow_live()
+                if self._participation:
+                    rotation = self.payloads.get("flow", {}).get("rotation") or {}
+                    roster = rotation.get("items") or self.payloads.get("industry", {}).get("items", [])
+                    fresh["participation"] = live_participation(self.client, roster, now, calendar)
+                self._flow_live = fresh
+                self._flow_live_at = time.monotonic()
+            return snapshot_state(self._flow_live or {"placeholder": True, "reason": "正在更新行业名单"},
+                                  datetime.fromtimestamp(self.clock(), SHANGHAI), calendar)
         finally:
             self._flow_lock.release()
 
     def _read_flow_live(self):
-        codes = self._flow_codes
-        if not codes:
-            return {"placeholder": True, "reason": "还没有盘后板块名单（moneyflow_ind_dc），盘中资金流无从对照"}
-        rows = []
-        for offset in range(0, len(codes), FLOW_LIVE_BATCH):
-            try:
-                body = self.client.realtime(FLOW_LIVE_DATASET, list(codes[offset:offset + FLOW_LIVE_BATCH]))
-            except UpstreamError as exc:
-                if exc.status == 503 and exc.code == "realtime_unavailable":
-                    continue
-                reason = "看板账号未授权 rt_sector_flow" if exc.status == 403 else f"读取失败：{exc}"
-                return {"placeholder": True, "reason": reason}
-            except httpx.HTTPError as exc:
-                return {"placeholder": True, "reason": f"读取失败：{type(exc).__name__}"}
-            rows += body.get("rows", [])
-        # Each successful collection has one stamp. Old codes can outlive a roster change,
-        # and the platform can publish a new snapshot between two API batches.
-        latest = max((row["collected_at"] for row in rows), default=None)
-        rows = [row for row in rows if row["collected_at"] == latest]
-        entries = [{"code": row.get("ts_code"), "name": row.get("name"), "net": net,
-                    "pct": _round(_number(row.get("net_amount_rate"))), "chg": _round(_number(row.get("pct_change")))}
-                   for row in rows if (net := _number(row.get("net_amount"))) is not None]
-        if not entries:
-            return {"placeholder": True, "reason": f"盘后名单中 {len(codes)} 个行业均未读到盘中主力净流入快照"}
-        source_times = [row["source_time"] for row in rows if row.get("source_time")]
-        return flow_block(entries, top=FLOW_TOTAL_TOP, asOf=_local_clock(max(source_times, default=latest)),
-                          timeIsCollection=not source_times, stale=any(row.get("stale") for row in rows),
-                          missing=len(codes) - len(entries))
+        now = datetime.fromtimestamp(self.clock(), SHANGHAI)
+        calendar = self.cache.snapshot("market_calendar_v1:SSE") or {}
+        primary = live_sector(self.client, self._flow_codes, FLOW_LIVE_BATCH, now=now, calendar=calendar)
+        if not self._tdx_codes or not (primary.get("placeholder") or primary["stale"] or primary["missing"]):
+            return primary
+        if primary.get("reason") == "看板账号未授权 rt_sector_flow":
+            return primary
+        backup = live_sector(self.client, self._tdx_codes, FLOW_LIVE_BATCH, now=now, calendar=calendar, tdx=True)
+        if not backup.get("placeholder") and not backup["stale"] and not backup["missing"]:
+            return dict(backup, fallback=True)
+        return primary
 
     def live(self):
         if not self._live_lock.acquire(blocking=self._live is None):
@@ -888,7 +1068,7 @@ class DashboardService:
 
     def status(self):
         series = {}
-        specs = [*series_specs(), *METAL_SPECS]
+        specs = [*series_specs(), *METAL_SPECS, *FLOW_SPECS, *TRACKER_SPECS, *studies.SPECS]
         roster = self.cache.snapshot("industry_roster") or {}
         specs.extend(self._industry_spec(item["code"]) for item in roster.get("items", []))
         for spec in specs:
@@ -912,6 +1092,18 @@ class DashboardService:
                                        "min_date": (self.catalog.get(dataset) or {}).get("min_date"),
                                        "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                              for dataset in OFFLINE_DATASETS},
+                "trackerDatasets": {dataset: {"granted": self._granted(dataset) and dataset in self.catalog,
+                                              "max_date": self.catalog.get(dataset, {}).get("max_date")}
+                                    for dataset in sorted(TRACKER_DATASETS)},
+                "trackerIntraday": self.tracker_curves is not None,
+                "studyDatasets": {k: {"granted": k in self.catalog and k not in self.study_denied,
+                                      "max_date": self.catalog.get(k, {}).get("max_date")}
+                                  for k in sorted(studies.INPUTS)},
+                "flowDatasets": {dataset: {"granted": dataset in self.catalog,
+                                           "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
+                                 for dataset in sorted(FLOW_DATASETS)},
+                "swParticipationEnabled": self._participation,
+                "tdxCheck": {k: v for k, v in self.payloads.get("flow", {}).get("tdx", {}).items() if k != "board"},
                 "metalDatasets": {dataset: {"granted": dataset in self.catalog,
                                              "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                                   for dataset in sorted(METAL_DATASETS)},
@@ -971,8 +1163,14 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
         cache = SeriesCache(cache_path)
         service = DashboardService(api, cache, history_start=history_start)
         app.state.service = service
-        worker = None
+        worker = sampler = None
         if refresh_seconds > 0:
+            if os.getenv("FINANCEDB_TRACKER_INTRADAY", "").strip() == "1":
+                from .tracker_curves import TrackerCurves
+                service.tracker_curves = TrackerCurves(api, cache, TRACKER_CODES)
+                sampler = Thread(target=service.tracker_curves.run, args=(stop,), name="etf-progress", daemon=True)
+                sampler.start()
+
             def loop():
                 while not stop.is_set():
                     try:
@@ -989,6 +1187,8 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
             stop.set()
             if worker is not None:
                 worker.join(timeout=5)
+            if sampler is not None:
+                sampler.join(timeout=5)
             if client is None:
                 api.close()
             cache.close()
@@ -1034,6 +1234,14 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     @app.get("/assets/{name}", include_in_schema=False)
     def asset(name: str):
         types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript", "quotes.js": "text/javascript",
+                 "tracker.css": "text/css", "tracker-charts.css": "text/css",
+                 "tracker-model.js": "text/javascript", "tracker.js": "text/javascript",
+                 "tracker-charts.js": "text/javascript", "tracker-quotes.js": "text/javascript",
+                 "flow.css": "text/css", "flow.js": "text/javascript",
+                 "studies.css": "text/css", "studies.js": "text/javascript",
+                 **{topic + ".css": "text/css" for topic in studies.TOPICS},
+                 **{topic + ".js": "text/javascript" for topic in studies.TOPICS},
+                 "flow-etf.css": "text/css", "flow-etf.js": "text/javascript",
                  "metals.css": "text/css", "metals.js": "text/javascript", "metals-news.js": "text/javascript",
                  "jin-frame.html": "text/html", "jin-frame.js": "text/javascript"}
         if name not in types:
@@ -1071,11 +1279,33 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
         return payload(request, "industry")
 
     @app.get("/api/flow")
-    def flow(request: Request):
+    def flow(request: Request, part: str = "all"):
+        if part == "live":
+            return {"live": request.app.state.service.flow_live()}
         body = payload(request, "flow")
+        if part == "daily":
+            return body
         if body.get("placeholder"):
             return body
         return {**body, "live": request.app.state.service.flow_live()}
+
+    @app.get("/api/studies/{topic}/reference")
+    def study_reference(topic: str):
+        if topic not in studies.TOPICS:
+            return JSONResponse({"error_code": "not_found"}, status_code=404)
+        return FileResponse(ASSETS / (topic + ".json"), media_type="application/json")
+
+    @app.get("/api/studies/{topic}")
+    def study_current(topic: str, request: Request):
+        if topic not in studies.TOPICS:
+            return JSONResponse({"error_code": "not_found"}, status_code=404)
+        return request.app.state.service.study_readings.get(topic, {})
+
+    @app.get("/api/tracker")
+    def tracker(request: Request):
+        service = request.app.state.service
+        return {"reference": TRACKER_REFERENCE, "history": service.payloads.get("tracker", {}),
+                "curves": service.tracker_curves.data() if service._tracker_catalog_ok and service.tracker_curves else {}}
 
     @app.get("/api/live")
     def live(request: Request):

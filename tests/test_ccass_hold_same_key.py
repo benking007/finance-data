@@ -213,7 +213,7 @@ class CcassHoldSameKeyTest(unittest.TestCase):
 
     def test_tables_without_the_flag_still_reject_the_whole_shard(self):
         flagged = [key for key, profile in load_profiles().items() if profile.get("drop_conflicting_keys")]
-        self.assertEqual(flagged, ["ccass_hold"])
+        self.assertCountEqual(flagged, ["ccass_hold", "us_etf_daily"])
         strict = {key: value for key, value in self.profile.items() if key != "drop_conflicting_keys"}
         rows = [
             holding("00700.HK", "腾讯控股", shares="500"),

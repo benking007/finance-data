@@ -41,6 +41,16 @@ class InternetQuoteTest(unittest.TestCase):
         self.assertEqual(rows["600000.SH"]["close"], 10.05)
         self.assertEqual(rows["600000.SH"]["pre_close"], 9.8)
 
+    def test_only_etf_turnover_is_converted_from_ten_thousand_yuan(self):
+        for dataset, code in (("rt_etf_k", "510300"), ("rt_k", "600000")):
+            text = tencent_quote("sh" + code, code).replace('";', '~~~392704";')
+            client = self._source(httpx.Response(200, content=text.encode("gb18030")))
+            row = client.fetch(dataset, (code + ".SH",))[code + ".SH"]
+            if dataset == "rt_etf_k":
+                self.assertEqual(row["amount"], 3_927_040_000)
+            else:
+                self.assertNotIn("amount", row)
+
     def test_hong_kong_quote_accepts_its_source_date_format(self):
         content = tencent_quote("hk00700", "700", "2026/01/05 12:33:16").encode("gb18030")
         client = self._source(httpx.Response(200, content=content))

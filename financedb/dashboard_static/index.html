@@ -5,12 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>行情看板 · 全球大类资产行情与日线指标</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/assets/dashboard.css?v=8">
+<link rel="stylesheet" href="/assets/dashboard.css?v=9">
 <link rel="stylesheet" href="/assets/metals.css?v=2">
 <script src="/assets/quotes.js?v=3" defer></script>
 <script src="/assets/metals-news.js?v=1" defer></script>
 <script src="/assets/metals.js?v=2" defer></script>
-<script src="/assets/dashboard.js?v=9" defer></script>
+<link rel="stylesheet" href="/assets/flow.css?v=2">
+<link rel="stylesheet" href="/assets/flow-etf.css?v=1">
+<script src="/assets/flow-etf.js?v=1" defer></script>
+<link rel="stylesheet" href="/assets/studies.css?v=1">
+<script src="/assets/studies.js?v=1" defer></script>
+<script src="/assets/flow.js?v=2" defer></script>
+<link rel="stylesheet" href="/assets/tracker.css?v=1">
+<link rel="stylesheet" href="/assets/tracker-charts.css?v=1">
+<script src="/assets/tracker-model.js?v=1" defer></script>
+<script src="/assets/tracker-quotes.js?v=1" defer></script>
+<script src="/assets/tracker-charts.js?v=1" defer></script>
+<script src="/assets/tracker.js?v=1" defer></script>
+<script src="/assets/dashboard.js?v=12" defer></script>
 </head>
 <body>
 <header class="top">
@@ -22,15 +34,19 @@
     </div>
     <span class="asof" id="macro-date" hidden>宏观数据加载中…</span>
     <span class="asof" id="industry-date" hidden>估值日加载中…</span>
+    <span class="asof" id="flow-date" hidden>数据加载中…</span>
     <span class="asof" id="metals-date" hidden>日线加载中…</span>
+    <span class="asof" id="tracker-date" hidden>行情加载中…</span>
+    <span class="asof" id="study-date" hidden></span>
   </div>
   <nav class="tabs" aria-label="看板分类">
     <div class="tabs-in">
       <button class="tab active" type="button" data-view="market" aria-label="全球市场读数">全球市场<span>读数</span></button>
       <button class="tab" type="button" data-view="macro" aria-label="宏观数据读数">宏观数据<span>读数</span></button>
       <button class="tab" type="button" data-view="industry" aria-label="行业数据读数">行业数据<span>读数</span></button>
-      <button class="tab" type="button" data-view="flow" aria-label="ETF资金流向">ETF资金<span>流向</span></button>
+      <button class="tab" type="button" data-view="flow" aria-label="资金与行业轮动">资金与行业轮动</button>
       <button class="tab" type="button" data-view="metals">金银读数</button>
+      <button class="tab" type="button" data-view="tracker">汪汪队跟踪器</button>
     </div>
   </nav>
 </header>
@@ -41,10 +57,22 @@
     <div id="rows"></div>
   </section>
   <section id="view-macro" hidden>
-    <div id="macro-error" class="reading-warning" role="status" hidden></div>
-    <div id="macro-results"></div>
+    <div class="study-nav" role="group" aria-label="宏观分析" data-study-view="macro">
+      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-macro">宏观概览</button>
+      <button type="button" data-study="fedscope" aria-pressed="false" aria-controls="study-fedscope">美联储观察台</button>
+    </div>
+    <div id="overview-macro">
+      <div id="macro-error" class="reading-warning" role="status" hidden></div>
+      <div id="macro-results"></div>
+    </div>
+    <section id="study-fedscope" aria-label="美联储观察台" hidden></section>
   </section>
-  <section id="view-industry" hidden aria-labelledby="industry-title">
+  <section id="view-industry" hidden aria-label="行业数据读数">
+    <div class="study-nav" role="group" aria-label="估值与红利" data-study-view="industry">
+      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-industry">申万行业估值</button>
+      <button type="button" data-study="dividend" aria-pressed="false" aria-controls="study-dividend">红利擂台</button>
+    </div>
+    <div id="overview-industry">
     <div class="industry-head">
       <div>
         <h2 id="industry-title">申万一级行业估值</h2>
@@ -64,9 +92,45 @@
       <p>整体法 PE-TTM 分位低于 10% 为冰点，达到 10%、30%、70%、90% 依次为偏冷、中性、偏暖、炙热。当天缺少有效读数或区间内不足 244 个有效交易日的行业不参与排名。分档只描述估值位置，不预测涨跌。</p>
     </details>
     <div id="industry-results"></div>
+    </div>
+    <section id="study-dividend" aria-label="红利擂台" hidden></section>
   </section>
-  <section id="view-flow" hidden></section>
-  <section id="view-metals" hidden aria-labelledby="metals-title">
+  <section id="view-flow" aria-label="资金与行业轮动" hidden>
+    <div class="fund-nav">
+      <div class="fund-switch" role="group" aria-label="分析维度">
+        <button type="button" data-fund="main" aria-pressed="true">主力资金</button>
+        <button type="button" data-fund="rotation" aria-pressed="false">行业轮动</button>
+        <button type="button" data-fund="crowding" aria-pressed="false">A 股拥挤度</button>
+        <button type="button" data-fund="crowd" aria-pressed="false">行业拥挤度</button>
+        <button type="button" data-fund="etf" aria-pressed="false">ETF 申赎</button>
+      </div>
+      <button type="button" class="refresh-btn" id="flow-refresh">↻ 刷新</button>
+    </div>
+    <p id="fund-error" role="status" class="reading-warning" hidden></p>
+    <section id="fund-main">
+      <div class="fund-heading">
+        <h2>行业板块主力净流入</h2>
+        <div class="fund-period" role="group" aria-label="资金统计周期">
+          <button type="button" data-period="live" aria-pressed="true">盘中快照</button>
+          <button type="button" data-period="latest" aria-pressed="false">最近收盘</button>
+          <button type="button" data-period="month" aria-pressed="false">近 30 日</button>
+          <button type="button" data-period="tdx" aria-pressed="false" hidden>通达信收盘</button>
+        </div>
+      </div>
+      <div id="fund-participation" hidden></div>
+      <div id="fund-board"></div>
+    </section>
+    <section id="fund-rotation" hidden></section>
+    <section id="fund-crowd" hidden></section>
+    <section id="fund-crowding" aria-label="A 股拥挤度" hidden></section>
+    <section id="fund-etf" hidden></section>
+  </section>
+  <section id="view-metals" hidden aria-label="金银读数">
+    <div class="study-nav" role="group" aria-label="贵金属分析" data-study-view="metals">
+      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-metals">金银行情</button>
+      <button type="button" data-study="reserves" aria-pressed="false" aria-controls="study-reserves">央行黄金储备</button>
+    </div>
+    <div id="overview-metals">
     <div class="pm-head">
       <h2 id="metals-title">金银读数</h2>
       <span id="pm-live"></span>
@@ -101,10 +165,83 @@
     </details>
     <p class="pm-credit" id="pm-notice" lang="en" hidden></p>
     <p class="pm-credit">仅供市场观察，不构成投资建议。</p>
+    </div>
+    <section id="study-reserves" aria-label="央行黄金储备监测" hidden></section>
+  </section>
+  <section id="view-tracker" aria-labelledby="tk-title" hidden>
+    <div class="tk-header">
+      <div>
+        <h2 id="tk-title">汪汪队 ETF 跟踪器</h2>
+        <p>宽基 ETF 成交额与资金动向 · 今日「国家队」上班了吗？</p>
+      </div>
+      <div class="tk-status">
+        <div><span id="tk-badge">正在读取行情</span>
+          <button type="button" id="tk-replay" aria-pressed="false" disabled>回看参考快照</button>
+        </div>
+        <span id="tk-time"></span>
+      </div>
+    </div>
+    <div class="reading-warning" id="tk-warning" role="status" hidden></div>
+    <button class="refresh-btn" type="button" id="tk-retry" hidden>重新加载</button>
+    <div id="tk-content" hidden>
+      <section class="tk-card tk-verdict" id="tk-verdict">
+        <div class="tk-main">
+          <div><span id="tk-label"></span>
+            <h3 id="tk-headline"></h3>
+            <p id="tk-reason"></p>
+          </div>
+          <div class="tk-stamp"><b id="tk-multiple"></b><span id="tk-baseline"></span></div>
+        </div>
+        <div class="tk-caution">汇金持仓取自参考页标注的 2025 年报，仅作历史参考。成交和份额变化都无法确认买方身份。
+          <button type="button" id="tk-explain">查看计算口径 ↓</button>
+        </div>
+      </section>
+      <div class="tk-kpis" id="tk-kpis"></div>
+      <div id="tk-charts"></div>
+      <section class="tk-card tk-detail" aria-label="ETF 明细">
+        <div class="tk-tools">
+          <label>排序<select id="tk-sort">
+            <option value="holding">汇金历史持仓 → 规模优先</option>
+            <option value="amount_yi">成交额</option><option value="ratio">放量倍数</option>
+            <option value="net">主动净买入</option><option value="mktcap_yi">最新规模</option>
+          </select></label>
+          <label>范围<select id="tk-scope">
+            <option value="all">全部</option><option value="core">仅汪汪队重点关注</option><option value="watch">仅扩展观察</option>
+          </select></label>
+          <input id="tk-search" type="search" placeholder="搜代码 / 名称 / 指数" aria-label="搜索代码、名称或指数">
+          <button type="button" id="tk-refresh">立即刷新</button>
+          <label><input type="checkbox" id="tk-auto" checked>自动刷新</label>
+          <span id="tk-meta"></span>
+        </div>
+        <div class="tk-scroll" tabindex="0" role="region" aria-label="ETF 数据，可左右滚动">
+          <table>
+            <thead><tr>
+              <th>ETF</th><th>跟踪指数</th><th>规模(亿)</th><th>成交额(亿)</th><th id="tk-th">较20日均</th>
+              <th>估算主动净买入¹</th><th>涨跌</th><th>份额(亿份)²</th><th>近30日成交额</th><th>汇金持仓<br>25年报 · 亿份</th>
+            </tr></thead>
+            <tbody id="tk-rows"></tbody>
+            <tfoot id="tk-total"></tfoot>
+          </table>
+        </div>
+        <div class="tk-notes">
+          <p>¹ 按外盘和内盘的手数差估算主动买卖金额，不等于 ETF 净申购额。</p>
+          <p id="tk-share-note"></p>
+        </div>
+      </section>
+      <details id="tk-method" class="tk-card tk-notes">
+        <summary>数据来源与计算口径</summary>
+        <p>名单、汇金历史持仓和参考快照来自 2026-12-16 保存的《汪汪队ETF跟踪器》。首页统计固定使用 20 只重点 ETF，另 4 只只供观察。排序、筛选不改变统计范围。</p>
+        <p>打开本页时直连腾讯行情。开启自动刷新后，交易时段每 20 秒检查一次。日线、份额和交易日历由金融数据库提供。份额历史以参考页为底，同代码同日优先采用库中记录。回看快照时停用更新，只显示参考页当时的读数及其历史数据。</p>
+        <p>放量倍数为重点 ETF 成交额合计除以前 20 个交易日同期平均成交额合计。盘中按各 ETF 的历史成交进度折算，午休停在 11:30。完整日内曲线不足 20 天时使用参考页的进度曲线。收盘直接比较全天成交额。</p>
+        <p>放量达到 1.3 倍视为温和放量，达到 1.8 倍且估算净买入为正时标为较强承接。全天放量低于 1.3 倍时，若最后半小时成交占比超过平时的 1.6 倍且估算净买入为正，单独提示尾盘集中。</p>
+        <p>单只估算主动净买入为成交额 ×（外盘 − 内盘）÷（外盘 + 内盘）。涨跌按规模加权。缺少内外盘、完整成交基准或规模时，相应指标留空。份额图只比较数据齐全的观察日，不用旧份额填补缺口。</p>
+        <p>量价信号只能描述市场交易情况，无法验证特定机构的交易或持仓，不构成投资建议。</p>
+      </details>
+    </div>
   </section>
   <footer class="foot" id="market-foot">
     <p><b>实时报价</b>：全球市场页可见时每秒尝试直连腾讯行情（上证、沪深300、创业板指、纳斯达克综合、标普500）和黄金价格网 jin.js（伦敦金、ICE 布伦特），源数据可能延迟。报价时间为北京时间，曲线按行情源交易日期更新尾点。红底、绿底表示比上一笔有效报价上涨、下跌；涨跌幅按源昨收或昨结算价计算。无新鲜报价时显示最近报价或日线。比特币美元指数、中证全债和组合仅展示日线。</p>
-    <p><b>日线与其他数据</b>：经金融数据库公开 API 读取。上证指数、沪深300、创业板指、中证全债＝指数日线（index_daily）；纳斯达克综合、标普500＝国际主要指数（index_global）；黄金＝FXCM XAUUSD（fx_daily）；原油＝新浪财经 ICE 布伦特连续合约日线（global_asset_daily，2016 年 12 月起）；比特币＝新浪财经比特币美元指数日线（global_asset_daily）；国债收益率＝中债国债收益率曲线（yc_cb）；信用利差＝中债 AAA 中短期票据（cn_credit_curve，暂无时用 AA+）减同期限国债；资金面＝7 天银银间回购定盘利率 FDR007（cn_repo_fixing）；美元指数＝FXCM 六币种按 ICE 公式复算（usd_index_daily）；A 股市盈率＝等额组合 PE-TTM（index_ew_pe，正 PE 调和平均）和整体法 PE-TTM（index_dailybasic）分别计算分位，等额组合暂无数据时显示整体法。上证指数估值以沪深300代理；成交额集中度＝全 A 成交额前 5% 个股占比（a_turnover_concentration），卡片取最近一个完整月份的月末值；板块资金流向＝东方财富行业板块主力净流入（盘后 moneyflow_ind_dc；盘中 rt_sector_flow，交易时段每 2 分钟采集），今日合计只加总流入、流出各前 100 名，近一月为全部板块合计，板块名后为对应周期涨跌幅；相关资讯＝新浪财经 7×24 焦点快讯（sina_flash_news），按标题关键词匹配，只显示标题并链接原文。</p>
+    <p><b>日线与其他数据</b>：经金融数据库公开 API 读取。上证指数、沪深300、创业板指、中证全债＝指数日线（index_daily）；纳斯达克综合、标普500＝国际主要指数（index_global）；黄金＝FXCM XAUUSD（fx_daily）；原油＝新浪财经 ICE 布伦特连续合约日线（global_asset_daily，2016 年 12 月起）；比特币＝新浪财经比特币美元指数日线（global_asset_daily）；国债收益率＝中债国债收益率曲线（yc_cb）；信用利差＝中债 AAA 中短期票据（cn_credit_curve，暂无时用 AA+）减同期限国债；资金面＝7 天银银间回购定盘利率 FDR007（cn_repo_fixing）；美元指数＝FXCM 六币种按 ICE 公式复算（usd_index_daily）；A 股市盈率＝等额组合 PE-TTM（index_ew_pe，正 PE 调和平均）和整体法 PE-TTM（index_dailybasic）分别计算分位，等额组合暂无数据时显示整体法。上证指数估值以沪深300代理；成交额集中度＝全 A 成交额前 5% 个股占比（a_turnover_concentration），卡片取最近一个完整月份的月末值；相关资讯＝新浪财经 7×24 焦点快讯（sina_flash_news），按标题关键词匹配，只显示标题并链接原文。</p>
     <p>全球市场和宏观数据的统计区间从各序列的最新数据日往前算。数据够长时写「近10年」「近2年」「近3月」，不够长或用全部历史时写起始年（例如「2016年以来」）。走势图＝近 5 年；位置分位＝当前收盘价在近 10 年全部交易日中的排名占比；波动率＝20 个日收益的样本标准差×√244 年化，分位取该序列全部历史的滚动 20 日波动；动量分位＝365 个自然日涨幅在全部历史滚动 365 天涨幅中的分位，近 3 月回看 91 个自然日；美股偏离度分位、A 股等权 PE 分位、拥挤度月度分位和均值都用全部历史；10Y 国债收益率、期限利差、信用利差和债市温度（100−10Y 收益率分位）用近 2 年；资金面 FDR007 用近 3 月；美元指数、离岸人民币、CPI、PPI、PMI、M2 用近 5 年。美股指数以价格偏离 732 个收盘价的均线作估值代理；黄金、原油、比特币没有市盈率，估值卡改看近 1 年持有体验。组合基准线＝中证全债 50%＋其余 6 资产等权（不含原油、比特币，共同交易日每日再平衡），以图上首个共同日为 100 对比，缺少共同日时不补值。虚线框为尚未接入的数据。</p>
     <p><b>行业估值</b> 采用申万一级行业当日在册成分和个股每日指标，计算整体法 PE-TTM、PE-TTM 中位数和整体法 PB（industry_peer_valuation）。分位默认取近 10 年，也可选择近 5 年或全部历史。各指标的实际起止日期和样本数见行业卡片。</p>
     <p>本页为市场读数工具，不构成投资建议。价格分位高不代表马上跌，低不代表马上涨。</p>

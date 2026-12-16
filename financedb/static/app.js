@@ -2396,6 +2396,10 @@ function renderRealtime(state) {
     const last = realtime.completed_at?.rt_sector_flow;
     summary.push(`行业板块盘中资金流开关已开启，${last ? `上次完整更新 ${displayTime(last)}` : "本次连接尚无完整更新"}`);
   }
+  if (realtime.sw_participation_enabled) {
+    const last = realtime.completed_at?.rt_sw_participation;
+    summary.push(`申万盘中成交与上涨家数已开启，${last ? `上次完整更新 ${displayTime(last)}` : "等待完整 A 股行情"}`);
+  }
   const status = element("realtime-status");
   status.textContent = summary.join(" · ");
   status.hidden = !summary.length;
