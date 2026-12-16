@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import re
 
 from .dashboard_data import SeriesSpec, within
+from .official_market import SINA_ARTICLE_URL
 
 
 def driver_specs():
@@ -34,13 +35,13 @@ def driver_specs():
 
 
 _TOPICS = {
-    "美联储": ("美联储", "FOMC", "联邦基金利率", "美国CPI", "美国PCE", "非农就业"),
-    "地缘": ("地缘政治", "停火", "空袭", "军事冲突", "霍尔木兹", "红海航运", "俄乌", "经济制裁"),
-    "金银": ("黄金", "白银", "金价", "银价", "沪金", "沪银", "贵金属", "央行购金", "金饰", "金条", "银锭"),
+    "美联储": ("美联储", "FOMC", "联邦基金利率", "美国CPI", "美国PCE", "非农就业", "联储主席"),
+    "地缘": ("地缘政治", "停火", "空袭", "军事冲突", "霍尔木兹", "红海航运", "俄乌", "经济制裁", "中东局势"),
+    "金银": ("黄金", "白银", "金价", "银价", "沪金", "沪银", "贵金属", "央行购金", "金饰", "金条", "银锭",
+           "伦敦金现", "伦敦银现", "现货金", "现货银", "XAUUSD", "XAGUSD"),
 }
 # Preserve 黄金期货 and 白银市场 when removing non-metals uses of 黄金期 and 白银市.
 _NOISE = re.compile("黄金周|黄金时间|黄金时段|黄金期(?!货)|黄金赛道|白银市(?!场)|白银有色|[资基现租]金价")
-_SINA_URL = re.compile(r"https://(?:[a-z0-9-]+\.)*sina\.(?:com\.cn|cn)/[^\s\\<>\x00-\x1f\"']+", re.ASCII)
 
 
 def _missing(service, key, dataset, default):
@@ -52,12 +53,14 @@ def _missing(service, key, dataset, default):
     return default
 
 
-def _headlines(service):
+def metal_headlines(service, recent=(), *, through=None):
     if not service._granted("sina_flash_news"):
         return []
     today = service.today()
     cutoff = today - timedelta(days=6)
-    rows = [row for _, row in service.cache.rows("news")]
+    # A revision can change the headline or remove its topic. Resolve IDs before filtering.
+    live_ids = {str(row["news_id"]) for row in recent}
+    rows = [*recent, *(row for _, row in service.cache.rows("news") if str(row.get("news_id")) not in live_ids)]
     counts, titles, links = Counter(), set(), set()
     items = []
     for row in sorted(rows, key=lambda item: str(item.get("pub_time")), reverse=True):
@@ -66,12 +69,12 @@ def _headlines(service):
             published = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
         except ValueError:
             continue
-        if not cutoff <= published.date() <= today:
+        if not cutoff <= published.date() <= today or (through and published > through):
             continue
         title = " ".join(str(row.get("title") or "").split())
         key = title.replace(" ", "").upper()
         raw_url = str(row.get("url") or "")
-        url = raw_url if _SINA_URL.fullmatch(raw_url) else None
+        url = raw_url if SINA_ARTICLE_URL.fullmatch(raw_url) else None
         if key in titles or (url and url in links):
             continue
         text = _NOISE.sub(" ", key)
@@ -150,6 +153,6 @@ def build_drivers(service):
     if effr:
         from .official_sources import NYFED_NOTICE
         notice = NYFED_NOTICE
-    news = _headlines(service)
+    news = metal_headlines(service)
     news_reason = None if news else _missing(service, "news", "sina_flash_news", "近一周暂无匹配的焦点快讯")
     return {"drivers": drivers, "news": news, "newsReason": news_reason, "nyfedNotice": notice}

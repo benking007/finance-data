@@ -35,6 +35,7 @@ GLOBAL_ASSETS = {
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 # The 7×24 feed's 「焦点」 tag (id 9) carries about 200 items a day against roughly 2500 for the whole feed.
 SINA_FLASH_URL = "https://zhibo.sina.com.cn/api/zhibo/feed"
+SINA_ARTICLE_URL = re.compile(r"https://(?:[a-z0-9-]+\.)*sina\.(?:com\.cn|cn)/[^\s\\<>\x00-\x1f\"']+", re.ASCII)
 FLASH_TAG_ID = 9
 FLASH_PAGE_SIZE = 100
 # Pages past 100 return page 100 again.
@@ -167,11 +168,17 @@ def _plain(text: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text or ""))).strip()
 
 
+def sina_flash_url(page: int) -> str:
+    return SINA_FLASH_URL + "?" + urlencode({"page": page, "page_size": FLASH_PAGE_SIZE, "zhibo_id": 152,
+                                             "tag_id": FLASH_TAG_ID, "dire": "f", "dpc": 1, "type": 0})
+
+
 def parse_sina_flash(payload) -> list[dict]:
     """Rows of zhibo ``feed.list``: id, ``create_time`` (Beijing time), ``rich_text`` (【title】body), tags, docurl."""
     result = payload.get("result") if isinstance(payload, dict) else None
     status = (result or {}).get("status") if isinstance(result, dict) else None
-    feed = ((result or {}).get("data") or {}).get("feed") if isinstance(result, dict) else None
+    data = result.get("data") if isinstance(result, dict) else None
+    feed = data.get("feed") if isinstance(data, dict) else None
     if not isinstance(status, dict) or status.get("code") != 0 or not isinstance(feed, dict):
         raise IngestError("新浪 7×24 快讯接口没有成功返回")
     items = feed.get("list")
@@ -200,8 +207,7 @@ def parse_sina_flash(payload) -> list[dict]:
 def _sina_flash(client, dataset_id, start, end, cancelled):
     rows = []
     for page in range(1, FLASH_MAX_PAGES + 1):
-        url = SINA_FLASH_URL + "?" + urlencode({"page": page, "page_size": FLASH_PAGE_SIZE, "zhibo_id": 152,
-                                                "tag_id": FLASH_TAG_ID, "dire": "f", "dpc": 1, "type": 0})
+        url = sina_flash_url(page)
         response = client._send(dataset_id, "GET", url, cancelled=cancelled, headers={"Referer": SINA_REFERER})
         _require(response, "新浪财经")
         try:

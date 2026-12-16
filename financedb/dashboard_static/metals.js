@@ -89,6 +89,7 @@ window.metalsPage = (() => {
   }
 
   function active(show, reload) {
+    window.metalsNews?.active(show);
     if (!show) { feed?.stop(); return; }
     if (!feed) {
       feed = marketQuotes.createMetalsFeed(paint);
@@ -302,15 +303,10 @@ window.metalsPage = (() => {
     $('#metals-date').textContent = valid(stamp) ? '日线同步 ' + local(stamp).slice(5,16) : '日线待同步';
     quotes();
     const warnings = [...new Set(Object.values(daily).map((d) => d.warning).filter(Boolean))];
-    const items = data.news.map(({time, url, topic, title}) => {
-      const text = url?.startsWith('https://') ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(title)}</a>` : esc(title);
-      return `<li><time>${esc(time)}</time><span>${esc(topic)}</span><div>${text}</div></li>`;
-    });
+    window.metalsNews?.archive(data);
     el.innerHTML = `${warnings.length ? `<p class="reading-warning">${esc(warnings.join('，'))}</p>` : ''}
       <div class="pm-analysis"><article class="pm-card" id="pm-plot"></article><aside class="pm-card">${comparison()}</aside></div>
-      <section id="pm-drivers"></section>
-      <section class="pm-card pm-news"><div class="pm-between"><h3>政策、地缘与金银快讯</h3><small>新浪财经 · 近一周 · 北京时间</small></div>
-        ${items.length ? `<ul>${items.join('')}</ul>` : `<p class="pm-muted">${esc(data.newsReason || '暂无匹配快讯')}</p>`}</section>`;
+      <section id="pm-drivers"></section>`;
     $('#pm-notice').hidden = !data.nyfedNotice;
     $('#pm-notice').textContent = data.nyfedNotice || '';
     $('#pm-spread').onclick = () => { mode = 'spread'; renderPlot(true); };

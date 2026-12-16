@@ -6,9 +6,10 @@
 <title>行情看板 · 全球大类资产行情与日线指标</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/dashboard.css?v=8">
-<link rel="stylesheet" href="/assets/metals.css?v=1">
+<link rel="stylesheet" href="/assets/metals.css?v=2">
 <script src="/assets/quotes.js?v=3" defer></script>
-<script src="/assets/metals.js?v=1" defer></script>
+<script src="/assets/metals-news.js?v=1" defer></script>
+<script src="/assets/metals.js?v=2" defer></script>
 <script src="/assets/dashboard.js?v=9" defer></script>
 </head>
 <body>
@@ -74,8 +75,25 @@
     <div id="pm-error" class="reading-warning" role="status" hidden></div>
     <div id="pm-quotes"></div>
     <div id="metals-results"></div>
+    <section class="pm-card pm-news" aria-labelledby="pm-news-title">
+      <div class="pm-between">
+        <h3 id="pm-news-title">政策、地缘与金银快讯</h3>
+        <div class="pm-news-actions">
+          <a href="https://www.jin10.com/" target="_blank" rel="noopener noreferrer" aria-label="在新窗口打开金十快讯官网">金十快讯 ↗</a>
+          <button type="button" class="refresh-btn" id="pm-news-refresh">刷新快讯</button>
+        </div>
+      </div>
+      <div class="pm-news-meta">
+        <small>新浪财经 · 北京时间 · 每 30 秒检查</small>
+        <small id="pm-news-latest" title="新浪焦点频道最新一条消息的发布时间，包含其他主题"></small>
+        <small id="pm-news-checked"></small>
+      </div>
+      <div id="pm-news-message" role="status" class="pm-muted">正在读取快讯…</div>
+      <ul id="pm-news-list" hidden></ul>
+    </section>
     <details class="pm-method">
       <summary>报价来源与计算口径</summary>
+      <p>金银页可见时每 30 秒检查一次新浪财经焦点快讯。按标题筛选近 7 天的美联储、地缘和金银消息，每类最多 3 条。「最新焦点」显示新浪焦点频道最近一条消息的发布时间，可能晚于列表中的相关消息。金十快讯链接在新窗口打开。</p>
       <p>盘中报价由浏览器直连黄金价格网，每秒尝试更新。时间为北京时间，涨跌幅按行情源昨收或昨结算价计算。上金所夜盘可能属于下一交易日。源数据延迟或中断时显示最近报价或日线，日线涨跌幅只比较相邻两次有效收盘。</p>
       <p>伦敦金、伦敦银和美元兑离岸人民币的日线取 FXCM 买价收盘，沿用 GMT 日期。境内为上海黄金交易所 T+D 延期合约及 99.99 现货实盘合约，日线按交易日取收盘价。Tushare 白银日线从元/克换算为元/千克。图表、分位、金银比和价差均使用日线，盘中报价不改写收盘历史。</p>
       <p>金银比为同日每金衡盎司黄金与白银美元价格之比。离岸人民币折算价为美元价格乘 USD/CNH，再除以 31.1034768，白银另乘 1,000。价差率为境内 T+D 收盘价除以折算价再减一。各市场收盘时点不同，未调整税费、交割和资金成本，价差不能直接当作套利收益。</p>
