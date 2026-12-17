@@ -34,6 +34,7 @@ from .business_schema import (
 from .business_tables import BusinessFieldError, business_columns, business_metadata, business_row, business_tables, project_fields
 from . import ops_settings
 from .catalog import retention_policy
+from .tracker_curve_write import CurveVersion, curve_version
 
 
 DEFAULT_DATABASE_URL = "sqlite:///data/finance-v2.sqlite3"
@@ -336,6 +337,8 @@ def _identity(key_fields, row):
 
 def _version_priority(profile, row):
     dataset_id = _profile_id(profile)
+    if dataset_id == "etf_tracker_curve":
+        return curve_version(row)
     revision_field = profile.get("revision_field")
     if revision_field and profile.get("field_info", {}).get(revision_field, {}).get("type") == "datetime":
         return _publication_order(profile, row), _digest(json_text(row))
@@ -366,6 +369,8 @@ def _conflict_order(values):
 
 
 def _prefer_business_row(previous, priority, values, retain_conflicts):
+    if previous is not None and isinstance(priority, CurveVersion):
+        return priority.supersedes(previous[0])
     if previous is None or priority > previous[0]:
         return True
     # No publication time identifies which variant is authoritative. Prefer
@@ -1019,13 +1024,17 @@ class Store:
         with self._write_transaction() as conn:
             conn.execute(operations.delete().where(operations.c.name == _membership_empty_key(dataset_id, code)))
 
-    def apply_business_rows(self, profile, rows):
-        """Apply verified changes in one transaction without advancing ingest checkpoints."""
+    def apply_business_rows(self, profile, rows, *, check_cancelled=None):
+        """Apply verified changes atomically. A cancelled worker can abort before commit."""
         table = business_tables[_profile_id(profile)]
         key_fields = _key_fields(profile)
         current, history = _prepare_business_write(profile, table, key_fields, rows, timestamp())
         with self._write_transaction() as conn:
+            if check_cancelled:
+                check_cancelled()
             inserted, updated = self._write_business_rows(conn, table, profile, key_fields, current, history)
+            if check_cancelled:
+                check_cancelled()
         return {"inserted": inserted, "updated": updated}
 
     def _write_business_rows(self, conn, table, profile, key_fields, current, history):
@@ -1093,7 +1102,10 @@ class Store:
             ):
                 continue
             try:
-                older = any(priority < _version_priority(profile, old) for old in old_rows)
+                if table.name == "etf_tracker_curve":
+                    older = any(not priority.supersedes(curve_version(old), skip_unchanged=True) for old in old_rows)
+                else:
+                    older = any(priority < _version_priority(profile, old) for old in old_rows)
             except BusinessFieldError:
                 older = False  # An upgraded row can have an invalid legacy timestamp.
             if older:

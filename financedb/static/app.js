@@ -2431,20 +2431,27 @@ function renderRealtime(state) {
     const last = realtime.completed_at?.rt_sw_participation;
     summary.push(`申万盘中成交与上涨家数已开启，${last ? `上次完整更新 ${displayTime(last)}` : "等待完整 A 股行情"}`);
   }
+  if (realtime.tracker_curve_enabled === false) {
+    summary.push("汪汪队 ETF 日内曲线未开启（运营站设置 FINANCEDB_TRACKER_INTRADAY=1 后重启生效）");
+  } else if (realtime.tracker_curve_enabled && !realtime.datasets.some(item => item.id === "etf_tracker_curve")) {
+    const last = realtime.tracker_curve;
+    summary.push(last ? `汪汪队 ETF 最近一次同步 · ${last.message}` : "汪汪队 ETF 日内曲线已开启，交易日 09:35 起同步");
+  }
   const status = element("realtime-status");
   status.textContent = summary.join(" · ");
   status.hidden = !summary.length;
   const results = element("realtime-results");
   results.hidden = !realtime.datasets.length;
   if (!results.hidden) {
-    const staleAfter = 2 * (realtime.interval_seconds || 120) * 1000;
     const lastComplete = (item) => {
+      const seconds = item.id === "etf_tracker_curve" ? 300 : (realtime.interval_seconds || 120);
+      const staleAfter = 2 * seconds * 1000;
       const shown = displayTime(item.last_complete_at, "medium");
       if (!["partial", "failed"].includes(item.status)) return shown;
       const age = item.last_complete_at ? Date.now() - new Date(item.last_complete_at).getTime() : Infinity;
       return age > staleAfter ? `${shown}（快照可能已过期）` : shown;
     };
-    asTable(results, ["数据表", "状态", "快照数", "上次完整更新", "结果", "日志"], realtime.datasets.map((item) => [
+    asTable(results, ["数据表", "状态", "写入行数", "上次完整更新", "结果", "日志"], realtime.datasets.map((item) => [
       `${item.title} (${item.id})`, labels[item.status] || item.status, number.format(item.rows || 0),
       lastComplete(item), item.message || "—",
       opsLogLink({kind: "realtime", dataset_id: item.id}),

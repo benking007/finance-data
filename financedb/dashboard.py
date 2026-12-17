@@ -1118,7 +1118,8 @@ class DashboardService:
                 "trackerDatasets": {dataset: {"granted": self._granted(dataset) and dataset in self.catalog,
                                               "max_date": self.catalog.get(dataset, {}).get("max_date")}
                                     for dataset in sorted(TRACKER_DATASETS)} | {
-                                        TRACKER_CURVE_DATASET: self.tracker_backfill.status()},
+                                        TRACKER_CURVE_DATASET: self.tracker_backfill.status(self.clock())},
+                # This switch only controls the dashboard's optional local sampler.
                 "trackerIntraday": self.tracker_curves is not None,
                 "studyDatasets": {k: {"granted": k in self.catalog and k not in self.study_denied,
                                       "max_date": self.catalog.get(k, {}).get("max_date"),
@@ -1331,7 +1332,7 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
         service = request.app.state.service
         sampled = service.tracker_curves.data() if service._tracker_catalog_ok and service.tracker_curves else {}
         return {"reference": TRACKER_REFERENCE, "history": service.payloads.get("tracker", {}),
-                **service.tracker_backfill.payload(sampled)}
+                **service.tracker_backfill.payload(sampled, service.clock())}
 
     @app.get("/api/live")
     def live(request: Request):

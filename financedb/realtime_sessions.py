@@ -77,7 +77,7 @@ def active_cash_dataset(dataset_id: str, now: datetime) -> bool:
     return dataset_id in MAINLAND_DATASETS and _in_hours(local.time(), *MAINLAND_HOURS)
 
 
-def _mainland_open(store: Store, day: date) -> bool | None:
+def mainland_trading_day(store: Store, day: date) -> bool | None:
     for exchange in ("SSE", "SZSE"):
         status = store.calendar_sessions(day, day, exchange=exchange).get(day)
         if status is not None:
@@ -97,7 +97,7 @@ def realtime_schedule(store: Store, now: datetime) -> tuple[dict[str, frozenset[
         mainland_hours = _in_hours(clock, *MAINLAND_HOURS)
         commodity_hours = _in_hours(clock, *COMMODITY_HOURS)
         if mainland_hours or commodity_hours:
-            mainland_open = _mainland_open(store, day)
+            mainland_open = mainland_trading_day(store, day)
             if mainland_open is None:
                 missing.add("trade_cal")
             if mainland_open:

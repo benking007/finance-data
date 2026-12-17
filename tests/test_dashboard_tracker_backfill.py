@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from financedb.dashboard import create_dashboard
 from financedb.dashboard_calendars import PREFIX
-from financedb.dashboard_tracker_backfill import BEIJING, DATASET, FIELDS, KEY
+from financedb.dashboard_tracker_backfill import BEIJING, DATASET, FIELDS, KEY, LIVE_KEY
 from financedb.tracker_curves import HISTORY, WORKING
 
 
@@ -26,6 +26,11 @@ NOW = datetime(2026, 12, 17, 16, tzinfo=BEIJING)
 def curve(code=SH, day=DAY, points=FIRST, **extra):
     return dict(ts_code=code, trade_date=day, progress=json.dumps(points), amount_1500="1250000",
                 source="tencent", collected_at=NOW.isoformat()) | extra
+
+
+def partial(code=SH, slots=24, day=DAY, **extra):
+    return curve(code, day, {"amounts_yuan": list(range(1, slots + 1))},
+                 amount_1500=None, source="tencent_live", collected_at="2026-12-17T11:31:00+08:00") | extra
 
 
 class TrackerBackfillTest(unittest.TestCase):
@@ -73,12 +78,98 @@ class TrackerBackfillTest(unittest.TestCase):
         self.assertEqual(len(self.requests), calls)
         return payload.json()
 
-    def sync(self, browser):
+    def sync(self, browser, now=NOW):
         service = browser.app.state.service
         service.today = lambda: self.today
-        service.clock = lambda: datetime.combine(self.today, NOW.timetz()).timestamp()
+        service.clock = lambda: datetime.combine(self.today, now.timetz()).timestamp()
         self.assertEqual(service.refresh(), self.status == 200)
         return self.read(browser)
+
+    def test_live_rows_show_only_today_at_the_latest_confirmed_grid(self):
+        self.pages = [[partial(), partial(SZ, 23), partial(day="20261216", collected_at="2026-12-16T12:10:00+08:00")]]
+        noon = NOW.replace(hour=12)
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            result = self.sync(browser, noon)
+            self.assertEqual(result["intraday"], dict(day=DAY, through="11:30", slots=24, count=1,
+                                                       total=24, closed=False, stale=False))
+            self.assertNotIn("amounts_yuan", json.dumps(result))
+            self.assertNotIn("curveWarning", result)
+            self.assertFalse(result["curves"])
+            self.assertFalse(service.cache.rows(KEY))
+            status = browser.get("/api/status").json()
+            info = status["trackerDatasets"][DATASET]
+            self.assertFalse(status["trackerIntraday"])
+            self.assertEqual(info["intraday"], result["intraday"])
+            self.assertIsNone(info["last_day"])
+            self.pages = [[partial(SZ)]]
+            self.assertEqual(self.sync(browser, noon)["intraday"]["count"], 2)
+            self.pages = [[partial(slots=23)]]
+            self.assertEqual(self.sync(browser, noon)["intraday"]["count"], 2)
+            self.pages = [[partial(slots=25, collected_at="2026-12-17T13:06:00+08:00")], 503]
+            failed = self.sync(browser, NOW.replace(hour=13, minute=20))
+            self.assertTrue(failed["curveWarning"])
+            self.assertTrue(failed["intraday"]["stale"])
+            self.assertEqual(failed["intraday"]["through"], "11:30")
+        with self.dashboard() as browser:
+            self.assertNotIn("intraday", self.read(browser))
+            self.assertEqual(self.sync(browser)["intraday"]["count"], 2)
+            self.today += timedelta(days=1)
+            self.assertNotIn("intraday", self.read(browser))
+            self.pages = [[partial()]]
+            updated = self.sync(browser)
+            self.assertNotIn("intraday", updated)
+            self.assertNotIn("curveWarning", updated)
+            self.assertFalse(updated["curves"])
+            self.assertFalse(browser.app.state.service.cache.snapshot(LIVE_KEY))
+
+    def test_live_close_is_not_a_backfill_and_local_complete_still_wins(self):
+        with self.dashboard() as browser:
+            self.pages = [[partial(), partial(SZ)]]
+            self.sync(browser, NOW.replace(hour=12))
+            self.pages = [[curve(source="tencent_live"), curve(SZ, source="tencent_live"),
+                           curve(SZ, day="20261216")]]
+            result = self.sync(browser)
+            self.assertEqual(result["intraday"], dict(day=DAY, through="15:00", slots=48, count=2,
+                                                       total=24, closed=True, stale=False))
+            self.assertEqual(result["automatic"], {DAY: ["159919", "510300"]})
+            self.assertEqual(result["backfilled"], {"20261216": ["159919"]})
+            browser.app.state.service.tracker_curves = Mock()
+            browser.app.state.service.tracker_curves.data.return_value = {DAY: {"510300": SECOND}}
+            merged = self.read(browser)
+            self.assertEqual(merged["curves"][DAY], {"510300": SECOND, "159919": FIRST})
+            self.assertEqual(merged["automatic"], {DAY: ["159919"]})
+            self.assertEqual(merged["intraday"]["count"], 2)
+            self.pages = [[curve(SZ, points=SECOND)]]
+            repaired = self.sync(browser)
+            self.assertEqual(repaired["intraday"]["count"], 1)
+            self.assertNotIn("automatic", repaired)
+            self.assertEqual(repaired["backfilled"][DAY], ["159919"])
+
+    def test_invalid_partial_or_revoked_access_cannot_publish_live_coverage(self):
+        bad = [partial(slots=0), partial(slots=48), partial(source="tencent"), partial(amount_1500=1),
+               partial(collected_at="2026-12-17T11:29:00+08:00"), partial(collected_at="2026-12-17T11:31:00"),
+               partial(day="20261216"), partial(progress='{"amounts_yuan":[2,1]}'),
+               curve(source="tencent_live", collected_at="2026-12-17T15:04:00+08:00"),
+               curve(day="20261216", source="tencent_live"), partial(SZ, 3), partial(SZ, 4)]
+        with self.dashboard() as browser:
+            self.pages = [bad]
+            invalid = self.sync(browser)
+            self.assertNotIn("intraday", invalid)
+            self.assertFalse(invalid["curves"])
+            self.assertTrue(invalid["curveWarning"])
+            for status in (403, 422):
+                self.pages = [[partial(), curve(SZ, day="20261216")]]
+                self.assertIn("intraday", self.sync(browser))
+                self.pages = [[partial()], status]
+                denied = self.sync(browser)
+                self.assertNotIn("intraday", denied)
+                self.assertFalse(denied["curves"])
+                self.assertFalse(browser.app.state.service.cache.snapshot(LIVE_KEY))
+            self.pages = [[partial()]]
+            self.assertIn("intraday", self.sync(browser))
+            self.catalog[DATASET]["visible_fields"] = ["ts_code", "trade_date"]
+            self.assertNotIn("intraday", self.sync(browser))
 
     def test_whole_curves_merge_without_modifying_live_samples_or_working_day(self):
         self.pages = [[curve(), curve(SZ)], [curve(SH, "20261216")]]

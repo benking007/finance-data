@@ -1,6 +1,6 @@
-"""Offline tests of the ETF turnover backfill against synthetic Tencent responses."""
+"""Offline tests of live and backfilled turnover against synthetic Tencent responses."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import json
 import unittest
 from unittest.mock import patch
@@ -11,7 +11,7 @@ from financedb import official_tracker_curve as adapter
 from financedb.catalog import load_profiles
 from financedb.ingest import IngestCancelled, IngestError, RequestError, SHANGHAI
 from financedb.official_sources import OfficialClient
-from financedb.tracker_grid import GRID_HHMM
+from financedb.tracker_grid import GRID_HHMM, complete, decode_intraday
 
 
 DATASET = "etf_tracker_curve"
@@ -27,6 +27,28 @@ def fixture(*days, symbol="sh510300", stamp="20261217150500"):
     return {"code": 0, "data": {symbol: {"qt": {symbol: quote}, "data": list(days)}}}
 
 
+def live_fixture(day=None, symbol="sh510300", stamp="20261217105523"):
+    payload = fixture(symbol=symbol, stamp=stamp)
+    payload["data"][symbol]["data"] = session() if day is None else day
+    return payload
+
+
+class TrackerGridTest(unittest.TestCase):
+    def test_intraday_is_a_strict_sequence_of_yuan_amounts_not_a_closed_curve(self):
+        self.assertEqual(decode_intraday('{"amounts_yuan":[0,1.1,1.1]}'), [0.0, 1.1, 1.1])
+        self.assertFalse(complete({"amounts_yuan": [1.0] * 48}))
+        self.assertFalse(complete([0] * 47 + [True]))
+        self.assertTrue(complete([0] * 47 + [1]))
+        for invalid in (None, {}, "", "null", "{}", "[]", "[1]", '{"amounts_yuan":[0],"extra":0}',
+                        '{"amounts_yuan":1}', "[" * 2000 + "]" * 2000):
+            with self.subTest(value=str(invalid)[:50]), self.assertRaises(ValueError):
+                decode_intraday(invalid)
+        for points in ([], [0] * 48, [True], [False], ["1"], [None], [1, 0], [-1], [float("nan")],
+                       [float("inf")], [float("-inf")], [10**400]):
+            with self.subTest(points=points), self.assertRaises(ValueError):
+                decode_intraday(json.dumps({"amounts_yuan": points}))
+
+
 class TrackerCurveSourceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -37,14 +59,107 @@ class TrackerCurveSourceTest(unittest.TestCase):
         self.clock = self.enterContext(patch.object(adapter, "datetime"))
         self.clock.now.return_value = datetime(2026, 12, 17, 15, 5, tzinfo=SHANGHAI)
 
-    def query(self, payload, code="510300.SH", day=TODAY, end=None, cancelled=None):
+    def client(self, payload):
         def respond(request):
             self.calls.append(request)
             return payload if isinstance(payload, httpx.Response) else httpx.Response(200, json=payload)
 
+        return OfficialClient(transport=httpx.MockTransport(respond), min_interval=0)
+
+    def query(self, payload, code="510300.SH", day=TODAY, end=None, cancelled=None):
         params = {"ts_code": code, "start_date": day.isoformat(), "end_date": (end or day).isoformat()}
-        with OfficialClient(transport=httpx.MockTransport(respond), min_interval=0) as client:
+        with self.client(payload) as client:
             return client.query(self.profile, params, cancelled=cancelled)
+
+    def live(self, payload, slots=17, now=datetime(2026, 12, 17, 10, 55, 23, tzinfo=SHANGHAI),
+             code="510300.SH", cancelled=None):
+        with self.client(payload) as client:
+            return adapter.fetch_live(client, DATASET, code, now, slots, cancelled)
+
+    def test_live_rebuilds_from_open_and_ignores_unfinished_minutes(self):
+        current = session()
+        current["data"] = current["data"][:16] + ["1055 2.00 17 3400.52", "1056 2.00 18 3600"]
+        row = self.live(live_fixture(current))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(str(self.calls[0].url), "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=sh510300")
+        self.assertEqual(set(row), set(self.profile["fields"]))
+        self.assertEqual(row["source"], "tencent_live")
+        self.assertEqual(row["collected_at"], "2026-12-17T10:55:23+08:00")
+        self.assertEqual(row["trade_date"], "20261217")
+        self.assertEqual(row["ts_code"], "510300.SH")
+        self.assertIsNone(row["amount_1500"])
+        self.assertNotIn(" ", row["progress"])
+        self.assertEqual(decode_intraday(row["progress"]), [200 * i for i in range(1, 17)] + [3400.52])
+        # The next grid label can also be present even though that minute is still forming.
+        early = datetime(2026, 12, 17, 10, 54, 59, tzinfo=SHANGHAI)
+        row = self.live(live_fixture(current, stamp="20261217105459"), slots=16, now=early)
+        self.assertEqual(decode_intraday(row["progress"])[-1], 3200)
+
+    def test_live_prefix_spans_lunch_without_interpolation(self):
+        for slots, stamp, local_time in ((1, "093500", "093500"), (24, "113000", "121500"),
+                                         (25, "130500", "130500"), (47, "145500", "150459")):
+            with self.subTest(slots=slots):
+                now = datetime.fromisoformat(f"2026-12-17T{local_time}+08:00").astimezone(timezone.utc)
+                row = self.live(live_fixture(symbol="sz159919", stamp="20261217" + stamp),
+                                slots=slots, now=now, code="159919.SZ")
+                self.assertEqual(self.calls[-1].url.params["code"], "sz159919")
+                self.assertEqual(row["collected_at"], now.astimezone(SHANGHAI).isoformat())
+                self.assertIsNone(row["amount_1500"])
+                self.assertEqual(len(decode_intraday(row["progress"])), slots)
+        short = session()
+        short["data"].pop(16)
+        with self.assertRaisesRegex(RequestError, "16/17.*10:55"):
+            self.live(live_fixture(short))
+        for replacement in ("0936 2.0 1 200", "1300 2.0 1 200", "0935 2.0 1 NaN", "0935 2.0 1 500"):
+            current = session()
+            current["data"][0] = replacement
+            with self.subTest(replacement=replacement), self.assertRaises(RequestError):
+                self.live(live_fixture(current))
+
+    def test_live_rejects_quote_lag_wrong_date_wrong_code_and_missing_stamp(self):
+        for stamp in ("20261217105459", "20261216150000", "20261218105523", "20261217105554",
+                      "20261217105560", "", None):
+            with self.subTest(stamp=stamp), self.assertRaises(RequestError):
+                self.live(live_fixture(stamp=stamp))
+        mismatch = live_fixture()
+        mismatch["data"]["sh510300"]["qt"]["sh510300"][2] = "510310"
+        missing = live_fixture()
+        del missing["data"]["sh510300"]["qt"]
+        short = live_fixture()
+        short["data"]["sh510300"]["qt"]["sh510300"].pop()
+        for payload in (mismatch, missing, short, live_fixture(session("20261216")), fixture(session())):
+            with self.subTest(i=len(self.calls)), self.assertRaises(RequestError):
+                self.live(payload)
+
+    def test_live_close_requires_exact_complete_day_and_matches_backfill(self):
+        now = self.clock.now.return_value
+        current = session()
+        current["data"].append("1530 2.0 50 10000")
+        payload = live_fixture(current, stamp="20261217150000")
+        row = self.live(payload, slots=48, now=now)
+        historical, = self.query(fixture(current))
+        self.assertEqual(row, {**historical, "source": "tencent_live"})
+        self.assertEqual(row["amount_1500"], 9600)
+        self.assertTrue(complete(json.loads(row["progress"])))
+        with self.assertRaises(RequestError):
+            self.live(live_fixture(stamp="20261217145959"), slots=48, now=now)
+        current["data"].pop(47)
+        with self.assertRaisesRegex(RequestError, "47/48"):
+            self.live(payload, slots=48, now=now)
+
+    def test_live_rejects_premature_slots_and_checks_cancellation(self):
+        now = self.clock.now.return_value
+        for args in (dict(slots=0), dict(slots=49), dict(slots=True), dict(slots=2.0),
+                     dict(slots=48, now=now.replace(minute=4, second=59)),
+                     dict(slots=18), dict(now=now.replace(tzinfo=None)), dict(now=now.replace(day=19))):
+            with self.subTest(args=args), self.assertRaises(RequestError):
+                self.live(live_fixture(), **args)
+        with self.assertRaises(IngestCancelled):
+            self.live(live_fixture(), cancelled=lambda: True)
+        self.assertEqual(self.calls, [])
+        with self.assertRaises(IngestCancelled):
+            self.live(live_fixture(), cancelled=lambda: bool(self.calls))
+        self.assertEqual(len(self.calls), 1)
 
     def test_complete_curve_uses_cumulative_yuan_and_exact_close(self):
         self.assertEqual(len(GRID_HHMM), 48)
