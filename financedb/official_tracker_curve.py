@@ -15,6 +15,10 @@ _NUMBER = re.compile(r"[0-9]{1,17}(?:\.[0-9]{1,10})?")
 _STAMP = re.compile(r"[0-9]{8}(?:[01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]")
 
 
+class TencentDateUnavailable(RequestError):
+    """The requested session has rolled out of the recent-days response."""
+
+
 def _check_quote(quotes, symbol, day, target, live_at):
     quote = quotes.get(symbol) if isinstance(quotes, dict) else None
     if not isinstance(quote, list) or len(quote) < 3 or quote[2] != symbol[2:]:
@@ -45,7 +49,7 @@ def _day(payload, symbol, day, slots, live_at):
     days = [item["data"]] if live else item["data"]
     matches = [row for row in days if isinstance(row, dict) and row.get("date") == day]
     if not matches:
-        raise RequestError(f"腾讯近期分时未覆盖 {symbol} 的 {day}，请核对交易日和来源可用日期")
+        raise TencentDateUnavailable(f"腾讯近期分时未覆盖 {symbol} 的 {day}，请核对交易日和来源可用日期")
     if len(matches) != 1:
         raise RequestError(f"腾讯分时重复返回 {symbol} 的 {day}，无法确认哪一份有效")
     return matches[0].get("data")

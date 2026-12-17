@@ -14,6 +14,7 @@ from financedb.dashboard import create_dashboard
 from financedb.dashboard_calendars import PREFIX
 from financedb.dashboard_tracker_backfill import BEIJING, DATASET, FIELDS, KEY, LIVE_KEY
 from financedb.tracker_curves import HISTORY, WORKING
+from financedb.tracker_grid import TUSHARE_SOURCE
 
 
 DAY = "20261217"
@@ -192,6 +193,41 @@ class TrackerBackfillTest(unittest.TestCase):
             updated = self.read(browser)
             self.assertNotIn(DAY, updated["backfilled"])
             self.assertEqual(updated["curves"][DAY]["159919"], SECOND)
+
+    def test_tushare_fills_older_days_and_counts_as_a_manual_repair(self):
+        prior = "20261207"
+        self.pages = [[curve(day=prior, source=TUSHARE_SOURCE), curve(SZ, day=prior, source=TUSHARE_SOURCE)],
+                      [curve(source="tencent_live")]]
+        with self.dashboard() as browser:
+            service = browser.app.state.service
+            service.tracker_curves = Mock()
+            service.tracker_curves.data.return_value = {prior: {"510300": SECOND}}
+            result = self.sync(browser)
+            self.assertNotIn("curveWarning", result)
+            self.assertEqual(result["curves"][prior], {"510300": SECOND, "159919": FIRST})
+            self.assertEqual(result["backfilled"], {prior: ["159919"]})
+            self.assertEqual(result["automatic"], {DAY: ["510300"]})
+            self.assertEqual(result["intraday"]["count"], 1)
+            self.catalog[DATASET]["visible_fields"] = ["ts_code", "trade_date"]
+            denied = self.sync(browser)
+            self.assertNotIn("backfilled", denied)
+            self.assertNotIn("159919", denied["curves"].get(prior, {}))
+            self.assertFalse(service.cache.rows(KEY))
+
+    def test_tushare_rows_cannot_publish_intraday_or_early_close_data(self):
+        self.pages = [[partial(source=TUSHARE_SOURCE),
+                       curve(source=TUSHARE_SOURCE, collected_at="2026-12-17T15:05:00+08:00"),
+                       curve(day="20261216", points=FIRST[:-1], source=TUSHARE_SOURCE),
+                       curve(day="20261213", source=TUSHARE_SOURCE)]]
+        with self.dashboard() as browser:
+            invalid = self.sync(browser, NOW.replace(hour=15, minute=4, second=59))
+            self.assertTrue(invalid["curveWarning"])
+            self.assertFalse(invalid["curves"])
+            self.assertNotIn("intraday", invalid)
+            self.pages = [[curve(source=TUSHARE_SOURCE, collected_at="2026-12-17T15:05:00+08:00")]]
+            closed = self.sync(browser, NOW.replace(hour=15, minute=5))
+            self.assertNotIn("intraday", closed)
+            self.assertEqual(closed["backfilled"], {DAY: ["510300"]})
 
     def test_same_max_date_correction_retries_and_recovered_history(self):
         with self.dashboard() as browser:

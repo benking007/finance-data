@@ -11,7 +11,7 @@ from unittest.mock import patch
 from financedb.business_tables import BusinessFieldError
 from financedb.catalog import load_profiles
 from financedb.storage import Store
-from financedb.tracker_grid import LIVE_SOURCE
+from financedb.tracker_grid import LIVE_SOURCE, TUSHARE_SOURCE
 
 
 DATASET = "etf_tracker_curve"
@@ -84,6 +84,38 @@ class TrackerCurveWriteTest(unittest.TestCase):
         self.store.commit_partition(self.profile, "delayed", {}, [repair])
         row, = self.rows()
         self.assertEqual((row["source"], row["amount_1500"]), ("tencent", "4910"))
+
+    def test_tushare_repairs_only_missing_or_partial_days_in_a_mixed_batch(self):
+        self.apply(close(), close(4810, source="tencent") | {"ts_code": "159919.SZ"},
+                   live(200, code="510310.SH"))
+        batch = [close(5100, source=TUSHARE_SOURCE) | {"ts_code": code, "collected_at": "2026-12-18T10:00:00+08:00"}
+                 for code in ("510300.SH", "159919.SZ", "510310.SH", "510050.SH")]
+        self.store.commit_partition(self.profile, "minutes", {}, batch)
+        self.assertEqual({r["ts_code"]: (r["source"], r["amount_1500"]) for r in self.rows()}, {
+            "510300.SH": (LIVE_SOURCE, "4800"), "159919.SZ": ("tencent", "4810"),
+            "510310.SH": (TUSHARE_SOURCE, "5100"), "510050.SH": (TUSHARE_SOURCE, "5100"),
+        })
+        self.assertEqual(self.apply(*batch), NO_CHANGE)
+
+    def test_tushare_ignores_live_retries_and_accepts_revisions_or_manual_tencent_repair(self):
+        self.apply(close(5000, "15:09", TUSHARE_SOURCE))
+        self.assertEqual(self.apply(live(90, stamp="15:10"), close(5100, "15:11")), NO_CHANGE)
+        self.assertEqual(self.apply(close(4999, "15:08", TUSHARE_SOURCE)), NO_CHANGE)
+        self.assertEqual(self.apply(close(5000, "15:10", TUSHARE_SOURCE)), NO_CHANGE)
+        self.assertEqual(self.apply(close(5200, "15:10", TUSHARE_SOURCE)), {"inserted": 0, "updated": 1})
+        self.assertEqual(self.rows()[0]["amount_1500"], "5200")
+        self.store.commit_partition(self.profile, "repair", {}, [close(5300, "15:12", "tencent")])
+        row, = self.rows()
+        self.assertEqual((row["source"], row["amount_1500"]), ("tencent", "5300"))
+
+    def test_tushare_requires_a_complete_day_and_post_close_timestamp(self):
+        valid = close(source=TUSHARE_SOURCE)
+        for row in (live(125) | {"source": TUSHARE_SOURCE}, valid | {"amount_1500": None},
+                    valid | {"progress": "[1]"}, valid | {"trade_date": "20261218"},
+                    valid | {"trade_date": "20261213"}, valid | {"collected_at": "2026-12-17T07:04:59Z"}):
+            with self.subTest(row=row), self.assertRaises(BusinessFieldError):
+                self.apply(row)
+        self.assertEqual(self.rows(), [])
 
     def test_invalid_observation_cannot_damage_a_valid_curve(self):
         self.apply(close())

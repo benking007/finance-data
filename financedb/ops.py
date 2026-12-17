@@ -177,7 +177,7 @@ def history_backfill_tree(profiles, inventory):
         if profiles[dataset_id].get("manual_backfill_only"):
             request = profiles[dataset_id]["request"]
             item["needs_token"] = needs_tushare_profile(profiles[dataset_id])
-            item["single_day"] = {"after": request["backfill_after"], "codes": len(request["fixed_codes"])}
+            item["tracker_range"] = {"after": request["backfill_after"], "codes": len(request["fixed_codes"])}
         param = backfill_code_param(profiles[dataset_id])
         item["code_list"] = {"param": param} if param else {"reason": backfill_code_list_reason(profiles[dataset_id])}
         return item
@@ -746,8 +746,8 @@ class JobManager:
             raise ValueError("结束日期不能晚于今天")
         if profile.get("manual_backfill_only"):
             after = profile["request"]["backfill_after"]
-            if first != last or first.weekday() >= 5:
-                raise ValueError("日内成交曲线每次只回刷一个交易日，请选择同一天且避开周末")
+            if first.weekday() >= 5 and (last - first).days < 7 - first.weekday():
+                raise ValueError("所选日期均为周末，请选择含交易日的区间")
             if last == today and now.time() < clock_time.fromisoformat(after):
                 raise ValueError(f"当日曲线尚未收齐，请在北京时间 {after} 后回刷")
         try:
@@ -858,6 +858,8 @@ class JobManager:
         work = [key for key in datasets if key not in initialized_datasets]
         if self._shutdown.is_set():
             raise RuntimeError("采集服务正在关闭")
+        if TRACKER_CURVE in work and first != last and not self._token:
+            raise ValueError("区间回刷需要 Tushare Token 和 ETF 历史分钟权限。也可单选一天用腾讯近期分时回刷。")
         needs_tushare = any(needs_tushare_profile(self.profiles[key]) for key in work)
         if work and needs_tushare and not self._token:
             raise ValueError("请先设置 Tushare Token")
@@ -1791,7 +1793,9 @@ class JobManager:
                 final_status, message = "complete", "所有分类均已初始化，本次跳过全库离线。"
                 return
             run.settings = self.settings.active()
-            official_only = not any(needs_tushare_profile(self.profiles[key]) for key in datasets)
+            # A single-day repair can still use Tencent without credentials.
+            official_only = not (TRACKER_CURVE in datasets and token) and not any(
+                needs_tushare_profile(self.profiles[key]) for key in datasets)
             options = {}
             if not self._custom_runner:
                 mode = _worker_mode(job["mode"])
