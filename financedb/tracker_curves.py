@@ -11,14 +11,13 @@ import httpx
 
 from .dashboard_calendars import read_calendars
 from .dashboard_data import UpstreamError
+from .tracker_grid import MINUTES
 
 
 BEIJING = timezone(timedelta(hours=8))
 HISTORY = "tracker:etf_curves_v1"
 WORKING = "tracker:etf_samples_v1"
 KEEP_DAYS = 30
-# 09:35 ... 11:30, 13:05 ... 15:00. Every cell is the day's cumulative turnover.
-MINUTES = (*range(575, 691, 5), *range(785, 901, 5))
 LOGGER = logging.getLogger(__name__)
 
 

@@ -86,7 +86,7 @@ class FullOfflineExclusionTest(unittest.TestCase):
                           if profile.get("full_offline_enabled") is False)
         fund = sorted(key for key, profile in profiles.items() if profile.get("fund_review"))
         self.assertTrue(fund)
-        self.assertEqual(excluded, sorted(["ccass_hold_detail", *fund, "imf_gold_reserves",
+        self.assertEqual(excluded, sorted(["ccass_hold_detail", *fund, "etf_tracker_curve", "imf_gold_reserves",
                                            "us_event_calendar", "fed_official_speeches"]))
 
 

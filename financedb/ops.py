@@ -103,6 +103,8 @@ REALTIME_LEVELS = {"partial": "WARN", "failed": "ERROR", "unavailable": "WARN"}
 
 
 def runnable(profile, mode=None):
+    if profile.get("manual_backfill_only") and mode != "history":
+        return False
     if not profile.get("offline_enabled", True) or (mode == "incremental" and profile.get("archived_source")):
         return False
     strategy = profile.get("request", {}).get("strategy")
@@ -171,6 +173,10 @@ def parse_backfill_codes(profile, values):
 def history_backfill_tree(profiles, inventory):
     def leaf(dataset_id):
         item = {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
+        if profiles[dataset_id].get("manual_backfill_only"):
+            request = profiles[dataset_id]["request"]
+            item["needs_token"] = needs_tushare_profile(profiles[dataset_id])
+            item["single_day"] = {"after": request["backfill_after"], "codes": len(request["fixed_codes"])}
         param = backfill_code_param(profiles[dataset_id])
         item["code_list"] = {"param": param} if param else {"reason": backfill_code_list_reason(profiles[dataset_id])}
         return item
@@ -576,7 +582,8 @@ class JobManager:
         self._token_saved = token is not None
 
     def _selected(self, datasets, mode=None):
-        available = {key for key, profile in self.profiles.items() if runnable(profile, mode)}
+        available = {key for key, profile in self.profiles.items()
+                     if runnable(profile, mode) and not profile.get("manual_backfill_only")}
         if datasets is None:
             defaults = available
             if mode == "sample":
@@ -732,9 +739,16 @@ class JobManager:
             raise ValueError("请选择开始日期和结束日期")
         if first > last:
             raise ValueError("开始日期必须早于或等于结束日期")
-        today = datetime.now(LOCAL_ZONE).date()
+        now = datetime.now(LOCAL_ZONE)
+        today = now.date()
         if last > today:
             raise ValueError("结束日期不能晚于今天")
+        if profile.get("manual_backfill_only"):
+            after = profile["request"]["backfill_after"]
+            if first != last or first.weekday() >= 5:
+                raise ValueError("日内成交曲线每次只回刷一个交易日，请选择同一天且避开周末")
+            if last == today and now.time() < clock_time.fromisoformat(after):
+                raise ValueError(f"当日曲线尚未收齐，请在北京时间 {after} 后回刷")
         try:
             first, last = limit_history_days(profile, today, first, last)
         except CollectionRangeError as exc:

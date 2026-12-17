@@ -30,6 +30,7 @@ const app = {
   historyTree: null,
   historyTreeLoading: false,
   historyTable: null,
+  savedBackfillRange: null,
   historyCoverageRequest: null,
   freshness: null,
   freshnessCheckId: null,
@@ -783,7 +784,8 @@ function jobBlockedReason(state, lane, startBlocked) {
   }
   if (audit?.status === "repairing" || (audit?.status === "stopping" && audit.repair)) return "当前补齐结束后可启动。";
   if (lane === "backfill") {
-    return jobActive(state.history_backfill?.status) ? "当前单表回刷结束后可启动。" : collectionUnavailableReason(state);
+    return jobActive(state.history_backfill?.status) ? "当前单表回刷结束后可启动。"
+      : collectionUnavailableReason(state, app.historyTable?.needs_token !== false);
   }
   if (lane === "dashboard_repair" && jobActive(state.dashboard_check?.status)) return "近期数据检查任务结束后可启动。";
   if (lane === "dashboard_check") {
@@ -1122,6 +1124,18 @@ function appendHistoryLevel(entries, root = false) {
     while (label.nextElementSibling) label.nextElementSibling.remove();
     const selected = select.value === "" ? null : entries[Number(select.value)];
     app.historyTable = selected?.dataset_id || (selected?.group && !selected.children) ? selected : null;
+    const first = element("history-backfill-start");
+    const last = element("history-backfill-end");
+    const codes = element("history-backfill-codes");
+    if (app.historyTable?.single_day && !app.savedBackfillRange) {
+      app.savedBackfillRange = [first.value, last.value, codes.value, codes.placeholder];
+      first.value = beijingDate.format(new Date());
+      codes.placeholder = "留空回刷全部，或指定代码，例如 510300.SH, 159919.SZ";
+      codes.value = "";
+    } else if (!app.historyTable?.single_day && app.savedBackfillRange) {
+      [first.value, last.value, codes.value, codes.placeholder] = app.savedBackfillRange;
+      app.savedBackfillRange = null;
+    }
     if (selected?.children?.length) {
       const whole = {title: `整组回刷（${number.format(selected.children.length)} 张表）`, group: selected.group};
       appendHistoryLevel(selected.group ? [whole, ...selected.children] : selected.children);
@@ -1178,7 +1192,12 @@ function updateBackfillCodeInput() {
     : support?.param ? "" : `${support?.reason || "该表不支持指定代码"}。`;
   input.disabled = Boolean(reason) || Boolean(app.config?.demo);
   const parsed = reason ? {codes: [], error: ""} : parseBackfillCodes(input.value);
-  feedback(hint, reason ? `${reason}不填时回刷整张表。` : parsed.error
+  const note = table?.single_day
+    ? `每次回刷一个交易日，结束日期自动同步。当日请在北京时间 ${table.single_day.after} 后启动。`
+      + (parsed.codes.length ? `仅回刷所填的 ${parsed.codes.length} 只 ETF。` : `代码留空将回刷全部 ${table.single_day.codes} 只 ETF。`)
+      + "只保存 48 个时点齐全的曲线。部分失败时按原日期重试。可回刷日期以腾讯近期分时为准。"
+    : "";
+  feedback(hint, reason ? `${reason}不填时回刷整张表。` : parsed.error || note
     || (parsed.codes.length ? `只回刷 ${number.format(parsed.codes.length)} 个代码（按 ${support.param} 请求），其他代码的分片不受影响；续跑时填同一清单。`
       : `可填 ${support.param}，逗号或换行分隔；不填时回刷整张表。`), Boolean(parsed.error));
   return {...parsed, active: !reason && parsed.codes.length > 0};
@@ -1188,15 +1207,27 @@ function updateHistoryBackfillControls() {
   const codeList = updateBackfillCodeInput();
   const start = element("history-backfill-start");
   const end = element("history-backfill-end");
-  const today = beijingDate.format(new Date());
+  const now = new Date();
+  const today = beijingDate.format(now);
+  const single = app.historyTable?.single_day;
+  end.readOnly = Boolean(single);
+  if (single) end.value = start.value;
   start.max = today;
   end.max = today;
   const dates = start.value && end.value;
   const invalidRange = dates && (start.value > end.value || end.value > today);
+  let timing = "";
+  if (single && dates && !invalidRange) {
+    const weekday = new Date(start.value + "T00:00:00Z").getUTCDay();
+    if (weekday === 0 || weekday === 6) timing = "请选择交易日，周末没有 ETF 成交曲线。";
+    else if (start.value === today && now.getTime() < Date.parse(today + "T" + single.after + ":00+08:00")) {
+      timing = `今日曲线尚未收齐。北京时间 ${single.after} 后可启动回刷。`;
+    }
+  }
   const blocked = app.ops ? jobBlockedReason(app.ops, "backfill") : "";
   const submit = element("history-backfill-submit");
-  submit.disabled = !app.ops || Boolean(blocked || invalidRange || codeList.error) || !app.historyTable || !dates;
-  submit.title = blocked || codeList.error;
+  submit.disabled = !app.ops || Boolean(blocked || timing || invalidRange || codeList.error) || !app.historyTable || !dates;
+  submit.title = blocked || timing || codeList.error;
   const reset = element("date-reset-open");
   const days = dates ? (Date.parse(end.value) - Date.parse(start.value)) / 86400000 + 1 : 0;
   reset.hidden = Boolean(app.config?.demo);
@@ -1207,7 +1238,7 @@ function updateHistoryBackfillControls() {
   const active = jobActive(app.ops?.history_backfill?.status);
   const rangeMessage = start.value > end.value ? "结束日期需晚于或等于开始日期。" : "结束日期不能晚于北京时间今天。";
   element("history-backfill-blocked").textContent = active || !app.historyTree?.length ? ""
-    : invalidRange ? rangeMessage : blocked;
+    : invalidRange ? rangeMessage : timing || blocked;
 }
 
 async function openDateReset() {

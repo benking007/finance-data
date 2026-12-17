@@ -31,11 +31,12 @@
   function detail(item) {
     const x=item;
     const note=x.suspect?'份额待更新':valid(x.subscription)?'估算 '+fmt(x.subscription,2,' 亿',true):'申赎待核';
+    const sample=replay?'':`<small>${x.sampleDays}/20 日${x.filledDays?' · 回刷 '+x.filledDays+' 日':''}</small>`;
     const day=x.compareDate ? '与 '+iso(x.compareDate)+' 的份额比较' : '缺少可比份额';
     return `<tr data-code="${esc(x.code)}">
       <td><b>${esc(x.name)}</b><small>${esc(x.code)} · ${x.group==='core'?'重点':'观察'}</small></td>
       <td>${esc(x.index)}</td><td>${fmt(x.mktcap_yi,1)}</td><td><b>${fmt(x.amount_yi)}</b></td>
-      <td title="20 日均额 ${fmt(x.base,2,' 亿')}">${ratio(x.ratio)}${bar(x.ratio)}</td>
+      <td title="20 日均额 ${fmt(x.base,2,' 亿')}">${ratio(x.ratio)}${bar(x.ratio)}${sample}</td>
       <td class="${tone(x.net)}">${fmt(x.net,2,' 亿',true)}</td>
       <td class="${tone(x.pct)}">${fmt(x.pct,2,'%',true)}</td>
       <td title="${esc(day)}">${fmt(x.shares_yi,1)}<small class="${tone(x.subscription)}">${note}</small></td>
@@ -98,6 +99,21 @@
       kpi('池内加权涨跌',fmt(s.pct,2,'%',true),valid(s.pct)?'按 '+count+' 只 ETF 规模加权':'部分规模或涨跌幅缺失',tone(s.pct));
   }
 
+  function samples() {
+    $('samples').hidden=replay;
+    if (replay) return;
+    const {coverage,items,count,day}=view;
+    const ready=items.filter(i=>i.group==='core' && i.sampleDays===20).length;
+    const latest=coverage[0];
+    const label=latest
+      ? `最近完整曲线 ${iso(latest.day)} · ${latest.count}/${items.length} 只（回刷 ${latest.filled} 只）`
+      : '暂未收到完整曲线';
+    $('sample-title').textContent=`日内样本 · ${ready}/${count} 只重点 ETF 已满 20 日　${label}`;
+    const hint=`仅统计 ${iso(day)} 之前每只 ETF 最近 20 个完整交易日。当天收齐的曲线从下一交易日起参与放量比较。每只 ETF 的样本天数见明细。`;
+    $('sample-days').innerHTML=`<p>${esc(hint)}</p>`+coverage.slice(0,5).map(x=>
+      `<p>${esc(iso(x.day))}　实采 ${x.count-x.filled} 只 · 回刷 ${x.filled} 只${x.missing.length?' · 缺少 '+esc(x.missing.join('、')):''}</p>`).join('');
+  }
+
   function status() {
     const {origin,closed,stale,day,ts,firstTime,baseFile,shapeFile}=view;
     const file=origin==='file', live=origin==='quotes' && !closed && !stale && !quoteIssue && $('auto').checked;
@@ -118,7 +134,11 @@
       if (file) notes.push('当前展示 '+iso(day)+' 参考快照，未取得更新的完整行情。');
       if (origin==='daily') notes.push('本次使用日线收盘数据，无法估算主动净买入。');
       if (baseFile && !file) notes.push('20 日均额使用参考快照中的基准。');
-      if (shapeFile) notes.push('日内曲线样本不足，暂按参考页的成交进度估算。');
+      if (shapeFile) {
+        const n=view.items.filter(i=>i.group==='core' && i.shapeOrigin==='file').length;
+        notes.push(`${n} 只重点 ETF 的日内曲线不足 20 天，暂用参考页的成交进度估算盘中放量倍数。`);
+      }
+      if (payload.curveWarning) notes.push(payload.curveWarning);
       notes.push(...(payload.history?.warnings||[]));
     }
     $('warning').textContent=notes.join(' ');
@@ -135,6 +155,7 @@
     view=build(payload,batch,{replay});
     $('content').hidden=false;
     status();
+    samples();
     summary();
     if (historyChanged) window.renderTrackerCharts($('charts'),chartData(payload,replay));
     table();

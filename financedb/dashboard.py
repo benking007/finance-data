@@ -39,6 +39,7 @@ from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDO
 from .dashboard_market import crowding_calendar, daily_leader, due_dates, market_coverage, verified_crowding
 from .dashboard_metals import build_metals, metal_specs
 from .dashboard_news import MetalNews
+from .dashboard_tracker_backfill import DATASET as TRACKER_CURVE_DATASET, TrackerBackfill
 from .dashboard_valuation import index_valuation, sync_index_samples
 from .dashboard_readings import month_context, paired_spread, portfolio_coverage, reading
 from .public_transport import matches_public_origin, public_authority
@@ -154,6 +155,7 @@ class DashboardService:
         self._flow_lock = Lock()
         self.metal_news = MetalNews(self)
         self.tracker_curves = None
+        self.tracker_backfill = TrackerBackfill(cache, TRACKER_CODES)
         self._tracker_catalog_ok = False
         self._tracker_denied = set()
         self.study_denied = set()
@@ -177,8 +179,11 @@ class DashboardService:
                     self.study_denied.update(studies.INPUTS)
                     self._tracker_catalog_ok = False
                     self._deny_tracker(*TRACKER_DATASETS)
+                elif isinstance(exc, UpstreamError) and exc.status == 422:
+                    self.tracker_backfill.catalog(None)
                 LOGGER.warning("dashboard catalog refresh failed: %s", exc)
                 return False
+            self.tracker_backfill.catalog(self.catalog.get(TRACKER_CURVE_DATASET))
             self._tracker_catalog_ok = True
             self.study_denied = {
                 k for k, info in self.catalog.items() if k in studies.INPUTS and
@@ -231,6 +236,7 @@ class DashboardService:
                 if info and spec.dataset not in self._tracker_denied:
                     self._sync(spec)
             self._publish_tracker()
+            self.tracker_backfill.sync(self.client, self.today(), self.clock())
             return True
         finally:
             self._refresh_lock.release()
@@ -267,6 +273,8 @@ class DashboardService:
         self.payloads = {**self.payloads, "tracker": history}
 
     def _deny_tracker(self, *datasets):
+        if not self._tracker_catalog_ok:
+            self.tracker_backfill.catalog(None)
         denied = set(datasets) - self._tracker_denied
         if not denied:
             return
@@ -1109,7 +1117,8 @@ class DashboardService:
                              for dataset in OFFLINE_DATASETS},
                 "trackerDatasets": {dataset: {"granted": self._granted(dataset) and dataset in self.catalog,
                                               "max_date": self.catalog.get(dataset, {}).get("max_date")}
-                                    for dataset in sorted(TRACKER_DATASETS)},
+                                    for dataset in sorted(TRACKER_DATASETS)} | {
+                                        TRACKER_CURVE_DATASET: self.tracker_backfill.status()},
                 "trackerIntraday": self.tracker_curves is not None,
                 "studyDatasets": {k: {"granted": k in self.catalog and k not in self.study_denied,
                                       "max_date": self.catalog.get(k, {}).get("max_date"),
@@ -1320,8 +1329,9 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     @app.get("/api/tracker")
     def tracker(request: Request):
         service = request.app.state.service
+        sampled = service.tracker_curves.data() if service._tracker_catalog_ok and service.tracker_curves else {}
         return {"reference": TRACKER_REFERENCE, "history": service.payloads.get("tracker", {}),
-                "curves": service.tracker_curves.data() if service._tracker_catalog_ok and service.tracker_curves else {}}
+                **service.tracker_backfill.payload(sampled)}
 
     @app.get("/api/live")
     def live(request: Request):

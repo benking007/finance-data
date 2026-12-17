@@ -11,6 +11,7 @@ from financedb.realtime import realtime_catalog
 
 
 SOURCE_MARKS = {
+    "etf_tracker_curve": "腾讯财经",
     "imf_gold_reserves": "IMF",
     "us_event_calendar": "纽约联储",
     "fed_official_speeches": "美联储",
