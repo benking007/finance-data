@@ -10,7 +10,7 @@ import httpx
 from .dashboard_calendars import read_calendars
 from .dashboard_data import UpstreamError
 from .dashboard_etf_tracker import EXCHANGES
-from .tracker_grid import CLOSE_TIME, LIVE_SOURCE, MINUTES, complete, decode_intraday
+from .tracker_grid import CLOSE_TIME, CURVE_SOURCES, LIVE_SOURCE, MINUTES, complete, decode_intraday
 
 
 DATASET = "etf_tracker_curve"
@@ -23,7 +23,7 @@ LOG = logging.getLogger(__name__)
 
 
 def _curve(row, codes, first, today, calendars, now):
-    if not isinstance(row, dict) or row.get("source") not in ("tencent", LIVE_SOURCE):
+    if not isinstance(row, dict) or row.get("source") not in CURVE_SOURCES:
         return None
     try:
         code = row["ts_code"]
@@ -45,7 +45,8 @@ def _curve(row, codes, first, today, calendars, now):
         else:
             amount = float(row["amount_1500"])
             points = json.loads(row["progress"])
-            if (stamp < datetime.combine(day, CLOSE_TIME, BEIJING) or isinstance(row["amount_1500"], bool)
+            close = datetime.combine(day, CLOSE_TIME, BEIJING)
+            if (stamp < close or now < close.timestamp() or isinstance(row["amount_1500"], bool)
                     or not math.isfinite(amount) or amount <= 0 or not complete(points)):
                 return None
         return day.isoformat(), code, (points, amount, row["source"])

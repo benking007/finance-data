@@ -6,6 +6,8 @@ import math
 
 
 LIVE_SOURCE = "tencent_live"
+TUSHARE_SOURCE = "tushare_etf_mins"
+CURVE_SOURCES = ("tencent", LIVE_SOURCE, TUSHARE_SOURCE)
 CLOSE_TIME = time(15, 5)
 
 # 09:35 through 11:30 and 13:05 through 15:00, excluding the lunch break.

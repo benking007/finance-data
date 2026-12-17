@@ -1127,12 +1127,20 @@ function appendHistoryLevel(entries, root = false) {
     const first = element("history-backfill-start");
     const last = element("history-backfill-end");
     const codes = element("history-backfill-codes");
-    if (app.historyTable?.single_day && !app.savedBackfillRange) {
+    if (app.historyTable?.tracker_range && !app.savedBackfillRange) {
       app.savedBackfillRange = [first.value, last.value, codes.value, codes.placeholder];
-      first.value = beijingDate.format(new Date());
+      const today = Date.parse(beijingDate.format(new Date()));
+      const ago = days => new Date(today - days * 86400000).toISOString().slice(0, 10);
+      if (app.ops?.has_token) {
+        first.value = ago(31);
+        last.value = ago(1);
+      } else {
+        const weekday = new Date(today).getUTCDay();
+        first.value = last.value = ago(weekday === 1 ? 3 : weekday === 0 ? 2 : 1);
+      }
       codes.placeholder = "留空回刷全部，或指定代码，例如 510300.SH, 159919.SZ";
       codes.value = "";
-    } else if (!app.historyTable?.single_day && app.savedBackfillRange) {
+    } else if (!app.historyTable?.tracker_range && app.savedBackfillRange) {
       [first.value, last.value, codes.value, codes.placeholder] = app.savedBackfillRange;
       app.savedBackfillRange = null;
     }
@@ -1192,10 +1200,10 @@ function updateBackfillCodeInput() {
     : support?.param ? "" : `${support?.reason || "该表不支持指定代码"}。`;
   input.disabled = Boolean(reason) || Boolean(app.config?.demo);
   const parsed = reason ? {codes: [], error: ""} : parseBackfillCodes(input.value);
-  const note = table?.single_day
-    ? `每次回刷一个交易日，结束日期自动同步。当日请在北京时间 ${table.single_day.after} 后启动。`
-      + (parsed.codes.length ? `仅回刷所填的 ${parsed.codes.length} 只 ETF。` : `代码留空将回刷全部 ${table.single_day.codes} 只 ETF。`)
-      + "只保存 48 个时点齐全的曲线。部分失败时按原日期重试。可回刷日期以腾讯近期分时为准。"
+  const note = table?.tracker_range
+    ? "区间回刷用 Tushare ETF 历史分钟行情补缺，保留已有完整曲线。单日先查腾讯，日期未覆盖且已配置 Token 时再查 Tushare。"
+      + (parsed.codes.length ? `仅回刷所填的 ${parsed.codes.length} 只 ETF。` : `代码留空将回刷全部 ${table.tracker_range.codes} 只 ETF。`)
+      + `当日请在北京时间 ${table.tracker_range.after} 后回刷。`
     : "";
   feedback(hint, reason ? `${reason}不填时回刷整张表。` : parsed.error || note
     || (parsed.codes.length ? `只回刷 ${number.format(parsed.codes.length)} 个代码（按 ${support.param} 请求），其他代码的分片不受影响；续跑时填同一清单。`
@@ -1209,19 +1217,20 @@ function updateHistoryBackfillControls() {
   const end = element("history-backfill-end");
   const now = new Date();
   const today = beijingDate.format(now);
-  const single = app.historyTable?.single_day;
-  end.readOnly = Boolean(single);
-  if (single) end.value = start.value;
+  const tracker = app.historyTable?.tracker_range;
   start.max = today;
   end.max = today;
   const dates = start.value && end.value;
   const invalidRange = dates && (start.value > end.value || end.value > today);
   let timing = "";
-  if (single && dates && !invalidRange) {
+  if (tracker && dates && !invalidRange) {
     const weekday = new Date(start.value + "T00:00:00Z").getUTCDay();
-    if (weekday === 0 || weekday === 6) timing = "请选择交易日，周末没有 ETF 成交曲线。";
-    else if (start.value === today && now.getTime() < Date.parse(today + "T" + single.after + ":00+08:00")) {
-      timing = `今日曲线尚未收齐。北京时间 ${single.after} 后可启动回刷。`;
+    if ((weekday === 0 || weekday === 6) && Date.parse(end.value) - Date.parse(start.value) < (weekday === 6 ? 2 : 1) * 86400000) {
+      timing = "所选日期均为周末，请选择含交易日的区间。";
+    } else if (end.value === today && now.getTime() < Date.parse(today + "T" + tracker.after + ":00+08:00")) {
+      timing = `今日曲线尚未收齐。请将结束日期改为昨天，或在北京时间 ${tracker.after} 后回刷。`;
+    } else if (start.value !== end.value && !app.ops?.has_token) {
+      timing = "区间回刷需要 Tushare Token 和 ETF 历史分钟权限。也可单选一天用腾讯近期分时回刷。";
     }
   }
   const blocked = app.ops ? jobBlockedReason(app.ops, "backfill") : "";

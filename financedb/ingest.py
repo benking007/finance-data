@@ -959,8 +959,13 @@ def plan_partitions(
     profile = profile_for_mode(profile, mode, codes=codes)
     request = profile["request"]
     strategy = request["strategy"]
-    if profile.get("manual_backfill_only") and (mode != "history" or not start or start != end):
-        raise CollectionRangeError("该表仅支持在单表历史回刷中选择一个交易日")
+    if profile.get("manual_backfill_only"):
+        if mode != "history" or not start or not end or end < start or end > today:
+            raise CollectionRangeError("日内曲线需在单表历史回刷中指定有效的起止日期")
+        from .tracker_history import daily_partitions, trading_days
+        days = profile.get("_curve_days") or trading_days(store, start, end)
+        yield from daily_partitions(request, _codes(store, request, codes, mode, universe), days, report_size)
+        return
     variants = math.prod(len(values) for values in request.get("dimensions", {}).values())
     unfiltered_history = mode == "history" and start is None and end is None and not codes and request.get("history_snapshot")
     if strategy in ("snapshot", "parameter_grid") or unfiltered_history:
@@ -2345,6 +2350,7 @@ class _DatasetPull:
         self._executor = None
         self._workers = 1
         self._network_stopped = Event()
+        self.completed_curves = None
         self._range_verified = None
         self._range_lock = Lock()
         self._gateway_failures = 0
@@ -2462,16 +2468,21 @@ class _DatasetPull:
         if (self.profile["request"].get("save_capped_sample_before_split") and partition.code and partition.start
                 and (partition.expected_keys or partition.expected_rows)):
             expected_code_day = partition.code, partition.start.date()
-        done = self.auditor is None and not self.force_refresh and not self.membership_preview and self._stored(
-            self.store.partition_done, self.meter.dataset_id, partition_id, row_limit=cap,
-            expected_keys=partition.expected_keys, expected_rows=partition.expected_rows, split_scope=split_scope,
-            expected_code_day=expected_code_day,
-        )
+        if self.completed_curves is not None:
+            # Live curves have no job receipt. Verify actual rows once per range.
+            done = (partition.code, partition.start.date()) in self.completed_curves
+        else:
+            done = self.auditor is None and not self.force_refresh and not self.membership_preview and self._stored(
+                self.store.partition_done, self.meter.dataset_id, partition_id, row_limit=cap,
+                expected_keys=partition.expected_keys, expected_rows=partition.expected_rows, split_scope=split_scope,
+                expected_code_day=expected_code_day,
+            )
         if done and self.snapshot_release:
             receipt = self._stored(self.store.completed_partition_receipts, self.meter.dataset_id, [partition_id],
                                    row_limit=cap).get(partition_id)
             done = bool(receipt and datetime.fromisoformat(receipt[1]) >= self.snapshot_release)
-        if done and self.profile["request"].get("require_nonempty") and self.profile.get("code_field"):
+        if (done and self.meter.dataset_id != "etf_tracker_curve"
+                and self.profile["request"].get("require_nonempty") and self.profile.get("code_field")):
             # A restored checkpoint cannot supply a directory whose rows are missing.
             if self.profile["request"].get("strategy") == "date" and partition.start:
                 codes = self._stored(self.store.instrument_values, self.meter.dataset_id,
@@ -3504,6 +3515,19 @@ def run_ingestion(
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):
                     planning_day = history_policy_today
                 selection = (history_selection or {}).get(dataset_id)
+                concurrency = table_fetch_workers(profile, workers, settings)
+                if dataset_id == "etf_tracker_curve" and mode == "history" and start_date and planning_end:
+                    from .tracker_history import CurveHistory, completed_days, trading_days
+                    single = start_date == planning_end
+                    if not single or getattr(client, "tushare", None) is not None:
+                        days = trading_days(store, start_date, planning_end)
+                        profile = {**profile, "_curve_days": days}
+                        if not single:
+                            selected = dataset_codes.get(dataset_id, unique_codes) or request["fixed_codes"]
+                            runner.completed_curves = completed_days(store, profile, start_date, planning_end, selected)
+                        runner.client = CurveHistory(client, profiles["etf_mins"], days,
+                                                     runner.completed_curves or set(), single=single)
+                        concurrency = 1  # One request fills several daily checkpoints.
                 partitions = plan_partitions(
                     store, profile, mode=mode, today=planning_day,
                     start=None if (recent_history and dataset_id in CALENDAR_DATASETS
@@ -3517,7 +3541,7 @@ def run_ingestion(
                     # Date partitions use their start date, including the first day of a month.
                     partitions = [item for item in partitions if (item.start.date(), item.code) in selection]
                     meter.set_planned(len(partitions))
-                planned, _ = runner.pull_all(partitions, table_fetch_workers(profile, workers, settings))
+                planned, _ = runner.pull_all(partitions, concurrency)
                 meter.planned = meter.completed + meter.skipped + meter.failed
                 if meter.failed:
                     meter.status = "partial" if meter.completed or meter.skipped or meter.rows else "failed"
