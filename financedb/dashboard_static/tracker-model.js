@@ -72,11 +72,12 @@
   }
 
   function curveFor(item, curves, days) {
-    const samples = days.map(day=>curves[day]?.[item.code]).filter(s=>s?.length===48).slice(-20);
+    const sessions = days.filter(day=>curves[day]?.[item.code]?.length===grid.length).slice(-20);
+    const samples = sessions.map(day=>curves[day][item.code]);
     if (samples.length===20) return {
-      origin:'rolling',points:grid.map((m,i)=>[m,mean(samples.map(row=>row[i]))]),
+      origin:'rolling',sessions,points:grid.map((m,i)=>[m,mean(samples.map(row=>row[i]))]),
     };
-    return {origin:'file',points:item.shape.map(([hhmm,p])=>[time(hhmm),p])};
+    return {origin:'file',sessions,points:item.shape.map(([hhmm,p])=>[time(hhmm),p])};
   }
 
   function groupStats(core) {
@@ -156,12 +157,20 @@
       return {code,tcode:item.tcode,name:item.name,index:item.index,group:item.group,holding:item.huijin_yi,
         amount_yi:row.amount_yi,mktcap_yi:row.mktcap_yi,pct:row.pct,shares_yi:row.shares_yi,ts:row.ts,
         hist,base:base.value,baseOrigin:base.origin,shapeOrigin:shape.origin,adjusted,ratio,net:netBuy(row),
+        sampleDays:shape.sessions.length,
+        filledDays:shape.sessions.filter(d=>payload.backfilled?.[d]?.includes(code)).length,
         subscription,compareDate:origin==='file'?r.prev_share_date:prior,tail,normalTail};
     });
     changes(items);
     const watched = items.filter(i=>i.group==='core');
     const stats=groupStats(watched);
-    return {items,stats,day,ts,closed,stale,origin,replay,
+    const coverage=Object.keys(curves).sort().reverse().map(d=>{
+      const completed=items.filter(i=>curves[d]?.[i.code]?.length===grid.length);
+      const filled=completed.filter(i=>payload.backfilled?.[d]?.includes(i.code)).length;
+      const missing=items.filter(i=>!completed.includes(i)).map(i=>i.code);
+      return {day:d,count:completed.length,filled,missing};
+    }).filter(x=>x.count>0);
+    return {items,stats,day,ts,closed,stale,origin,replay,coverage,
       signal:signals(stats), count:watched.length, firstTime:useQuotes?times[0]:ts,
       baseFile:watched.some(i=>i.baseOrigin==='file'), shapeFile:!closed && watched.some(i=>i.shapeOrigin==='file'),
       missing:useQuotes?items.filter(i=>!i.ts).length:codes.length-times.length};

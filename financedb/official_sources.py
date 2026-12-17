@@ -81,6 +81,7 @@ SEC_NOTICE = (
 )
 
 STUDY_ADAPTERS = {
+    "etf_tracker_curve": "official_tracker_curve",
     "imf_gold_reserves": "official_gold_reserves",
     "us_event_calendar": "official_us_calendar",
     "fed_official_speeches": "official_fed_speeches",
@@ -1714,6 +1715,11 @@ class OfficialClient:
         start, end = _window(profile, params)
         if api_name in STUDY_ADAPTERS:
             adapter = import_module("." + STUDY_ADAPTERS[api_name], __package__)
+            if api_name == "etf_tracker_curve":
+                code = params.get("ts_code")
+                if code not in profile["request"]["fixed_codes"]:
+                    raise IngestError("请从跟踪器名单中选择 ETF 代码")
+                return adapter.fetch(self, dataset_id, code, start, end, cancelled)
             if api_name == "fed_official_speeches" and profile.get("_rss_only"):
                 return adapter.fetch(self, dataset_id, start, end, cancelled, rss_only=True)
             return adapter.fetch(self, dataset_id, start, end, cancelled)

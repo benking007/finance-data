@@ -3896,6 +3896,100 @@
       },
       "date_field": "speech_date",
       "history_start": "2025-01-01"
+    },
+    {
+      "id": "etf_tracker_curve",
+      "title": "汪汪队 ETF 日内成交曲线",
+      "category": "官方公开数据",
+      "provider": "official",
+      "source_url": "https://gu.qq.com/sh510300",
+      "doc_url": "https://gu.qq.com/sh510300",
+      "description": "跟踪器固定名单的日内成交进度。仅在单表历史回刷中按交易日重建。使用腾讯财经近期分时的累计成交额，除以同只基金当日 15:00 的累计成交额。只保留完整的 48 点曲线及其来源，不插值，不推断交易者身份。当日须在北京时间 15:05 后回刷。可回刷日期以来源实际返回为准。",
+      "api_name": "etf_tracker_curve",
+      "mode": "history",
+      "offline_enabled": true,
+      "full_offline_enabled": false,
+      "manual_backfill_only": true,
+      "key": [
+        "ts_code",
+        "trade_date"
+      ],
+      "fields": [
+        "ts_code",
+        "trade_date",
+        "progress",
+        "amount_1500",
+        "source",
+        "collected_at"
+      ],
+      "field_info": {
+        "ts_code": {
+          "type": "str",
+          "default": true,
+          "description": "跟踪器内的 ETF 代码（含交易所后缀）"
+        },
+        "trade_date": {
+          "type": "str",
+          "default": true,
+          "description": "交易日期（北京时间 YYYYMMDD）"
+        },
+        "progress": {
+          "type": "str",
+          "default": true,
+          "description": "48 个累计成交额比例的 JSON 数组。09:35 至 11:30、13:05 至 15:00，每 5 分钟一个点，末值为 1"
+        },
+        "amount_1500": {
+          "type": "float",
+          "default": true,
+          "description": "15:00 累计成交额（元），不含盘后成交"
+        },
+        "source": {
+          "type": "str",
+          "default": true,
+          "description": "分时来源（tencent）"
+        },
+        "collected_at": {
+          "type": "str",
+          "default": true,
+          "description": "回刷采集时间（带时区）"
+        }
+      },
+      "request": {
+        "strategy": "code_window",
+        "code_param": "ts_code",
+        "fixed_codes": [
+          "510300.SH",
+          "510310.SH",
+          "510050.SH",
+          "510330.SH",
+          "159919.SZ",
+          "512100.SH",
+          "588080.SH",
+          "159915.SZ",
+          "510500.SH",
+          "159845.SZ",
+          "560010.SH",
+          "510180.SH",
+          "159629.SZ",
+          "510230.SH",
+          "159922.SZ",
+          "512500.SH",
+          "515800.SH",
+          "159952.SZ",
+          "588050.SH",
+          "159901.SZ",
+          "588000.SH",
+          "512050.SH",
+          "159338.SZ",
+          "159339.SZ"
+        ],
+        "window_days": 1,
+        "date_format": "%Y-%m-%d",
+        "require_nonempty": true,
+        "backfill_after": "15:05"
+      },
+      "date_field": "trade_date",
+      "code_field": "ts_code"
     }
   ]
 }

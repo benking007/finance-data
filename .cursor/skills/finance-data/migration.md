@@ -6,6 +6,8 @@ fin-data 在 ai-agent-platform。本库不在运行时依赖它。
 
 全球黄金储备、美国经济事件日历和美联储发言通过运营工作台采集，不导入 fin-data 历史或附件快照。中国外汇局储备继续读取既有 `gold_reserves`。
 
+汪汪队日内曲线 `etf_tracker_curve` 仅在运营工作台按交易日重建。无需迁移 fin-data 分钟线，也不把参考快照写入业务表。
+
 ## 一次性导入
 
 先把 fin-data 的四张表导出成一个本机 SQLite 文件，表名保持：

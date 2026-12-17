@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from urllib.parse import quote
 
 from .catalog import is_tushare_link
@@ -219,6 +220,12 @@ _OFFICIAL_SAMPLES = {
             "ts_code": "OIL", "name": "ICE布伦特原油连续", "trade_date": "2024-01-02", "open": "77.04",
             "high": "79", "low": "75.72", "close": "75.89", "vol": "2000", "source": "新浪财经",
         },
+    },
+    "etf_tracker_curve": {
+        "query": {"code": "510300.SH", "start": "2026-12-16", "end": "2026-12-16"},
+        "row": {"ts_code": "510300.SH", "trade_date": "20261216",
+                "progress": json.dumps([round(i / 48, 7) for i in range(1, 49)], separators=(",", ":")),
+                "amount_1500": 120000000.0, "source": "tencent", "collected_at": "2026-12-16T15:10:00+08:00"},
     },
     "imf_gold_reserves": {
         "query": {"code": "CHN", "start": "2026-10-01", "end": "2026-10-31"},

@@ -959,6 +959,8 @@ def plan_partitions(
     profile = profile_for_mode(profile, mode, codes=codes)
     request = profile["request"]
     strategy = request["strategy"]
+    if profile.get("manual_backfill_only") and (mode != "history" or not start or start != end):
+        raise CollectionRangeError("该表仅支持在单表历史回刷中选择一个交易日")
     variants = math.prod(len(values) for values in request.get("dimensions", {}).values())
     unfiltered_history = mode == "history" and start is None and end is None and not codes and request.get("history_snapshot")
     if strategy in ("snapshot", "parameter_grid") or unfiltered_history:

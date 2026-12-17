@@ -296,6 +296,8 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 浏览器盘中每 20 秒读一次腾讯固定名单，按完整重点批次更新。看板 `/api/tracker` 只返回参考数据和公开 API 的本地缓存。上线核对 `trackerDatasets`、`trackerIntraday` 和各代码最新日期。日内采样 `FINANCEDB_TRACKER_INTRADAY=1` 默认关闭，开启前核对 `rt_etf_k` 发布状态与额度。基准缺少 20 个有效交易日时不推断放量，缺内外盘时不判断方向。
 
+日内曲线漏采按 README「漏采当天的处理」在工作台单表回刷 `etf_tracker_curve`。北京时间 15:05 后才可补当天，逐日、逐只校验，分母固定取 15:00，盘后成交不计入。有完整实采时优先保留，不混用两套时点。名单变更须同步核对 `fixed_codes`。普通 ETF 日线无法恢复分时，这个入口也不恢复全市场分钟线采集。
+
 更换主指标、排名依据或历史分位算法时，先读下文「主指标切换与历史回刷」。把代码部署和用户看到新口径的时间分开安排。
 
 用户 2026-12-11 定的第一阶段：照 hangqing.r9aihub.com 的版式做一个公开行情看板，不用 R9 品牌、不做名人观点；只用本库已有数据，缺数据的模块显示占位；受限实时表可以公开展示；部署成金融数据库体系下单独的子站点。评估报告在 Project 存储 `docs/hangqing-dashboard-assessment.md`。阶段 C（用户 2026-12-12 定）按类分 PR 补派生表和新采集，派生计算和采集都做成工作台任务；已接入的是等权 PE（`index_ew_pe`）、成交额集中度（`a_turnover_concentration`）、AAA 中票曲线（`cn_credit_curve` 的 `mtn_aaa`）、回购定盘利率（`cn_repo_fixing`，看板用 FDR007 代替 DR007，原因见 [datasets.md](datasets.md)「行情看板加的官方表」）、原油和比特币（日线 `global_asset_daily`，实时 `rt_global_quote`）、盘中板块资金流（`rt_sector_flow`）、资讯（`sina_flash_news`），阶段 C 已全部接入。

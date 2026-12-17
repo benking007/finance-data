@@ -158,7 +158,7 @@ class OfficialSourceTest(unittest.TestCase):
         self.assertEqual(snapshot["offline_excluded_count"], 19)
         self.assertEqual(len(snapshot["categories"]), 15)
         official = [self.profiles[name] for name in OFFICIAL_DATASET_IDS]
-        self.assertEqual(len(official), 49)
+        self.assertEqual(len(official), 50)
         for profile in official:
             self.assertEqual(profile["provider"], "official")
             self.assertEqual(profile["category"], "官方公开数据")
@@ -167,13 +167,14 @@ class OfficialSourceTest(unittest.TestCase):
                 self.assertFalse(runnable(profile, "incremental"))
                 continue
             self.assertTrue(runnable(profile, "history"))
-            self.assertTrue(runnable(profile, "incremental"))
+            manual_curve = profile["id"] == "etf_tracker_curve"
+            self.assertEqual(runnable(profile, "incremental"), not manual_curve)
             self.assertIn(profile["id"], self.profiles)
             today = date(2026, 12, 12)
             start = max(date(2024, 1, 2), date.fromisoformat(profile.get("history_start", "2024-01-02")),
                         today - timedelta(days=profile["request"].get("history_lookback_days", 10000)))
             first = next(plan_partitions(Store(self.url), profile, mode="history", today=today,
-                                         start=start, end=start + timedelta(days=1)))
+                                         start=start, end=start if manual_curve else start + timedelta(days=1)))
             self.assertIsNotNone(first.params)
         notices = {
             "nyfed_reference_rate": NYFED_NOTICE,

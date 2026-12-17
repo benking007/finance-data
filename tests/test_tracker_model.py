@@ -232,6 +232,23 @@ near(back.items[0].subscription,0);
 near(back.items[6].subscription,2);
 """)
 
+    def test_backfill_counts_whole_days_and_never_uses_today_for_the_baseline(self):
+        self.run_js(r"""
+const shape=Array.from({length:48},(_,i)=>(i+1)/48);
+const curves={[yesterday]:{[a]:shape,[w]:shape},[day]:{[a]:shape,[b]:shape}};
+const backfilled={[yesterday]:[a],[day]:[a,b]};
+const first=m.build({...payload,curves,backfilled},quotes(),noon);
+assert.deepEqual(first.coverage,[
+  {day,count:2,filled:2,missing:[w]},
+  {day:yesterday,count:2,filled:1,missing:[b]},
+]);
+assert.deepEqual(first.items.map(row=>[row.sampleDays,row.filledDays]),[[1,1],[0,0],[1,0]]);
+assert.equal(first.shapeFile,true);
+const later=m.build({...payload,curves,backfilled},quotes('113000',next),{now:at('11:30:01',next)});
+assert.deepEqual(later.items.map(row=>[row.sampleDays,row.filledDays]),[[2,2],[1,1],[1,0]]);
+assert.deepEqual(m.build({...payload,curves,backfilled},null,{replay:true}).coverage,[]);
+""")
+
     def test_independent_last_twenty_complete_intraday_curves(self):
         self.run_js(r"""
 // 11:30 is grid point 24. Different instruments may miss different sessions.
