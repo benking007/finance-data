@@ -73,6 +73,7 @@
 .tk-bar.mid i { background: #fe891f; }
 .tk-bar.hot i { background: var(--tk-red); }
 .tk-notes p { margin: 6px 0 0; }
+#tk-sample-title span { display: inline-block; max-width: 100%; }
 .tk-notes summary { font-size: 14px; font-weight: 600; color: #42464f; cursor: pointer; }
 #tk-method { scroll-margin-top: 125px; }
 @media (max-width: 900px) {

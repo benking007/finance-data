@@ -3904,7 +3904,7 @@
       "provider": "official",
       "source_url": "https://gu.qq.com/sh510300",
       "doc_url": "https://gu.qq.com/sh510300",
-      "description": "跟踪器固定名单的日内成交进度。仅在单表历史回刷中按交易日重建。使用腾讯财经近期分时的累计成交额，除以同只基金当日 15:00 的累计成交额。只保留完整的 48 点曲线及其来源，不插值，不推断交易者身份。当日须在北京时间 15:05 后回刷。可回刷日期以来源实际返回为准。",
+      "description": "跟踪器固定名单的腾讯财经日内分时。开启实时同步后，每 5 分钟记录从开盘至该时点的累计成交额。北京时间 15:05 起，收齐 48 个时点后按 15:00 累计成交额计算比例。当日手动回刷也从 15:05 开始，历史可选日期受来源限制。",
       "api_name": "etf_tracker_curve",
       "mode": "history",
       "offline_enabled": true,
@@ -3936,22 +3936,22 @@
         "progress": {
           "type": "str",
           "default": true,
-          "description": "48 个累计成交额比例的 JSON 数组。09:35 至 11:30、13:05 至 15:00，每 5 分钟一个点，末值为 1"
+          "description": "JSON 字符串。盘中为含 amounts_yuan 数组的对象，存各时点累计成交额（元）。收盘核对后为 48 个比例的数组，末值为 1。09:35 至 11:30、13:05 至 15:00 每 5 分钟一个点"
         },
         "amount_1500": {
           "type": "float",
           "default": true,
-          "description": "15:00 累计成交额（元），不含盘后成交"
+          "description": "盘中为空，收齐后为 15:00 累计成交额（元），不含盘后成交"
         },
         "source": {
           "type": "str",
           "default": true,
-          "description": "分时来源（tencent）"
+          "description": "腾讯财经分时。自动同步为 tencent_live，手动回刷为 tencent"
         },
         "collected_at": {
           "type": "str",
           "default": true,
-          "description": "回刷采集时间（带时区）"
+          "description": "采集时间（带时区）"
         }
       },
       "request": {

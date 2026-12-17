@@ -34,6 +34,7 @@ from .realtime_precious import precious_enabled, precious_open, update_precious
 from .realtime_sector_flow import sector_flow_enabled, sector_flow_open, update_sector_flow
 from .realtime_sina import global_quote_enabled, update_global_quote
 from .realtime_tencent import global_index_open, tencent_enabled, update_global_index
+from .realtime_tracker_curve import DATASET as TRACKER_CURVE, TrackerCurveSync, target_slots, tracker_enabled
 from .realtime_sessions import active_cash_dataset, realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target, table_target_key
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
@@ -2715,6 +2716,7 @@ class JobManager:
         WORKBENCH_JOB.set(True)
         initialized_store = None
         participation = Participation()
+        tracker = TrackerCurveSync(self.profiles[TRACKER_CURVE])
         calendar_window = None
         calendar_attempts = {}
         while not self._shutdown.is_set():
@@ -2736,10 +2738,17 @@ class JobManager:
             def cancelled():
                 return self._shutdown.is_set() or self._realtime_generation != generation
 
+            def schedule(now):
+                scopes, missing = (None, ()) if manual else realtime_schedule(store, now)
+                slots = tracker.due(store, now, generation, manual, scopes)
+                if slots is None and not manual and "trade_cal" not in missing:
+                    missing = (*missing, "trade_cal")
+                return scopes, missing, slots
+
             client = None
             try:
                 now = datetime.now(LOCAL_ZONE)
-                scopes, missing_calendars = (None, ()) if manual else realtime_schedule(store, now)
+                scopes, missing_calendars, curve_slots = schedule(now)
                 window = (generation, now.date())
                 if calendar_window != window:
                     calendar_window = window
@@ -2759,7 +2768,7 @@ class JobManager:
                                                message=f"实时循环同步交易日历失败（{', '.join(calendars)}）："
                                                        f"{type(exc).__name__}: {exc}")
                     now = datetime.now(LOCAL_ZONE)
-                    scopes, missing_calendars = realtime_schedule(store, now)
+                    scopes, missing_calendars, curve_slots = schedule(now)
                 precious = precious_enabled() and precious_open(now)
                 global_indexes = tencent_enabled() and global_index_open(now)
                 global_quotes = global_quote_enabled()
@@ -2774,14 +2783,15 @@ class JobManager:
                     if manual and cycle != self._realtime_state["run_id"]:
                         cycle = self._realtime_state["run_id"]
                         ops_log.enter(log=self.ops_log, run_id=cycle, trigger="manual", source=None)
-                    if manual or scopes or precious or global_indexes or global_quotes or sector_flow:
+                    active = manual or scopes or precious or global_indexes or global_quotes or sector_flow or curve_slots
+                    if active:
                         self._realtime_state.update(status="running", started_at=timestamp(),
                                                     trigger="manual" if manual else "automatic", message=None, run_id=cycle)
                     elif missing_calendars:
                         self._realtime_state.update(status="calendar_unavailable", message="交易日历待同步，可手动刷新。")
                     else:
                         self._realtime_state.update(status="closed", message="当前为休市时段，可手动刷新。")
-                if not (manual or scopes or precious or global_indexes or global_quotes or sector_flow):
+                if not active:
                     continue
                 if initialized_store is not store:
                     initialize_realtime(store)
@@ -2805,16 +2815,31 @@ class JobManager:
                     reports.append(update_global_quote(store))
                 if (sector_flow or (manual and sector_flow_enabled())) and not cancelled():
                     reports.append(update_sector_flow(store))
-                committed = any(item.get("rows", 0) for item in reports)
+                # Use the time after quote collection. A new five-minute point may now be final.
+                if tracker_enabled() and not cancelled():
+                    sampled_at = datetime.now(LOCAL_ZONE)
+                    if (sampled_at.date() != now.date() or target_slots(sampled_at) != target_slots(now)
+                            or (manual and not curve_slots)):
+                        curve_slots = tracker.due(store, sampled_at, generation, manual)
+                    if curve_slots:
+                        reports.append(tracker.update(store, sampled_at, generation, curve_slots, cancelled, manual))
+                    elif curve_slots is None and (manual or "trade_cal" in calendars):
+                        reports.append({"id": TRACKER_CURVE, "title": tracker.profile["title"], "rows": 0,
+                                        "status": "calendar_unavailable", "message": "交易日历待同步，已保留原曲线。"})
+                # An unchanged ETF curve can be verified successfully without any new writes.
+                has_data = any(item.get("rows") or (item["id"] == TRACKER_CURVE and item["status"] == "complete")
+                               for item in reports)
                 outcomes = {item["status"] for item in reports}
-                if outcomes == {"closed"}:
+                if outcomes == {"calendar_unavailable"}:
+                    status = "calendar_unavailable"
+                elif outcomes == {"closed"}:
                     status = "closed"
                 elif outcomes == {"quota_wait"}:
                     status = "quota_wait"
                 elif outcomes and outcomes <= {"complete", "empty", "closed", "quota_wait"}:
-                    status = "complete" if committed else "empty"
+                    status = "complete" if has_data else "empty"
                 else:
-                    status = "partial" if committed else "failed"
+                    status = "partial" if has_data else "failed"
                 with self._lock:
                     if not cancelled():
                         finished_at = timestamp()
@@ -2823,6 +2848,8 @@ class JobManager:
                             if item.get("status") == "complete":
                                 completed[item["id"]] = finished_at
                             item["last_complete_at"] = completed.get(item["id"])
+                            if item["id"] == TRACKER_CURVE:
+                                self._realtime_state["tracker_curve"] = item
                         self._realtime_state.update(status=status, datasets=reports, finished_at=finished_at,
                                                     run_id=cycle)
                 self._log_realtime_cycle(cycle, "manual" if manual else "automatic", status, reports,
@@ -3101,6 +3128,7 @@ class JobManager:
                 "data_audit": self._audit_state(), "code_migrations": self._migration_views(),
                 "realtime": deepcopy(self._realtime_state) | {"interval_seconds": REALTIME_INTERVAL,
                                                             "sector_flow_enabled": sector_flow_enabled(),
+                                                            "tracker_curve_enabled": tracker_enabled(),
                                                             "sw_participation_enabled": participation_enabled()}}
 
     def _full_state(self, now, jobs, active_jobs):

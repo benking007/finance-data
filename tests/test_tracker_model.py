@@ -239,14 +239,36 @@ const curves={[yesterday]:{[a]:shape,[w]:shape},[day]:{[a]:shape,[b]:shape}};
 const backfilled={[yesterday]:[a],[day]:[a,b]};
 const first=m.build({...payload,curves,backfilled},quotes(),noon);
 assert.deepEqual(first.coverage,[
-  {day,count:2,filled:2,missing:[w]},
-  {day:yesterday,count:2,filled:1,missing:[b]},
+  {day,count:2,automatic:0,filled:2,missing:[w]},
+  {day:yesterday,count:2,automatic:0,filled:1,missing:[b]},
 ]);
 assert.deepEqual(first.items.map(row=>[row.sampleDays,row.filledDays]),[[1,1],[0,0],[1,0]]);
 assert.equal(first.shapeFile,true);
 const later=m.build({...payload,curves,backfilled},quotes('113000',next),{now:at('11:30:01',next)});
 assert.deepEqual(later.items.map(row=>[row.sampleDays,row.filledDays]),[[2,2],[1,1],[1,0]]);
 assert.deepEqual(m.build({...payload,curves,backfilled},null,{replay:true}).coverage,[]);
+""")
+
+    def test_live_coverage_is_separate_from_quotes_and_historical_samples(self):
+        self.run_js(r"""
+const intraday={day,through:'11:30',slots:24,count:2,total:3,closed:false,stale:false};
+const data={...payload,intraday};
+const current=m.build(data,quotes(),noon), baseline=m.build(payload,quotes(),noon);
+assert.deepEqual(current.intraday,intraday);
+assert.deepEqual(current.stats,baseline.stats);
+assert.deepEqual(current.signal,baseline.signal);
+assert.deepEqual(current.items,baseline.items);
+assert.deepEqual(current.coverage,[]);
+assert.equal(m.build(data,quotes(),{...noon,replay:true}).intraday,null);
+assert.equal(m.build(data,quotes(),{now:at('11:29:00')}).intraday,null);
+assert.equal(m.build(data,quotes(),{now:at('13:20:00')}).intraday.stale,true);
+assert.equal(m.build(data,quotes(),{now:at('09:30:00',next)}).intraday,null);
+const complete=Array(48).fill(1);
+const curves={[day]:{[a]:complete,[b]:complete,[w]:complete}};
+const full={...payload,curves,automatic:{[day]:[a]},backfilled:{[day]:[b]}};
+const later=m.build(full,quotes('113000',next),{now:at('11:30:01',next)});
+assert.deepEqual(later.coverage,[{day,count:3,automatic:1,filled:1,missing:[]}]);
+assert.deepEqual(later.items.map(x=>[x.sampleDays,x.automaticDays,x.filledDays]),[[1,1,0],[1,0,1],[1,0,0]]);
 """)
 
     def test_independent_last_twenty_complete_intraday_curves(self):
