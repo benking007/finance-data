@@ -230,6 +230,11 @@ class TrackerEndpointTest(unittest.TestCase):
         with self.browser() as browser:
             page = browser.get("/")
             self.assertIn('data-view="tracker"', page.text)
+            for name in ("badge", "time", "charts", "rows", "auto", "refresh"):
+                self.assertIn(f'id="tk-{name}"', page.text)
+            for name in ("samples", "sample-title", "sample-days", "replay"):
+                self.assertNotIn(f'id="tk-{name}"', page.text)
+            self.assertNotIn("回看参考快照", page.text)
             self.assertIn("script-src 'self'", page.headers["Content-Security-Policy"])
             for name in ("tracker.css", "tracker-charts.css", "tracker-model.js", "tracker-quotes.js",
                          "tracker-charts.js", "tracker.js"):

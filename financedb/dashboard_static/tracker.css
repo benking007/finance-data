@@ -6,7 +6,7 @@
   color: #24262c;
   font-variant-numeric: tabular-nums;
 }
-.tk-header, .tk-status > div, .tk-tools, .tk-tools label, .tk-main {
+.tk-header, .tk-tools, .tk-tools label, .tk-main {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -16,13 +16,12 @@
 .tk-header h2::before { content: ""; width: 5px; height: 21px; background: var(--tk-red); border-radius: 4px; }
 .tk-header p { margin: 5px 0 0; color: var(--tk-mute); font-size: 13px; }
 .tk-status { font-size: 12px; text-align: right; color: var(--tk-mute); }
-.tk-status > div { justify-content: flex-end; flex-wrap: wrap; }
 #tk-time { display: block; margin-top: 6px; }
 #tk-badge { border-radius: 18px; background: #e9ebef; padding: 5px 10px; color: #535a68; display: inline-flex; gap: 6px; align-items: center; }
 #tk-badge::before { content: ""; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
 #tk-badge[data-live="true"] { background: #e0f4e9; color: #098652; }
-#tk-replay, #tk-explain { color: #116ac8; border: 0; background: none; padding: 3px 0; font: inherit; cursor: pointer; }
-#tk-replay:hover, #tk-explain:hover { text-decoration: underline; }
+#tk-explain { color: #116ac8; border: 0; background: none; padding: 3px 0; font: inherit; cursor: pointer; }
+#tk-explain:hover { text-decoration: underline; }
 #tk-content, .tk-kpis { display: grid; gap: var(--gap); grid-template-columns: minmax(0,1fr); }
 .tk-card { padding: 16px; background: white; border-radius: 16px; border: 1px solid #efeff2; min-width: 0; }
 .tk-verdict { --tone: #858a95; border-left: 4px solid var(--tone); padding: 16px 20px 12px; }
@@ -73,7 +72,6 @@
 .tk-bar.mid i { background: #fe891f; }
 .tk-bar.hot i { background: var(--tk-red); }
 .tk-notes p { margin: 6px 0 0; }
-#tk-sample-title span { display: inline-block; max-width: 100%; }
 .tk-notes summary { font-size: 14px; font-weight: 600; color: #42464f; cursor: pointer; }
 #tk-method { scroll-margin-top: 125px; }
 @media (max-width: 900px) {
@@ -84,7 +82,6 @@
 @media (max-width: 680px) {
   #view-tracker { --gap: 10px; }
   .tk-status { width: 100%; text-align: left; }
-  .tk-status > div { justify-content: space-between; }
   .tk-header h2 { font-size: 19px; }
   .tk-header p { font-size: 12px; line-height: 1.6; }
   .tk-verdict, .tk-detail, .tk-kpis .tk-card { padding: 12px; }
