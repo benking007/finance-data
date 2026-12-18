@@ -12,7 +12,7 @@
   const ratio = v => fmt(v,2,'×');
   const bar = v => valid(v) ? `<span class="tk-bar ${v>=1.8?'hot':v>=1.3?'mid':''}"><i style="width:${Math.max(0,Math.min(100,v*50))}%"></i></span>` : '';
   const dateBadge = document.getElementById('tracker-date');
-  let visible=false, replay=false, payload=null, feed=null, batch=null, view=null;
+  let visible=false, payload=null, feed=null, batch=null, view=null;
   let historyRequest=null, timer=null, historyIssue='', quoteIssue='', previous=null;
 
   function spark(hist) {
@@ -34,7 +34,7 @@
     const days=[`${x.sampleDays}/20 日`];
     if (x.automaticDays) days.push(`自动 ${x.automaticDays} 日`);
     if (x.filledDays) days.push(`回刷 ${x.filledDays} 日`);
-    const sample=replay?'':`<small>${days.join(' · ')}</small>`;
+    const sample=`<small>${days.join(' · ')}</small>`;
     const day=x.compareDate ? '与 '+iso(x.compareDate)+' 的份额比较' : '缺少可比份额';
     return `<tr data-code="${esc(x.code)}">
       <td><b>${esc(x.name)}</b><small>${esc(x.code)} · ${x.group==='core'?'重点':'观察'}</small></td>
@@ -68,7 +68,7 @@
     $('total').innerHTML=`<tr><td>重点合计 · ${view.count} 只</td><td></td><td></td><td>${fmt(s.amount)}</td>
       <td>${ratio(s.ratio)}</td><td class="${tone(s.net)}">${fmt(s.net,2,' 亿',true)}</td>
       <td class="${tone(s.pct)}">${fmt(s.pct,2,'%',true)}</td><td colspan="3">合计不随筛选变化</td></tr>`;
-    $('meta').textContent=`显示 ${rows.length}/${view.items.length} 只 · ${replay?'参考快照':$('auto').checked?'盘中每 20 秒刷新':'已暂停自动刷新'}`;
+    $('meta').textContent=`显示 ${rows.length}/${view.items.length} 只 · ${$('auto').checked?'盘中每 20 秒刷新':'已暂停自动刷新'}`;
   }
 
   function summary() {
@@ -102,25 +102,6 @@
       kpi('池内加权涨跌',fmt(s.pct,2,'%',true),valid(s.pct)?'按 '+count+' 只 ETF 规模加权':'部分规模或涨跌幅缺失',tone(s.pct));
   }
 
-  function samples() {
-    $('samples').hidden=replay;
-    if (replay) return;
-    const {coverage,items,count,day,intraday}=view;
-    const ready=items.filter(i=>i.group==='core' && i.sampleDays===20).length;
-    const latest=coverage[0];
-    const label=latest
-      ? `最近完整曲线 ${iso(latest.day)} · ${latest.count}/${items.length} 只`
-      : '暂未收到完整曲线';
-    const progress=intraday
-      ? `自动采集至 ${iso(intraday.day)} ${intraday.through} · ${intraday.count}/${intraday.total} 只${intraday.stale?' · 更新延迟':''}`
-      : label;
-    $('sample-title').innerHTML=`日内样本 · ${ready}/${count} 只重点 ETF 已满 20 日　<span>${esc(progress)}</span>`;
-    const hint=`仅统计 ${iso(day)} 之前每只 ETF 最近 20 个完整交易日。当天收齐的曲线从下一交易日起参与放量比较。每只 ETF 的样本天数见明细。`;
-    $('sample-days').innerHTML=(intraday?`<p>${esc(label)}。自动采集只统计已采到上述时点的 ETF。</p>`:'')+
-      `<p>${esc(hint)}</p>`+coverage.slice(0,5).map(x=>
-      `<p>${esc(iso(x.day))}　实采 ${x.count-x.filled-x.automatic} 只 · 自动采集 ${x.automatic} 只 · 手动回刷 ${x.filled} 只${x.missing.length?' · 缺少 '+esc(x.missing.join('、')):''}</p>`).join('');
-  }
-
   function status() {
     const {origin,closed,stale,day,ts,firstTime,baseFile,shapeFile}=view;
     const file=origin==='file', live=origin==='quotes' && !closed && !stale && !quoteIssue && $('auto').checked;
@@ -134,42 +115,34 @@
       ? '² 快照沿用原页估算的申赎金额，比较基准为 '+iso(payload.reference.prev_share_date)+' 的份额。份额图与成交额走势分别标明截止日期。'
       : '² 以相邻交易日的份额差乘当日价格估算申赎金额。若同一市场多数份额疑似未更新，暂不估算。走势下方标明成交额截止日期。';
     const notes=[];
-    if (!replay) {
-      if (historyIssue) notes.push(historyIssue);
-      if (quoteIssue) notes.push(quoteIssue+'。');
-      if (stale) notes.push('行情已延迟，请留意报价时间。');
-      if (file) notes.push('当前展示 '+iso(day)+' 参考快照，未取得更新的完整行情。');
-      if (origin==='daily') notes.push('本次使用日线收盘数据，无法估算主动净买入。');
-      if (baseFile && !file) notes.push('20 日均额使用参考快照中的基准。');
-      if (shapeFile) {
-        const n=view.items.filter(i=>i.group==='core' && i.shapeOrigin==='file').length;
-        notes.push(`${n} 只重点 ETF 的日内曲线不足 20 天，暂用参考页的成交进度估算盘中放量倍数。`);
-      }
-      if (payload.curveWarning) notes.push(payload.curveWarning);
-      notes.push(...(payload.history?.warnings||[]));
+    if (historyIssue) notes.push(historyIssue);
+    if (quoteIssue) notes.push(quoteIssue+'。');
+    if (stale) notes.push('行情已延迟，请留意报价时间。');
+    if (file) notes.push('当前展示 '+iso(day)+' 参考快照，未取得更新的完整行情。');
+    if (origin==='daily') notes.push('本次使用日线收盘数据，无法估算主动净买入。');
+    if (baseFile && !file) notes.push('20 日均额使用参考快照中的基准。');
+    if (shapeFile) {
+      const n=view.items.filter(i=>i.group==='core' && i.shapeOrigin==='file').length;
+      notes.push(`${n} 只重点 ETF 的日内曲线不足 20 天，暂用参考页的成交进度估算盘中放量倍数。`);
     }
+    if (payload.curveWarning) notes.push(payload.curveWarning);
+    notes.push(...(payload.history?.warnings||[]));
     $('warning').textContent=notes.join(' ');
     $('warning').hidden=!notes.length;
-    $('replay').disabled=false;
-    $('replay').setAttribute('aria-pressed',String(replay));
-    $('replay').textContent=replay?'返回最新行情':'回看参考快照';
-    $('auto').disabled=replay;
-    $('refresh').disabled=replay;
   }
 
   function render(historyChanged=false) {
     if (!visible || !payload) return;
-    view=build(payload,batch,{replay});
+    view=build(payload,batch);
     $('content').hidden=false;
     status();
-    samples();
     summary();
-    if (historyChanged) window.renderTrackerCharts($('charts'),chartData(payload,replay));
+    if (historyChanged) window.renderTrackerCharts($('charts'),chartData(payload));
     table();
   }
 
   function onQuotes(next) {
-    if (!visible || replay) return;
+    if (!visible) return;
     // Reject an incomplete update as a whole. Never borrow prices from older batches.
     const candidate=build(payload,next);
     quoteIssue=next.error||'';
@@ -183,7 +156,7 @@
   }
 
   async function loadHistory() {
-    if (historyRequest || !visible || replay) return;
+    if (historyRequest || !visible) return;
     const request=new AbortController();
     historyRequest=request;
     const timeout=setTimeout(()=>request.abort(),10000);
@@ -226,29 +199,23 @@
   function start() {
     if (!visible) return;
     if (payload) render(true);
-    if (replay || (payload && !$('auto').checked)) return;
+    if (payload && !$('auto').checked) return;
     const refresh=()=>{
       feed?.start();
       return loadHistory().then(()=>{
-        if (visible && !replay && $('auto').checked) feed?.start();
+        if (visible && $('auto').checked) feed?.start();
       });
     };
     refresh();
     if (timer===null) timer=setInterval(refresh,600000);
   }
 
-  $('replay').onclick=()=>{
-    stop();
-    replay=!replay;
-    previous=null;
-    start();
-  };
   $('retry').onclick=start;
   $('auto').onchange=()=>{stop(); start();};
   $('refresh').onclick=async()=>{
     $('refresh').disabled=true;
     try { await Promise.all([loadHistory(),feed?.refresh()]); }
-    finally { $('refresh').disabled=replay; }
+    finally { $('refresh').disabled=false; }
   };
   $('explain').onclick=()=>{
     $('method').open=true;
