@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from financedb.dashboard import DashboardService, create_dashboard
 from financedb.dashboard_data import SeriesCache, UpstreamError
-from financedb.dashboard_flow import FLOW_SPECS, SHANGHAI, rotation_readings, tdx_check
+from financedb.dashboard_flow import FLOW_SPECS, SHANGHAI, daily_market, rotation_readings, tdx_check
 
 
 def at(hour=10, minute=0, day=16):
@@ -58,6 +58,12 @@ class DashboardFlowTest(unittest.TestCase):
         self.rows["880002.TDX"] = snapshot("880002.TDX", None)
         self.assertEqual(self.service._read_flow_live()["source"], "东财")
 
+    def test_observation_does_not_promote_preexisting_backup(self):
+        self.rows.pop("BK0002.DC")
+        with patch.dict("os.environ", {"FINANCEDB_SECTOR_FLOW_TDX_FALLBACK": "check"}):
+            self.assertEqual(self.service.flow_live()["source"], "东财")
+        self.api.realtime.assert_called_once()
+
     def test_cross_date_rechecks_cache_and_missing_clock_never_implies_current(self):
         self.service._tdx_codes = ()
         self.assertFalse(self.service.flow_live()["stale"])
@@ -88,6 +94,104 @@ class DashboardFlowTest(unittest.TestCase):
         self.api.realtime.side_effect = UpstreamError(403, "dataset_forbidden", "no")
         self.assertIn("未授权", self.service.flow_live()["reason"])
         self.api.realtime.assert_called_once()
+
+    def test_independent_market_and_industry_times_and_missing_names(self):
+        self.now = at(15, 5)
+        self.rows["SHSZ"] = dict(snapshot("SHSZ", at(15), batch=at(15, 1), net=-100),
+                                 buy_lg_amount=-60, buy_elg_amount=-40)
+        self.service._flow_names = {"BK0002.DC": "电子"}
+        self.rows.pop("BK0002.DC")
+        view = self.service.flow_live()
+        self.assertEqual((view["state"], view["collectedAt"]), ("archived", "2026-12-16 10:00:00"))
+        self.assertEqual(view["missingBoards"], [{"code": "BK0002.DC", "name": "电子", "reason": "没有该代码的快照"}])
+        market = self.service.market_live()
+        self.assertEqual((market["state"], market["net"]), ("close", -100))
+        self.assertEqual(market["check"]["state"], "pending")
+        count = self.api.realtime.call_count
+        for day, net, expected in [("2026-12-15", -100, "pending"), ("2026-12-16", -180, "different"),
+                                   ("2026-12-16", -100, "matched")]:
+            self.service.payloads["flow"]["market"] = {"asOf": day, "net": net}
+            check = self.service.market_live()["check"]
+            self.assertEqual(check["state"], expected)
+            if expected == "different":
+                self.assertEqual(check["difference"], 80)
+        self.assertEqual(self.api.realtime.call_count, count)
+        self.now += timedelta(days=1)
+        self.assertEqual(self.service.market_live()["state"], "archived")
+        self.assertNotIn("check", self.service.market_live())
+
+    def test_active_market_survives_no_roster_and_no_premature_close_comparison(self):
+        self.service._tdx_codes = self.service._flow_codes = ()
+        self.rows["SHSZ"] = snapshot("SHSZ", self.now, net=0)
+        self.service.payloads["flow"]["market"] = {"asOf": "2026-12-16", "net": 4}
+        view = self.service.flow_live()
+        self.assertTrue(view["placeholder"])
+        market = self.service.market_live()
+        self.assertEqual((market["state"], market["net"]), ("live", 0))
+        self.assertNotIn("check", market)
+        self.now = at(15)
+        self.assertTrue(self.service.market_live()["stale"])
+        self.assertNotIn("check", self.service.market_live())
+
+    def test_market_denied_or_stale_does_not_hide_fresh_sector_quotes(self):
+        self.rows["SHSZ"] = snapshot("SHSZ", at(9, 51))
+        view = self.service.flow_live()
+        self.assertTrue(self.service.market_live()["stale"])
+        self.assertFalse(view["stale"])
+        self.service._flow_live_at = -1000
+        self.service._market_live_at = -1000
+        self.api.realtime.side_effect = [UpstreamError(403, "dataset_forbidden", "no"),
+                                         {"rows": [self.rows[c] for c in self.service._flow_codes]}]
+        self.assertNotIn("net", self.service.market_live())
+        view = self.service.flow_live()
+        self.assertEqual(view["state"], "live")
+
+    def test_market_check_waits_for_close_and_filters_inconsistent_components(self):
+        daily = daily_market([("2026-12-16", {"net_amount": -100, "buy_lg_amount": 25, "buy_elg_amount": 75})])
+        self.assertEqual((daily["net"], daily["large"], daily["extraLarge"]), (-100, None, None))
+        self.service.payloads["flow"]["market"] = daily
+        self.now = at(15) - timedelta(seconds=16)
+        self.rows["SHSZ"] = snapshot("SHSZ", at(15), net=-100)
+        self.assertNotIn("check", self.service.market_live())
+        self.now = at(15)
+        self.assertEqual(self.service.market_live()["check"]["state"], "matched")
+
+    def test_malformed_market_response_is_unavailable(self):
+        for body in (None, {"rows": [None]}, {"rows": None}, {"rows": [snapshot("OTHER", at())]}):
+            self.api.realtime.side_effect = [body]
+            self.service._market_live = None
+            self.assertIn("reason", self.service.market_live())
+
+    def test_daily_market_field_revocation_and_catalog_denial_clear_cached_values(self):
+        day = "2026-12-16"
+        info = {"max_date": day, "row_count": 1, "date_field": "trade_date"}
+        self.api.rows.return_value = [{"trade_date": "20261216", "net_amount": 77,
+                                       "buy_lg_amount": 30, "buy_elg_amount": 47}]
+        self.now = at(16)
+        self.rows["SHSZ"] = snapshot("SHSZ", at(15), net=77)
+        for denied in ({"moneyflow_mkt_dc": dict(info, visible_fields=["trade_date"])},
+                       UpstreamError(403, "dataset_forbidden", "no")):
+            self.api.datasets.side_effect = [{"moneyflow_mkt_dc": info}, denied]
+            self.assertTrue(self.service.refresh())
+            self.assertEqual(self.service.market_live()["check"]["state"], "matched")
+            self.service.refresh()
+            self.assertNotIn("net", self.service.payloads["flow"]["market"])
+            self.assertNotIn("dailyNet", self.service.market_live()["check"])
+            self.assertEqual(self.cache.rows("flow:market"), [])
+            restarted = DashboardService(self.api, self.cache)
+            self.assertNotIn("net", restarted.payloads["flow"]["market"])
+
+    def test_missing_boards_explain_old_batches_and_invalid_net(self):
+        self.service._tdx_codes = ()
+        self.service._flow_codes += ("BK0003.DC",)
+        self.rows["BK0002.DC"]["net_amount"] = None
+        self.rows["BK0003.DC"] = snapshot("BK0003.DC", at(9, 45), batch=at(9, 45))
+        self.api.realtime.side_effect = lambda dataset, codes: {
+            "rows": [self.rows[c] for c in codes if c in self.rows],
+            "last_failure": {"at": "2026-12-16T01:59:05.123456Z", "reason": "东财返回 HTTP 502"}}
+        view = self.service.flow_live()
+        self.assertEqual([r["reason"] for r in view["missingBoards"]], ["缺少有效主力净额", "只有其他批次的快照"])
+        self.assertEqual(view["lastFailure"], {"at": "2026-12-16 09:59:05", "reason": "东财返回 HTTP 502"})
 
     def test_guarded_tdx_daily_comparison(self):
         codes = self.service._tdx_codes
@@ -200,6 +304,9 @@ class DashboardFlowTest(unittest.TestCase):
             service = app.state.service
             with patch.object(service, "flow_live", return_value={"placeholder": True}) as read:
                 self.assertNotIn("live", browser.get("/api/flow?part=daily").json())
+                with patch.object(service, "market_live", return_value={"net": 0}) as market:
+                    self.assertEqual(browser.get("/api/flow?part=market").json(), {"market": {"net": 0}})
+                    market.assert_called_once()
                 read.assert_not_called()
                 self.assertEqual(set(browser.get("/api/flow?part=live").json()), {"live"})
             self.assertIn("资金与行业轮动", browser.get("/").text)

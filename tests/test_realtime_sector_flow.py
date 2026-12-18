@@ -139,6 +139,19 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(report["message"], "只取到 1/5 个板块，本轮不写")
         self.assertEqual(rows, {})
 
+    def test_expired_or_regressing_primary_does_not_refresh_any_board_without_backup(self):
+        def update(items):
+            return self.run_update(lambda _: httpx.Response(200, json=clist(items)))
+
+        first, second = board("BK0428", "电力", 123), board("BK1036", "半导体", -10)
+        with patch.dict(os.environ, {"FINANCEDB_SECTOR_FLOW_TDX_FALLBACK": ""}):
+            _, baseline = update([first, second])
+            for old in (None, STAMP - 86400, STAMP - 300, STAMP - 1, STAMP + 300):
+                with self.subTest(stamp=old):
+                    report, rows = update([first | {"f124": old}, second | {"f124": STAMP + 1, "f62": 92}])
+                    self.assertEqual((report["status"], report["rows"]), ("failed", 0))
+                    self.assertEqual(rows, baseline)
+
 
 if __name__ == "__main__":
     unittest.main()

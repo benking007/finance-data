@@ -2431,10 +2431,12 @@ function renderRealtime(state) {
   if (realtime.finished_at) summary.push(`上一轮 ${displayTime(realtime.finished_at)}`);
   if (realtime.message) summary.push(realtime.message);
   if (realtime.sector_flow_enabled === false) {
-    summary.push("行业板块盘中资金流未开启（运营站 FINANCEDB_SECTOR_FLOW_REALTIME=1 后重启生效）");
+    summary.push("沪深大盘和行业板块盘中资金流未开启（运营站 FINANCEDB_SECTOR_FLOW_REALTIME=1 后重启生效）");
   } else if (realtime.sector_flow_enabled) {
-    const last = realtime.completed_at?.rt_sector_flow;
-    summary.push(`行业板块盘中资金流开关已开启，${last ? `上次完整更新 ${displayTime(last)}` : "本次连接尚无完整更新"}`);
+    for (const [id, name] of [["rt_market_flow", "沪深大盘"], ["rt_sector_flow", "行业板块"]]) {
+      const last = realtime.completed_at?.[id];
+      summary.push(`${name}盘中资金流已开启，${last ? `上次完整更新 ${displayTime(last)}` : "本次连接尚无完整更新"}`);
+    }
   }
   if (realtime.sw_participation_enabled) {
     const last = realtime.completed_at?.rt_sw_participation;

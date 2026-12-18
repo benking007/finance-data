@@ -132,7 +132,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 公开 API 按用户名白名单开放离线业务表，默认拒绝，管理员账户也不例外。授权在公开账号库的 `account_dataset_grants`（`user_id`、`dataset_id`），由 `Accounts.__init__` 用 `CREATE TABLE IF NOT EXISTS` 补建，`_assert_isolated_schema` 的允许表名同步加了它。账号库只有 SQLite，业务库用 SQLite 或 MySQL 都不影响授权。不往业务库加授权表。
 
 - `public_api.authenticated` 每次请求读 `Accounts.granted_datasets(user_id)`，生成 `scopes={id: None}`。`PublicQuery._columns`：未登记的表 404 `dataset_not_found`，已登记但未授权 403 `dataset_forbidden`，错误信封仍走 `_problem`，不带行数和日期。目录只列已授权的表。CSV 和游标翻页同样受限，撤销后旧游标也是 403。
-- `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`、`rt_global_quote`、`rt_sector_flow`、`rt_sw_participation` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」「港美股指数和美股实时（腾讯）」「原油、比特币实时（新浪）」和「盘中板块资金流（东财与通达信）」。
+- `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`、`rt_global_quote`、`rt_sector_flow`、`rt_market_flow`、`rt_sw_participation` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」「港美股指数和美股实时（腾讯）」「原油、比特币实时（新浪）」和「盘中板块资金流（东财与通达信）」。
 - 命令行 `public-grant --all-datasets` 不含这四张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
 - 授权在开放站点（官网 website 进程，生产 `https://open-api.invstbot.com/admin/users`）的「用户管理」里按用户管理，只有开放站点管理员（`public-admin` 提升的账户）能看能改。每行有「数据集授权」列（已授权个数和「管理」），点开后按分类勾选、全选、筛选，「保存授权」整体替换。接口在 `public_accounts.mount_public_accounts`：`GET /auth/admin/datasets`（可授权目录）、`GET|PUT /auth/admin/users/{user_id}/datasets`（PUT 整体替换，走 `Accounts.set_user_dataset_grants`，校验同源 `Origin`；请求体上限 64 KiB），`GET /auth/admin/users` 多带 `dataset_count`。可授权的表是 `web.grantable_datasets(profiles)`：有业务表的数据集，加上 `RESTRICTED_REALTIME` 里的四张受限实时表（分类「实时行情（按用户授权）」）。
 - 运营工作台（`financedb serve`、`/operations`）不管公开站点的用户，也没有授权界面和 `/ops/public-grants` 接口，不要加回去。`account.html`、`account.js` 两边共用，授权部分只在 `/auth/session` 带 `dataset_grants: true`（仅开放站点）时显示。
@@ -241,7 +241,13 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 ## 盘中板块资金流（东财与通达信）
 
-行情看板阶段 C 加的受限实时表 `rt_sector_flow`，代码在 `financedb/realtime_sector_flow.py`，条件同 `rt_precious`：不进说明书，只按用户授权。开关 `FINANCEDB_SECTOR_FLOW_REALTIME=1`，只有运营站进程要设，默认不请求。
+大盘与行业分开采集，沿用运营站 `FINANCEDB_SECTOR_FLOW_REALTIME=1`。受限实时表 `rt_market_flow` 只存 `SHSZ`，东财两市分时请求必须同时传 `secid=1.000001` 和 `secid2=0.399001`，取最后一分钟累计值，单位元。主力净额等于大单加超大单，不能逐分钟相加，也不能从行业榜推算。独立检查 `/api/flow?part=market` 与 `/api/flow?part=live`，不同源时间分别标示。看板不会用旧日盘后数据核对新日盘中数据。
+
+- 看板账号追加 `rt_market_flow` 与 `moneyflow_mkt_dc`。仅用有效的当天 15:00 分时快照核对同日盘后主力净额。日表 `moneyflow_ind_dc` 和 `moneyflow_mkt_dc` 在北京时间 21:30 起的增量范围包含当天，晚发时保留重试资格。工作台「实时数据同步」和「数据表定时增量」分别核验。
+- 采集失败保留上次有效快照。工作台记录每表最近一次尝试的脱敏状态，受限 API 仅返回失败类别对应的固定文案及时间。缺失名单按盘后行业有效代码和本轮有效代码作差。主源完整但名称、代码或有效行不一致时，先核对两批名单和采集时间。
+- 通达信仅试采时，运营站设 `FINANCEDB_SECTOR_FLOW_TDX_FALLBACK=check` 并配置同层名单和 SDK，查看 `realtime.tdx_check`，不写入备用榜或切换展示。金额变化只比较同日、同名单、同连接的相邻有效样本。正式接管前核实展示权限和资金实际延迟。部署步骤见 README「大盘与行业资金升级」。
+
+行情看板阶段 C 加的受限实时表 `rt_sector_flow`，代码在 `financedb/realtime_sector_flow.py`，条件同 `rt_precious`：不进说明书，只按用户授权。默认不请求。
 
 - 来源：东方财富 push2 `clist`（`fs=m:90+t:2` 行业板块，`fid=f12` 请求按板块代码排序，每页 100 条翻页到 `total`，带 `data.eastmoney.com` 的 Referer，`ut` 同 `rt_precious` 可用 `FINANCEDB_EASTMONEY_UT` 覆盖）。和盘后的 `moneyflow_ind_dc`（`content_type=行业`）是同一套板块，代码按 Tushare 写成 `BK1032.DC`。
 - 列：`name`、`net_amount`（主力净流入，元，`f62`）、`net_amount_rate`（净占比 %，`f184`）、`pct_change`（`f3`）、`close`（板块指数，`f2`）、`flow_rank`（本轮按净流入从大到小的名次）、`source`、`source_time`（`f124`）、`collected_at`。
@@ -252,7 +258,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 备用源默认关闭。运营站安装有授权的 TdxAiData，Key 仅写入 SDK 配置。核实同层行业代码及网站展示权限后，在运营站和看板部署配置中同时填 `FINANCEDB_SECTOR_FLOW_TDX_CODES`，运营站启用 `FINANCEDB_SECTOR_FLOW_TDX_FALLBACK=1`。主源异常时才试取整批，`Zjl_HB` 单位万元，主买净额 `Zjl` 不能代替。资金的交易日与同轮行情时间组合使用。按 `.TDX` 另读，不混用 `.DC`。核对 `tdx_index`、`tdx_daily` 后再设看板 `FINANCEDB_TDX_DAILY_NET_UNIT`（yuan 或 wan），未核实单位不展示金额。
 - `rt_sw_participation` 是独立受限表。运营站与看板可选开关 `FINANCEDB_SW_PARTICIPATION_REALTIME=1`，需通过开放站点单独授权。复用本轮完整 `rt_k` 和当日有效的 `index_member_all`，不另采个股。申万一级行业数须为 31，样本比例门槛 90%，行情时间跨度不超过 120 秒。成交占比和上涨家数不作资金净流入。
 - 日线轮动、拥挤度和 ETF 申赎从 `dashboard_flow.FLOW_SPECS` 读取，授权与部署步骤见 README「资金与行业轮动」。确认 `/api/status` 的 `flowDatasets`、`series`、`tdxCheck` 和实际页面。新来源或权限缺失时旧榜仍要可用。覆盖跨日旧值、历史回补、同日分批、撤权和备用源失败。
-- 本地验证：`.venv/bin/python -m unittest tests.test_realtime_sector_flow tests.test_realtime_sector_tdx tests.test_realtime_participation tests.test_dashboard_flow tests.test_dashboard_etf tests.test_realtime_schedule tests.test_dashboard`。
+- 本地验证：`.venv/bin/python -m unittest tests.test_realtime_market_flow tests.test_flow_incremental tests.test_realtime_sector_flow tests.test_realtime_sector_tdx tests.test_realtime_participation tests.test_dashboard_flow tests.test_dashboard_flow_ui tests.test_dashboard_etf tests.test_realtime_schedule tests.test_dashboard`。
 - 授权：在 `/admin/users` 给行情看板专用账号勾选「实时行情（按用户授权）」下的 `rt_sector_flow`。
 
 `rt_k`、`rt_etf_k`、`rt_hk_k` 仍留在 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不走按用户授权。

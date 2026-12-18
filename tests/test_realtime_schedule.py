@@ -24,6 +24,8 @@ class RealtimeScheduleTest(unittest.TestCase):
                   patch("financedb.ops.realtime_schedule", side_effect=calendar),
                   patch("financedb.ops.sector_flow_open", return_value=False),
                   patch("financedb.ops.update_realtime", return_value=[]),
+                  patch("financedb.ops.update_market_flow",
+                        return_value={"id": "rt_market_flow", "status": "failed", "rows": 0}) as market,
                   patch("financedb.ops.update_sector_flow",
                         return_value={"id": "rt_sector_flow", "status": "complete", "rows": 12}) as collect):
                 manager = JobManager("sqlite://", client_factory=lambda token: token, realtime_enabled=True)
@@ -31,12 +33,44 @@ class RealtimeScheduleTest(unittest.TestCase):
                     state = self.wait_for_closed(manager, checks, 1)
                     self.assertEqual(state["sector_flow_enabled"], enabled)
                     collect.assert_not_called()
+                    market.assert_not_called()
                     manager.refresh_realtime()
                     state = self.wait_for_closed(manager, checks, len(checks) + 2)
                     self.assertEqual("rt_sector_flow" in state["completed_at"], enabled)
+                    self.assertNotIn("rt_market_flow", state["completed_at"])
                     self.assertEqual(collect.call_count, int(enabled))
+                    self.assertEqual(market.call_count, int(enabled))
                 finally:
                     manager.close()
+
+    def test_industry_failure_does_not_prevent_the_market_snapshot(self):
+        checks = []
+
+        def calendar(store, now):
+            checks.append(now)
+            return {}, ()
+
+        with (patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token", "FINANCEDB_PRECIOUS_REALTIME": "",
+                                      "FINANCEDB_TENCENT_REALTIME": "", "FINANCEDB_GLOBAL_QUOTE_REALTIME": "",
+                                      "FINANCEDB_SECTOR_FLOW_REALTIME": "1"}),
+              patch("financedb.ops.REALTIME_INTERVAL", 0.05),
+              patch("financedb.ops.realtime_schedule", side_effect=calendar),
+              patch("financedb.ops.sector_flow_open", side_effect=lambda now: len(checks) == 1),
+              patch("financedb.ops.update_market_flow",
+                    return_value={"id": "rt_market_flow", "status": "complete", "rows": 1}) as market,
+              patch("financedb.ops.update_sector_flow",
+                    return_value={"id": "rt_sector_flow", "status": "failed", "rows": 0}) as sector):
+            manager = JobManager("sqlite://", client_factory=lambda token: token, realtime_enabled=True)
+            try:
+                state = self.wait_for_closed(manager, checks, 2)
+                market.assert_called_once()
+                sector.assert_called_once()
+                self.assertIn("rt_market_flow", state["completed_at"])
+                self.assertNotIn("rt_sector_flow", state["completed_at"])
+                self.assertEqual({r["id"]: r["status"] for r in state["datasets"]},
+                                 {"rt_market_flow": "complete", "rt_sector_flow": "failed"})
+            finally:
+                manager.close()
 
     def test_two_minute_worker_waits_for_credentials_then_repeats(self):
         self.assertEqual(REALTIME_INTERVAL, 120)

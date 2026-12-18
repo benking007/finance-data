@@ -20,6 +20,7 @@ from .ingest import SHANGHAI
 from .realtime import RESTRICTED_REALTIME, _number, _utc_stamp, _version, read_realtime, write_realtime
 from .realtime_precious import EASTMONEY_UT, _failure
 from .realtime_query import STALE_SECONDS
+from .targets import WORKBENCH_JOB
 
 
 LOGGER = logging.getLogger(__name__)
@@ -129,6 +130,16 @@ def _fresh_batch(rows, observed):
 
 def update_sector_flow(store, *, transport=None, now=None):
     """Refresh rt_sector_flow once and return its report."""
+    report = _update_sector_flow(store, transport=transport, now=now)
+    # The check is strictly observational, after the primary write or failure.
+    if WORKBENCH_JOB.get() and sector_flow_enabled() and realtime_sector_tdx.check_enabled():
+        observed = now or datetime.now(timezone.utc)
+        if sector_flow_open(observed):
+            realtime_sector_tdx.check_batch(store, observed, report)
+    return report
+
+
+def _update_sector_flow(store, *, transport, now):
     observed = now or datetime.now(timezone.utc)
     report = {"id": DATASET_ID, "title": RESTRICTED_REALTIME[DATASET_ID]}
     rows, total, error = {}, None, None
@@ -172,7 +183,7 @@ def update_sector_flow(store, *, transport=None, now=None):
     if not error and len(rows) != total:
         error = (f"东方财富只取到 {len(rows)}/{total} 个板块" if fallback
                  else f"只取到 {len(rows)}/{total} 个板块，本轮不写")
-    if fallback and not error and not _fresh_batch(rows, observed):
+    if not error and not _fresh_batch(rows, observed):
         error = "东方财富板块行情时间缺失或已过期"
         ops_log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id=DATASET_ID, source="东方财富",
                      phase="validate", message=error)
@@ -190,12 +201,12 @@ def update_sector_flow(store, *, transport=None, now=None):
             return report | {"status": "failed", "rows": 0, "message": f"{error}。{exc}"}
         message = f"{error}。本轮已切换到通达信行业榜"
     try:
-        # The shared real-time writer guards versions per code. A regressing
-        # alternate row would leave two different batches under one roster.
-        if error:
-            previous = read_realtime(store, DATASET_ID, tuple(rows))
-            if any(_version(rows[code]) < _version(prior) for code, prior in previous.items()):
-                return report | {"status": "failed", "rows": 0, "message": "通达信行情时间回退，保留上次完整快照"}
+        # The writer guards versions per code. Reject a regressing batch
+        # before an upsert could leave two collection times under one roster.
+        previous = read_realtime(store, DATASET_ID, tuple(rows))
+        if any(_version(rows[code]) < _version(prior) for code, prior in previous.items()):
+            source = "通达信" if error else "东方财富"
+            return report | {"status": "failed", "rows": 0, "message": f"{source}行情时间回退，保留上次完整快照"}
         write_realtime(store, DATASET_ID, _rank(rows))
     except SQLAlchemyError:
         return report | {"status": "failed", "rows": 0, "message": "实时快照数据库操作失败"}

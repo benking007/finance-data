@@ -325,9 +325,9 @@ class DashboardServiceTest(unittest.TestCase):
             with patch("financedb.dashboard.FLOW_LIVE_BATCH", 4):
                 before = service.client.requests
                 flow = browser.get("/api/flow").json()
-                self.assertEqual(service.client.requests - before, 3)
+                self.assertEqual(service.client.requests - before, 4)  # 3 sector batches and 1 market request
                 browser.get("/api/flow")
-                self.assertEqual(service.client.requests - before, 3)
+                self.assertEqual(service.client.requests - before, 4)
             live = flow["live"]
             self.assertEqual((live["total"], live["missing"], live["stale"]), (9, 1, False))
             self.assertEqual([item["code"] for item in live["inflow"][:2]], ["BK0428.DC", "BK0427.DC"])
@@ -721,6 +721,7 @@ class DashboardServiceTest(unittest.TestCase):
         dates = [compact(d) for d in self.days[-2:]]
         codes = ("880355.TDX", "880423.TDX")
         data = {
+            "moneyflow_mkt_dc": [dict(trade_date=dates[-1], net_amount=-30, buy_lg_amount=20, buy_elg_amount=-50)],
             "tdx_index": [dict(trade_date=dates[-1], ts_code=c, idx_type="行业板块", name=c) for c in codes],
             "tdx_daily": [dict(trade_date=dates[-1], ts_code=c, bm_net=1, amount=100, bm_ratio=1,
                                pct_change=1.2) for c in codes],
@@ -745,6 +746,8 @@ class DashboardServiceTest(unittest.TestCase):
             service.clock = self.sector_time.timestamp
             service.refresh()
             body = browser.get("/api/flow?part=daily").json()
+            self.assertEqual(body["market"], {"net": -30, "large": 20, "extraLarge": -50, "asOf": self.end.isoformat(),
+                                               "source": "东财"})
             self.assertEqual(body["tdx"]["board"]["totalNet"], 20000)
             self.assertEqual(len(body["rotation"]["items"]), 31)
             self.assertEqual(body["etf"]["checked"], 2)
@@ -759,8 +762,10 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertNotIn("gold", live["quotes"])
             self.assertEqual({item["dataset"] for item in live["errors"]}, {"rt_global_idx", "rt_precious", "rt_global_quote"})
             browser.app.state.service.refresh()
-            self.assertEqual(browser.get("/api/flow").json()["live"],
-                             {"placeholder": True, "reason": "看板账号未授权 rt_sector_flow"})
+            live = browser.get("/api/flow").json()["live"]
+            self.assertTrue(live["placeholder"])
+            self.assertEqual(live["reason"], "看板账号未授权 rt_sector_flow")
+            self.assertEqual(live["market"], {"reason": "看板账号未授权 rt_market_flow"})
 
     def test_live_flow_uses_only_one_persisted_round_not_old_boards_or_their_price_change(self):
         # The fixture's quote has microseconds, f124 is in whole seconds.
@@ -779,6 +784,9 @@ class DashboardServiceTest(unittest.TestCase):
             service.clock = now.timestamp
             live = browser.get("/api/flow").json()["live"]
             self.assertEqual((live["total"], live["missing"], live["totalNet"]), (2, 8, 2e8))
+            self.assertEqual(len(live["missingBoards"]), 8)
+            self.assertEqual(live["rosterAsOf"], self.days[-1].isoformat())
+            self.assertTrue(all(item["name"] for item in live["missingBoards"]))
             self.assertEqual(live["inflow"][0]["pct"], 5)
             self.assertEqual(live["outflow"][0]["net"], -1e8)
             self.assertFalse(live["timeIsCollection"])

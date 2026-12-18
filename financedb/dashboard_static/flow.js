@@ -1,4 +1,4 @@
-// Daily series and sector quotes have different dates, grants and refresh schedules.
+// Daily data, market totals and industry snapshots have independent grants and clocks.
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
@@ -13,13 +13,77 @@
   const note = text => `<div class="reading-warning">${esc(text)}</div>`;
   const pending = text => `<div class="card fund-empty">${esc(text || '数据同步中…')}</div>`;
   const states = {live:'盘中', partial:'部分板块缺失', lunch:'午间休市', close:'收盘快照', archived:'历史快照'};
-  let panel = 'main', period = 'live', daily, live, active = false;
+  let panel = 'main', period = 'live', daily, live, liveMarket, active = false;
   const order = {rotation: 'excess_share', crowd: 'amount_share_pct'};
   const inflight = new Map(), errors = new Map();
   let poll, dailyPoll;
   function amount(x) {
     const n = Math.abs(x);
     return n >= 1e8 ? signed(x / 1e8, ' 亿') : n >= 1e4 ? signed(x / 1e4, ' 万') : signed(x, ' 元');
+  }
+  const yuan = x => amount(x).replace(/([亿万])$/, '$1元');
+  const magnitude = x => yuan(Math.abs(x)).replace(/^\+/, '');
+
+  function failureText(failure) {
+    return failure?.reason ? [failure.at, '采集失败', failure.reason].filter(Boolean).join(' · ') : '';
+  }
+
+  function marketCheck(check) {
+    if (check?.state === 'matched') return '与盘后净额一致';
+    if (check?.state === 'unavailable') return '盘后净额暂不可核对';
+    if (check?.state !== 'different') return '等待盘后核对';
+    return ['与盘后净额不一致', valid(check.dailyNet) && '盘后净额 ' + yuan(check.dailyNet),
+      valid(check.difference) && '相差 ' + magnitude(check.difference)].filter(Boolean).join(' · ');
+  }
+
+  // The exchange-wide feed has its own clock. Never infer it from a ranked sample.
+  function marketSummary(industryDate) {
+    if (period !== 'live' && period !== 'latest') return '';
+    const realtime = period === 'live', part = realtime ? 'market' : 'daily';
+    const m = realtime ? liveMarket : daily?.market;
+    if (!(realtime ? liveMarket : daily) && !errors.has(part)) return '';
+    const failure = failureText(m?.lastFailure);
+    if (!m?.asOf || !valid(m.net)) {
+      const message = ['沪深主力净额暂缺', failure || m?.reason].filter(Boolean);
+      return `<div class="card fund-market-empty">${esc([...new Set(message)].join(' · '))}</div>`;
+    }
+    const stale = errors.has(part) || m.stale || (realtime && !['live','lunch','close'].includes(m.state));
+    const label = realtime ? states[m.state] : '盘后';
+    const direction = m.net > 0 ? '净流入' : m.net < 0 ? '净流出' : '净额为零';
+    const date = m.asOf + (realtime ? '（北京）' : '');
+    const check = realtime && !stale && m.state === 'close' ? marketCheck(m.check) : '';
+    const dated = industryDate && m.asOf.slice(0,10) !== industryDate.slice(0,10);
+    const caption = [m.source, !stale && label, date, dated && '与行业榜日期不同'].filter(Boolean);
+    const status = [check, failure].filter(Boolean).join(' · ');
+    return `<section class="card fund-market" aria-label="沪深两市主力资金">
+      <div class="fund-market-main">
+        <div class="fund-market-title">${stale ? '<span class="fund-archive">历史快照</span>' : ''}
+          沪深主力${direction}${m.net ? ` <strong class="${sign(m.net)}">${magnitude(m.net)}</strong>` : ''}</div>
+        <div class="fund-muted">${esc(caption.join(' · '))}</div>
+      </div>
+      <div class="fund-leg"><span class="fund-muted">大单净额</span><b class="${sign(m.large)}">${yuan(m.large)}</b></div>
+      <div class="fund-leg"><span class="fund-muted">超大单净额</span><b class="${sign(m.extraLarge)}">${yuan(m.extraLarge)}</b></div>
+      ${status ? `<div class="fund-market-check fund-muted ${failure || m.check?.state === 'different' ? 'warn' : ''}">${esc(status)}</div>` : ''}
+    </section>`;
+  }
+
+  function industryNotice(box, d, stale) {
+    const warnings = [];
+    if (stale && !d.placeholder) warnings.push('行业榜未更新，以下为历史快照。');
+    if (d.lastFailure) warnings.push(failureText(d.lastFailure));
+    if (d.fallback) warnings.push('整榜切换到通达信。时间取同批板块行情，资金字段仅提供交易日。');
+    let missing = '';
+    if (d.missing) {
+      const title = [`缺 ${d.missing} 个板块`, d.rosterAsOf && `对照 ${d.rosterAsOf} 名单`].filter(Boolean).join(' · ');
+      const entries = (d.missingBoards || []).map(r => [r.name !== r.code && r.name, r.code, r.reason].filter(Boolean).join(' · '));
+      if (entries.length < 2) warnings.push([title, ...entries].join(' · '));
+      else {
+        const open = box.querySelector('.fund-missing')?.open;
+        missing = `<details class="fund-missing" ${open ? 'open' : ''}><summary>${esc(title)}</summary>
+          <ul>${entries.map(text => `<li>${esc(text)}</li>`).join('')}</ul></details>`;
+      }
+    }
+    return warnings.length || missing ? `<div class="reading-warning">${warnings.map(esc).join('<br>')}${missing}</div>` : '';
   }
 
   function ranking(rows, side, peak) {
@@ -45,7 +109,8 @@
       root.innerHTML = note(group.reason);
       return;
     }
-    const open = root.querySelector('details')?.open ?? (live.stale || live.placeholder);
+    const marketMissing = errors.has('market') || (liveMarket && !valid(liveMarket.net));
+    const open = root.querySelector('details')?.open ?? (marketMissing && (live.stale || live.placeholder));
     const rows = group.items.map(r => `<div><b>${esc(r.name)}</b><span>${pct(r.amountShare)}</span>
       <small>上涨 ${r.up} / ${r.count} 家</small></div>`).join('');
     root.innerHTML = `<details class="card" ${open ? 'open' : ''}><summary>
@@ -60,41 +125,41 @@
     const d = realtime ? live : period === 'tdx' ? daily?.tdx?.board : daily?.[period];
     const box = $('fund-board');
     const stamp = d?.range || d?.asOf;
-    const helpOpen = box.querySelector('details')?.open;
-    const old = realtime && (d?.stale || d?.state==='archived' || errors.has('live'));
-    $('flow-date').textContent = stamp ? (realtime ? (old ? '历史快照' : states[d.state] || '快照') : '盘后') + ' · ' + d.asOf : '等待读数';
+    const helpOpen = box.querySelector('.fund-help')?.open;
+    const stale = realtime && (d?.stale || d?.state==='archived' || errors.has('live'));
+    const market = marketSummary(d?.asOf);
+    const notice = realtime && d ? industryNotice(box, d, stale) : '';
+    $('flow-date').textContent = stamp ? '行业榜 · ' + d.asOf : '等待行业榜';
     if (!d || d.placeholder || !d.total) {
-      const reason = d?.reason || (!realtime && daily?.reason) || (realtime && errors.has('live') ? '盘中主力资金暂不可用' : '');
-      box.innerHTML = pending(reason || (realtime ? '正在读取盘中快照…' : '正在读取盘后数据…')) +
+      const waiting = !(realtime ? live : daily) && !errors.has(realtime ? 'live' : 'daily');
+      const reason = d?.reason || (!realtime && daily?.reason) || (waiting ? '正在读取行业榜…' : '行业榜暂缺');
+      box.innerHTML = market + notice + pending(reason) +
         (realtime && daily?.latest ? `<button type="button" data-open-close class="refresh-btn">查看 ${esc(daily.latest.asOf)} 盘后榜</button>` : '');
       return;
     }
-    const stale = old;
     const tdx = d.source === '通达信';
-    const warnings = [];
-    if (stale) warnings.push('盘中数据未更新，以下为历史快照。请以标注日期为准。');
-    if (d.missing) warnings.push(`有 ${d.missing} 个板块未进入本轮快照，仅展示已收到的样本。`);
-    if (d.fallback) warnings.push('东财快照缺失或已过期，整榜切换到通达信。时间取同批板块行情，资金字段仅提供交易日。');
     const peak = Math.max(1, ...[...d.inflow, ...d.outflow].map(x => Math.abs(x.net)));
-    const timeLabel = d.timeIsCollection ? '采集于' : d.range ? '' : '截至';
+    const timeLabel = d.timeIsCollection ? '上次采集成功' : d.range ? '' : '截至';
     const share = d.positive * 100 / d.total;
-    const date = `${timeLabel} ${esc(stamp || '时间未核实')}${realtime ? '（北京）' : ''}`;
+    const when = d.timeIsCollection ? d.collectedAt || stamp : stamp;
+    const date = `${timeLabel} ${esc(when || '时间未核实')}${realtime ? '（北京）' : ''}`;
     const center = stale || d.missing ?
-      `<div class="fund-muted">${stale ? '上次快照' : '样本未齐'}</div><b>${d.total} 个板块</b><small>${esc(d.asOf)}</small>` :
-      `<div class="fund-ring" style="--share:${share}%"><div><b>${pct(share,1)}</b><small>净流入板块占比</small></div></div>
-       <div class="fund-counts"><b class="up">${d.positive} 流入</b><b class="down">${d.negative} 流出</b></div>
-       <small>共 ${d.total} 个 · ${d.total-d.positive-d.negative} 个持平</small>`;
-    const sample = !stale && !d.missing && !tdx && valid(d.totalNet) ?
-      `${d.totalTop ? '净流入与净流出各取前 ' + d.totalTop + ' 名' : '本期所列板块'}，样本合计 ${amount(d.totalNet)}。板块层级可能重叠，合计未对成分股去重。` : '';
+      `<div class="fund-muted">${stale ? '行业历史快照' : '样本未齐'}</div><b>${esc(d.asOf)}</b>` :
+      `<div class="fund-ring" style="--share:${share}%"><div><b>${pct(share,1)}</b><small>净流入板块占比</small></div></div>`;
     const validation = daily?.tdx;
-    box.innerHTML = `<div class="fund-meta"><strong>${tdx ? '通达信' : '东财'} · ${d.total} 个行业板块</strong>
+    box.innerHTML = market + `<div class="fund-meta"><strong>${tdx ? '通达信' : '东财'} · ${d.total} 个行业板块</strong>
         <span>${realtime ? (stale ? '历史快照' : states[d.state]) + ' · ' : ''}${date}</span>
+        ${realtime && d.collectedAt && !d.timeIsCollection ? `<span>上次采集成功 ${esc(d.collectedAt)}</span>` : ''}
         <span>${realtime ? '每 60 秒检查 · 约 2 分钟采集一次' : period === 'month' ? '累计 ' + d.days + ' 个交易日' : '日线'}</span></div>
-      ${warnings.length ? note(warnings.join(' ')) : ''}
+      ${notice}
       <div class="fund-columns">${ranking(d.outflow,'out',peak)}
-        <div class="fund-center">${center}</div>${ranking(d.inflow,'in',peak)}</div>
+        <div class="fund-center">${center}
+          <div class="fund-counts"><b class="up">${d.positive} 净流入</b><b class="down">${d.negative} 净流出</b></div>
+          <small>已收 ${d.total}${d.missing ? ' / ' + (d.total+d.missing) : ''} 个板块 · ${d.total-d.positive-d.negative} 个持平</small>
+        </div>${ranking(d.inflow,'in',peak)}</div>
       <details class="fund-help" ${helpOpen ? 'open' : ''}><summary>统计范围与数据来源</summary>
-      <p>板块名称旁为区间涨跌幅，金额为行业股票的主力净流入。净流入板块占比按板块个数计算，和单个板块的主力净占比含义不同。${sample}</p>
+      ${market ? '<p>沪深主力净额取自沪深两市大盘资金流，等于大单和超大单净额之和，不含北交所。大盘与行业榜分别更新。</p>' : ''}
+      <p>板块名称旁为区间涨跌幅，金额为行业股票的主力净流入。净流入板块占比按板块个数计算，和单个板块的主力净占比含义不同。</p>
       <p>${tdx ? '按已配置的通达信同层行业统计。缺少净占比时留空。' : '东财盘中快照与盘后数据分开统计。行业分类含不同层级，同一股票可能影响多个排名。'} ETF 份额变化请查看「ETF 申赎」。</p>
       ${validation?.asOf ? `<p>通达信盘后核对 · ${esc(validation.asOf)} · 主力净额有效 ${validation.valid} / ${validation.expected}。${esc(validation.reason || '')}</p>` : ''}</details>`;
   }
@@ -185,9 +250,10 @@
       warn.hidden = true;
       return;
     }
-    const error = errors.get(panel === 'main' && period === 'live' ? 'live' : 'daily');
-    warn.textContent = error || '';
-    warn.hidden = !error;
+    const parts = panel === 'main' && period === 'live' ? ['market','live'] : ['daily'];
+    const failed = parts.map(part => errors.get(part)).filter(Boolean);
+    warn.textContent = failed.length ? failed.join('、') + '刷新失败，请核对数据时间。' : '';
+    warn.hidden = !failed.length;
     if (panel === 'main') board();
     else if (panel === 'etf') {
       $('flow-date').textContent = daily?.etf?.asOf ? 'ETF 份额 · '+daily.etf.asOf : '等待 ETF 数据';
@@ -214,8 +280,10 @@
       if (!response.ok) throw Error('unavailable');
       const value = await response.json();
       if (inflight.get(part)!==request) return;
+      if (part !== 'daily' && !value?.[part]) throw Error('missing snapshot');
       errors.delete(part);
       if (part === 'live') live = value.live;
+      else if (part === 'market') liveMarket = value.market;
       else {
         daily = value;
         document.querySelector('[data-period="tdx"]').hidden = !daily.tdx?.board;
@@ -223,8 +291,7 @@
       }
     } catch {
       if (inflight.get(part)!==request) return;
-      errors.set(part,'本次刷新失败，请核对数据日期后再使用。');
-      if (part==='live' && live && !live.placeholder) live = {...live,stale:true,state:'archived'};
+      errors.set(part, {daily:'盘后数据', market:'沪深主力净额', live:'行业榜'}[part]);
     } finally {
       clearTimeout(timeout);
       if (inflight.get(part)===request) {
@@ -234,6 +301,12 @@
       }
     }
   }
+  function readSnapshots() {
+    if (panel !== 'main' || period !== 'live') return;
+    // Paint each response immediately. A slow industry batch must not block the market.
+    read('market');
+    read('live');
+  }
   $('view-flow').addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b) return;
@@ -241,11 +314,11 @@
       choose(b.dataset.fund);
       b.scrollIntoView?.({block:'nearest',inline:'nearest'});
       if (panel!=='crowding' && !daily) read('daily');
-      if (panel==='main' && period==='live') read('live');
+      readSnapshots();
     }
     if (b.dataset.period || b.hasAttribute('data-open-close')) {
       select(b.dataset.period || 'latest');
-      if (period==='live') read('live');
+      readSnapshots();
       paint();
     }
     if (b.hasAttribute('data-heat')) {
@@ -261,7 +334,7 @@
     if (b.id==='flow-refresh') {
       if (panel==='crowding') return window.studyPages?.refresh();
       read('daily');
-      if (panel==='main' && period==='live') read('live');
+      readSnapshots();
     }
   });
   window.flowPage = {
@@ -277,12 +350,14 @@
         return;
       }
       // The previous view may have slept through a session boundary.
-      live = null;
+      live = liveMarket = null;
+      errors.delete('live');
+      errors.delete('market');
       window.studyPages?.active(panel==='crowding' ? panel : '');
       paint();
       if (panel!=='crowding') read('daily');
-      if (panel==='main' && period==='live') read('live');
-      poll=setInterval(()=>{ if (panel==='main' && period==='live') read('live'); },60000);
+      readSnapshots();
+      poll=setInterval(readSnapshots,60000);
       dailyPoll=setInterval(()=>{ if (panel!=='crowding') read('daily'); },600000);
     }
   };

@@ -17,6 +17,7 @@ from financedb.realtime import initialize_realtime, parse_realtime_codes, read_r
 from financedb.realtime_query import RealtimeQuery
 from financedb.realtime_sector_flow import snapshot_is_fresh, update_sector_flow
 from financedb.storage import Store
+from financedb.targets import WORKBENCH_JOB
 from tests.test_realtime_sector_flow import OBSERVED, STAMP, board, clist
 
 
@@ -162,6 +163,88 @@ class FallbackTest(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertIn("时间回退", result["message"])
         self.assertEqual(read_realtime(self.store, "rt_sector_flow", CODES), previous)
+
+
+class ObservationTest(unittest.TestCase):
+    def setUp(self):
+        self.store = self.enterContext(closing(Store("sqlite://")))
+        initialize_realtime(self.store)
+        self.enterContext(patch.dict(os.environ, CONFIG | {tdx.ENABLED_ENV: "check", "FINANCEDB_SECTOR_FLOW_REALTIME": "1"}))
+        self.fetch = self.enterContext(patch.object(tdx, "_fetch_batch", return_value=sample()))
+        self.emit = self.enterContext(patch("financedb.ops_log.emit"))
+        self.addCleanup(WORKBENCH_JOB.reset, WORKBENCH_JOB.set(True))
+
+    def collect(self, *, store=None, now=OBSERVED, failed=False):
+        self.emit.reset_mock()
+        response = httpx.Response(502) if failed else httpx.Response(200, json=clist(
+            [board("BK0428", "电力", 25) | {"f124": int(now.timestamp())}]))
+        return update_sector_flow(store or self.store, transport=httpx.MockTransport(lambda _: response), now=now)
+
+    def details(self):
+        event, = (call.kwargs for call in self.emit.call_args_list if call.args[0] == "realtime.tdx_check")
+        self.assertEqual(event["dataset_id"], "rt_sector_flow")
+        return event["detail"]
+
+    def test_check_is_observational_even_if_primary_fails(self):
+        self.assertFalse(tdx.fallback_enabled())
+        report = self.collect()
+        self.assertEqual((report["status"], report["rows"], report["message"]), ("complete", 1, None))
+        self.fetch.assert_called_once_with(CODES)
+        self.assertEqual(self.details(), {"expected": 2, "valid": 2, "quote_start": "2026-12-08T10:59:21+08:00",
+                                          "quote_end": "2026-12-08T10:59:30+08:00", "net_changed": None,
+                                          "comparable": 0, "primary_status": "complete", "primary_rows": 1})
+        self.fetch.return_value[2]["880355.SH"]["Zjl_HB"] = "9860.78"
+        report = self.collect(failed=True)
+        self.assertEqual((report["status"], report["rows"], report["message"]), ("failed", 0, "东方财富 HTTP 502"))
+        detail = self.details()
+        self.assertEqual((detail["net_changed"], detail["comparable"], detail["primary_status"]), (1, 2, "failed"))
+        self.assertNotIn("9860", str(self.emit.call_args_list))
+        self.assertNotIn("日用化工", str(self.emit.call_args_list))
+        self.assertFalse(read_realtime(self.store, "rt_sector_flow", CODES))
+        self.assertTrue(read_realtime(self.store, "rt_sector_flow", ["BK0428.DC"]))
+
+    def test_invalid_or_late_board_and_sdk_outage_do_not_change_report(self):
+        expected = self.collect()
+        data = self.fetch.return_value
+        del data[2]["880355.SH"]["Zjl_HB"]
+        self.assertEqual(self.collect(), expected)
+        self.assertEqual(self.details()["valid"], 1)
+        data[1]["880423.SH"]["RefreshTime"] = "104000"
+        self.assertEqual(self.collect(), expected)
+        self.assertEqual(self.details()["valid"], 0)
+        self.fetch.side_effect = RuntimeError("sensitive-sdk-key")
+        self.assertEqual(self.collect(), expected)
+        self.assertEqual(self.details()["valid"], 0)
+        self.assertNotIn("sensitive-sdk-key", str(self.emit.call_args_list))
+
+    def test_checks_are_gated_and_reset_baseline_on_day_store_or_roster_change(self):
+        for env in ({"FINANCEDB_SECTOR_FLOW_REALTIME": ""}, {tdx.ENABLED_ENV: ""}, {tdx.ENABLED_ENV: "invalid"}):
+            with patch.dict(os.environ, env):
+                self.collect()
+        self.collect(now=OBSERVED + timedelta(hours=5))
+        token = WORKBENCH_JOB.set(False)
+        try:
+            self.collect()
+        finally:
+            WORKBENCH_JOB.reset(token)
+        self.fetch.assert_not_called()
+        self.collect()
+        self.collect()
+        self.assertEqual(self.details()["net_changed"], 0)
+        with closing(Store("sqlite://")) as other:
+            initialize_realtime(other)
+            self.collect(store=other)
+            self.assertIsNone(self.details()["net_changed"])
+        self.collect()
+        self.assertIsNone(self.details()["net_changed"])
+        with patch.dict(os.environ, {tdx.CODES_ENV: ",".join(reversed(CODES))}):
+            self.collect()
+            self.assertIsNone(self.details()["net_changed"])
+            for flow in self.fetch.return_value[2].values():
+                flow["HqDate"] = "20261209"
+            self.collect(now=OBSERVED + timedelta(days=1))
+            self.assertEqual(self.details()["valid"], 2)
+            self.assertIsNone(self.details()["net_changed"])
 
 
 if __name__ == "__main__":

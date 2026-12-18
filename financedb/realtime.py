@@ -116,6 +116,7 @@ RESTRICTED_REALTIME = {
     "rt_us_k": "美股实时日线",
     "rt_global_quote": "布伦特原油、比特币实时价",
     "rt_sector_flow": "行业板块盘中主力资金流",
+    "rt_market_flow": "沪深两市盘中主力资金流",
     "rt_sw_participation": "申万一级行业盘中成交与上涨家数",
 }
 # rt_us_k is read from the upstream per request and never stored.
@@ -158,6 +159,14 @@ realtime_tables["rt_sector_flow"] = _restricted_table(
     Column("pct_change", Double),
     Column("close", Double),
     Column("flow_rank", Integer),
+    Column("source", String(64)),
+)
+realtime_tables["rt_market_flow"] = _restricted_table(
+    "rt_market_flow",
+    Column("name", String(64)),
+    Column("net_amount", Double),
+    Column("buy_lg_amount", Double),
+    Column("buy_elg_amount", Double),
     Column("source", String(64)),
 )
 realtime_tables["rt_sw_participation"] = _restricted_table(

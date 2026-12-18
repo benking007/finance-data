@@ -7,7 +7,7 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "financedb" / "dashboard_static" / "flow.js"
 
-FIXTURE = r"""
+HARNESS = r"""
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const nodes=new Map(), polls=new Map(), calls=[];
@@ -29,19 +29,25 @@ const row={name:'<svg onload=bad>',net:150000000,pct:2.5,chg:1.8};
 const data={positive:1,negative:0,total:1,totalNet:row.net,totalTop:100,inflow:[row],outflow:[],
             state:'live',asOf:'2026-12-16 10:42',source:'东财'};
 const html=()=>el('fund-board').innerHTML;
+const latest=part=>calls.filter(c=>c.path==='/api/flow?part='+part).at(-1);
+const noMarket={market:{reason:'沪深主力净额暂缺'}};
+"""
+
+FIXTURE = r"""
 (async()=>{
   activate(true);activate(true);
-  assert.equal(calls.length,2);
-  assert.deepEqual(calls.map(c=>c.path),['/api/flow?part=daily','/api/flow?part=live']);
-  calls[0].ok({latest:data,etf:{asOf:'2026-12-15'}});
-  calls[1].ok({live:{...data,stale:true,state:'archived',asOf:'2026-12-15 11:03'}});
+  assert.deepEqual(calls.map(c=>c.path).sort(),['/api/flow?part=daily','/api/flow?part=live','/api/flow?part=market']);
+  latest('daily').ok({latest:data,etf:{asOf:'2026-12-15'}});
+  latest('market').ok(noMarket);
+  latest('live').ok({live:{...data,stale:true,state:'archived',asOf:'2026-12-15 11:03'}});
   await tick();
   assert.match(html(),/历史快照/);
   assert.doesNotMatch(html(),/今日|样本合计|fund-ring|<svg/);
   assert.match(html(),/2026-12-15 11:03/);
   polls.get(60000)();polls.get(60000)();
-  assert.equal(calls.length,3);
-  calls[2].ok({live:{...data,source:'通达信',fallback:true,participation:{
+  assert.equal(calls.length,5);
+  latest('market').ok(noMarket);
+  latest('live').ok({live:{...data,source:'通达信',fallback:true,participation:{
     asOf:'2026-12-16 10:40',items:[{name:'电子',up:2,count:4,amountShare:13}]
   }}});
   await tick();
@@ -50,21 +56,23 @@ const html=()=>el('fund-board').innerHTML;
   assert.doesNotMatch(html(),/样本合计/);
   click({fund:'etf'});
   polls.get(60000)();
-  assert.equal(calls.length,3);
+  assert.equal(calls.length,5);
   assert.equal(el('fund-etf').date,'2026-12-15');
   click({fund:'main'});
   activate(false);
   assert.equal(polls.size,0);
-  assert(calls.at(-1).signal.aborted);
-  calls[3].ok({live:data});
+  assert(latest('live').signal.aborted && latest('market').signal.aborted);
+  latest('live').ok({live:data});
+  latest('market').ok(noMarket);
   await tick();
   activate(true);
-  calls.at(-1).ok({live:data});
-  calls.at(-2).ok({});
+  latest('live').ok({live:data});
+  latest('market').ok(noMarket);
+  latest('daily').ok({});
   await tick();
   assert.match(html(),/净流入板块占比/);
   assert.match(html(),/&lt;svg/);
-  polls.get(60000)();calls.at(-1).fail();
+  polls.get(60000)();latest('live').fail();latest('market').ok(noMarket);
   await tick();
   assert.match(el('fund-error').textContent,/刷新失败/);
   assert.doesNotMatch(html(),/样本合计|fund-ring/);
@@ -73,8 +81,110 @@ const html=()=>el('fund-board').innerHTML;
 """
 
 
+MARKET = r"""
+const market={source:'东财', net:-34780490547, large:-20118676866, extraLarge:-14661813681,
+              state:'close', asOf:'2026-12-18 15:00', check:{state:'pending'}};
+const card=()=>html().split('</section>')[0];
+const update=async (live,market)=>{
+  polls.get(60000)();
+  latest('live').ok({live});
+  latest('market').ok({market});
+  await tick();
+};
+(async()=>{
+  activate(true);
+  latest('daily').ok({market:{net:2e8,source:'东财',asOf:'2026-12-17'},
+               latest:{...data,asOf:'2026-12-16'},month:{...data,days:30},tdx:{board:{...data,source:'通达信'}}});
+  const missing={code:'BK0001.DC',name:'<行业>',reason:'未进入本轮快照'};
+  const failed={reason:'东财 HTTP 502',at:'2026-12-18 14:51:00'};
+  latest('market').ok({market});
+  await tick();
+  assert.match(html(),/正在读取行业榜/);
+  assert.match(card(),/沪深主力净流出 <strong class="down">347\.80 亿元/);
+  assert.match(card(),/东财 · 收盘快照 · 2026-12-18 15:00/);
+  assert.match(card(),/-201\.19 亿元/);
+  assert.match(card(),/-146\.62 亿元/);
+  assert.match(card(),/等待盘后核对/);
+  assert.doesNotMatch(card(),/历史快照|1\.50 亿/);
+  latest('live').ok({live:{...data, stale:true, state:'archived', asOf:'2026-12-18 14:45',
+    positive:132,negative:362,total:494,missing:1,missingBoards:[missing],rosterAsOf:'2026-12-16',
+    collectedAt:'2026-12-18 14:45:35',lastFailure:failed}});
+  await tick();
+  assert.doesNotMatch(card(),/历史快照/);
+  assert.match(html(),/行业历史快照/);
+  assert.match(html(),/132 净流入/);
+  assert.match(html(),/362 净流出/);
+  assert.match(html(),/494 \/ 495/);
+  assert.match(html(),/2026-12-16 名单.*&lt;行业&gt;.*BK0001.DC.*未进入本轮快照/);
+  assert.match(html(),/采集成功 2026-12-18 14:45:35/);
+  assert.match(html(),/14:51:00.*东财 HTTP 502/);
+  assert.doesNotMatch(html(),/<行业>|fund-ring/);
+
+  await update({placeholder:true,reason:'行业榜未授权'}, {...market,check:{state:'matched'}});
+  assert.match(card(),/与盘后净额一致/);
+  assert.match(html(),/行业榜未授权/);
+  assert.match(html(),/data-open-close/);
+  await update({...data,missing:2,missingBoards:[missing, {code:'BK0002.DC',name:'BK0002.DC',reason:'<无净额>'}]},
+    {...market,check:{state:'different',dailyNet:-34700000000,difference:-80490547}});
+  assert.match(card(),/与盘后净额不一致.*-347\.00 亿元.*相差 8049\.05 万元/);
+  assert.match(html(),/fund-missing/);
+  assert.match(html(),/BK0002.DC.*&lt;无净额&gt;/);
+  assert.doesNotMatch(html(),/fund-ring|<无净额>|BK0002.DC.*BK0002.DC/);
+
+  await update(data,{...market,check:{state:'unavailable'}});
+  assert.match(card(),/盘后净额暂不可核对/);
+  await update(data,{...market,stale:true,lastFailure:failed});
+  assert.match(card(),/历史快照/);
+  assert.match(card(),/东财 HTTP 502/);
+  assert.doesNotMatch(card(),/收盘快照|盘后核对/);
+  assert.match(html(),/fund-ring/);
+  await update(data,noMarket.market);
+  assert.equal(html().match(/沪深主力净额暂缺/g).length,1);
+  await update(data,{reason:'未授权 <market>'});
+  assert.match(html(),/沪深主力净额暂缺.*&lt;market&gt;/);
+  assert.doesNotMatch(html(),/沪深主力净流[入出]|<market>|样本合计/);
+  assert.match(html(),/fund-ring/);
+  await update(data,{net:0,asOf:data.asOf,source:'东财',state:'live'});
+  assert.match(card(),/沪深主力净额为零/);
+  assert.doesNotMatch(card(),/沪深主力净流[入出]/);
+  await update(data,{net:1e8,asOf:data.asOf,source:'东财',state:'live'});
+  assert.match(card(),/沪深主力净流入 <strong class="up">1\.00 亿元/);
+  polls.get(60000)();latest('market').fail();latest('live').ok({live:data});
+  await tick();
+  assert.match(el('fund-error').textContent,/沪深主力净额刷新失败/);
+  assert.match(card(),/历史快照/);
+  assert.doesNotMatch(card(),/盘中/);
+  assert.match(html(),/fund-ring/);
+
+  polls.get(60000)();latest('live').fail();latest('market').ok({market});
+  await tick();
+  assert.match(el('fund-error').textContent,/行业榜刷新失败/);
+  assert.doesNotMatch(el('fund-error').textContent,/沪深/);
+  assert.match(html(),/行业历史快照/);
+  assert.doesNotMatch(card(),/历史快照/);
+  assert.match(card(),/收盘快照/);
+
+  click({period:'latest'});
+  assert.match(card(),/2\.00 亿元/);
+  assert.match(card(),/东财 · 盘后 · 2026-12-17 · 与行业榜日期不同/);
+  assert.match(html(),/截至 2026-12-16/);
+  for(const period of ['month','tdx']){
+    click({period});
+    assert.doesNotMatch(html(),/沪深主力|fund-market/);
+  }
+  activate(false);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+
+
 @unittest.skipUnless(shutil.which("node"), "Node required for funds UI")
 class FundsUiTest(unittest.TestCase):
-    def test_stale_switching_cancellation_and_escaping(self):
-        result = subprocess.run(["node", "-e", FIXTURE, str(SCRIPT)], text=True, capture_output=True, timeout=10)
+    def run_script(self, scenario):
+        result = subprocess.run(["node", "-e", HARNESS + scenario, str(SCRIPT)], text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_stale_switching_cancellation_and_escaping(self):
+        self.run_script(FIXTURE)
+
+    def test_independent_market_clock_direction_reconciliation_and_missing_boards(self):
+        self.run_script(MARKET)
