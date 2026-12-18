@@ -37,10 +37,9 @@ def _category(message):
 
 def record_attempt(store, report):
     dataset = report["id"]
-    message = report.get("message") or ""
     failure = None
-    if report["status"] == "failed" or "已切换到通达信" in message:
-        failure = {"at": timestamp(), "category": _category(message)}
+    if report["status"] == "failed":
+        failure = {"at": timestamp(), "category": _category(report.get("message") or "")}
     try:
         store.write_operation("flow_attempt:" + dataset, failure)
     except (OSError, SQLAlchemyError):

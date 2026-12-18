@@ -71,7 +71,6 @@
     const warnings = [];
     if (stale && !d.placeholder) warnings.push('行业榜未更新，以下为历史快照。');
     if (d.lastFailure) warnings.push(failureText(d.lastFailure));
-    if (d.fallback) warnings.push('整榜切换到通达信。时间取同批板块行情，资金字段仅提供交易日。');
     let missing = '';
     if (d.missing) {
       const title = [`缺 ${d.missing} 个板块`, d.rosterAsOf && `对照 ${d.rosterAsOf} 名单`].filter(Boolean).join(' · ');
@@ -122,7 +121,7 @@
   function board() {
     participation();
     const realtime = period === 'live';
-    const d = realtime ? live : period === 'tdx' ? daily?.tdx?.board : daily?.[period];
+    const d = realtime ? live : daily?.[period];
     const box = $('fund-board');
     const stamp = d?.range || d?.asOf;
     const helpOpen = box.querySelector('.fund-help')?.open;
@@ -137,7 +136,6 @@
         (realtime && daily?.latest ? `<button type="button" data-open-close class="refresh-btn">查看 ${esc(daily.latest.asOf)} 盘后榜</button>` : '');
       return;
     }
-    const tdx = d.source === '通达信';
     const peak = Math.max(1, ...[...d.inflow, ...d.outflow].map(x => Math.abs(x.net)));
     const timeLabel = d.timeIsCollection ? '上次采集成功' : d.range ? '' : '截至';
     const share = d.positive * 100 / d.total;
@@ -146,8 +144,7 @@
     const center = stale || d.missing ?
       `<div class="fund-muted">${stale ? '行业历史快照' : '样本未齐'}</div><b>${esc(d.asOf)}</b>` :
       `<div class="fund-ring" style="--share:${share}%"><div><b>${pct(share,1)}</b><small>净流入板块占比</small></div></div>`;
-    const validation = daily?.tdx;
-    box.innerHTML = market + `<div class="fund-meta"><strong>${tdx ? '通达信' : '东财'} · ${d.total} 个行业板块</strong>
+    box.innerHTML = market + `<div class="fund-meta"><strong>东财 · ${d.total} 个行业板块</strong>
         <span>${realtime ? (stale ? '历史快照' : states[d.state]) + ' · ' : ''}${date}</span>
         ${realtime && d.collectedAt && !d.timeIsCollection ? `<span>上次采集成功 ${esc(d.collectedAt)}</span>` : ''}
         <span>${realtime ? '每 60 秒检查 · 约 2 分钟采集一次' : period === 'month' ? '累计 ' + d.days + ' 个交易日' : '日线'}</span></div>
@@ -160,8 +157,8 @@
       <details class="fund-help" ${helpOpen ? 'open' : ''}><summary>统计范围与数据来源</summary>
       ${market ? '<p>沪深主力净额取自沪深两市大盘资金流，等于大单和超大单净额之和，不含北交所。大盘与行业榜分别更新。</p>' : ''}
       <p>板块名称旁为区间涨跌幅，金额为行业股票的主力净流入。净流入板块占比按板块个数计算，和单个板块的主力净占比含义不同。</p>
-      <p>${tdx ? '按已配置的通达信同层行业统计。缺少净占比时留空。' : '东财盘中快照与盘后数据分开统计。行业分类含不同层级，同一股票可能影响多个排名。'} ETF 份额变化请查看「ETF 申赎」。</p>
-      ${validation?.asOf ? `<p>通达信盘后核对 · ${esc(validation.asOf)} · 主力净额有效 ${validation.valid} / ${validation.expected}。${esc(validation.reason || '')}</p>` : ''}</details>`;
+      <p>东财盘中快照与盘后数据分开统计。行业分类含不同层级，同一股票可能影响多个排名。ETF 份额变化请查看「ETF 申赎」。</p>
+      </details>`;
   }
 
   function stat(label, value, caption) {
@@ -284,11 +281,7 @@
       errors.delete(part);
       if (part === 'live') live = value.live;
       else if (part === 'market') liveMarket = value.market;
-      else {
-        daily = value;
-        document.querySelector('[data-period="tdx"]').hidden = !daily.tdx?.board;
-        if (!daily.tdx?.board && period==='tdx') select('latest');
-      }
+      else daily = value;
     } catch {
       if (inflight.get(part)!==request) return;
       errors.set(part, {daily:'盘后数据', market:'沪深主力净额', live:'行业榜'}[part]);

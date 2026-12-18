@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from financedb.dashboard import DashboardService, create_dashboard
 from financedb.dashboard_data import SeriesCache, UpstreamError
-from financedb.dashboard_flow import FLOW_SPECS, SHANGHAI, daily_market, rotation_readings, tdx_check
+from financedb.dashboard_flow import FLOW_SPECS, SHANGHAI, daily_market, rotation_readings
 
 
 def at(hour=10, minute=0, day=16):
@@ -35,37 +35,20 @@ class DashboardFlowTest(unittest.TestCase):
         self.service = DashboardService(self.api, self.cache, clock=lambda: self.now.timestamp(),
                                         today=lambda: self.now.date())
         self.service._flow_codes = ("BK0001.DC", "BK0002.DC")
-        self.service._tdx_codes = ("880001.TDX", "880002.TDX")
-        self.rows = {c: snapshot(c, self.now) for c in self.service._flow_codes + self.service._tdx_codes}
+        self.rows = {c: snapshot(c, self.now) for c in self.service._flow_codes}
 
-    def test_whole_source_fallback_and_recovery(self):
+    def test_incomplete_or_old_sector_feed_does_not_request_another_source(self):
+        self.rows.pop("BK0002.DC")
         self.rows["BK0001.DC"] = snapshot("BK0001.DC", at(11, 3, 15))
-        backup = self.service.flow_live()
-        self.assertTrue(backup["fallback"])
-        self.assertEqual((backup["source"], backup["total"], backup["state"]), ("通达信", 2, "live"))
-        self.assertTrue(all(r["code"].endswith(".TDX") for r in backup["inflow"]))
-        self.assertIsNone(backup["inflow"][0]["pct"])
-        self.rows["BK0001.DC"] = snapshot("BK0001.DC", self.now)
-        self.service._flow_live_at = -1000
-        self.assertEqual(self.service.flow_live()["source"], "东财")
-
-    def test_missing_or_dated_tdx_rows_cannot_fill_eastmoney_gaps(self):
-        self.rows.pop("BK0002.DC")
-        self.rows["880002.TDX"] = snapshot("880002.TDX", at(), batch=at(9, 58))
         view = self.service.flow_live()
-        self.assertEqual((view["state"], view["missing"], view["total"]), ("partial", 1, 1))
-        self.assertEqual(view["source"], "东财")
-        self.rows["880002.TDX"] = snapshot("880002.TDX", None)
-        self.assertEqual(self.service._read_flow_live()["source"], "东财")
-
-    def test_observation_does_not_promote_preexisting_backup(self):
-        self.rows.pop("BK0002.DC")
-        with patch.dict("os.environ", {"FINANCEDB_SECTOR_FLOW_TDX_FALLBACK": "check"}):
-            self.assertEqual(self.service.flow_live()["source"], "东财")
-        self.api.realtime.assert_called_once()
+        self.assertEqual((view["source"], view["state"], view["missing"]), ("东财", "archived", 1))
+        self.api.realtime.assert_called_once_with("rt_sector_flow", list(self.service._flow_codes))
+        self.rows = {code: snapshot(code, self.now) for code in self.service._flow_codes}
+        self.service._flow_live_at = -1000
+        view = self.service.flow_live()
+        self.assertEqual((view["source"], view["state"], view["total"]), ("东财", "live", 2))
 
     def test_cross_date_rechecks_cache_and_missing_clock_never_implies_current(self):
-        self.service._tdx_codes = ()
         self.assertFalse(self.service.flow_live()["stale"])
         self.now += timedelta(days=1)
         view = self.service.flow_live()
@@ -77,7 +60,6 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertTrue(self.service.flow_live()["stale"])
 
     def test_lunch_close_and_holiday(self):
-        self.service._tdx_codes = ()
         for now, when, expected in [(at(12), at(11, 30), "lunch"), (at(12), at(11, 3), "archived"),
                                     (at(13, 2), at(11, 30), "archived"), (at(18), at(15), "close"),
                                     (at(16), at(14,59), "archived"), (at(16), at(12), "archived"), (at(10), at(10, 5), "archived")]:
@@ -90,7 +72,7 @@ class DashboardFlowTest(unittest.TestCase):
         self.service._flow_live_at = -1000
         self.assertTrue(self.service.flow_live()["stale"])
 
-    def test_denial_stops_backup_reads(self):
+    def test_sector_permission_denial_does_not_trigger_further_reads(self):
         self.api.realtime.side_effect = UpstreamError(403, "dataset_forbidden", "no")
         self.assertIn("未授权", self.service.flow_live()["reason"])
         self.api.realtime.assert_called_once()
@@ -121,7 +103,7 @@ class DashboardFlowTest(unittest.TestCase):
         self.assertNotIn("check", self.service.market_live())
 
     def test_active_market_survives_no_roster_and_no_premature_close_comparison(self):
-        self.service._tdx_codes = self.service._flow_codes = ()
+        self.service._flow_codes = ()
         self.rows["SHSZ"] = snapshot("SHSZ", self.now, net=0)
         self.service.payloads["flow"]["market"] = {"asOf": "2026-12-16", "net": 4}
         view = self.service.flow_live()
@@ -182,7 +164,6 @@ class DashboardFlowTest(unittest.TestCase):
             self.assertNotIn("net", restarted.payloads["flow"]["market"])
 
     def test_missing_boards_explain_old_batches_and_invalid_net(self):
-        self.service._tdx_codes = ()
         self.service._flow_codes += ("BK0003.DC",)
         self.rows["BK0002.DC"]["net_amount"] = None
         self.rows["BK0003.DC"] = snapshot("BK0003.DC", at(9, 45), batch=at(9, 45))
@@ -192,19 +173,6 @@ class DashboardFlowTest(unittest.TestCase):
         view = self.service.flow_live()
         self.assertEqual([r["reason"] for r in view["missingBoards"]], ["缺少有效主力净额", "只有其他批次的快照"])
         self.assertEqual(view["lastFailure"], {"at": "2026-12-16 09:59:05", "reason": "东财返回 HTTP 502"})
-
-    def test_guarded_tdx_daily_comparison(self):
-        codes = self.service._tdx_codes
-        day = "2026-12-15"
-        roster = [(day, dict(ts_code=c, name=c, idx_type="行业板块")) for c in codes]
-        quotes = [(day, dict(ts_code=c, bm_net=-1500, bm_ratio=-1.5, bm_buy_net=4, amount=100000)) for c in codes]
-        self.assertNotIn("board", tdx_check(roster, quotes, codes))
-        self.assertNotIn("board", tdx_check(roster, quotes, codes, "yuan"))
-        self.assertNotIn("board", tdx_check(roster, quotes[:1], codes, "wan"))
-        self.assertNotIn("board", tdx_check(roster, quotes, (), "wan"))
-        view = tdx_check(roster, quotes, codes, "wan")["board"]
-        self.assertEqual(view["outflow"][0]["net"], -15000000)
-        self.assertEqual(view["positive"], 0)
 
     def test_rotation_rejects_incomplete_days_and_caps_history(self):
         day = date(2026, 12, 15)

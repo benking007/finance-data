@@ -33,7 +33,7 @@ from .dashboard_etf_tracker import TRACKER_DATASETS, tracker_history, tracker_sp
 from .dashboard_flow import (
     FLOW_DATASETS, FLOW_SPECS, FLOW_TAILS, FLOW_TOTAL_TOP, flow_block, live_participation, live_sector,
     MARKET_CODE, MARKET_DAILY, MARKET_DATASET, daily_market, live_market, market_state, rotation_readings,
-    snapshot_state, tdx_check, tdx_unit,
+    snapshot_state,
 )
 from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDOWS as INDUSTRY_WINDOWS, industry_item
 from .dashboard_market import crowding_calendar, daily_leader, due_dates, market_coverage, verified_crowding
@@ -44,7 +44,6 @@ from .dashboard_valuation import index_valuation, sync_index_samples
 from .dashboard_readings import month_context, paired_spread, portfolio_coverage, reading
 from .public_transport import matches_public_origin, public_authority
 from .realtime_sector_flow import sector_flow_open
-from .realtime_sector_tdx import check_enabled as tdx_check_enabled
 
 
 LOGGER = logging.getLogger(__name__)
@@ -122,15 +121,6 @@ def _month_label(day):
     return f"{day[:4]}年{int(day[5:7])}月"
 
 
-def _tdx_codes():
-    from .realtime_sector_tdx import configured_codes
-    try:
-        return configured_codes()
-    except ValueError:
-        LOGGER.warning("通达信行业代码列表配置无效，已停用备用源")
-        return ()
-
-
 class DashboardService:
     def __init__(self, client, cache, *, history_start=None, clock=time.time, today=None):
         self.client = client
@@ -151,7 +141,6 @@ class DashboardService:
         self._flow_codes = ()
         self._flow_names = {}
         self._flow_roster_date = None
-        self._tdx_codes = _tdx_codes()
         self._participation = os.getenv("FINANCEDB_SW_PARTICIPATION_REALTIME", "").strip() == "1"
         self._flow_live = None
         self._flow_live_at = 0.0
@@ -787,7 +776,7 @@ class DashboardService:
         try:
             bonds = self._bond_reads()
             previous = self.payloads.get("flow", {})
-            extras = {k: previous[k] for k in ("rotation", "etf", "tdx", "market") if k in previous}
+            extras = {k: previous[k] for k in ("rotation", "etf", "market") if k in previous}
             self.payloads = {**self.payloads, "assets": self._assets(bonds), "macro": self._macro(bonds),
                              "industry": self._industry(), "flow": {**self._flow(), **extras}}
             if not sync_metals:
@@ -987,8 +976,6 @@ class DashboardService:
             "rotation": lambda: rotation_readings(allowed("flow:rotation"),
                                                  self._missing_reason("flow:rotation", "sw_industry_rotation")),
             "etf": etfs,
-            "tdx": lambda: tdx_check(allowed("flow:tdx_roster"), allowed("flow:tdx_daily"),
-                                     self._tdx_codes, tdx_unit()),
         }
         flow = dict(self.payloads.get("flow", {}))
         for key, render in build.items():
@@ -1086,19 +1073,11 @@ class DashboardService:
     def _read_flow_live(self):
         now = datetime.fromtimestamp(self.clock(), SHANGHAI)
         calendar = self.cache.snapshot("market_calendar_v1:SSE") or {}
-        primary = live_sector(self.client, self._flow_codes, FLOW_LIVE_BATCH, now=now, calendar=calendar,
-                              names=self._flow_names)
+        sector = live_sector(self.client, self._flow_codes, FLOW_LIVE_BATCH, now=now, calendar=calendar,
+                             names=self._flow_names)
         if self._flow_codes and self._flow_roster_date:
-            primary["rosterAsOf"] = self._flow_roster_date
-        if not self._tdx_codes or tdx_check_enabled() or not (
-                primary.get("placeholder") or primary["stale"] or primary["missing"]):
-            return primary
-        if primary.get("reason") == "看板账号未授权 rt_sector_flow":
-            return primary
-        backup = live_sector(self.client, self._tdx_codes, FLOW_LIVE_BATCH, now=now, calendar=calendar, tdx=True)
-        if not backup.get("placeholder") and not backup["stale"] and not backup["missing"]:
-            return dict(backup, fallback=True)
-        return primary
+            sector["rosterAsOf"] = self._flow_roster_date
+        return sector
 
     def live(self):
         if not self._live_lock.acquire(blocking=self._live is None):
@@ -1177,7 +1156,6 @@ class DashboardService:
                                            "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                                  for dataset in sorted(FLOW_DATASETS)},
                 "swParticipationEnabled": self._participation,
-                "tdxCheck": {k: v for k, v in self.payloads.get("flow", {}).get("tdx", {}).items() if k != "board"},
                 "metalDatasets": {dataset: {"granted": dataset in self.catalog,
                                              "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                                   for dataset in sorted(METAL_DATASETS)},

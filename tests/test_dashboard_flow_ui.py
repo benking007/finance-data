@@ -1,5 +1,6 @@
 """Run the actual funds tab controller with a small DOM and network stand-ins."""
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import unittest
@@ -15,7 +16,7 @@ const el=id=>{
   if(!nodes.has(id)) nodes.set(id,{hidden:false,querySelector:el,addEventListener(_,cb){this.click=cb}});
   return nodes.get(id);
 };
-const document={getElementById:el,querySelector:el,querySelectorAll:()=>[]};
+const document={getElementById:el,querySelector:()=>null,querySelectorAll:()=>[]};
 const window={renderFlowETF:(root, data)=>root.date=data?.asOf};
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const request=(path,{signal})=>new Promise(resolve=>calls.push({path,signal,
@@ -47,11 +48,12 @@ FIXTURE = r"""
   polls.get(60000)();polls.get(60000)();
   assert.equal(calls.length,5);
   latest('market').ok(noMarket);
-  latest('live').ok({live:{...data,source:'通达信',fallback:true,participation:{
+  latest('live').ok({live:{...data,participation:{
     asOf:'2026-12-16 10:40',items:[{name:'电子',up:2,count:4,amountShare:13}]
   }}});
   await tick();
-  assert.match(html(),/整榜切换到通达信/);
+  assert.match(html(),/东财 · 1 个行业板块/);
+  assert.doesNotMatch(html(),/行业历史快照/);
   assert.match(el('fund-participation').innerHTML,/上涨 2 \/ 4 家/);
   assert.doesNotMatch(html(),/样本合计/);
   click({fund:'etf'});
@@ -94,7 +96,7 @@ const update=async (live,market)=>{
 (async()=>{
   activate(true);
   latest('daily').ok({market:{net:2e8,source:'东财',asOf:'2026-12-17'},
-               latest:{...data,asOf:'2026-12-16'},month:{...data,days:30},tdx:{board:{...data,source:'通达信'}}});
+               latest:{...data,asOf:'2026-12-16'},month:{...data,days:30}});
   const missing={code:'BK0001.DC',name:'<行业>',reason:'未进入本轮快照'};
   const failed={reason:'东财 HTTP 502',at:'2026-12-18 14:51:00'};
   latest('market').ok({market});
@@ -168,10 +170,9 @@ const update=async (live,market)=>{
   assert.match(card(),/2\.00 亿元/);
   assert.match(card(),/东财 · 盘后 · 2026-12-17 · 与行业榜日期不同/);
   assert.match(html(),/截至 2026-12-16/);
-  for(const period of ['month','tdx']){
-    click({period});
-    assert.doesNotMatch(html(),/沪深主力|fund-market/);
-  }
+  click({period:'month'});
+  assert.doesNotMatch(html(),/沪深主力|fund-market/);
+  assert.match(html(),/累计 30 个交易日/);
   activate(false);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
@@ -185,6 +186,11 @@ class FundsUiTest(unittest.TestCase):
 
     def test_stale_switching_cancellation_and_escaping(self):
         self.run_script(FIXTURE)
+
+    def test_industry_periods(self):
+        html = SCRIPT.with_name("index.html").read_text(encoding="utf-8")
+        section = html.partition('id="fund-main"')[2].partition("</section>")[0]
+        self.assertEqual(re.findall(r'data-period="([^"]+)"', section), ["live", "latest", "month"])
 
     def test_independent_market_clock_direction_reconciliation_and_missing_boards(self):
         self.run_script(MARKET)

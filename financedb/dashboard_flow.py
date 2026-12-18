@@ -1,7 +1,6 @@
-"""Source-specific industry flow snapshots and point-in-time Shenwan readings."""
+"""Eastmoney industry flow snapshots and point-in-time Shenwan readings."""
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-import os
 import re
 
 import httpx
@@ -26,10 +25,6 @@ FLOW_SPECS = (
                ident=("ts_code", "exchange"), lookback_days=5, window_days=3),
     SeriesSpec("flow:etf_adj", "fund_adj", 0.06, "trade_date,ts_code,adj_factor", ident=("ts_code",),
                lookback_days=5, window_days=3),
-    SeriesSpec("flow:tdx_roster", "tdx_index", 0.04, "trade_date,ts_code,name,idx_type",
-               keep=lambda row: row.get("idx_type") == "行业板块", ident=("ts_code",)),
-    SeriesSpec("flow:tdx_daily", "tdx_daily", 0.04, "trade_date,ts_code,bm_net,bm_ratio,amount,pct_change",
-               ident=("ts_code",)),
 )
 FLOW_DATASETS = {spec.dataset for spec in FLOW_SPECS}
 FLOW_TAILS = {spec.key for spec in FLOW_SPECS} | {"flow:industry"}
@@ -125,7 +120,7 @@ def market_state(market, now, calendar, daily):
     return result
 
 
-def live_sector(client, codes, batch_size, *, now, calendar, tdx=False, names=None):
+def live_sector(client, codes, batch_size, *, now, calendar, names=None):
     """Read a single source and collection round, never stitching pages from different snapshots."""
     rows = []
     diagnostics = {}
@@ -172,7 +167,7 @@ def live_sector(client, codes, batch_size, *, now, calendar, tdx=False, names=No
                                    "reason": reason})
     entries = [{"code": r["ts_code"], "name": r.get("name") or r["ts_code"], "net": _number(r["net_amount"]),
                 "pct": _number(r.get("net_amount_rate")), "chg": _number(r.get("pct_change"))} for r in rows]
-    return flow_block(entries, top=None if tdx else FLOW_TOTAL_TOP, source="通达信" if tdx else "东财",
+    return flow_block(entries, top=FLOW_TOTAL_TOP, source="东财",
                       asOf=newest.strftime("%Y-%m-%d %H:%M") if newest else None, timeIsCollection=not timed,
                       stale=not current, missing=missing, sourceStart=oldest.isoformat() if oldest else None,
                       sourceEnd=newest.isoformat() if timed else None, collectedAt=_local_stamp(stamp),
@@ -225,47 +220,6 @@ def live_participation(client, roster, now, calendar):
             "asOf": stamp.strftime("%Y-%m-%d %H:%M"), "sourceTime": stamp.isoformat()}
 
 
-def tdx_check(names, quotes, codes, unit=None):
-    """Compare TDX daily rows only with their own dated industry roster. No implicit unit inference."""
-    roster, daily = defaultdict(dict), defaultdict(dict)
-    for day, row in names:
-        if row.get("idx_type") == "行业板块":
-            roster[day][row["ts_code"]] = row.get("name")
-    for day, row in quotes:
-        daily[day][row["ts_code"]] = row
-    common = sorted(set(roster) & set(daily), reverse=True)
-    if not common:
-        return {"reason": "通达信行业名录和行情尚无共同交易日"}
-    day = common[0]
-    subset = set(codes or roster[day])
-    matched = subset & set(roster[day]) & set(daily[day])
-    rows = [daily[day][code] for code in sorted(matched)]
-    valid = [r for r in rows if _number(r.get("bm_net")) is not None]
-    result = {"asOf": day, "expected": len(subset), "valid": len(valid)}
-    if len(valid) != len(subset) or not subset:
-        return dict(result, reason="当日行业主力净额不完整")
-    if not codes:
-        return dict(result, reason="待核对同层行业代码范围")
-    factor = {"yuan": 1, "wan": 10000}.get(unit)
-    if not factor:
-        return dict(result, reason="待核对主力净额单位")
-    entries = []
-    checked = 0
-    for r in valid:
-        code = r["ts_code"]
-        net, pct, amount = _number(r["bm_net"]) * factor, _number(r.get("bm_ratio")), _number(r.get("amount"))
-        if pct is not None and amount and amount > 0:
-            # TDX amount is in 10k yuan. Compare against percentage points, allowing two-digit rounding.
-            if abs(net / (amount * 10000) * 100 - pct) > 0.02:
-                return dict(result, reason="主力占比与金额不符，暂停展示")
-            checked += abs(pct) >= 0.05
-        entries.append({"code": code, "name": roster[day][code] or code,
-                        "chg": _number(r.get("pct_change")), "net": net, "pct": pct})
-    if not checked:
-        return dict(result, reason="缺少可核验金额单位的有效占比")
-    return dict(result, board=flow_block(entries, source="通达信", asOf=day))
-
-
 def _rounded(value, digits=2):
     return round(value, digits) if value is not None else None
 
@@ -312,7 +266,3 @@ def rotation_readings(rows, reason=None):
     return {"items": items, "asOf": last, "dates": dates[-10:], "start": dates[0],
             "hhi": summary("hhi", 4), "speed": summary("rotation_speed"), "coverage": summary("coverage_pct"),
             "notice": f"{newest} 行业数据未齐，沿用上次完整截面" if last != newest else None}
-
-
-def tdx_unit():
-    return os.environ.get("FINANCEDB_TDX_DAILY_NET_UNIT", "").strip()

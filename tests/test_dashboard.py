@@ -719,12 +719,8 @@ class DashboardServiceTest(unittest.TestCase):
     def test_flow_optional_datasets_pass_through_public_api_and_cache(self):
         profiles = load_profiles()
         dates = [compact(d) for d in self.days[-2:]]
-        codes = ("880355.TDX", "880423.TDX")
         data = {
             "moneyflow_mkt_dc": [dict(trade_date=dates[-1], net_amount=-30, buy_lg_amount=20, buy_elg_amount=-50)],
-            "tdx_index": [dict(trade_date=dates[-1], ts_code=c, idx_type="行业板块", name=c) for c in codes],
-            "tdx_daily": [dict(trade_date=dates[-1], ts_code=c, bm_net=1, amount=100, bm_ratio=1,
-                               pct_change=1.2) for c in codes],
             "sw_industry_rotation": [
                 dict(trade_date=dates[-1], ind_code=f"{801000+i}.SI", ind_name=f"行业{i}",
                      n_members=30, amount_share=100/31, hhi=0.1, rotation_speed=2, above_ma20=50, coverage_pct=98)
@@ -739,8 +735,7 @@ class DashboardServiceTest(unittest.TestCase):
             for dataset, rows in data.items():
                 store.commit_partition(profiles[dataset], "funds", {}, rows)
         self.accounts.set_dataset_grants("hangqing", [*DASHBOARD_GRANTS, *data])
-        with patch.dict("os.environ", {"FINANCEDB_SECTOR_FLOW_TDX_CODES": ",".join(codes),
-                                       "FINANCEDB_TDX_DAILY_NET_UNIT": "wan"}), self.dashboard() as browser:
+        with self.dashboard() as browser:
             service = browser.app.state.service
             service.today = lambda: self.end
             service.clock = self.sector_time.timestamp
@@ -748,11 +743,12 @@ class DashboardServiceTest(unittest.TestCase):
             body = browser.get("/api/flow?part=daily").json()
             self.assertEqual(body["market"], {"net": -30, "large": 20, "extraLarge": -50, "asOf": self.end.isoformat(),
                                                "source": "东财"})
-            self.assertEqual(body["tdx"]["board"]["totalNet"], 20000)
             self.assertEqual(len(body["rotation"]["items"]), 31)
             self.assertEqual(body["etf"]["checked"], 2)
             self.assertEqual(body["etf"]["totals"]["net"], 40)
-            self.assertTrue(all(entry["granted"] for entry in browser.get("/api/status").json()["flowDatasets"].values()))
+            granted = browser.get("/api/status").json()["flowDatasets"]
+            self.assertEqual(set(granted), set(data))
+            self.assertTrue(all(entry["granted"] for entry in granted.values()))
 
     def test_restricted_realtime_needs_a_grant(self):
         self.accounts.set_dataset_grants("hangqing", list(OFFLINE_DATASETS))
