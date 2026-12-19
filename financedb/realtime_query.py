@@ -11,6 +11,7 @@ from .ingest import IngestError
 from .realtime import (
     REALTIME_DATASETS, REALTIME_INTERVAL as PLATFORM_REFRESH_SECONDS, fetch_realtime, read_realtime, realtime_tables,
 )
+from .realtime_flow_health import last_failure
 from .realtime_tencent import DELAYED_INDEX_STALE_SECONDS, DELAYED_INDEXES, GLOBAL_INDEX_ALIASES
 
 
@@ -114,6 +115,8 @@ class RealtimeQuery:
         if not found:
             raise RealtimeUnavailable("指定标的暂无可用实时行情")
         missing = list(pending())
+        failure = last_failure(self.store, dataset_id)
         return {"dataset_id": dataset_id, "status": "partial" if missing else "complete",
+                **({"last_failure": failure} if failure else {}),
                 "rows": [found[code] for code in codes if code in found], "missing_codes": missing,
                 "platform_refresh_seconds": PLATFORM_REFRESH_SECONDS}

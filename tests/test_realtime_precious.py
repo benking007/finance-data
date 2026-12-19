@@ -14,6 +14,7 @@ from financedb.accounts import Accounts
 from financedb.catalog import load_profiles
 from financedb.public_api import create_public_api
 from financedb.realtime import initialize_realtime, read_realtime, realtime_catalog, write_realtime
+from financedb.realtime_flow_health import record_attempt
 from financedb.realtime_precious import (
     cross_spread_row, daily_fallbacks, parse_tencent_fx, precious_enabled, precious_open, precious_rows, update_precious,
 )
@@ -242,11 +243,48 @@ class RestrictedRealtimeApiTest(unittest.TestCase):
             self.assertEqual(browser.get("/v1/realtime/rt_k", headers=self.header,
                                          params={"codes": "600000.SH"}).status_code, 404)
 
+    def test_market_flow_does_not_inherit_sector_or_public_grants(self):
+        with closing(Store(self.database_url)) as store:
+            now = datetime.now(timezone.utc).isoformat()
+            write_realtime(store, "rt_market_flow", {"SHSZ": {
+                "ts_code": "SHSZ", "net_amount": 42, "buy_lg_amount": 50, "buy_elg_amount": -8,
+                "source_time": now, "collected_at": now}})
+        with TestClient(self.app, base_url=ORIGIN, headers=self.header) as browser:
+            self.accounts.set_dataset_grants("lingwu", ["rt_sector_flow"])
+            endpoint = "/v1/realtime/rt_market_flow?codes=SHSZ"
+            self.assertEqual(browser.get(endpoint).status_code, 403)
+            self.accounts.set_dataset_grants("lingwu", ["rt_market_flow"])
+            row, = browser.get(endpoint).json()["rows"]
+            self.assertEqual((row["ts_code"], row["net_amount"], row["source_layer"]), ("SHSZ", 42, "platform"))
+            self.assertEqual(browser.get("/v1/realtime/rt_sector_flow?codes=BK0001.DC").status_code, 403)
+            self.accounts.set_dataset_grants("lingwu", [])
+            self.assertEqual(browser.get(endpoint).status_code, 403)
+
+    def test_failure_category_is_scoped_redacted_and_cleared_on_success(self):
+        endpoint = "/v1/realtime/rt_sector_flow?codes=BK0001.DC"
+        with closing(Store(self.database_url)) as store, TestClient(self.app, base_url=ORIGIN,
+                                                                    headers=self.header) as browser:
+            now = datetime.now(timezone.utc).isoformat()
+            write_realtime(store, "rt_sector_flow", {"BK0001.DC": {"ts_code": "BK0001.DC", "net_amount": 42,
+                           "source_time": now, "collected_at": now}})
+            record_attempt(store, {"id": "rt_sector_flow", "status": "failed",
+                                   "message": "东方财富 HTTP 502 https://example.test/?secret=private"})
+            self.assertNotIn("private", str(store.read_operation("flow_attempt:rt_sector_flow")))
+            self.assertEqual(browser.get(endpoint).status_code, 403)
+            self.accounts.set_dataset_grants("lingwu", ["rt_sector_flow", "rt_precious"])
+            body = browser.get(endpoint).json()
+            self.assertEqual(body["last_failure"]["reason"], "东财返回 HTTP 502")
+            self.assertEqual(body["rows"][0]["net_amount"], 42)
+            self.assertNotIn("private", str(body))
+            self.assertNotIn("last_failure", browser.get("/v1/realtime/rt_precious?codes=XAUUSD").json())
+            record_attempt(store, {"id": "rt_sector_flow", "status": "complete"})
+            self.assertNotIn("last_failure", browser.get(endpoint).json())
+
     def test_catalogs(self):
         self.assertNotIn("rt_precious", {item["id"] for item in realtime_catalog()})
         restricted = {item["id"]: item for item in grantable_datasets(load_profiles()) if item.get("restricted")}
-        self.assertEqual(sorted(restricted), ["gold_cross_spread", "rt_global_idx", "rt_global_quote", "rt_precious",
-                                              "rt_sector_flow", "rt_sw_participation", "rt_us_k"])
+        self.assertEqual(sorted(restricted), ["gold_cross_spread", "rt_global_idx", "rt_global_quote", "rt_market_flow",
+                                              "rt_precious", "rt_sector_flow", "rt_sw_participation", "rt_us_k"])
 
 
 if __name__ == "__main__":

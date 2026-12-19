@@ -1,5 +1,5 @@
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
@@ -8,9 +8,10 @@ from unittest.mock import patch
 
 import httpx
 
+from financedb.ingest import SHANGHAI
 from financedb.realtime import RESTRICTED_REALTIME, initialize_realtime, read_realtime
 from financedb.realtime_sector_flow import (
-    parse_clist, sector_flow_enabled, sector_flow_open, update_sector_flow,
+    parse_clist, sector_flow_enabled, sector_flow_open, snapshot_is_fresh, update_sector_flow,
 )
 from financedb.storage import Store
 
@@ -49,6 +50,19 @@ class ParseTest(unittest.TestCase):
             self.assertTrue(sector_flow_enabled())
         with patch.dict(os.environ, {"FINANCEDB_SECTOR_FLOW_REALTIME": ""}):
             self.assertFalse(sector_flow_enabled())
+
+    def test_no_trading_across_lunch_or_calendar_closure(self):
+        def local(hour, minute):
+            return datetime(2026, 12, 8, hour, minute, tzinfo=SHANGHAI)
+
+        lunch, noon, close = local(11, 30), local(12, 45), local(15, 0)
+        self.assertTrue(snapshot_is_fresh(lunch, lunch, noon, {}))
+        self.assertTrue(snapshot_is_fresh(close, close, local(18, 5), {}))
+        self.assertFalse(snapshot_is_fresh(lunch, noon, noon, {}))
+        self.assertFalse(snapshot_is_fresh(lunch, lunch, local(13, 1), {}))
+        self.assertFalse(snapshot_is_fresh(local(14, 55), close, close, {}))
+        self.assertFalse(snapshot_is_fresh(close, close, close, {"2026-12-08": False}))
+        self.assertFalse(snapshot_is_fresh(close, close, close + timedelta(days=1), {}))
 
 
 class UpdateTest(unittest.TestCase):
@@ -125,11 +139,13 @@ class UpdateTest(unittest.TestCase):
                 self.assertEqual(rows, previous)
 
     def test_failed_or_short_answers_keep_the_last_snapshot(self):
+        _, previous = self.run_update(lambda _: httpx.Response(200, json=clist([board("BK0428", "电力", 123)])))
+        self.assertEqual(previous["BK0428.DC"]["net_amount"], 123)
         with patch("financedb.realtime_sector_flow.ops_log.emit") as emit:
             report, rows = self.run_update(lambda request: httpx.Response(502))
         self.assertEqual(emit.call_args.kwargs["detail"], {"page": 1, "received": 0, "total": None})
         self.assertEqual((report["status"], report["rows"], report["message"]), ("failed", 0, "东方财富 HTTP 502"))
-        self.assertEqual(rows, {})
+        self.assertEqual(rows, previous)
 
         def short(request):
             page = int(request.url.params["pn"])
@@ -137,7 +153,21 @@ class UpdateTest(unittest.TestCase):
 
         report, rows = self.run_update(short)
         self.assertEqual(report["message"], "只取到 1/5 个板块，本轮不写")
-        self.assertEqual(rows, {})
+        self.assertEqual(rows, previous)
+
+    def test_expired_or_regressing_quote_does_not_refresh_any_board(self):
+        def update(items):
+            return self.run_update(lambda _: httpx.Response(200, json=clist(items)))
+
+        first, second = board("BK0428", "电力", 123), board("BK1036", "半导体", -10)
+        _, baseline = update([first, second])
+        self.assertEqual(len(baseline), 2)
+        for old in (None, STAMP - 86400, STAMP - 300, STAMP - 1, STAMP + 300):
+            with self.subTest(stamp=old):
+                report, rows = update([first | {"f124": old}, second | {"f124": STAMP + 1, "f62": 92}])
+                self.assertEqual((report["status"], report["rows"]), ("failed", 0))
+                self.assertIn("时间回退" if old == STAMP - 1 else "时间缺失或已过期", report["message"])
+                self.assertEqual(rows, baseline)
 
 
 if __name__ == "__main__":

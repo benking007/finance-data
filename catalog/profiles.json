@@ -25041,6 +25041,11 @@
         "date_param": "trade_date",
         "code_param": "ts_code"
       },
+      "incremental_request": {
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30",
+        "defer_recent_empty_days": 1
+      },
       "date_field": "trade_date",
       "code_field": "ts_code",
       "row_limit": 5000,
@@ -25156,6 +25161,16 @@
       "request": {
         "strategy": "window",
         "window_days": 365
+      },
+      "incremental_request": {
+        "strategy": "date",
+        "date_param": "trade_date",
+        "trading_days": true,
+        "exchange": "SSE",
+        "incremental_include_today": true,
+        "incremental_release_time": "21:30",
+        "defer_recent_empty_days": 1,
+        "required_row_fields": ["net_amount"]
       },
       "date_field": "trade_date",
       "row_limit": 3000,

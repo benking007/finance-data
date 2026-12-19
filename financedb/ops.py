@@ -29,6 +29,8 @@ from .ingest import (
     run_ingestion, table_size, wide_table,
 )
 from .realtime import REALTIME_DATASETS, REALTIME_INTERVAL, RESTRICTED_REALTIME, initialize_realtime, realtime_request_settings, update_realtime
+from .realtime_flow_health import record_attempt
+from .realtime_market_flow import update_market_flow
 from .realtime_participation import Participation, participation_enabled
 from .realtime_precious import precious_enabled, precious_open, update_precious
 from .realtime_sector_flow import sector_flow_enabled, sector_flow_open, update_sector_flow
@@ -2818,7 +2820,11 @@ class JobManager:
                 if global_quotes and not cancelled():
                     reports.append(update_global_quote(store))
                 if (sector_flow or (manual and sector_flow_enabled())) and not cancelled():
-                    reports.append(update_sector_flow(store))
+                    reports.append(update_market_flow(store))
+                    record_attempt(store, reports[-1])
+                    if not cancelled():
+                        reports.append(update_sector_flow(store))
+                        record_attempt(store, reports[-1])
                 # Use the time after quote collection. A new five-minute point may now be final.
                 if tracker_enabled() and not cancelled():
                     sampled_at = datetime.now(LOCAL_ZONE)

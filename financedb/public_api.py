@@ -58,6 +58,7 @@ class RealtimeResponse(BaseModel):
     rows: list[RealtimeQuoteResponse]
     missing_codes: list[str]
     platform_refresh_seconds: int
+    last_failure: dict[str, str] | None = None
 
 
 class FlashHeadline(BaseModel):
@@ -183,7 +184,7 @@ def _routes(app):
                 "platform_refresh_seconds": PLATFORM_REFRESH_SECONDS}
 
     @app.get("/v1/realtime/{dataset_id}", summary="按代码批量获取最新行情", tags=["实时行情"],
-             response_model=RealtimeResponse,
+             response_model=RealtimeResponse, response_model_exclude_unset=True,
              description="逐代码优先使用互联网行情，再尝试 Tushare 实时接口，最后读取平台最新快照。"
                          "只返回最新值和实际来源，部分缺失时列出相应代码。")
     def realtime_rows(dataset_id: str, request: Request,

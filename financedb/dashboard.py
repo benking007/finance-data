@@ -32,8 +32,8 @@ from .dashboard_etf import etf_flow
 from .dashboard_etf_tracker import TRACKER_DATASETS, tracker_history, tracker_specs
 from .dashboard_flow import (
     FLOW_DATASETS, FLOW_SPECS, FLOW_TAILS, FLOW_TOTAL_TOP, flow_block, live_participation, live_sector,
-    rotation_readings,
-    snapshot_state, tdx_check, tdx_unit,
+    MARKET_CODE, MARKET_DAILY, MARKET_DATASET, daily_market, live_market, market_state, rotation_readings,
+    snapshot_state,
 )
 from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDOWS as INDUSTRY_WINDOWS, industry_item
 from .dashboard_market import crowding_calendar, daily_leader, due_dates, market_coverage, verified_crowding
@@ -121,15 +121,6 @@ def _month_label(day):
     return f"{day[:4]}年{int(day[5:7])}月"
 
 
-def _tdx_codes():
-    from .realtime_sector_tdx import configured_codes
-    try:
-        return configured_codes()
-    except ValueError:
-        LOGGER.warning("通达信行业代码列表配置无效，已停用备用源")
-        return ()
-
-
 class DashboardService:
     def __init__(self, client, cache, *, history_start=None, clock=time.time, today=None):
         self.client = client
@@ -148,11 +139,15 @@ class DashboardService:
         self._live = None
         self._live_at = 0.0
         self._flow_codes = ()
-        self._tdx_codes = _tdx_codes()
+        self._flow_names = {}
+        self._flow_roster_date = None
         self._participation = os.getenv("FINANCEDB_SW_PARTICIPATION_REALTIME", "").strip() == "1"
         self._flow_live = None
         self._flow_live_at = 0.0
         self._flow_lock = Lock()
+        self._market_live = None
+        self._market_live_at = 0.0
+        self._market_lock = Lock()
         self.metal_news = MetalNews(self)
         self.tracker_curves = None
         self.tracker_backfill = TrackerBackfill(cache, TRACKER_CODES)
@@ -170,11 +165,13 @@ class DashboardService:
             return False
         try:
             try:
-                self.catalog = self.client.datasets()
+                self.catalog = dict(self.client.datasets())
                 self.refresh_error = None
             except (UpstreamError, httpx.HTTPError) as exc:
                 self.refresh_error = str(exc)
                 if isinstance(exc, UpstreamError) and exc.status in (401, 403):
+                    self._clear_market()
+                    self._flow_live = None
                     self.study_readings = {}
                     self.study_denied.update(studies.INPUTS)
                     self._tracker_catalog_ok = False
@@ -183,6 +180,12 @@ class DashboardService:
                     self.tracker_backfill.catalog(None)
                 LOGGER.warning("dashboard catalog refresh failed: %s", exc)
                 return False
+            market = self.catalog.get(MARKET_DAILY.dataset)
+            visible = (market or {}).get("visible_fields")
+            if (market is not None and not market.get("date_field", True)
+                    or visible is not None and not set(MARKET_DAILY.fields.split(",")).issubset(visible)
+                    or market is None and MARKET_DAILY.dataset in (self._last_grants or ())):
+                self._clear_market()
             self.tracker_backfill.catalog(self.catalog.get(TRACKER_CURVE_DATASET))
             self._tracker_catalog_ok = True
             self.study_denied = {
@@ -773,7 +776,7 @@ class DashboardService:
         try:
             bonds = self._bond_reads()
             previous = self.payloads.get("flow", {})
-            extras = {k: previous[k] for k in ("rotation", "etf", "tdx") if k in previous}
+            extras = {k: previous[k] for k in ("rotation", "etf", "market") if k in previous}
             self.payloads = {**self.payloads, "assets": self._assets(bonds), "macro": self._macro(bonds),
                              "industry": self._industry(), "flow": {**self._flow(), **extras}}
             if not sync_metals:
@@ -947,6 +950,16 @@ class DashboardService:
                 "method": INDUSTRY_METHOD, "defaultWindow": DEFAULT_WINDOW,
                 "ranked": sum(item["pct"] is not None for item in items)}
 
+    def _clear_market(self):
+        self.catalog.pop(MARKET_DAILY.dataset, None)
+        if MARKET_DAILY.dataset in (self._last_grants or ()):
+            self._last_grants = [key for key in self._last_grants if key != MARKET_DAILY.dataset]
+            self.cache.save_snapshot("reading_grants", self._last_grants)
+        self._market_live = None
+        self.cache.reset(MARKET_DAILY.key, MARKET_DAILY.version)
+        if "flow" in self.payloads:
+            self.payloads["flow"] = {**self.payloads["flow"], "market": {"reason": "盘后数据不可用", "unavailable": True}}
+
     def _publish_flow_extras(self):
         def allowed(key):
             return self.cache.rows(key) if self._granted(SERIES_DATASETS[key]) else []
@@ -958,11 +971,11 @@ class DashboardService:
                             reason=self._missing_reason("flow:etf", "etf_share_size"))
 
         build = {
+            "market": lambda: daily_market(allowed(MARKET_DAILY.key),
+                                           None if self._granted(MARKET_DAILY.dataset) else "看板账号未授权大盘日表"),
             "rotation": lambda: rotation_readings(allowed("flow:rotation"),
                                                  self._missing_reason("flow:rotation", "sw_industry_rotation")),
             "etf": etfs,
-            "tdx": lambda: tdx_check(allowed("flow:tdx_roster"), allowed("flow:tdx_daily"),
-                                     self._tdx_codes, tdx_unit()),
         }
         flow = dict(self.payloads.get("flow", {}))
         for key, render in build.items():
@@ -977,6 +990,7 @@ class DashboardService:
         days = {}
         if not self._granted("moneyflow_ind_dc"):
             self._flow_codes = ()
+            self._flow_live = None
             return {"latest": None, "month": None, "reason": self._missing_reason("flow:industry", "moneyflow_ind_dc")}
         for day, row in self.cache.rows("flow:industry"):
             net = _number(row.get("net_amount"))
@@ -987,16 +1001,20 @@ class DashboardService:
                     "close": _number(row.get("close"))}
         if not days:
             self._flow_codes = ()
+            self._flow_live = None
             return {"latest": None, "month": None,
                     "reason": self._missing_reason("flow:industry", "moneyflow_ind_dc")}
         ordered_days = sorted(days)
         latest_day = ordered_days[-1]
         # rt_sector_flow stores Tushare-style codes (BK1032.DC) whatever form the daily rows use.
-        codes = tuple(sorted({code if code.endswith(".DC") else f"{code}.DC"
-                              for code in days[latest_day] if code}))
-        if self._flow_codes != codes:
+        names = {(code if code.endswith(".DC") else f"{code}.DC"): item["name"]
+                 for code, item in days[latest_day].items() if code}
+        codes = tuple(sorted(names))
+        if self._flow_codes != codes or self._flow_roster_date != latest_day or self._flow_names != names:
             self._flow_live_at = 0
             self._flow_codes = codes
+            self._flow_names = names
+            self._flow_roster_date = latest_day
         month_days = ordered_days[-30:]
         # The month's price change runs from the close on the session before the window to the last close.
         before = days[ordered_days[-31]] if len(ordered_days) > 30 else {}
@@ -1017,6 +1035,19 @@ class DashboardService:
                 "updatedAt": self.refreshed_at}
 
     # ------------------------------------------------------------ realtime
+
+    def market_live(self):
+        """Never queue the two-market total behind paginated industry requests."""
+        now = datetime.fromtimestamp(self.clock(), SHANGHAI)
+        with self._market_lock:
+            ttl = LIVE_SECONDS if sector_flow_open(now) else FLOW_IDLE_SECONDS
+            if self._market_live is None or time.monotonic() - self._market_live_at >= ttl:
+                self._market_live = live_market(self.client)
+                self._market_live_at = time.monotonic()
+            market = self._market_live
+        return market_state(market, datetime.fromtimestamp(self.clock(), SHANGHAI),
+                            self.cache.snapshot("market_calendar_v1:SSE") or {},
+                            self.payloads.get("flow", {}).get("market"))
 
     def flow_live(self):
         now = datetime.fromtimestamp(self.clock(), SHANGHAI)
@@ -1042,15 +1073,11 @@ class DashboardService:
     def _read_flow_live(self):
         now = datetime.fromtimestamp(self.clock(), SHANGHAI)
         calendar = self.cache.snapshot("market_calendar_v1:SSE") or {}
-        primary = live_sector(self.client, self._flow_codes, FLOW_LIVE_BATCH, now=now, calendar=calendar)
-        if not self._tdx_codes or not (primary.get("placeholder") or primary["stale"] or primary["missing"]):
-            return primary
-        if primary.get("reason") == "看板账号未授权 rt_sector_flow":
-            return primary
-        backup = live_sector(self.client, self._tdx_codes, FLOW_LIVE_BATCH, now=now, calendar=calendar, tdx=True)
-        if not backup.get("placeholder") and not backup["stale"] and not backup["missing"]:
-            return dict(backup, fallback=True)
-        return primary
+        sector = live_sector(self.client, self._flow_codes, FLOW_LIVE_BATCH, now=now, calendar=calendar,
+                             names=self._flow_names)
+        if self._flow_codes and self._flow_roster_date:
+            sector["rosterAsOf"] = self._flow_roster_date
+        return sector
 
     def live(self):
         if not self._live_lock.acquire(blocking=self._live is None):
@@ -1129,12 +1156,11 @@ class DashboardService:
                                            "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                                  for dataset in sorted(FLOW_DATASETS)},
                 "swParticipationEnabled": self._participation,
-                "tdxCheck": {k: v for k, v in self.payloads.get("flow", {}).get("tdx", {}).items() if k != "board"},
                 "metalDatasets": {dataset: {"granted": dataset in self.catalog,
                                              "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
                                   for dataset in sorted(METAL_DATASETS)},
                 "realtime": {**{dataset: list(codes.values()) for dataset, codes in REALTIME_SOURCES.items()},
-                             FLOW_LIVE_DATASET: list(self._flow_codes)},
+                             FLOW_LIVE_DATASET: list(self._flow_codes), MARKET_DATASET: [MARKET_CODE]},
                 "series": series}
 
 
@@ -1306,6 +1332,8 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
 
     @app.get("/api/flow")
     def flow(request: Request, part: str = "all"):
+        if part == "market":
+            return {"market": request.app.state.service.market_live()}
         if part == "live":
             return {"live": request.app.state.service.flow_live()}
         body = payload(request, "flow")
@@ -1313,7 +1341,8 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
             return body
         if body.get("placeholder"):
             return body
-        return {**body, "live": request.app.state.service.flow_live()}
+        return {**body, "live": {**request.app.state.service.flow_live(),
+                                 "market": request.app.state.service.market_live()}}
 
     @app.get("/api/studies/{topic}/reference")
     def study_reference(topic: str):

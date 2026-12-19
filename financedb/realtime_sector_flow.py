@@ -4,7 +4,6 @@ Eastmoney push2 ``clist`` with ``fs=m:90+t:2`` lists the industry boards that Tu
 ``moneyflow_ind_dc`` covers after the close (``content_type=行业``). Codes are stored the
 Tushare way (``BK1032.DC``) so the two tables line up. The table is restricted like
 ``rt_precious``: it stays out of the public docs and is served only to accounts with a grant.
-Opt-in TDX fallback snapshots have their own roster and suffix. Never merge provider ranks.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -15,7 +14,7 @@ import re
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import ops_log, realtime_sector_tdx
+from . import ops_log
 from .ingest import SHANGHAI
 from .realtime import RESTRICTED_REALTIME, _number, _utc_stamp, _version, read_realtime, write_realtime
 from .realtime_precious import EASTMONEY_UT, _failure
@@ -130,8 +129,8 @@ def _fresh_batch(rows, observed):
 def update_sector_flow(store, *, transport=None, now=None):
     """Refresh rt_sector_flow once and return its report."""
     observed = now or datetime.now(timezone.utc)
-    report = {"id": DATASET_ID, "title": RESTRICTED_REALTIME[DATASET_ID]}
-    rows, total, error = {}, None, None
+    report = {"id": DATASET_ID, "title": RESTRICTED_REALTIME[DATASET_ID], "status": "failed", "rows": 0}
+    rows, total = {}, None
     page = None
     ut = os.getenv("FINANCEDB_EASTMONEY_UT", "").strip() or EASTMONEY_UT
     try:
@@ -157,46 +156,30 @@ def update_sector_flow(store, *, transport=None, now=None):
                 if not page_rows or len(rows) == total:
                     break
     except (httpx.HTTPError, OSError, ValueError) as exc:
-        error = f"东方财富 {_failure(exc)}"
-        LOGGER.warning("Sector flow realtime source failed: %s", _failure(exc), extra={"ops_log": False})
+        error = _failure(exc)
+        LOGGER.warning("Sector flow realtime source failed: %s", error, extra={"ops_log": False})
         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
         host, path = ops_log.upstream(CLIST_URL)
         ops_log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id=DATASET_ID, source="东方财富",
                      upstream_host=host, upstream_path=path, http_status=status,
-                     phase="fetch", message=f"盘中板块资金流请求失败：{_failure(exc)}",
+                     phase="fetch", message=f"盘中板块资金流请求失败：{error}",
                      detail={"page": page, "received": len(rows), "total": total}, **ops_log.error_fields(exc))
-    # A partial page set would rank boards against an incomplete list. A failed
-    # primary may be replaced by a full alternate group, never by individual rows.
-    fallback = realtime_sector_tdx.fallback_enabled() and sector_flow_open(observed)
-    message = None
-    if not error and len(rows) != total:
-        error = (f"东方财富只取到 {len(rows)}/{total} 个板块" if fallback
-                 else f"只取到 {len(rows)}/{total} 个板块，本轮不写")
-    if fallback and not error and not _fresh_batch(rows, observed):
+        return report | {"message": f"东方财富 {error}"}
+    # Publish only a complete, fresh list so all ranks describe the same batch.
+    if len(rows) != total:
+        return report | {"message": f"只取到 {len(rows)}/{total} 个板块，本轮不写"}
+    if not _fresh_batch(rows, observed):
         error = "东方财富板块行情时间缺失或已过期"
         ops_log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id=DATASET_ID, source="东方财富",
                      phase="validate", message=error)
-    if error:
-        if not fallback:
-            return report | {"status": "failed", "rows": 0, "message": error}
-        try:
-            observed = now or datetime.now(timezone.utc)
-            rows = realtime_sector_tdx.fetch_rows(observed)
-            if not _fresh_batch(rows, observed):
-                raise ValueError("通达信板块行情时间缺失或已过期")
-        except ValueError as exc:
-            ops_log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id=DATASET_ID,
-                         source="通达信", phase="fallback", message=str(exc))
-            return report | {"status": "failed", "rows": 0, "message": f"{error}。{exc}"}
-        message = f"{error}。本轮已切换到通达信行业榜"
+        return report | {"message": error}
     try:
-        # The shared real-time writer guards versions per code. A regressing
-        # alternate row would leave two different batches under one roster.
-        if error:
-            previous = read_realtime(store, DATASET_ID, tuple(rows))
-            if any(_version(rows[code]) < _version(prior) for code, prior in previous.items()):
-                return report | {"status": "failed", "rows": 0, "message": "通达信行情时间回退，保留上次完整快照"}
+        # The writer guards versions per code. Reject a regressing batch
+        # before an upsert could leave two collection times under one roster.
+        previous = read_realtime(store, DATASET_ID, tuple(rows))
+        if any(_version(rows[code]) < _version(prior) for code, prior in previous.items()):
+            return report | {"message": "东方财富行情时间回退，保留上次完整快照"}
         write_realtime(store, DATASET_ID, _rank(rows))
     except SQLAlchemyError:
-        return report | {"status": "failed", "rows": 0, "message": "实时快照数据库操作失败"}
-    return report | {"status": "complete", "rows": len(rows), "message": message}
+        return report | {"message": "实时快照数据库操作失败"}
+    return report | {"status": "complete", "rows": len(rows), "message": None}

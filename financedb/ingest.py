@@ -2997,9 +2997,16 @@ class _DatasetPull:
                 )
             return children_complete
 
+        # Only a whole board category signals publication. A single code may
+        # legitimately be absent from the other content_type partitions.
         if (not rows and request.get("defer_recent_empty_days") and partition.start
+                and not (partition.code and "content_type" in partition.params)
                 and partition.start.date() > self.membership_day - DAY * request["defer_recent_empty_days"]):
-            self._failure(partition_id, partition, IngestError("发布延迟窗口内尚无份额记录，不推进空分片"))
+            if self.meter.dataset_id == "fund_share_otc":
+                message = "发布延迟窗口内尚无份额记录，不推进空分片"
+            else:
+                message = f"{partition.start.date()} 的{partition.params.get('content_type', '大盘')}资金流尚无数据，留待重试"
+            self._failure(partition_id, partition, IngestError(message))
             return False
         state = "complete" if rows else "empty"
         warning = "；".join(result.warnings)
