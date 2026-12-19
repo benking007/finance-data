@@ -124,7 +124,9 @@ def _routes(app):
         try:
             if accounts.api_user(key, consume=True) is None:
                 raise HTTPException(401, "请求需要有效的 API Key")
-            yield SimpleNamespace(scopes=dict.fromkeys(accounts.granted_datasets(user_id)), csv=True)
+            yield SimpleNamespace(scopes=dict.fromkeys(accounts.granted_datasets(user_id)), csv=True,
+                                 tushare_realtime=accounts.tushare_realtime_allowed(user_id),
+                                 user_id=user_id)
         finally:
             with guard:
                 active[user_id] -= 1
@@ -151,14 +153,15 @@ def _routes(app):
         code: str | None = Query(None, max_length=128),
         start: str | None = Query(None, max_length=10),
         end: str | None = Query(None, max_length=10),
+        as_of: str | None = Query(None, max_length=10, description="只返回公告日不晚于该日的记录"),
         fields: str | None = Query(None, max_length=4000),
         cursor: str | None = Query(None, max_length=1800),
         limit: int = Query(100, ge=1, le=1000),
         file_format: str = Query("json", alias="format", pattern="^(json|csv)$"),
         policy=Depends(authenticated),
     ):
-        _query_params(request, {"code", "start", "end", "fields", "cursor", "limit", "format"})
-        return request.app.state.query.rows(dataset_id, policy, code=code, start=start, end=end,
+        _query_params(request, {"code", "start", "end", "as_of", "fields", "cursor", "limit", "format"})
+        return request.app.state.query.rows(dataset_id, policy, code=code, start=start, end=end, as_of=as_of,
                                            fields=fields, cursor=cursor, limit=limit, file_format=file_format)
 
     @app.get("/v1/datasets/sina_flash_news/latest", summary="新浪财经 7×24 最新焦点快讯",
@@ -185,7 +188,8 @@ def _routes(app):
 
     @app.get("/v1/realtime/{dataset_id}", summary="按代码批量获取最新行情", tags=["实时行情"],
              response_model=RealtimeResponse, response_model_exclude_unset=True,
-             description="逐代码优先使用互联网行情，再尝试 Tushare 实时接口，最后读取平台最新快照。"
+             description="默认读取互联网行情和本库平台快照，不穿透 Tushare 实时接口。"
+                         "仅当账号开通 Tushare 实时穿透权限时，才对仍缺失的代码请求 Tushare。"
                          "只返回最新值和实际来源，部分缺失时列出相应代码。")
     def realtime_rows(dataset_id: str, request: Request,
                       codes: str = Query(..., min_length=1, max_length=720,
@@ -202,7 +206,8 @@ def _routes(app):
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         try:
-            return request.app.state.realtime_query.quotes(dataset_id, parsed)
+            return request.app.state.realtime_query.quotes(
+                dataset_id, parsed, allow_tushare=bool(getattr(policy, "tushare_realtime", False)))
         except RealtimeUnavailable as exc:
             raise PublicQueryError("realtime_unavailable", str(exc), 503) from None
 

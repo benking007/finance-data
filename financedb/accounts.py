@@ -101,6 +101,7 @@ def _account(row, today, *, used=None):
         "daily_limit": row["daily_limit"], "daily_used": used, "used_today": used, "quota_date": today,
         "remaining_today": max(0, row["daily_limit"] - used), "has_api_key": suffix is not None,
         "api_key_mask": f"fdb_••••{suffix}" if suffix is not None else None,
+        "tushare_realtime": bool(row["tushare_realtime"]) if "tushare_realtime" in row.keys() else False,
     }
 
 
@@ -131,9 +132,15 @@ class Accounts:
                     quota_date TEXT NOT NULL DEFAULT '',
                     daily_used INTEGER NOT NULL DEFAULT 0,
                     api_key_hash BLOB UNIQUE,
-                    api_key_suffix TEXT
+                    api_key_suffix TEXT,
+                    tushare_realtime INTEGER NOT NULL DEFAULT 0 CHECK (tushare_realtime IN (0, 1))
                 )
             """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(account_users)")}
+            if "tushare_realtime" not in columns:
+                conn.execute(
+                    "ALTER TABLE account_users ADD COLUMN tushare_realtime INTEGER NOT NULL DEFAULT 0"
+                )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS account_sessions (
                     token_hash BLOB PRIMARY KEY NOT NULL,
@@ -385,6 +392,22 @@ class Accounts:
                     conn.executemany("INSERT OR IGNORE INTO account_dataset_grants (user_id, dataset_id) VALUES (?, ?)",
                                      [(user_id, dataset_id) for dataset_id in changed])
             return {username: self._grants(conn, user_id) for user_id, username in user_ids.items()}
+
+    def tushare_realtime_allowed(self, user_id):
+        _validate_user_id(user_id)
+        with self._connection() as conn:
+            row = conn.execute("SELECT tushare_realtime FROM account_users WHERE id = ?", (user_id,)).fetchone()
+            return bool(row and row["tushare_realtime"])
+
+    def set_user_tushare_realtime(self, admin_id, user_id, allowed):
+        if type(allowed) is not bool:
+            raise ValueError("穿透权限必须是开启或关闭")
+        with self._connection(write=True) as conn:
+            self._require_admin(conn, admin_id)
+            user = self._find_user(conn, user_id)
+            conn.execute("UPDATE account_users SET tushare_realtime = ? WHERE id = ?",
+                         (1 if allowed else 0, user_id))
+            return user["username"], allowed
 
     def set_daily_limit(self, admin_id, user_id, daily_limit):
         if type(daily_limit) is not int or not 0 <= daily_limit <= MAX_DAILY_LIMIT:

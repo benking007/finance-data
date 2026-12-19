@@ -301,7 +301,9 @@ class DashboardService:
         if info is None:
             self.cache.set_state(spec.key, attempted_at=now, seen_max=None, error="未授权或未开放")
             return
-        latest = iso_day(info.get("max_date"))
+        latest = iso_day(info.get("complete_date") if info.get("staggered") else info.get("max_date"))
+        if latest is None:
+            latest = iso_day(info.get("max_date"))
         if latest is None:
             if spec.key in FLOW_TAILS and "date_field" in info and not info["date_field"]:
                 self.cache.reset(spec.key, spec.version)
@@ -709,7 +711,7 @@ class DashboardService:
             return False
         if self.catalog:
             return dataset in self.catalog
-        return self._last_grants is None or dataset in self._last_grants
+        return bool(self._last_grants) and dataset in self._last_grants
 
     def _points(self, key, field):
         """Every cached point of a series; each card cuts its own window."""

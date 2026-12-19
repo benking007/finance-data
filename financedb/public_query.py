@@ -198,6 +198,12 @@ class PublicQuery:
     def close(self):
         self._cache.close()
 
+    def _as_of_field(self, profile, columns):
+        for name in (profile.get("revision_field"), "f_ann_date", "ann_date"):
+            if name and name in columns:
+                return name
+        return None
+
     def _columns(self, dataset_id, policy, *, required=True):
         registered = self.business_fields.get(dataset_id) if dataset_id in self.profiles else None
         if not registered:
@@ -251,6 +257,23 @@ class PublicQuery:
         self._repair_revisions.update({name: span["id"] for name, span in repairs.items()})
         return repairs
 
+    def _coverage_fields(self, dataset_id, stats, dated):
+        from .coverage import code_checked, table_coverage
+        if not dated or not code_checked(dataset_id):
+            return {}
+        try:
+            coverage = table_coverage(self.store, dataset_id)
+        except Exception:
+            return {"coverage_basis": "code", "updated": False}
+        return {
+            "coverage_basis": coverage.get("coverage_basis"),
+            "complete_date": coverage.get("complete_date"),
+            "coverage_ratio": coverage.get("coverage_ratio"),
+            "expected_codes": coverage.get("expected_codes"),
+            "covered_codes": coverage.get("covered_codes"),
+            "updated": coverage.get("updated"),
+        }
+
     def _describe(self, dataset_id, columns, stats, csv_allowed, repairs):
         profile = self.profiles[dataset_id]
         date_field = profile.get("date_field")
@@ -269,6 +292,16 @@ class PublicQuery:
             "row_count": stats.get("row_count", 0),
             "min_date": stats.get("min_date") if date_field in columns else None,
             "max_date": stats.get("max_date") if date_field in columns else None,
+            "point_in_time": profile.get("point_in_time") or "latest",
+            "point_in_time_note": (
+                "默认返回最新入库值，不是时点值。可用 as_of 按公告日截止筛选。"
+                if (profile.get("point_in_time") == "as_reported")
+                else "返回最新入库值，不是时点值。"
+            ),
+            "date_query": bool(profile.get("date_field")),
+            "keyless": not bool(profile.get("key")),
+            "staggered": bool(profile.get("staggered_disclosure")),
+            **self._coverage_fields(dataset_id, stats, date_field in columns),
             "last_sync": None,
             **({"dashboard_repair": repairs[dataset_id]} if date_field in columns and dataset_id in repairs else {}),
             "queryable": True,
@@ -316,7 +349,7 @@ class PublicQuery:
             raise PublicQueryError("invalid_cursor", "筛选条件或分页游标无效", 422)
         return cursor
 
-    def rows(self, dataset_id, policy, *, code=None, start=None, end=None, fields=None, cursor=None,
+    def rows(self, dataset_id, policy, *, code=None, start=None, end=None, as_of=None, fields=None, cursor=None,
              limit=100, file_format="json"):
         columns = self._columns(dataset_id, policy)
         profile = self.profiles[dataset_id]
@@ -333,10 +366,13 @@ class PublicQuery:
             raise PublicQueryError("invalid_query", "该数据集不支持日期筛选", 422)
         try:
             first, last = parse_date_filter(start), parse_date_filter(end)
+            as_of_day = parse_date_filter(as_of)
         except HTTPException as exc:
             raise PublicQueryError("invalid_query", exc.detail, 422) from None
         if first and last and (last < first or (last - first).days > MAX_QUERY_YEARS * 366):
             raise PublicQueryError("invalid_query", f"日期顺序无效或跨度超过 {MAX_QUERY_YEARS} 年", 422)
+        if as_of_day and not self._as_of_field(profile, columns):
+            raise PublicQueryError("invalid_query", "该数据集不支持按公告日做 as-of 筛选", 422)
         if fields is None:
             requested = columns
         else:
@@ -346,14 +382,15 @@ class PublicQuery:
             if not requested or not set(requested) <= set(columns):
                 raise PublicQueryError("invalid_query", "fields 包含未开放字段", 422)
         query = _digest([dataset_id, code, first.isoformat() if first else None, last.isoformat() if last else None,
-                         columns, requested, limit, policy.csv])
+                         as_of_day.isoformat() if as_of_day else None, columns, requested, limit, policy.csv])
         marker = None if cursor is None else self._read_cursor(query, cursor)
         visible_fields = None if columns == self.business_fields[dataset_id] else columns
 
         def load():
             try:
-                result = self.store.query_rows(profile, code=code, start=first, end=last, cursor=marker,
-                                               limit=limit, fields=requested, visible_fields=visible_fields)
+                result = self.store.query_rows(profile, code=code, start=first, end=last, as_of=as_of_day,
+                                               cursor=marker, limit=limit, fields=requested,
+                                               visible_fields=visible_fields)
             except (ValueError, TypeError):
                 raise PublicQueryError("invalid_cursor", "筛选条件或分页游标无效", 422) from None
             rows = [{name: row.get(name) for name in requested} for row in result["rows"]]

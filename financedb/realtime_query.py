@@ -59,7 +59,7 @@ class RealtimeQuery:
         self.us_quotes = us_quotes
         self._live_slots = BoundedSemaphore(8)
 
-    def quotes(self, dataset_id, codes):
+    def quotes(self, dataset_id, codes, *, allow_tushare=False):
         found = {}
 
         def pending():
@@ -85,22 +85,14 @@ class RealtimeQuery:
             except (httpx.HTTPError, OSError, ValueError):
                 pass
         live = dataset_id in REALTIME_DATASETS
-        if live and self._live_slots.acquire(blocking=False):
+        # Default reads stay on internet quotes and the platform snapshot.
+        # Tushare penetration is a separate per-user permission.
+        if live and self.internet is not None and self._live_slots.acquire(blocking=False):
             try:
-                if self.internet is not None:
-                    try:
-                        add(self.internet.fetch(dataset_id, pending()), "internet")
-                    except (httpx.HTTPError, OSError, ValueError):
-                        pass
-                # Reserve the shared token's hourly convertible-bond quota for market snapshots.
-                if dataset_id != "rt_cb_k" and self.tushare is not None and (codes_needed := pending()):
-                    try:
-                        deadline = monotonic() + TUSHARE_QUERY_SECONDS
-                        rows = fetch_realtime(self.tushare, dataset_id, codes_needed,
-                                              cancelled=lambda: monotonic() >= deadline)
-                        add(rows, "tushare")
-                    except (IngestError, httpx.HTTPError, OSError, ValueError):
-                        pass
+                try:
+                    add(self.internet.fetch(dataset_id, pending()), "internet")
+                except (httpx.HTTPError, OSError, ValueError):
+                    pass
             finally:
                 self._live_slots.release()
         if self.store is not None and dataset_id in realtime_tables and (codes_needed := pending()):
@@ -112,6 +104,19 @@ class RealtimeQuery:
                     "platform")
             except (SQLAlchemyError, OSError):
                 pass
+        # Reserve the shared token's hourly convertible-bond quota for market snapshots.
+        if (allow_tushare and live and dataset_id != "rt_cb_k" and self.tushare is not None
+                and (codes_needed := pending()) and self._live_slots.acquire(blocking=False)):
+            try:
+                try:
+                    deadline = monotonic() + TUSHARE_QUERY_SECONDS
+                    rows = fetch_realtime(self.tushare, dataset_id, codes_needed,
+                                          cancelled=lambda: monotonic() >= deadline)
+                    add(rows, "tushare")
+                except (IngestError, httpx.HTTPError, OSError, ValueError):
+                    pass
+            finally:
+                self._live_slots.release()
         if not found:
             raise RealtimeUnavailable("指定标的暂无可用实时行情")
         missing = list(pending())

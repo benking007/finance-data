@@ -27,6 +27,10 @@ class DatasetGrantsInput(BaseModel):
     datasets: list[str] = Field(max_length=2000)
 
 
+class TushareRealtimeInput(BaseModel):
+    allowed: bool
+
+
 async def _read_form(request, model, limit=4096):
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
         raise HTTPException(415, "请提交 JSON 数据")
@@ -51,6 +55,10 @@ async def _quota(request: Request) -> DailyLimitInput:
 
 async def _dataset_grants(request: Request) -> DatasetGrantsInput:
     return await _read_form(request, DatasetGrantsInput, limit=65536)
+
+
+async def _tushare_realtime(request: Request) -> TushareRealtimeInput:
+    return await _read_form(request, TushareRealtimeInput)
 
 
 def mount_public_accounts(app, *, origin, docs_url, profiles, accounts_path=None, preview=False):
@@ -254,3 +262,17 @@ def mount_public_accounts(app, *, origin, docs_url, profiles, accounts_path=None
         username, datasets = grant_operation(accounts.set_user_dataset_grants, user["id"], user_id, form.datasets)
         AUDIT.info("Public dataset grants admin=%s user=%s datasets=%d", user["username"], username, len(datasets))
         return {"user_id": user_id, "username": username, "datasets": datasets}
+
+    @app.put("/auth/admin/users/{user_id}/tushare-realtime", include_in_schema=False)
+    def set_user_tushare_realtime(user_id: int, request: Request, form: TushareRealtimeInput = Depends(_tushare_realtime)):
+        user = require_user(request, admin=True)
+        try:
+            username, allowed = accounts.set_user_tushare_realtime(user["id"], user_id, form.allowed)
+        except AccountNotFound as error:
+            raise HTTPException(404, str(error)) from None
+        except AccountForbidden as error:
+            raise HTTPException(403, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        AUDIT.info("Public tushare realtime admin=%s user=%s allowed=%s", user["username"], username, allowed)
+        return {"user_id": user_id, "username": username, "allowed": allowed}

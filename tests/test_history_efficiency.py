@@ -44,6 +44,7 @@ class HistoryEfficiencyTest(unittest.TestCase):
             {"start_date": "20250107", "end_date": "20250108"},
             {"start_date": "20250106", "end_date": "20250108"},
             {"start_date": "20250101", "end_date": "20250103"},
+            {"start_date": "20250101", "end_date": "20250103"},
             {"start_date": "20250104", "end_date": "20250106"},
             {"trade_date": "20250104"}, {"trade_date": "20250105"}, {"trade_date": "20250106"},
         ])

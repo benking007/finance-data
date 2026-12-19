@@ -98,4 +98,13 @@ def clear(store, profile, plan) -> dict:
     while day <= last:
         deleted += store.delete_rows_between(dataset_id, day.isoformat(), day.isoformat())
         day += timedelta(days=1)
-    return {"rows_deleted": deleted, "partitions_reset": reset}
+    dependents = []
+    try:
+        from .catalog import load_profiles
+        from .date_recheck import _dependent_partitions
+        for dependent, ids in _dependent_partitions(store, dataset_id, first, last, load_profiles()):
+            count = store.delete_partitions(dependent, ids) if ids else 0
+            dependents.append({"dataset_id": dependent, "partitions_reset": count})
+    except Exception:
+        dependents = []
+    return {"rows_deleted": deleted, "partitions_reset": reset, "dependents": dependents}

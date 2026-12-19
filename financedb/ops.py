@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeoutError
 
 from . import ops_alerts, ops_log, ops_settings, ops_status
-from . import code_migrations, dashboard_check, dashboard_repair, date_reset
+from . import code_migrations, dashboard_check, dashboard_repair, date_recheck, date_reset
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
 from .catalog import needs_tushare as needs_tushare_profile
@@ -63,6 +63,7 @@ CODE_MIGRATION_OPERATION = "latest_code_migrations"
 CODE_MIGRATION = "code_migration"
 MIGRATION_ACTIVE = {"starting", "running", "stopping"}
 DATE_RESET = "date_reset"
+DATE_RECHECK = "date_recheck"
 HISTORY_BACKFILL = "backfill"
 HISTORY_BACKFILL_GROUPS = {"computed"}
 BACKFILL_CODE_LIMIT = 200
@@ -1023,7 +1024,8 @@ class JobManager:
         lane = {dashboard_check.LANE: "修复近期缺口" if job.get("trigger") == dashboard_check.FIX else "数据完整性检测",
                 dashboard_repair.LANE: "行情看板数据修复", HISTORY_BACKFILL: "单表历史回刷",
                 TABLE_REFRESH: "单表刷新", FAST_INCREMENTAL: "快速增量",
-                SLOW_INCREMENTAL: "增量", CODE_MIGRATION: "代码迁移", DATE_RESET: "清除日期数据"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
+                SLOW_INCREMENTAL: "增量", CODE_MIGRATION: "代码迁移", DATE_RESET: "清除日期数据",
+                DATE_RECHECK: "重核日期分片"}.get(job.get("lane"), "全库离线" if job.get("is_full") else job.get("mode"))
         label = f"{lane} · {title}" if title else lane
         codes = job.get("codes")
         if codes:
@@ -1380,6 +1382,70 @@ class JobManager:
             detail={"user": user, "dataset_id": dataset_id, "start": first.isoformat(), "end": last.isoformat(),
                     "rows_previewed": plan["rows"], "partitions_previewed": plan["partitions"],
                     "partition_statuses": plan["partition_statuses"], **result},
+        )
+        return {key: value for key, value in plan.items() if not key.startswith("_")} | result
+
+    def preview_date_recheck(self, *, dataset_id, start, end, codes=None):
+        """Count checkpoints a recheck would forget. Writes nothing and keeps rows."""
+        self._reject_reset_codes(codes)
+        profile = self._date_reset_profile(dataset_id)
+        first, last = date_recheck.parse_recheck_range(start, end)
+        with self.borrow_store() as store:
+            plan = date_recheck.preview(store, profile, first, last)
+        return {key: value for key, value in plan.items() if not key.startswith("_")}
+
+    def recheck_dates(self, *, dataset_id, start, end, fingerprint, confirm, user, codes=None):
+        """Forget completed checkpoints so the next backfill fetches the range again. Rows stay."""
+        self._reject_reset_codes(codes)
+        profile = self._date_reset_profile(dataset_id)
+        first, last = date_recheck.parse_recheck_range(start, end)
+        phrase = date_recheck.confirm_phrase(dataset_id, first, last)
+        if confirm != phrase:
+            raise ValueError(f"请输入「{phrase}」确认重核")
+        job = {"id": uuid4().hex, "mode": DATE_RECHECK, "lane": DATE_RECHECK, "trigger": DATE_RECHECK,
+               "title": f"{dataset_id} {first.isoformat()}～{last.isoformat()}", "dataset_id": dataset_id}
+        owner = _CollectionRun(job=job, datasets={dataset_id: {"dataset_id": dataset_id, "dependency": False}})
+        with self._lock:
+            store = self.query_store()
+            if self._shutdown.is_set():
+                raise RuntimeError("采集服务正在关闭")
+            if self._repair_active():
+                raise RuntimeError("请等待当前补齐结束再重核")
+            busy = self._dataset_owners.get(dataset_id) or next(
+                (run for run in self._active_runs()
+                 if (run.datasets.get(dataset_id) or {}).get("status") in {"queued", "running"}), None)
+            if busy is not None:
+                raise RuntimeError(f"{dataset_id} 在「{self._job_label(busy.job)}」里，请等任务结束再重核")
+            self._dataset_owners[dataset_id] = owner
+        fields = self._job_log_fields(job)
+        token = WORKBENCH_JOB.set(True)
+        try:
+            plan = date_recheck.preview(store, profile, first, last)
+            if plan["fingerprint"] != fingerprint:
+                raise RuntimeError("预览之后表里的数据或分片记录有变化，没有重核。请重新预览。")
+            result = date_recheck.recheck(store, profile, plan, self.profiles)
+        except RuntimeError:
+            raise
+        except Exception as error:
+            LOGGER.warning("Date recheck failed (%s)", type(error).__name__, extra=QUIET)
+            self.ops_log.exception("data.dates_recheck_failed", error, **fields,
+                                   message=f"{user} 重核 {dataset_id} 失败：{type(error).__name__}")
+            raise RuntimeError(f"重核失败（{type(error).__name__}），重新预览后可再重核") from None
+        finally:
+            WORKBENCH_JOB.reset(token)
+            with self._slots:
+                if self._dataset_owners.get(dataset_id) is owner:
+                    del self._dataset_owners[dataset_id]
+                self._slots.notify_all()
+            with self._lock:
+                self._status_cache.invalidate(calendar=True)
+        self.ops_log.emit(
+            "data.dates_rechecked", "WARN", **fields, status="complete",
+            message=(f"{user} 重核了 {dataset_id} {first.isoformat()}～{last.isoformat()}："
+                     f"重置 {result['partitions_reset']} 个分片记录，保留 {result['rows_kept']} 行。"
+                     "单表历史回刷同一日期会重新采集"),
+            detail={"user": user, "dataset_id": dataset_id, "start": first.isoformat(), "end": last.isoformat(),
+                    **result},
         )
         return {key: value for key, value in plan.items() if not key.startswith("_")} | result
 

@@ -1386,11 +1386,12 @@ class Store:
         with self._read_connection() as conn:
             return [dict(row) | {"params": json.loads(row["params"])} for row in conn.execute(query).mappings()]
 
-    def query_rows(self, profile, *, code=None, start=None, end=None, cursor=None, limit=100, fields=None, visible_fields=None):
+    def query_rows(self, profile, *, code=None, start=None, end=None, as_of=None, cursor=None, limit=100, fields=None, visible_fields=None):
         dataset_id = _profile_id(profile)
         table = business_tables[dataset_id]
         date_start, date_end = normalize_date(start), normalize_date(end)
-        query_id = _digest(json_text([dataset_id, code, date_start, date_end, visible_fields]))[:20]
+        as_of_day = normalize_date(as_of) if as_of else None
+        query_id = _digest(json_text([dataset_id, code, date_start, date_end, as_of_day, visible_fields]))[:20]
         columns = [column for column in business_columns(table)
                    if (fields is None or column.name in fields) and (visible_fields is None or column.name in visible_fields)]
         event_date = event_date_column(table, profile, self.backend, visible_fields)
@@ -1402,6 +1403,18 @@ class Store:
             query = query.where(event_date >= date_start)
         if date_end:
             query = query.where(func.nullif(event_date, "") <= date_end)
+        as_of_field = None
+        if as_of_day:
+            for name in (profile.get("revision_field"), "f_ann_date", "ann_date"):
+                if name and name in table.c and (visible_fields is None or name in visible_fields or name in (fields or ())):
+                    as_of_field = table.c[name]
+                    break
+            if as_of_field is None:
+                raise ValueError("该数据集不支持按公告日做 as-of 筛选")
+            stamp = as_of_day.replace("-", "")
+            query = query.where(
+                (as_of_field.is_(None)) | (as_of_field == "") | (as_of_field <= as_of_day) | (as_of_field <= stamp)
+            )
         offset = 0
         cursor_date = None
         if cursor:
