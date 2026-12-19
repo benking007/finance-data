@@ -132,9 +132,9 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 公开 API 按用户名白名单开放离线业务表，默认拒绝，管理员账户也不例外。授权在公开账号库的 `account_dataset_grants`（`user_id`、`dataset_id`），由 `Accounts.__init__` 用 `CREATE TABLE IF NOT EXISTS` 补建，`_assert_isolated_schema` 的允许表名同步加了它。账号库只有 SQLite，业务库用 SQLite 或 MySQL 都不影响授权。不往业务库加授权表。
 
 - `public_api.authenticated` 每次请求读 `Accounts.granted_datasets(user_id)`，生成 `scopes={id: None}`。`PublicQuery._columns`：未登记的表 404 `dataset_not_found`，已登记但未授权 403 `dataset_forbidden`，错误信封仍走 `_problem`，不带行数和日期。目录只列已授权的表。CSV 和游标翻页同样受限，撤销后旧游标也是 403。
-- `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单；要并入先问用户。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`、`rt_global_quote`、`rt_sector_flow`、`rt_market_flow`、`rt_sw_participation` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」「港美股指数和美股实时（腾讯）」「原油、比特币实时（新浪）」和「盘中板块资金流（东财）」。
-- 命令行 `public-grant --all-datasets` 不含这四张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
-- 授权在开放站点（官网 website 进程，生产 `https://open-api.invstbot.com/admin/users`）的「用户管理」里按用户管理，只有开放站点管理员（`public-admin` 提升的账户）能看能改。每行有「数据集授权」列（已授权个数和「管理」），点开后按分类勾选、全选、筛选，「保存授权」整体替换。接口在 `public_accounts.mount_public_accounts`：`GET /auth/admin/datasets`（可授权目录）、`GET|PUT /auth/admin/users/{user_id}/datasets`（PUT 整体替换，走 `Accounts.set_user_dataset_grants`，校验同源 `Origin`；请求体上限 64 KiB），`GET /auth/admin/users` 多带 `dataset_count`。可授权的表是 `web.grantable_datasets(profiles)`：有业务表的数据集，加上 `RESTRICTED_REALTIME` 里的四张受限实时表（分类「实时行情（按用户授权）」）。
+- `/v1/realtime` 对原有 11 张 Tushare 实时表只看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`，不接这份白名单。公开读取默认走互联网行情和本库平台快照，不穿透 Tushare 实时接口。允许穿透的用户在开放站点 `/admin/users` 单独打开「Tushare 实时穿透」，默认关闭。数据集授权仍只在该页管理，不放回运营工作台。`realtime.RESTRICTED_REALTIME` 里的 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`、`rt_global_quote`、`rt_sector_flow`、`rt_market_flow`、`rt_sw_participation` 反过来只看白名单：未授权 403 `dataset_forbidden`，不受环境变量影响，见下文「贵金属实时」「港美股指数和美股实时（腾讯）」「原油、比特币实时（新浪）」和「盘中板块资金流（东财）」。
+- 命令行 `public-grant --all-datasets` 不含这 8 张受限实时表（`grantable_datasets` 里带 `restricted: true`），必须用 `--dataset` 点名；`--all-datasets --revoke` 会一起撤掉。
+- 授权在开放站点（官网 website 进程，生产 `https://open-api.invstbot.com/admin/users`）的「用户管理」里按用户管理，只有开放站点管理员（`public-admin` 提升的账户）能看能改。每行有「数据集授权」列（已授权个数和「管理」），点开后按分类勾选、全选、筛选，「保存授权」整体替换。接口在 `public_accounts.mount_public_accounts`：`GET /auth/admin/datasets`（可授权目录）、`GET|PUT /auth/admin/users/{user_id}/datasets`（PUT 整体替换，走 `Accounts.set_user_dataset_grants`，校验同源 `Origin`；请求体上限 64 KiB），`GET /auth/admin/users` 多带 `dataset_count`。可授权的表是 `web.grantable_datasets(profiles)`：有业务表的数据集，加上 `RESTRICTED_REALTIME` 里的 8 张受限实时表（分类「实时行情（按用户授权）」）。
 - 运营工作台（`financedb serve`、`/operations`）不管公开站点的用户，也没有授权界面和 `/ops/public-grants` 接口，不要加回去。`account.html`、`account.js` 两边共用，授权部分只在 `/auth/session` 带 `dataset_grants: true`（仅开放站点）时显示。
 - 已有账户升级后没有任何授权。生产上一律由开放站点管理员在 `/admin/users` 勾选，不在生产终端跑 `public-grant`。命令行 `public-grant`（`--all-users`、`--dataset`、`--category`、`--all-datasets`、`--revoke`、`--list`）和 `public-admin` 只用于本地开发账号库。
 - 新加的测试账户要先 `set_dataset_grants`，否则读表会 403。
@@ -278,8 +278,20 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - `rt_hk_k` 的 50101「参数不正确，无法拼凑出合格的查询条件」（2026-12-10 起交易时段几乎每轮一次，状态 partial，Project 存储 `docs/ops-log-triage-20261213.md` 第 8 条）：推测是某个一位或两位通配前缀下没有任何代码，上游拼不出查询条件。只有同时满足三条才按空段处理（不算 partial，表的 message 写「5*.HK 上游和 hk_basic 都没有代码，按空段处理」）：段是 `[0-9]{1,2}*.HK` 通配段；当前 `rt_hk_k` 快照里没有这个前缀的代码；`hk_basic` 已同步且没有这个前缀的代码。快照里有过这个前缀的行、`hk_basic` 为空或读不到、或者是 50101 的其他写法，一律照常记 partial 并带段名。被丢的前缀一旦有了代码（快照或 `hk_basic`），下一次被拒就会重新报出来。测试见 `tests/test_realtime_hk.py`。
 - 只有 ReadTimeout（`RequestError.timed_out`）不再中断同表其余前缀；连不上（`network_unavailable`）、`blocked`、Token 无效、截止和其他 `stop_dataset` 错误仍然停在这张表。
 - 旧数据：失败或没请求到的代码保留上一轮的快照，不清空。公开 API `/v1/realtime` 按 `source_time`（没有就用 `collected_at`）超过 240 秒标 `stale=true`，所以超时期间返回的是带 stale 的旧值，不会当成新值。工作台实时面板每张表多一列「上次完整更新」（`/ops/state` 的 `realtime.datasets[].last_complete_at`，只存在内存里，重启或切库后为空），部分完成或失败、且上次完整更新超过 240 秒或从没完整更新过时显示「快照可能已过期」。
-- 公开 API 进程自己的直连 Tushare 客户端（`public_api`，超时 2 秒、只试一次，逐请求 3 秒截止）不受这几个变量影响。
+- 公开 API 进程自己的直连 Tushare 客户端（`public_api`，超时 2 秒、只试一次，逐请求 3 秒截止）不受这几个变量影响。默认公开读取不走这个客户端；只有开放站点为该用户打开「Tushare 实时穿透」后，才对平台快照仍缺失的代码请求 Tushare。
 - 测试见 `tests/test_realtime_retry.py`，用假时钟和 MockTransport，不请求真实上游。
+
+## 陆续披露表的覆盖
+
+`fund_nav` 等表的标的不是同一时刻更新。表级 `max_date` 只说明至少一只基金到了该净值日。完整性检测、新鲜度、公开目录和看板对 `fund_nav`、财务四表、`fund_portfolio` 给出 `complete_date`、`coverage_ratio` 和 `updated`。`daily`、`daily_basic`、`adj_factor`、`fund_daily` 按名录核缺码。实现见 `financedb/coverage.py`。
+
+公开目录标注 `point_in_time`。带公告日的表可用只读参数 `as_of` 过滤。默认仍是最新入库值。`as_of` 不返回公告日为空的行。业务表只留最新修订时，若当前行公告日晚于 `as_of`，从 `dataset_revisions` 取当时可见版本；取不到就不返回更新后的行。
+
+看板对陆续披露表只用 `complete_date` 推进刷新。没有覆盖完整日期时，不用表级 `max_date`。
+
+`index_member_all`、`us_basic`、`report_rc` 仍无业务键：已入库 Tushare 表不改业务键；`report_rc` 触顶核验按整行重现；`us_basic` 要保留代码复用。公开读取返回全部并存行，不按代码收成一行。不加生产 UNIQUE。
+
+历史已完成分片用工作台「重核这些日期」（`POST /ops/date-rechecks`），只重置分片、保留行。输入表重核或日期清除后，受影响派生表对应窗口的分片一并重置。不要在生产终端做这些操作。
 
 ## 运营工作台的数据完整性检测
 

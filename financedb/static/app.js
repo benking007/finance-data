@@ -1238,12 +1238,19 @@ function updateHistoryBackfillControls() {
   submit.disabled = !app.ops || Boolean(blocked || timing || invalidRange || codeList.error) || !app.historyTable || !dates;
   submit.title = blocked || timing || codeList.error;
   const reset = element("date-reset-open");
+  const recheck = element("date-recheck-open");
   const days = dates ? (Date.parse(end.value) - Date.parse(start.value)) / 86400000 + 1 : 0;
   reset.hidden = Boolean(app.config?.demo);
   reset.disabled = !app.ops || !databaseReady(app.ops) || !app.historyTable?.dataset_id || !dates
     || invalidRange || days > DATE_RESET_MAX_DAYS || codeList.active;
   reset.title = codeList.active ? "清除日期数据会删除整张表这些日期的全部代码，请先清空代码清单"
     : days > DATE_RESET_MAX_DAYS ? `一次最多清除 ${DATE_RESET_MAX_DAYS} 天` : "";
+  if (recheck) {
+    recheck.hidden = Boolean(app.config?.demo);
+    recheck.disabled = reset.disabled;
+    recheck.title = codeList.active ? "重核会重置整张表这些日期的分片，请先清空代码清单"
+      : days > DATE_RESET_MAX_DAYS ? `一次最多重核 ${DATE_RESET_MAX_DAYS} 天` : "";
+  }
   const active = jobActive(app.ops?.history_backfill?.status);
   const rangeMessage = start.value > end.value ? "结束日期需晚于或等于开始日期。" : "结束日期不能晚于北京时间今天。";
   element("history-backfill-blocked").textContent = active || !app.historyTree?.length ? ""
@@ -1282,6 +1289,50 @@ async function openDateReset() {
   dialog.returnValue = "";
   dialog.showModal();
   input.focus();
+}
+
+async function openDateRecheck() {
+  const button = element("date-recheck-open");
+  const datasetId = app.historyTable?.dataset_id;
+  if (!button || button.disabled || !datasetId || app.opsBusy) return;
+  const target = {dataset_id: datasetId, start: element("history-backfill-start").value,
+    end: element("history-backfill-end").value};
+  feedback("history-backfill-feedback", "正在统计要重核的分片…");
+  let plan;
+  try {
+    plan = await request("/ops/date-rechecks/preview", {method: "POST", body: JSON.stringify(target)});
+  } catch (error) {
+    feedback("history-backfill-feedback", `统计失败（${error.message}）`, true);
+    return;
+  }
+  feedback("history-backfill-feedback");
+  const dialog = element("date-recheck-confirm");
+  dialog.plan = plan;
+  const range = plan.start === plan.end ? plan.start : `${plan.start} 至 ${plan.end}`;
+  element("date-recheck-summary").textContent =
+    `将重核 ${historyTableLabel(app.historyTable) || datasetId} ${range}，保留 ${number.format(plan.rows)} 行数据。`;
+  const statuses = Object.entries(plan.partition_statuses || {})
+    .map(([status, count]) => `${jobLabel(status)} ${number.format(count)}`).join("、");
+  element("date-recheck-partitions").textContent = `重置 ${number.format(plan.partitions)} 个分片记录`
+    + (statuses ? `（${statuses}）。` : "。");
+  element("date-recheck-phrase").textContent = plan.confirm_phrase;
+  const input = element("date-recheck-input");
+  input.value = "";
+  element("date-recheck-submit").disabled = true;
+  feedback("date-recheck-feedback");
+  dialog.returnValue = "";
+  dialog.showModal();
+  input.focus();
+}
+
+function submitDateRecheck(plan) {
+  const body = {dataset_id: plan.dataset_id, start: plan.start, end: plan.end,
+    fingerprint: plan.fingerprint, confirm: element("date-recheck-input").value};
+  return performOperation("/ops/date-rechecks", "POST", body, (result) => {
+    const done = result.date_recheck;
+    return `已保留 ${number.format(done.rows_kept)} 行，重置 ${number.format(done.partitions_reset)} 个分片记录。`
+      + "用同一日期点「启动回刷」即可重新核对上游。";
+  }, "history-backfill-feedback").then(() => loadHistoryTableCoverage());
 }
 
 function submitDateReset(plan) {
@@ -3131,6 +3182,17 @@ element("history-backfill-form").addEventListener("submit", async (event) => {
       : "单表历史回刷任务已提交。", "history-backfill-feedback");
 });
 element("date-reset-open").addEventListener("click", () => void openDateReset());
+element("date-recheck-open")?.addEventListener("click", () => void openDateRecheck());
+element("date-recheck-input")?.addEventListener("input", () => {
+  const plan = element("date-recheck-confirm").plan;
+  element("date-recheck-submit").disabled = !plan || element("date-recheck-input").value !== plan.confirm_phrase;
+});
+element("date-recheck-confirm")?.addEventListener("close", () => {
+  const dialog = element("date-recheck-confirm");
+  if (dialog.returnValue === "confirm" && dialog.plan
+      && element("date-recheck-input").value === dialog.plan.confirm_phrase) void submitDateRecheck(dialog.plan);
+  dialog.plan = null;
+});
 element("date-reset-input").addEventListener("input", () => {
   const plan = element("date-reset-confirm").plan;
   element("date-reset-submit").disabled = !plan || element("date-reset-input").value !== plan.confirm_phrase;

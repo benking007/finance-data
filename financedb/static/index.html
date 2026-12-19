@@ -366,6 +366,7 @@
               <label>开始日期<input id="history-backfill-start" name="start" type="date" required></label>
               <label>结束日期<input id="history-backfill-end" name="end" type="date" required></label>
               <button class="primary" id="history-backfill-submit" type="submit" disabled>启动回刷</button>
+              <button class="button" id="date-recheck-open" type="button" disabled>重核这些日期…</button>
               <button class="button danger" id="date-reset-open" type="button" disabled>清除这些日期的数据…</button>
             </div>
             <label class="history-backfill-codes">指定代码清单（可选）
@@ -374,6 +375,20 @@
             </label>
             <p id="history-backfill-codes-hint" class="muted fine">先选择数据表。不填时回刷整张表。</p>
           </form>
+          <dialog id="date-recheck-confirm" class="confirm-dialog" aria-labelledby="date-recheck-confirm-heading">
+            <form method="dialog" id="date-recheck-form">
+              <h3 id="date-recheck-confirm-heading">重核日期分片</h3>
+              <p id="date-recheck-summary"></p>
+              <p id="date-recheck-partitions" class="muted fine"></p>
+              <p class="muted fine">只删掉覆盖这些日期的已完成分片记录，不删业务行。之后用同一日期启动「单表历史回刷」会重新向上游核对并按业务键覆盖。受影响的派生表对应窗口也会标成待重算。</p>
+              <label><span>输入 <code id="date-recheck-phrase"></code> 确认</span><input id="date-recheck-input" type="text" autocomplete="off" spellcheck="false" required></label>
+              <p id="date-recheck-feedback" class="feedback" role="status"></p>
+              <div class="confirm-dialog-actions">
+                <button class="button" value="cancel" type="submit" formnovalidate>取消</button>
+                <button id="date-recheck-submit" class="primary" value="confirm" type="submit" disabled>重核并保留数据</button>
+              </div>
+            </form>
+          </dialog>
           <dialog id="date-reset-confirm" class="confirm-dialog" aria-labelledby="date-reset-confirm-heading">
             <form method="dialog" id="date-reset-form">
               <h3 id="date-reset-confirm-heading">清除日期数据</h3>

@@ -1,7 +1,7 @@
 """Repeatable checks and operator-authorized repair of the most recent report only."""
 from calendar import monthrange
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from uuid import uuid4
 
 from .computed import DXY_PAIRS
@@ -73,6 +73,36 @@ def other_daily_gaps(store, profiles, start, end, now, cancelled):
             if not counts.get(day.isoformat()):
                 gaps.append({"dataset_id": key, "title": profile["title"], "date": day.isoformat(),
                              "code": "", "reason": "交易日历确认开市，整日没有记录"})
+    gaps.extend(code_coverage_gaps(store, profiles, start, end, now, cancelled))
+    return gaps
+
+
+def code_coverage_gaps(store, profiles, start, end, now, cancelled):
+    """Missing codes on daily bars, and incomplete coverage on staggered tables."""
+    from .coverage import CODE_COMPLETE_TABLES, STAGGERED_TABLES, day_coverage, expected_codes
+
+    gaps = []
+    for key in sorted((set(CODE_COMPLETE_TABLES) | set(STAGGERED_TABLES)) & profiles.keys()):
+        _check_cancelled(cancelled)
+        profile = profiles[key]
+        first, last = start, end
+        expected_cache = {}
+        day = last
+        while day >= first:
+            _check_cancelled(cancelled)
+            expected = expected_cache.get(day) or expected_codes(store, key, day)
+            expected_cache[day] = expected
+            snapshot = day_coverage(store, key, day, expected)
+            if key in STAGGERED_TABLES and snapshot["present"] == 0:
+                continue
+            if snapshot["expected"] and snapshot["missing"] and snapshot["present"]:
+                sample = "、".join(snapshot["missing_codes"][:5])
+                reason = (f"覆盖 {snapshot['covered']}/{snapshot['expected']}"
+                          f"（{snapshot['coverage_ratio']:.0%}），缺 {snapshot['missing']} 只"
+                          + (f"：{sample}" if sample else ""))
+                gaps.append({"dataset_id": key, "title": profile.get("title") or key,
+                             "date": day.isoformat(), "code": "", "reason": reason})
+            day -= timedelta(days=1)
     return gaps
 
 

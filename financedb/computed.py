@@ -665,8 +665,14 @@ def _series(store, dataset_id, code, field, *, end, date_field="trade_date", lat
         day = row["_date"]
         if not day:
             continue
-        if latest_by and day in best and str(best[day].get(latest_by) or "") > str(row.get(latest_by) or ""):
-            continue
+        previous = best.get(day)
+        if latest_by and previous is not None:
+            prev_ann, next_ann = str(previous.get(latest_by) or ""), str(row.get(latest_by) or "")
+            if prev_ann > next_ann:
+                continue
+            if prev_ann == next_ann and previous.get(field) != row.get(field):
+                best[day] = {**row, field: None}
+                continue
         best[day] = row
     days = sorted(best)
     return days, [_nan(best[day].get(field)) for day in days]

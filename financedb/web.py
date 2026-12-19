@@ -167,6 +167,14 @@ class DateResetInput(DateResetPreviewInput):
     confirm: str = Field(min_length=1, max_length=300)
 
 
+class DateRecheckPreviewInput(DateResetPreviewInput):
+    pass
+
+
+class DateRecheckInput(DateResetInput):
+    pass
+
+
 class SettingsInput(BaseModel):
     values: dict[Annotated[str, Field(max_length=64)], StrictInt | None] = Field(min_length=1, max_length=32)
     confirm: bool = Field(default=False, strict=True)
@@ -275,6 +283,15 @@ def require_loopback(request: Request) -> None:
         raise HTTPException(403, "本地服务仅接受环回连接")
 
 
+def _unit_from_text(text):
+    if not text:
+        return None
+    for token in ("千元", "万元", "亿元", "港元", "美元", "元", "手", "股", "%", "吨", "倍"):
+        if token in str(text):
+            return token
+    return None
+
+
 def fields_for(profile: dict) -> list[dict]:
     specification = profile.get("fields") or []
     field_info = profile.get("field_info") or {}
@@ -288,8 +305,10 @@ def fields_for(profile: dict) -> list[dict]:
         if isinstance(field, dict):
             name = field.get("name") or field.get("field")
             if name:
-                fields.append({"name": name, "type": field.get("type"), "unit": field.get("unit"),
-                               "description": field.get("description") or field.get("desc")})
+                description = field.get("description") or field.get("desc")
+                fields.append({"name": name, "type": field.get("type"),
+                               "unit": field.get("unit") or _unit_from_text(description),
+                               "description": description})
     return fields
 
 
@@ -1119,6 +1138,17 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             user = require_user(request, admin=True)
             result = run_operation(jobs.reset_dates, **input_data.model_dump(), user=user["username"])
             return ops_state(request) | {"date_reset": result}
+
+        @app.post("/ops/date-rechecks/preview", include_in_schema=False)
+        def ops_date_recheck_preview(input_data: DateRecheckPreviewInput, request: Request):
+            return run_operation(editable_operations(request).preview_date_recheck, **input_data.model_dump())
+
+        @app.post("/ops/date-rechecks", include_in_schema=False)
+        def ops_date_recheck(input_data: DateRecheckInput, request: Request):
+            jobs = editable_operations(request)
+            user = require_user(request, admin=True)
+            result = run_operation(jobs.recheck_dates, **input_data.model_dump(), user=user["username"])
+            return ops_state(request) | {"date_recheck": result}
 
         @app.post("/ops/code-migrations/{migration_id}/stop", include_in_schema=False)
         def ops_code_migration_stop(migration_id: str, request: Request):
