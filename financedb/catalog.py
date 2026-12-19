@@ -120,7 +120,12 @@ def load_profiles() -> dict[str, dict]:
 POINT_IN_TIME_LATEST = "latest"
 POINT_IN_TIME_AS_REPORTED = "as_reported"
 POINT_IN_TIME_SNAPSHOT = "snapshot"
-KEYLESS_NOTE = "本表无业务键，按整行存储，修订或补字段后可能并存多行，不能按代码只留一行。"
+KEYLESS_NOTE = "本表无业务键，按整行存储，修订或补字段后可能并存多行，不能按代码只留一行。公开读取返回全部并存行。"
+KEY_HOLD = {
+    "index_member_all": "已入库表不改业务键。同一纳入日可能并存未关闭旧行和已补 out_date 的新行，公开读取返回全部并存行。",
+    "us_basic": "已入库表不改业务键。代码复用和跨市场同号必须并存，不能改成 ts_code 一行。公开读取返回全部并存行。",
+    "report_rc": "已入库表不改业务键，触顶核验按整行重现。同日不同券商、作者和预测期按记录内容分别存储。公开读取返回全部并存行。",
+}
 UNDATED_NOTE = "本表没有日期列，公开查询不支持 start/end。"
 STAGGERED_NOTE = "各标的不是同一时刻更新。表级最新日期只表示至少一只标的到达该日，是否更新完要看代码覆盖。"
 
@@ -149,6 +154,9 @@ def _annotate_profile(profile):
         description = profile.get("description") or ""
         if KEYLESS_NOTE not in description:
             profile["description"] = (description + KEYLESS_NOTE).strip()
+        hold = KEY_HOLD.get(dataset_id)
+        if hold and hold not in (profile.get("description") or ""):
+            profile["description"] = ((profile.get("description") or "") + hold).strip()
     if not profile.get("date_field"):
         profile["date_query"] = False
         description = profile.get("description") or ""

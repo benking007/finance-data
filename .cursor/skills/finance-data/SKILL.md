@@ -285,7 +285,11 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 `fund_nav` 等表的标的不是同一时刻更新。表级 `max_date` 只说明至少一只基金到了该净值日。完整性检测、新鲜度、公开目录和看板对 `fund_nav`、财务四表、`fund_portfolio` 给出 `complete_date`、`coverage_ratio` 和 `updated`。`daily`、`daily_basic`、`adj_factor`、`fund_daily` 按名录核缺码。实现见 `financedb/coverage.py`。
 
-公开目录标注 `point_in_time`。带公告日的表可用只读参数 `as_of` 过滤。默认仍是最新入库值。
+公开目录标注 `point_in_time`。带公告日的表可用只读参数 `as_of` 过滤。默认仍是最新入库值。`as_of` 不返回公告日为空的行。业务表只留最新修订时，若当前行公告日晚于 `as_of`，从 `dataset_revisions` 取当时可见版本；取不到就不返回更新后的行。
+
+看板对陆续披露表只用 `complete_date` 推进刷新。没有覆盖完整日期时，不用表级 `max_date`。
+
+`index_member_all`、`us_basic`、`report_rc` 仍无业务键：已入库 Tushare 表不改业务键；`report_rc` 触顶核验按整行重现；`us_basic` 要保留代码复用。公开读取返回全部并存行，不按代码收成一行。不加生产 UNIQUE。
 
 历史已完成分片用工作台「重核这些日期」（`POST /ops/date-rechecks`），只重置分片、保留行。输入表重核或日期清除后，受影响派生表对应窗口的分片一并重置。不要在生产终端做这些操作。
 

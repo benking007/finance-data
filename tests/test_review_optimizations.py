@@ -56,6 +56,9 @@ class CoverageAndIdentityTest(unittest.TestCase):
     def test_catalog_marks_keyless_undated_and_point_in_time(self):
         self.assertTrue(self.profiles["us_basic"]["keyless"])
         self.assertIn("按整行存储", self.profiles["us_basic"]["description"])
+        for dataset_id in ("index_member_all", "us_basic", "report_rc"):
+            self.assertEqual(self.profiles[dataset_id]["key"], [])
+            self.assertIn("公开读取返回全部并存行", self.profiles[dataset_id]["description"])
         self.assertFalse(self.profiles["fx_obasic"]["date_query"])
         self.assertEqual(self.profiles["fund_nav"]["point_in_time"], "as_reported")
         self.assertTrue(self.profiles["fund_nav"]["staggered_disclosure"])
@@ -93,6 +96,31 @@ class RecheckAndAsOfTest(unittest.TestCase):
     def test_as_of_filters_later_announcements(self):
         rows = self.store.query_rows(self.nav, code="000001.OF", as_of=date(2026, 12, 18))["rows"]
         self.assertEqual([row["unit_nav"] for row in rows], ["1.2"])
+
+    def test_as_of_excludes_empty_announcement_and_reads_revisions(self):
+        self.store.commit_partition(self.nav, "nav-blank", {"nav_date": "20261218", "market": "O"}, [
+            {"ts_code": "000002.OF", "nav_date": "20261218", "ann_date": "", "unit_nav": "9.9"},
+        ])
+        blank = self.store.query_rows(self.nav, code="000002.OF", as_of=date(2026, 12, 18))["rows"]
+        self.assertEqual(blank, [])
+        income = self.profiles["income"]
+        newer = {"ts_code": "000001.SZ", "end_date": "20260930", "report_type": "1", "comp_type": "1",
+                 "f_ann_date": "20261031", "revenue": "248.13"}
+        older = newer | {"f_ann_date": "20261030", "revenue": "200.10"}
+        self.store.commit_partition(income, "income-new", {}, [newer])
+        self.store.commit_partition(income, "income-old", {}, [older])
+        current = self.store.query_rows(income, code="000001.SZ")["rows"]
+        self.assertEqual(current[0]["revenue"], "248.13")
+        visible = self.store.query_rows(income, code="000001.SZ", as_of=date(2026, 10, 30))["rows"]
+        self.assertEqual(visible[0]["revenue"], "200.1")
+        self.store.commit_partition(self.profiles["us_basic"], "us-basic", {}, [
+            {"ts_code": "REUSE", "exchange": "NASDAQ", "list_date": "19920406", "list_status": "D"},
+            {"ts_code": "REUSE", "exchange": "NYSE", "list_date": "20080313", "list_status": "L"},
+        ])
+        reused = self.store.query_rows(self.profiles["us_basic"], code="REUSE")["rows"]
+        self.assertEqual(len(reused), 2)
+        hidden = self.store.query_rows(income, code="000001.SZ", as_of=date(2026, 10, 29))["rows"]
+        self.assertEqual(hidden, [])
 
 
 class PublicRealtimePermissionTest(unittest.TestCase):
@@ -160,3 +188,24 @@ class PublicCatalogCoverageTest(unittest.TestCase):
         nav = query.dataset("fund_nav", policy)
         self.assertTrue(nav["staggered"])
         self.assertEqual(nav["coverage_basis"], "code")
+        basic = query.dataset("us_basic", policy)
+        self.assertTrue(basic["coexistence"])
+        self.assertIn("并存行", basic["read_policy"])
+
+
+class DashboardStaggeredRefreshTest(unittest.TestCase):
+    def test_incomplete_coverage_does_not_advance_on_table_max_date(self):
+        from financedb.dashboard import DashboardService
+
+        service = DashboardService.__new__(DashboardService)
+        service.catalog = {"fund_nav": {"staggered": True, "max_date": "2026-12-18", "complete_date": None}}
+        service.clock = lambda: 1
+        state = {}
+        service.cache = type("Cache", (), {
+            "set_state": lambda self, key, **kwargs: state.update(kwargs),
+            "last_day": lambda self, key: "2026-12-17",
+        })()
+        spec = type("Spec", (), {"dataset": "fund_nav", "key": "nav:demo"})()
+        DashboardService._sync(service, spec)
+        self.assertIn("覆盖尚未完整", state.get("error", ""))
+        self.assertIsNone(state.get("seen_max"))

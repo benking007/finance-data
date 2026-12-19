@@ -300,6 +300,8 @@ class PublicQuery:
             ),
             "date_query": bool(profile.get("date_field")),
             "keyless": not bool(profile.get("key")),
+            "coexistence": not bool(profile.get("key")),
+            **({"read_policy": "返回全部并存行，不按代码合并成一行"} if not profile.get("key") else {}),
             "staggered": bool(profile.get("staggered_disclosure")),
             **self._coverage_fields(dataset_id, stats, date_field in columns),
             "last_sync": None,
