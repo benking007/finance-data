@@ -2543,6 +2543,10 @@ class _DatasetPull:
         if not verified:
             return False
         try:
+            empty = not self.client.query(request_profile, partition.params, cancelled=self._network_cancelled)
+            if not empty:
+                return False
+            # A single empty probe must not freeze the window. Ask once more.
             return not self.client.query(request_profile, partition.params, cancelled=self._network_cancelled)
         except RequestError as exc:
             if exc.invalid_token or exc.status == "blocked" or (exc.stop_dataset and exc.retryable):

@@ -318,6 +318,28 @@ def _membership_empty_key(dataset_id, code):
     return f"{MEMBERSHIP_EMPTY_PREFIX}{_digest(json_text([dataset_id, code]))}"
 
 
+VERSIONED_DATASETS = {"income", "balancesheet", "cashflow", "fina_indicator", "cn_cpi"}
+
+
+def _as_of_field_name(profile, table):
+    for name in (profile.get("revision_field"), "f_ann_date", "ann_date"):
+        if name and name in table.c:
+            return name
+    return None
+
+
+def _announced_on(row, field):
+    value = row.get(field) if field else None
+    if value in (None, ""):
+        return ""
+    return normalize_date(value)
+
+
+def _versioned_profile(profile):
+    return bool(profile.get("versioned") or profile.get("revision_field")
+                or _profile_id(profile) in VERSIONED_DATASETS)
+
+
 def _revision_key(profile, row, content_hash):
     keys = _key_fields(profile)
     if keys and all(row.get(key) not in (None, "") for key in keys):
@@ -1386,13 +1408,24 @@ class Store:
         with self._read_connection() as conn:
             return [dict(row) | {"params": json.loads(row["params"])} for row in conn.execute(query).mappings()]
 
-    def query_rows(self, profile, *, code=None, start=None, end=None, cursor=None, limit=100, fields=None, visible_fields=None):
+    def query_rows(self, profile, *, code=None, start=None, end=None, as_of=None, cursor=None, limit=100, fields=None, visible_fields=None):
         dataset_id = _profile_id(profile)
         table = business_tables[dataset_id]
         date_start, date_end = normalize_date(start), normalize_date(end)
-        query_id = _digest(json_text([dataset_id, code, date_start, date_end, visible_fields]))[:20]
+        as_of_day = normalize_date(as_of) if as_of else None
+        query_id = _digest(json_text([dataset_id, code, date_start, date_end, as_of_day, visible_fields]))[:20]
         columns = [column for column in business_columns(table)
                    if (fields is None or column.name in fields) and (visible_fields is None or column.name in visible_fields)]
+        as_of_name = _as_of_field_name(profile, table) if as_of_day else None
+        versioned = _versioned_profile(profile)
+        if as_of_day:
+            if as_of_name is None:
+                raise ValueError("该数据集不支持按公告日做 as-of 筛选")
+            if as_of_name not in {column.name for column in columns}:
+                columns = [*columns, table.c[as_of_name]]
+            for key in _key_fields(profile):
+                if key in table.c and key not in {column.name for column in columns}:
+                    columns = [*columns, table.c[key]]
         event_date = event_date_column(table, profile, self.backend, visible_fields)
         query = select(*columns, event_date).select_from(table)
         if code is not None:
@@ -1402,6 +1435,14 @@ class Store:
             query = query.where(event_date >= date_start)
         if date_end:
             query = query.where(func.nullif(event_date, "") <= date_end)
+        if as_of_day:
+            if not versioned:
+                as_of_field = table.c[as_of_name]
+                stamp = as_of_day.replace("-", "")
+                query = query.where(
+                    as_of_field.isnot(None), as_of_field != "",
+                    (as_of_field <= as_of_day) | (as_of_field <= stamp),
+                )
         offset = 0
         cursor_date = None
         if cursor:
@@ -1436,7 +1477,49 @@ class Store:
             last_date = batch[-1][-1]
             consumed = sum(row[-1] == last_date for row in batch)
             token = _cursor([query_id, last_date, consumed + (offset if last_date == cursor_date else 0)])
-        return {"rows": [business_row(table, row._mapping) for row in batch], "next_cursor": token}
+        rows = [business_row(table, row._mapping) for row in batch]
+        if as_of_day:
+            rows = self._visible_as_of(profile, rows, as_of_day, as_of_name, versioned)
+        return {"rows": rows, "next_cursor": token}
+
+    def _visible_as_of(self, profile, rows, as_of_day, field, versioned):
+        visible = []
+        with self._read_connection() as conn:
+            for row in rows:
+                announced = _announced_on(row, field)
+                if announced and announced <= as_of_day:
+                    visible.append(row)
+                    continue
+                if not versioned:
+                    continue
+                restored = self._revision_as_of(conn, profile, row, as_of_day, field)
+                if restored is not None:
+                    table = business_tables[_profile_id(profile)]
+                    visible.append(business_row(table, project_fields(table, restored)))
+        return visible
+
+    def _revision_as_of(self, conn, profile, row, as_of_day, field):
+        dataset_id = _profile_id(profile)
+        keys = _key_fields(profile)
+        instrument = str(row.get(profile.get("code_field")) or "")
+        event = normalize_date(row.get(profile.get("date_field")))
+        payloads = conn.execute(select(revisions.c.payload).where(
+            revisions.c.dataset_id == dataset_id,
+            revisions.c.instrument == instrument,
+            revisions.c.event_date == event,
+        )).scalars()
+        best, best_day, best_flag = None, "", False
+        for payload in payloads:
+            item = json.loads(payload)
+            if keys and any(str(item.get(key) or "") != str(row.get(key) or "") for key in keys):
+                continue
+            day = _announced_on(item, field)
+            if not day or day > as_of_day:
+                continue
+            flag = str(item.get("update_flag")) == "1"
+            if best is None or day > best_day or (day == best_day and flag and not best_flag):
+                best, best_day, best_flag = item, day, flag
+        return best
 
     def scan_rows(self, dataset_id, fields, *, start=None, end=None, codes=None):
         """Yield stored rows ordered by code and normalized date, with the ISO date in ``_date``.

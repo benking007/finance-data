@@ -71,13 +71,13 @@ class RealtimePublicApiTest(unittest.TestCase):
             payload = response.json()
             self.assertEqual(payload["status"], "partial")
             self.assertEqual(payload["platform_refresh_seconds"], 120)
-            self.assertEqual(payload["missing_codes"], [MISSING_CODE])
+            self.assertEqual(payload["missing_codes"], [SHENZHEN_CODE, MISSING_CODE])
             self.assertEqual([(row["source_layer"], row["source"]) for row in payload["rows"]],
-                             [("internet", "tencent"), ("tushare", "tushare"), ("platform", "platform")])
-            self.assertIsNone(payload["rows"][2]["source_time"])
+                             [("internet", "tencent"), ("platform", "platform")])
+            self.assertIsNone(payload["rows"][1]["source_time"])
         self.internet.fetch.assert_called_once_with("rt_k", (SHANGHAI_CODE, SHENZHEN_CODE, BEIJING_CODE, MISSING_CODE))
-        self.assertEqual(self.direct.call_args.args[1:], ("rt_k", (SHENZHEN_CODE, BEIJING_CODE, MISSING_CODE)))
-        self.assertEqual(self.snapshot.call_args.args[1:], ("rt_k", (BEIJING_CODE, MISSING_CODE)))
+        self.direct.assert_not_called()
+        self.assertEqual(self.snapshot.call_args.args[1:], ("rt_k", (SHENZHEN_CODE, BEIJING_CODE, MISSING_CODE)))
         self.internet.close.assert_called_once()
         self.tushare.close.assert_called_once()
 
@@ -85,6 +85,7 @@ class RealtimePublicApiTest(unittest.TestCase):
         self.internet.fetch.side_effect = httpx.ConnectError("provider down")
         self.direct.return_value = {SHANGHAI_CODE: quote(SHANGHAI_CODE, seconds_ago=360)}
         self.snapshot.return_value = {SHANGHAI_CODE: quote(SHANGHAI_CODE, seconds_ago=480)}
+        self.direct.assert_not_called()
         with self.browser() as browser:
             response = self.get(browser, [SHANGHAI_CODE])
             self.assertEqual(response.status_code, 200, response.text)

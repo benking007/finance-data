@@ -46,14 +46,20 @@ def _batches(codes, cancelled):
 
 def _master(store, *, units=False):
     from .computed import UNIT_NAV_TYPES
-    for row in store.scan_rows("fund_basic", ("ts_code", "market", "fund_type", "benchmark")):
-        code = row["ts_code"]
-        if not re.fullmatch(r"[0-9]{6}\.(SH|SZ|OF)", code or ""):
+    from .fund_identity import roles_from_rows
+    rows = list(store.scan_rows("fund_basic", ("ts_code", "market", "fund_type", "benchmark")))
+    try:
+        roles = roles_from_rows(rows)
+    except Exception:
+        return
+    benchmarks = {row["ts_code"]: row["benchmark"] for row in rows}
+    types = {row["ts_code"]: row["fund_type"] for row in rows}
+    for role in roles.values():
+        if not role:
             continue
-        if row["market"] != ("O" if code.endswith(".OF") else "E"):
-            continue
-        if not units or row["fund_type"] in UNIT_NAV_TYPES:
-            yield code, row["benchmark"]
+        code = role[0]
+        if not units or types.get(code) in UNIT_NAV_TYPES:
+            yield code, benchmarks.get(code)
 
 
 def _components(formula):

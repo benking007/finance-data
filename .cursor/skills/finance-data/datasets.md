@@ -44,14 +44,14 @@ PR #2，合并提交 `06628736`。
 | `cn_rmb_credit` | 金融机构人民币信贷收支。`item_code` 是从顶层起的路径（`各项存款/境内存款/住户存款/活期存款`）。fin-data 导入的旧行名在工作台「代码迁移」里改成路径代码，见 SKILL.md「代码迁移」 |
 | `cn_bop_bpm6` | 国际收支与金融账户 |
 | `us_tic_ltn` | 外资净买入美国长期国债 |
-| `cn_cfets_valuation` | 中国货币网债券估值 |
+| `cn_cfets_valuation` | 中国货币网每日估值子集（第 1 页） |
 | `cftc_comex_gold` | COMEX 黄金分类持仓 |
 
 `fred_us_series` 的序列号是 `MTSR133FMS`、`MTSO133FMS`、`MTSDS133FMS`、`GFDEBTN`、`CIVPART`、`AHETPI`、`INDPRO`、`UMCSENT`、`MORTGAGE30US`、`CSUSHPINSA`、`BOPGSTB`、`IEABC`、`NFCI`、`DTWEXBGS`、`BAMLC0A0CM`、`BAMLH0A0HYM2`。`MORTGAGE30US` 按周保留。`AHETPI` 和 `INDPRO` 存同比，同时保留原始水平。同比 `value` 入库前量化到 18 位小数，列仍是 `DECIMAL(45, 18)`；`raw_value` 不量化。ICE 两条是 `BAMLC0A0CM` 和 `BAMLH0A0HYM2`，单位百分点。
 
 `eia_weekly_petroleum` 是 `WCESTUS1`、`WGTSTUS1`、`WPULEUS3`，不含库欣现货 `RWTC`。库欣 `RWTC` 2026-12-14 起不迁，见 [migration.md](migration.md)。`eia_monthly_supply` 是 `MCRFPUS2`（千桶/日）和八个致密油产区的已实现月份；预测月不入库。
 
-统计局、财政部、央行这几张的历史下界是 `2016-01-01`。`cn_bop_bpm6` 的增量窗口是 800 天，更早的修订要重跑历史。`cn_cfets_valuation` 按日取最新已披露子集，最多约 10 个交易日，不逐年回补；子集是货币网每天第一页的 1000 只（全量约 4.6 万只），上游只能回查约 3 个月。这是债券估值，不是货币网汇率中间价原文；中间价原文 2026-12-14 起不迁，见 [migration.md](migration.md)。
+统计局、财政部、央行这几张的历史下界是 `2016-01-01`。`cn_bop_bpm6` 的增量窗口是 800 天，更早的修订要重跑历史。`cn_cfets_valuation` 标题是「每日估值子集（第 1 页）」。按日取最新已披露子集，最多约 10 个交易日，不逐年回补；子集是货币网每天第一页的 1000 只（全量约 4.6 万只），上游只能回查约 3 个月。不要默默改成全量翻页。这是债券估值，不是货币网汇率中间价原文；中间价原文 2026-12-14 起不迁，见 [migration.md](migration.md)。
 
 ## 第三批
 
@@ -174,7 +174,7 @@ PR #2，合并提交 `06628736`。
 
 ## 受限实时表
 
-不在 `REALTIME_DATASETS`，不进说明书 `/realtime`，也不看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`；`/v1/realtime/{id}` 只对在 `/admin/users` 勾选过的账户开放（`lingwu`；行情看板专用账号另勾 `rt_global_idx`、`rt_precious`、`rt_global_quote`、`rt_sector_flow`，用户 2026-12-11 同意在看板上公开展示）。只有最新快照，没有历史。见 SKILL.md「贵金属实时」「港美股指数和美股实时（腾讯）」和「原油、比特币实时（新浪）」「盘中板块资金流（东方财富）」。
+不在 `REALTIME_DATASETS`，不进说明书 `/realtime`，也不看 `FINANCEDB_REALTIME_PUBLISHED_DATASETS`；`/v1/realtime/{id}` 只对在 `/admin/users` 勾选过的账户开放（`lingwu`；行情看板专用账号另勾 `rt_global_idx`、`rt_precious`、`rt_global_quote`、`rt_sector_flow`、`rt_market_flow`、`rt_sw_participation`，用户 2026-12-11 同意在看板上公开展示）。只有最新快照，没有历史。见 SKILL.md「贵金属实时」「港美股指数和美股实时（腾讯）」和「原油、比特币实时（新浪）」「盘中板块资金流（东财）」。
 
 | id | 代码 | 来源 | 刷新 |
 | --- | --- | --- | --- |
@@ -184,6 +184,8 @@ PR #2，合并提交 `06628736`。
 | `rt_us_k` | 同 `us_daily`，例如 `AAPL`、`BRK.B`，按请求 | 腾讯 `us{代码}`；不落库 | 公开 API 收到请求时直连，每个代码缓存 30 秒；`FINANCEDB_TENCENT_REALTIME=1` |
 | `rt_sector_flow` | 东财行业板块，代码同 `moneyflow_ind_dc`（`BK1032.DC`），一轮全部板块 | 东方财富 push2 `clist`（`fs=m:90+t:2`），按 `f12` 代码翻页，收齐后按 `f62` 主力净流入（元）排名；缺页、重复、总数异常整轮不写 | 运营站实时循环，工作日北京时间 09:25–15:05 每 120 秒；`FINANCEDB_SECTOR_FLOW_REALTIME=1`，工作台「实时数据同步」查看开关及手动刷新 |
 | `rt_global_quote` | `OIL`（ICE 布伦特）、`BTCUSD`（比特币美元指数） | 新浪 `hq.sinajs.cn` 的 `hf_OIL`、`btc_btcbtcusd`（带 `Referer`）；布伦特回退 `jin.js` `hf_OIL` | 运营站实时循环每 120 秒，比特币全天交易所以不分时段；`FINANCEDB_GLOBAL_QUOTE_REALTIME=1` |
+| `rt_market_flow` | `SHSZ` | 东方财富两市分时，主力净额单位元 | 运营站实时循环，与 `rt_sector_flow` 同一开关 `FINANCEDB_SECTOR_FLOW_REALTIME=1` |
+| `rt_sw_participation` | 申万一级行业 | 本轮完整 `rt_k` 与当日 `index_member_all` | 运营站与看板可选 `FINANCEDB_SW_PARTICIPATION_REALTIME=1` |
 
 ## 行情看板读的表
 

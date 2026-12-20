@@ -2030,7 +2030,7 @@
       "category": "股票数据",
       "doc_id": 27,
       "doc_url": "https://tushare.pro/document/2?doc_id=27",
-      "description": "A 股未复权日线。停牌日的记录可能缺席。",
+      "description": "A 股未复权日线。停牌日的记录可能缺席。北交所日期参照沪深交易日历，两边休市不一致时分片会跟着沪深走。",
       "api_name": "daily",
       "mode": "history",
       "key": [
@@ -2095,7 +2095,9 @@
         },
         "pct_chg": {
           "type": "float",
-          "default": true
+          "default": true,
+          "description": "涨跌幅（%）",
+          "unit": "%"
         },
         "vol": {
           "type": "float",
@@ -6959,7 +6961,8 @@
           ]
         },
         "incremental_include_today": true,
-        "incremental_release_time": "20:45"
+        "incremental_release_time": "20:45",
+        "incremental_days": 14
       },
       "date_field": "nav_date",
       "code_field": "ts_code",
@@ -7897,12 +7900,14 @@
         "close": {
           "type": "float",
           "default": true,
-          "description": "收盘价"
+          "description": "收盘价（港元）",
+          "unit": "港元"
         },
         "pre_close": {
           "type": "float",
           "default": true,
-          "description": "昨收价"
+          "description": "昨收价（港元）",
+          "unit": "港元"
         },
         "change": {
           "type": "float",
@@ -8098,7 +8103,8 @@
         "close": {
           "type": "float",
           "default": true,
-          "description": "收盘价"
+          "description": "收盘价（美元）",
+          "unit": "美元"
         },
         "open": {
           "type": "float",
@@ -8133,12 +8139,14 @@
         "vol": {
           "type": "float",
           "default": true,
-          "description": "成交量"
+          "description": "成交量（股）",
+          "unit": "股"
         },
         "amount": {
           "type": "float",
           "default": true,
-          "description": "成交额"
+          "description": "成交额（美元）",
+          "unit": "美元"
         },
         "vwap": {
           "type": "float",

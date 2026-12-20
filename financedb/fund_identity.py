@@ -17,16 +17,29 @@ def master_roles(store, master, day):
     if ({(p.get("market"), p.get("status")) for p in selectors} != expected
             or len(receipts) != 6 or not any(state == "complete" for state, _ in receipts.values())):
         raise IngestError("请先在工作台完成本日 fund_basic 全部市场和状态分片")
-    roles = {}
-    for row in store.scan_rows("fund_basic", ("ts_code", "market", "fund_type")):
+    return roles_from_rows(store.scan_rows("fund_basic", ("ts_code", "market", "fund_type")))
+
+
+def roles_from_rows(rows):
+    """Collect every six-digit candidate first, then keep only unique market matches.
+
+    An invalid row must not occupy the six-digit slot before a later valid row
+    is seen. Two valid rows for the same six digits stay unresolved.
+    """
+    candidates = {}
+    for row in rows:
         code = row["ts_code"] or ""
         raw, _, suffix = code.partition(".")
         if not re.fullmatch("[0-9]{6}", raw):
             continue
         expected = {"OF": "O", "SH": "E", "SZ": "E"}.get(suffix)
-        roles[raw] = (code, row["fund_type"]) if (
-            raw not in roles and expected and row["market"] == expected
-        ) else None
+        valid = bool(expected and row["market"] == expected)
+        candidates.setdefault(raw, []).append((code, row["fund_type"], valid))
+    roles = {}
+    for raw, items in candidates.items():
+        valid = [(code, fund_type) for code, fund_type, ok in items if ok]
+        unique = {(code, fund_type) for code, fund_type in valid}
+        roles[raw] = next(iter(unique)) if len(unique) == 1 else None
     if not roles:
         raise IngestError("fund_basic 没有可核验的六位基金代码")
     return roles

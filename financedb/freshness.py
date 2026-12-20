@@ -151,6 +151,17 @@ def _daily_result(store, profile, dataset_id, latest, now, calendar_cache):
     except CollectionRangeError:
         return "unknown", None, "当前日期尚未进入表的可采集范围。"
     if latest and latest >= cutoff:
+        from .coverage import staggered, table_coverage
+        if staggered(dataset_id):
+            coverage = table_coverage(store, dataset_id)
+            if coverage.get("updated"):
+                return "fresh", cutoff, ""
+            ratio = coverage.get("coverage_ratio")
+            complete = coverage.get("complete_date")
+            return "stale", cutoff, (
+                f"表级最新日期 {latest.isoformat()} 不代表全部标的已更新"
+                f"（覆盖比例 {ratio}，覆盖完整日期 {complete or '无'}）。"
+            )
         return "fresh", cutoff, ""
 
     first = max(cutoff - timedelta(days=30), _business_date(profile.get("history_start")) or date.min)

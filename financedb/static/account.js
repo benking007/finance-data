@@ -143,6 +143,31 @@ function renderUser(user) {
   form.append(limit, button);
   limitCell.append(form);
   if (grantsEnabled) {
+    const tunnel = appendCell(row, "");
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = Boolean(user.tushare_realtime);
+    toggle.setAttribute("aria-label", `${user.username} 允许穿透 Tushare 实时接口`);
+    toggle.addEventListener("change", async () => {
+      toggle.disabled = true;
+      showAccountStatus("account-users-status", `正在保存 ${user.username} 的穿透权限…`);
+      try {
+        const result = await accountRequest(`/auth/admin/users/${encodeURIComponent(user.id)}/tushare-realtime`,
+                                            "PUT", {allowed: toggle.checked});
+        user.tushare_realtime = Boolean(result.allowed);
+        toggle.checked = user.tushare_realtime;
+        showAccountStatus("account-users-status",
+          `${user.username} 的 Tushare 实时穿透已${user.tushare_realtime ? "开启" : "关闭"}。`);
+      } catch (error) {
+        toggle.checked = Boolean(user.tushare_realtime);
+        showAccountStatus("account-users-status", error.message, true);
+      } finally {
+        toggle.disabled = false;
+      }
+    });
+    tunnel.append(toggle);
+  }
+  if (grantsEnabled) {
     const grantCell = appendCell(row, "");
     const count = makeElement("span", `${quotaNumber.format(user.dataset_count ?? 0)} 个`);
     const manage = makeElement("button", "管理", "link-button");
@@ -395,7 +420,8 @@ async function initializeAccount() {
       showAccountStatus("account-users-status", "正在读取用户…");
       if (grantsEnabled) {
         accountElement("account-grants-column").hidden = false;
-        accountElement("account-users-lead").textContent = "查看用户的调用情况，调整每日 API 额度和可访问的数据集。";
+        accountElement("account-tushare-column").hidden = false;
+        accountElement("account-users-lead").textContent = "查看用户的调用情况，调整每日 API 额度、数据集授权，以及是否允许穿透 Tushare 实时接口。默认不穿透。";
       }
       const result = await accountRequest("/auth/admin/users");
       accountElement("account-user-rows").replaceChildren(...result.users.map(renderUser));

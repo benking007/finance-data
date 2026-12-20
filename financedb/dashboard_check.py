@@ -1,7 +1,7 @@
 """Repeatable checks and operator-authorized repair of the most recent report only."""
 from calendar import monthrange
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from uuid import uuid4
 
 from .computed import DXY_PAIRS
@@ -47,12 +47,15 @@ def targets(gaps):
     return [key for key in ORDER if key in names] + sorted(names - set(ORDER))
 
 
-def other_daily_gaps(store, profiles, start, end, now, cancelled):
+def other_daily_gaps(store, profiles, start, end, now, cancelled, progress=None):
     """Use the existing market calendars for initialized daily tables outside the dashboard."""
     sessions = {}
     gaps = []
-    for key in sorted((MARKET_DAILY_TABLES & profiles.keys()) - set(ORDER)):
+    daily_keys = sorted((MARKET_DAILY_TABLES & profiles.keys()) - set(ORDER))
+    for index, key in enumerate(daily_keys):
         _check_cancelled(cancelled)
+        if progress:
+            progress(key, index, len(daily_keys))
         profile = profile_for_mode(profiles[key], "incremental")
         try:
             _, cutoff = incremental_date_range(profile, now)
@@ -73,6 +76,40 @@ def other_daily_gaps(store, profiles, start, end, now, cancelled):
             if not counts.get(day.isoformat()):
                 gaps.append({"dataset_id": key, "title": profile["title"], "date": day.isoformat(),
                              "code": "", "reason": "交易日历确认开市，整日没有记录"})
+    gaps.extend(code_coverage_gaps(store, profiles, start, end, now, cancelled, progress=progress))
+    return gaps
+
+
+def code_coverage_gaps(store, profiles, start, end, now, cancelled, progress=None):
+    """Missing codes on daily bars, and incomplete coverage on staggered tables."""
+    from .coverage import CODE_COMPLETE_TABLES, STAGGERED_TABLES, day_coverage, expected_codes
+
+    gaps = []
+    keys = sorted((set(CODE_COMPLETE_TABLES) | set(STAGGERED_TABLES)) & profiles.keys())
+    for index, key in enumerate(keys):
+        _check_cancelled(cancelled)
+        if progress:
+            progress(key, index, len(keys))
+        profile = profiles[key]
+        first, last = start, end
+        expected_cache = {}
+        day = last
+        while day >= first:
+            _check_cancelled(cancelled)
+            expected = expected_cache.get(day) or expected_codes(store, key, day)
+            expected_cache[day] = expected
+            snapshot = day_coverage(store, key, day, expected)
+            if key in STAGGERED_TABLES and snapshot["present"] == 0:
+                day -= timedelta(days=1)
+                continue
+            if snapshot["expected"] and snapshot["missing"] and snapshot["present"]:
+                sample = "、".join(snapshot["missing_codes"][:5])
+                reason = (f"覆盖 {snapshot['covered']}/{snapshot['expected']}"
+                          f"（{snapshot['coverage_ratio']:.0%}），缺 {snapshot['missing']} 只"
+                          + (f"：{sample}" if sample else ""))
+                gaps.append({"dataset_id": key, "title": profile.get("title") or key,
+                             "date": day.isoformat(), "code": "", "reason": reason})
+            day -= timedelta(days=1)
     return gaps
 
 
@@ -131,7 +168,15 @@ def execute(store, profiles, job, *, approved, collect, update, cancelled, fresh
         gaps, warnings = inspect_recent(store, start=start, end=end, cancelled=cancelled, progress=progress)
         _check_cancelled(cancelled)
         publish(current=f"{label} · 已初始化的其他日频表", completed=max(0, data["total"] - 2))
-        gaps.extend(other_daily_gaps(store, eligible, start, end, now, cancelled))
+
+        def other_progress(dataset_id, index, total):
+            span = max(total, 1)
+            base = int(offset + weight * 0.8)
+            publish(current=f"{label} · {dataset_id}",
+                    completed=max(0, data["total"] - 2) + index,
+                    progress=min(int(offset + weight) - 1, base + int(weight * 0.15 * index / span)))
+
+        gaps.extend(other_daily_gaps(store, eligible, start, end, now, cancelled, progress=other_progress))
         gaps.sort(key=lambda gap: gap["date"], reverse=True)
         return gaps, warnings
 
