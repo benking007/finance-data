@@ -184,3 +184,29 @@ class WorkbenchDashboardCheckTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(dashboard_check._steps(self.manager.store, [
                 {"dataset_id": "index_daily", "date": "2026-11-27", "code": ""}], END))
+
+    def test_staggered_empty_days_do_not_stall_coverage_scan(self):
+        nav = self.manager.profiles["fund_nav"]
+        self.manager.store.commit_partition(nav, "nav-complete", {"nav_date": "20261217", "market": "O"}, [
+            {"ts_code": "000001.OF", "nav_date": "20261217", "ann_date": "20261217", "unit_nav": "1.10"},
+            {"ts_code": "000002.OF", "nav_date": "20261217", "ann_date": "20261217", "unit_nav": "1.20"},
+        ])
+        self.manager.store.commit_partition(nav, "nav-partial", {"nav_date": "20261218", "market": "O"}, [
+            {"ts_code": "000001.OF", "nav_date": "20261218", "ann_date": "20261218", "unit_nav": "1.11"},
+            {"ts_code": "000003.OF", "nav_date": "20261218", "ann_date": "", "unit_nav": "9.99"},
+        ])
+        calls = {"n": 0}
+
+        def cancelled():
+            calls["n"] += 1
+            return calls["n"] > 400
+
+        seen = []
+        gaps = dashboard_check.code_coverage_gaps(
+            self.manager.store, {"fund_nav": nav}, date(2026, 11, 19), date(2026, 12, 18),
+            Clock.now(), cancelled, progress=lambda dataset_id, index, total: seen.append(dataset_id))
+        matched = [gap for gap in gaps if gap["dataset_id"] == "fund_nav" and gap["date"] == "2026-12-18"]
+        self.assertEqual(seen, ["fund_nav"])
+        self.assertEqual(len(matched), 1)
+        self.assertIn("覆盖 2/3", matched[0]["reason"])
+        self.assertIn("000002.OF", matched[0]["reason"])
