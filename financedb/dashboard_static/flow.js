@@ -30,7 +30,8 @@
 
   function marketCheck(check) {
     if (check?.state === 'matched') return '与盘后净额一致';
-    if (check?.state === 'unavailable') return '盘后净额暂不可核对';
+    if (check?.state === 'unavailable') return check.reason || '盘后净额暂不可核对';
+    if (check?.state === 'pending' && check.reason) return check.reason;
     if (check?.state !== 'different') return '等待盘后核对';
     return ['与盘后净额不一致', valid(check.dailyNet) && '盘后净额 ' + yuan(check.dailyNet),
       valid(check.difference) && '相差 ' + magnitude(check.difference)].filter(Boolean).join(' · ');

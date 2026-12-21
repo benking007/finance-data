@@ -283,7 +283,9 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 ## 陆续披露表的覆盖
 
-`fund_nav` 等表的标的不是同一时刻更新。表级 `max_date` 只说明至少一只基金到了该净值日。完整性检测、新鲜度、公开目录和看板对 `fund_nav`、财务四表、`fund_portfolio` 给出 `complete_date`、`coverage_ratio` 和 `updated`。`daily`、`daily_basic`、`adj_factor`、`fund_daily` 按名录核缺码。实现见 `financedb/coverage.py`。
+`fund_nav` 的 `max_date` 只说明至少一只基金到了该净值日。核对代码时取当期及此前 15 天出现过的基金。财务四表和 `fund_portfolio` 向前看 120 天。分批披露的表按实际数量判断是否全部覆盖，差异列入「待核实」，不参与自动修复。`daily`、`daily_basic`、`adj_factor` 核对当日在市 A 股并排除已知全天停牌的股票，`fund_daily` 核对当日在市的场内基金。名录或交易日依据不足时只提示缺码。
+
+公开目录的 `updated` 只表示最新一期覆盖达标，日线阈值为 98%，分批披露表须全部覆盖。`complete_date` 是最近一次达标日期，`coverage_ratio` 是最新一期的覆盖比例。日线即使达标，检测仍会列出缺失代码。覆盖核对按窗口读库，整个目录最多等待覆盖计算 250 毫秒。超时返回 `coverage_pending`，失败返回 `coverage_unavailable`，下次查询再取结果。实现见 `financedb/coverage.py` 和 `financedb/public_query.py`。
 
 公开目录标注 `point_in_time`。带公告日的表可用只读参数 `as_of` 过滤。默认仍是最新入库值。`as_of` 不返回公告日为空的行。业务表只留最新修订时，若当前行公告日晚于 `as_of`，从 `dataset_revisions` 取当时可见版本；取不到就不返回更新后的行。
 

@@ -81,6 +81,7 @@ class MetalDriversTest(unittest.TestCase):
         self.service.client.rows.assert_not_called()
 
     def test_rates_require_the_same_day_and_retain_negative_real_rates(self):
+        self.service.catalog = {"us_tycr": {}, "us_trycr": {}}
         self.seed("metal:nominal", [(DAY, {"y10": 4.10, "y2": 0})])
         self.seed("metal:real", [("2026-12-14", {"y10": 1.2})])
         cards = self.cards()
@@ -90,6 +91,8 @@ class MetalDriversTest(unittest.TestCase):
         self.assertEqual(self.cards()["breakeven"]["points"], [[DAY, 4.33]])
 
     def test_existing_series_trimmed_to_five_years_and_failed_reads_redacted(self):
+        self.service.catalog = {"global_asset_daily": {}, "usd_index_daily": {}, "fx_daily": {},
+                                "issuer_bullion_holding": {}}
         self.seed("close:oil", [("2021-12-14", {"close": 2}), ("2021-12-15", {"close": 3}), (DAY, {"close": 4})])
         self.seed("dxy", [(DAY, {"dxy": "NaN"})])
         self.seed("fx:usdcnh", [("2026-12-14", {"bid_close": 7}), (DAY, {"bid_close": -1})])
@@ -117,6 +120,7 @@ class MetalDriversTest(unittest.TestCase):
         self.assertIn("未获授权", result["newsReason"])
 
     def test_sina_headlines_only_recent_relevant_deduplicated_safe_links(self):
+        self.service.catalog = {"sina_flash_news": {}}
         good = "https://finance.sina.cn/7x24/detail-10.d.html"
         self.seed("news", [
             (day, {"pub_time": f"{day} {hour}:00:00", "title": title, "url": link, "content": "body"})
@@ -139,6 +143,7 @@ class MetalDriversTest(unittest.TestCase):
         self.assertNotIn("body", json.dumps(news))
 
     def test_news_filters_retain_metal_markets_and_limit_each_topic(self):
+        self.service.catalog = {"sina_flash_news": {}}
         titles = ["黄金期货走高", "银行间资金价格回落", "白银市场成交量上升", "黄金库存", "白银市公告", "黄金饰品"]
         self.seed("news", [(DAY, {"pub_time": f"{DAY} 14:{40 - i}:00", "title": title})
                            for i, title in enumerate(titles)])

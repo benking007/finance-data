@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 
 from financedb.dashboard import DashboardService, create_dashboard
-from financedb.dashboard_data import SeriesCache, UpstreamError
+from financedb.dashboard_data import SeriesCache, SeriesSpec, UpstreamError
 from financedb.dashboard_flow import FLOW_SPECS, SHANGHAI, daily_market, rotation_readings
 
 
@@ -114,6 +114,39 @@ class DashboardFlowTest(unittest.TestCase):
         self.now = at(15)
         self.assertTrue(self.service.market_live()["stale"])
         self.assertNotIn("check", self.service.market_live())
+
+    def test_market_catalog_pending_denied_and_publication_pending_are_distinct(self):
+        self.now = at(16)
+        self.rows["SHSZ"] = snapshot("SHSZ", at(15), net=77)
+        self.cache.replace_flow_days("flow:market", [("2026-12-16", "", {"net_amount": 77})])
+        self.service.rebuild()
+        cold = self.service.market_live()["check"]
+        self.assertEqual(cold["state"], "pending")
+        self.assertIn("正在核对", cold["reason"])
+        self.assertNotIn("net", self.service.payloads["flow"]["market"])
+        self.api.datasets.return_value = {}
+        self.assertTrue(self.service.refresh())
+        denied = self.service.market_live()["check"]
+        self.assertEqual(denied["state"], "unavailable")
+        self.assertIn("未授权", denied["reason"])
+        self.assertNotIn("net", self.service.payloads["flow"]["market"])
+        self.assertEqual(self.cache.rows("flow:market"), [])
+        self.api.datasets.return_value = {"moneyflow_mkt_dc": {"max_date": None, "date_field": "trade_date"}}
+        self.assertTrue(self.service.refresh())
+        waiting = self.service.market_live()["check"]
+        self.assertEqual(waiting["state"], "pending")
+        self.assertIn("暂无沪深大盘盘后数据", waiting["reason"])
+
+    def test_coverage_check_blocks_staggered_sync_until_available(self):
+        spec = SeriesSpec("nav:test", "fund_nav", None, "ts_code,nav_date,unit_nav", date_field="nav_date")
+        for flag, message in (("coverage_pending", "正在核对覆盖范围"), ("coverage_unavailable", "暂时无法核对覆盖范围")):
+            self.service.catalog = {"fund_nav": {"max_date": "2026-12-16", "complete_date": "2026-12-15",
+                                                 "staggered": True, flag: True}}
+            self.service._sync(spec)
+            state = self.cache.state(spec.key)
+            self.assertEqual(state["error"], message)
+            self.assertIsNone(state["seen_max"])
+        self.api.rows.assert_not_called()
 
     def test_market_denied_or_stale_does_not_hide_fresh_sector_quotes(self):
         self.rows["SHSZ"] = snapshot("SHSZ", at(9, 51))

@@ -3,6 +3,7 @@
 from datetime import date, datetime, time, timedelta
 
 from .catalog import retention_policy
+from .coverage import CODE_COMPLETE_TABLES, staggered, table_coverage
 from .ingest import (
     SHANGHAI, SNAPSHOT_RELEASE_TIMES, SNAPSHOT_STRATEGIES, US_DAILY_IDS, CollectionRangeError, IngestError,
     _partition_id, incremental_date_range, plan_partitions, profile_for_mode,
@@ -151,17 +152,6 @@ def _daily_result(store, profile, dataset_id, latest, now, calendar_cache):
     except CollectionRangeError:
         return "unknown", None, "当前日期尚未进入表的可采集范围。"
     if latest and latest >= cutoff:
-        from .coverage import staggered, table_coverage
-        if staggered(dataset_id):
-            coverage = table_coverage(store, dataset_id)
-            if coverage.get("updated"):
-                return "fresh", cutoff, ""
-            ratio = coverage.get("coverage_ratio")
-            complete = coverage.get("complete_date")
-            return "stale", cutoff, (
-                f"表级最新日期 {latest.isoformat()} 不代表全部标的已更新"
-                f"（覆盖比例 {ratio}，覆盖完整日期 {complete or '无'}）。"
-            )
         return "fresh", cutoff, ""
 
     first = max(cutoff - timedelta(days=30), _business_date(profile.get("history_start")) or date.min)
@@ -195,12 +185,31 @@ def inspect_freshness(store, profiles, now, *, snapshot_plans=None):
         row = {"dataset_id": dataset_id, "title": profile.get("title") or dataset_id,
                "category": profile.get("category") or "其他", "max_date": latest.isoformat() if latest else None,
                "retention": retention_policy(profile)}
-        if snapshot:
+        if staggered(dataset_id):
+            # Reporting periods cannot be compared with yesterday's trading
+            # date. Show the observed coverage, without offering a blind retry.
+            coverage = table_coverage(store, dataset_id, stats=summaries.get(dataset_id, {}))
+            for key in ("complete_date", "coverage_ratio", "expected_codes", "covered_codes", "updated"):
+                row[key] = coverage[key]
+            ratio = coverage["coverage_ratio"]
+            detail = (f"{row['covered_codes']}/{row['expected_codes']}" if ratio is not None else "暂无样本")
+            row.update(status="unknown", basis="disclosure", expected_date=None,
+                       reason=f"按标的陆续披露，最新一期覆盖 {detail}，最近完整日期 "
+                              f"{row['complete_date'] or '暂无'}。未核定披露截止日。")
+        elif snapshot:
             cutoff, initialized_on = snapshot_plans.get(dataset_id, (DEFAULT_SNAPSHOT_CUTOFF, None))
             row.update(_snapshot_result(store, profile, now, cutoff, initialized_on))
             snapshot_tables.append(row)
         else:
             status, expected, reason = _daily_result(store, profile, dataset_id, latest, now, calendar_cache)
+            if status == "fresh" and dataset_id in CODE_COMPLETE_TABLES:
+                coverage = table_coverage(store, dataset_id, stats={"max_date": latest}, window_days=0)
+                if coverage["expected_codes"] and not coverage["updated"]:
+                    # A refresh starts after max_date. This date can only be
+                    # repaired through the code-level inspection.
+                    status = "unknown"
+                    reason = (f"最新日覆盖 {coverage['covered_codes']}/{coverage['expected_codes']}，"
+                              "请查看完整性检测中的缺码明细。")
             row.update(status=status, reason=reason, expected_date=expected.isoformat() if expected else None)
         status = row["status"]
         if status == "fresh":

@@ -21,6 +21,7 @@ class DatedReadingTest(unittest.TestCase):
                                 since="2000-01-01", keep_from="2000-01-01")
 
     def test_each_bond_reading_uses_its_common_dates_on_both_pages(self):
+        self.service.catalog = {"yc_cb": {}, "cn_credit_curve": {}, "index_daily": {}}
         d1, d2, d3 = "2026-12-10", "2026-12-11", "2026-12-14"
         self.put("yield:cn", [(day, {"curve_term": term, "yield": v})
                               for day, values in [(d1, [(2, 1), (3, 1), (10, 1.5)]),
@@ -42,12 +43,15 @@ class DatedReadingTest(unittest.TestCase):
         self.assertIn(d2, cards["credit"]["timingNote"])
 
     def test_dxy_does_not_pair_an_earlier_price_with_a_later_change(self):
+        self.service.catalog = {"usd_index_daily": {}}
         self.put("dxy", [("2026-12-10", {"dxy": 100, "dxy_pct_chg": 0.5}),
                           ("2026-12-11", {"dxy": None, "dxy_pct_chg": -5})])
         dxy = next(c for c in self.service._macro()["cards"] if c["id"] == "dxy")
         self.assertEqual((dxy["date"], dxy["chg"], dxy["pct"]), ("2026-12-10", 0.5, None))
 
     def test_never_reweight_or_replace_gold_by_a_weekend_quote(self):
+        self.service.catalog = {"index_daily": {}, "index_global": {}, "fx_daily": {}}
+        self.cache.save_snapshot("reading_grants", list(self.service.catalog))
         start = date(2026, 10, 1)
         days = [(start + timedelta(days=i)).isoformat() for i in range(55)]
         series = {asset: [(day, 100) for day in days] for asset in PORTFOLIO_WEIGHTS}

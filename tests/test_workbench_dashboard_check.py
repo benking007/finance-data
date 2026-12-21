@@ -185,6 +185,24 @@ class WorkbenchDashboardCheckTest(unittest.TestCase):
             list(dashboard_check._steps(self.manager.store, [
                 {"dataset_id": "index_daily", "date": "2026-11-27", "code": ""}], END))
 
+    def test_fund_nav_observation_does_not_block_confirmed_index_repair(self):
+        self.seed()
+        m = self.manager
+        m.mark_initialized_categories(categories=["公募基金"])
+        m.store.commit_partition(m.profiles["fund_nav"], "nav", {}, [
+            dict(ts_code=code, nav_date=day, ann_date=day, unit_nav="1.2") for code, day in (
+                ("000001.OF", "20261210"), ("000002.OF", "20261210"), ("000001.OF", "20261211"))])
+        m.set_token("fixture-check-token")
+        m.start_dashboard_check()
+        report = self.finished()
+        self.assertEqual([gap["dataset_id"] for gap in report["gaps"]], ["index_daily"])
+        self.assertTrue(any("覆盖 1/2" in note for note in report["issues"]))
+        m.start_dashboard_check(check_id=report["check_id"])
+        result = self.finished()
+        self.assertEqual((result["status"], result["can_fix"]), ("complete", False), result)
+        self.assertTrue(any("000002.OF" in note for note in result["issues"]))
+        self.assertEqual([key for key, _ in self.client.requests], ["index_daily"])
+
     def test_staggered_empty_days_do_not_stall_coverage_scan(self):
         nav = self.manager.profiles["fund_nav"]
         self.manager.store.commit_partition(nav, "nav-complete", {"nav_date": "20261217", "market": "O"}, [

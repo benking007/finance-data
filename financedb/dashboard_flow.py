@@ -112,6 +112,8 @@ def market_state(market, now, calendar, daily):
     # Compare the last minute of trading only, never the last available intraday quote.
     if state == "close" and (stamp.hour, stamp.minute) == (15, 0):
         check = {"state": "unavailable" if daily and daily.get("unavailable") else "pending"}
+        if daily and daily.get("reason"):
+            check["reason"] = daily["reason"]
         if daily and daily.get("asOf") == stamp.date().isoformat() and daily.get("net") is not None:
             delta = round(abs(daily["net"] - market["net"]), 2)
             check = {"state": "matched" if delta == 0 else "different",

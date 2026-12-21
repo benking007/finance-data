@@ -150,6 +150,7 @@ class NewsTest(unittest.TestCase):
                                client=client, refresh_seconds=0)
         browser = self.enterContext(TestClient(app, base_url=ORIGIN))
         service = app.state.service
+        service.catalog = {SOURCE: {}}
         service.clock = lambda: self.now
         service.today = lambda: date.fromisoformat(DAY)
         service.cache.replace_rows("news", [(DAY, "1", self.archived)], since=DAY, keep_from=DAY)
