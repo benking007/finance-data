@@ -24,6 +24,7 @@ from .business_schema import INDUSTRY_VALUATION
 from .business_tables import business_tables
 from .catalog import public_profiles
 from .coverage import code_checked, table_coverage
+from .storage import _key_fields, _versioned_profile, as_of_field_name
 from .web import csv_cell, fields_for, parse_date_filter
 
 
@@ -204,12 +205,6 @@ class PublicQuery:
     def close(self):
         self._coverage_pool.shutdown(wait=True, cancel_futures=True)
         self._cache.close()
-
-    def _as_of_field(self, profile, columns):
-        for name in (profile.get("revision_field"), "f_ann_date", "ann_date"):
-            if name and name in columns:
-                return name
-        return None
 
     def _columns(self, dataset_id, policy, *, required=True):
         registered = self.business_fields.get(dataset_id) if dataset_id in self.profiles else None
@@ -403,8 +398,13 @@ class PublicQuery:
             raise PublicQueryError("invalid_query", exc.detail, 422) from None
         if first and last and (last < first or (last - first).days > MAX_QUERY_YEARS * 366):
             raise PublicQueryError("invalid_query", f"日期顺序无效或跨度超过 {MAX_QUERY_YEARS} 年", 422)
-        if as_of_day and not self._as_of_field(profile, columns):
-            raise PublicQueryError("invalid_query", "该数据集不支持按公告日做 as-of 筛选", 422)
+        if as_of_day:
+            field = as_of_field_name(profile, business_tables[dataset_id])
+            if field not in columns:
+                raise PublicQueryError("invalid_query", "该数据集不支持按公告日做 as-of 筛选", 422)
+            keys = _key_fields(profile)
+            if _versioned_profile(profile) and field not in keys and not set(keys).issubset(columns):
+                raise PublicQueryError("invalid_query", "按公告日还原修订需要完整业务键", 422)
         if fields is None:
             requested = columns
         else:

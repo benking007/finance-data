@@ -4,10 +4,12 @@ import unittest
 
 from fastapi.testclient import TestClient
 
+from financedb.catalog import load_profiles
 from financedb.official_sources import OFFICIAL_DATASET_IDS
 from financedb.public_api import personal_openapi
 from financedb.public_site import _doc_anchor, _realtime_dataset_page, create_public_site
 from financedb.realtime import realtime_catalog
+from financedb.web import fields_for
 
 
 SOURCE_MARKS = {
@@ -118,6 +120,10 @@ class PublicSiteTest(unittest.TestCase):
             self.assertIn("X-API-Key", daily.text)
             self.assertIn("<code>close</code>", daily.text)
             self.assertIn("<code>open</code>", daily.text)
+            self.assertNotIn("<code>as_of</code>", daily.text)
+            income = browser.get("/datasets/income")
+            self.assertIn("<code>as_of</code>", income.text)
+            self.assertIn("按 f_ann_date 截至指定日期筛选", income.text)
             self.assertEqual(browser.get("/datasets/fund_nav").status_code, 200)
             self.assertEqual(browser.get("/datasets/schema_versions").status_code, 404)
             self.assertEqual(browser.get("/v1/datasets/daily/rows").status_code, 404)
@@ -144,7 +150,30 @@ class PublicSiteTest(unittest.TestCase):
                            "source_time", "stale", "missing_codes", "&quot;doc_url&quot;: null"):
                 self.assertIn(phrase, guide.text)
             self.assertNotIn("tushare.pro", guide.text)
+            self.assertIn("只有账号开通「Tushare 实时穿透」后", guide.text)
+            self.assertIn("仍缺失或快照已过期的代码", guide.text)
+            self.assertIn("保留已有的平台快照", guide.text)
             self.assertFalse(self.accounts_path.exists())
+
+    def test_unit_labels_preserve_scales_and_never_use_words_as_units(self):
+        profiles = load_profiles()
+        for key, expected in {
+            "stock_basic": {"name": None, "symbol": None},
+            "daily": {"ts_code": None, "amount": "千元", "vol": "手", "pct_chg": "%"},
+            "daily_basic": {"turnover_rate": "%", "dv_ratio": "%", "total_share": "万股"},
+            "income": {"comp_type": None, "comm_income": None, "basic_eps": None},
+            "sge_daily": {"close": "元/克", "vol": "千克"},
+            "gold_reserves": {"gold_usd": "亿美元", "gold_sdr": "亿SDR", "gold_oz": "万盎司"},
+            "moneyflow_ind_dc": {"buy_sm_amount_stock": None, "net_amount_rate": "%"},
+        }.items():
+            with self.subTest(dataset=key):
+                actual = {f["name"]: f["unit"] for f in fields_for(profiles[key])}
+                self.assertEqual({name: actual[name] for name in expected}, expected)
+        field, = fields_for({"fields": [{"name": "close", "description": "收盘价（元）", "unit": "港元"}]})
+        self.assertEqual(field["unit"], "港元")
+        with TestClient(self.app("docs"), base_url=DOCS) as browser:
+            self.assertIn("<td>万股</td>", browser.get("/datasets/daily_basic").text)
+            self.assertIn("<td>亿美元</td>", browser.get("/datasets/gold_reserves").text)
 
     def test_realtime_dataset_pages_show_code_examples_and_their_own_fields(self):
         with TestClient(self.app("docs"), base_url=DOCS) as browser:

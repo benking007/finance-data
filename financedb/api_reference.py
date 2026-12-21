@@ -642,7 +642,8 @@ def _rows_example(entry, fields):
     return {"dataset_id": entry["id"], "rows": rows, "fields": list(example), "next_cursor": None, "page_count": len(rows)}
 
 
-def _rows_operation(dataset, preferred, fields=(), *, csv_allowed, code_supported=True, date_supported=True):
+def _rows_operation(dataset, preferred, fields=(), *, csv_allowed, code_supported=True, date_supported=True,
+                    as_of_field=None):
     entry = dataset or preferred
     params = [_generic_dataset_parameter(entry["id"])]
     show_code = bool(dataset.get("code_field")) if dataset else code_supported
@@ -658,6 +659,11 @@ def _rows_operation(dataset, preferred, fields=(), *, csv_allowed, code_supporte
             _parameter("start", f"含起点。{scope}{formats}", example="2026-11-01"),
             _parameter("end", f"含终点。{scope}{formats} 两端同时填写时跨度上限为 {MAX_QUERY_YEARS} 年。", example="2026-11-25"),
         ))
+    if as_of_field:
+        params.append(_parameter(
+            "as_of", f"按 {as_of_field} 截至指定日期筛选，含当日。默认返回最新入库值。"
+            "有修订记录时尝试还原当时可见的版本，未找到可见版本的记录不占用分页名额。"
+            "翻页时须保留相同的 as_of。", example="2026-08-01"))
     params.extend((
         _parameter("fields", "以逗号分隔的字段名，最长 4000 字符。字段须在当前数据集的字段字典中，省略时返回可见字段。", example=",".join(item["name"] for item in fields[:3]) or None),
         _parameter("cursor", "把上一页返回的 next_cursor 原样传入，并保持数据集、代码和日期筛选一致。首屏省略，最长 1000 字符。"),
@@ -750,10 +756,10 @@ def reference_index(datasets, *, auth_required, rate_limit, local, admin, csv_al
     }
 
 
-def reference_dataset(dataset, fields, *, local, admin):
+def reference_dataset(dataset, fields, *, local, admin, as_of_field=None):
     operations = [
         _definition_operation(dataset, dataset, fields, local=local, csv_allowed=dataset["can_export"]),
-        _rows_operation(dataset, dataset, fields, csv_allowed=dataset["can_export"]),
+        _rows_operation(dataset, dataset, fields, csv_allowed=dataset["can_export"], as_of_field=as_of_field),
     ]
     if admin:
         operations.append(_partitions_operation(dataset, dataset))

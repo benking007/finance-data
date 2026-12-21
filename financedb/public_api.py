@@ -189,7 +189,8 @@ def _routes(app):
     @app.get("/v1/realtime/{dataset_id}", summary="按代码批量获取最新行情", tags=["实时行情"],
              response_model=RealtimeResponse, response_model_exclude_unset=True,
              description="默认读取互联网行情和本库平台快照，不穿透 Tushare 实时接口。"
-                         "仅当账号开通 Tushare 实时穿透权限时，才对仍缺失的代码请求 Tushare。"
+                         "仅当账号开通 Tushare 实时穿透权限时，才对支持穿透且缺失或已过期的代码补查。"
+                         "未取得新行情时保留平台旧快照，过期状态见 stale。"
                          "只返回最新值和实际来源，部分缺失时列出相应代码。")
     def realtime_rows(dataset_id: str, request: Request,
                       codes: str = Query(..., min_length=1, max_length=720,

@@ -283,13 +283,22 @@ def require_loopback(request: Request) -> None:
         raise HTTPException(403, "本地服务仅接受环回连接")
 
 
+_FIELD_UNITS = {
+    "%", "百分点", "倍", "点", "元", "千元", "万元", "亿元", "万亿元", "人民币元", "港元", "美元",
+    "千美元", "万美元", "百万美元", "亿美元", "十亿美元", "亿SDR", "股", "万股", "亿股", "手",
+    "份", "万份", "张", "万张", "笔", "万笔", "吨", "公吨", "千克", "万盎司",
+    "元/克", "元/手", "克/手", "元/份", "元/万份", "元/张", "元/股", "美元/盎司",
+}
+
+
 def _unit_from_text(text):
-    if not text:
-        return None
-    for token in ("千元", "万元", "亿元", "港元", "美元", "元", "手", "股", "%", "吨", "倍"):
-        if token in str(text):
-            return token
-    return None
+    """Only accept a whole unit label. 股票代码 and 换手率 contain no units."""
+    text = str(text or "").strip().replace("％", "%")
+    units = {part.strip() for part in re.split(r"[()（），,。]|单位\s*[:：]", text)
+             if part.strip() in _FIELD_UNITS}
+    if re.search(r"[率幅比手速]\s*%$", text):
+        units.add("%")
+    return next(iter(units)) if len(units) == 1 else None
 
 
 def fields_for(profile: dict) -> list[dict]:

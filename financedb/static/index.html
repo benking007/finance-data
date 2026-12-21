@@ -380,7 +380,7 @@
               <h3 id="date-recheck-confirm-heading">重核日期分片</h3>
               <p id="date-recheck-summary"></p>
               <p id="date-recheck-partitions" class="muted fine"></p>
-              <p class="muted fine">只删掉覆盖这些日期的已完成分片记录，不删业务行。之后用同一日期启动「单表历史回刷」会重新向上游核对并按业务键覆盖。受影响的派生表对应窗口也会标成待重算。</p>
+              <p class="muted fine">重置所选日期的分片记录，保留业务数据。确认后请按同一日期范围启动回刷。原表补齐后，需另行回刷受影响的派生表。</p>
               <label><span>输入 <code id="date-recheck-phrase"></code> 确认</span><input id="date-recheck-input" type="text" autocomplete="off" spellcheck="false" required></label>
               <p id="date-recheck-feedback" class="feedback" role="status"></p>
               <div class="confirm-dialog-actions">

@@ -278,7 +278,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - `rt_hk_k` 的 50101「参数不正确，无法拼凑出合格的查询条件」（2026-12-10 起交易时段几乎每轮一次，状态 partial，Project 存储 `docs/ops-log-triage-20261213.md` 第 8 条）：推测是某个一位或两位通配前缀下没有任何代码，上游拼不出查询条件。只有同时满足三条才按空段处理（不算 partial，表的 message 写「5*.HK 上游和 hk_basic 都没有代码，按空段处理」）：段是 `[0-9]{1,2}*.HK` 通配段；当前 `rt_hk_k` 快照里没有这个前缀的代码；`hk_basic` 已同步且没有这个前缀的代码。快照里有过这个前缀的行、`hk_basic` 为空或读不到、或者是 50101 的其他写法，一律照常记 partial 并带段名。被丢的前缀一旦有了代码（快照或 `hk_basic`），下一次被拒就会重新报出来。测试见 `tests/test_realtime_hk.py`。
 - 只有 ReadTimeout（`RequestError.timed_out`）不再中断同表其余前缀；连不上（`network_unavailable`）、`blocked`、Token 无效、截止和其他 `stop_dataset` 错误仍然停在这张表。
 - 旧数据：失败或没请求到的代码保留上一轮的快照，不清空。公开 API `/v1/realtime` 按 `source_time`（没有就用 `collected_at`）超过 240 秒标 `stale=true`，所以超时期间返回的是带 stale 的旧值，不会当成新值。工作台实时面板每张表多一列「上次完整更新」（`/ops/state` 的 `realtime.datasets[].last_complete_at`，只存在内存里，重启或切库后为空），部分完成或失败、且上次完整更新超过 240 秒或从没完整更新过时显示「快照可能已过期」。
-- 公开 API 进程自己的直连 Tushare 客户端（`public_api`，超时 2 秒、只试一次，逐请求 3 秒截止）不受这几个变量影响。默认公开读取不走这个客户端；只有开放站点为该用户打开「Tushare 实时穿透」后，才对平台快照仍缺失的代码请求 Tushare。
+- 公开 API 进程自己的直连 Tushare 客户端（`public_api`，超时 2 秒、只试一次，逐请求 3 秒截止）不受这几个变量影响。默认公开读取不走这个客户端；只有开放站点为该用户打开「Tushare 实时穿透」后，才对支持穿透且平台快照缺失或已过期的代码请求 Tushare。可转债 `rt_cb_k` 不穿透。未取得新值时保留平台旧快照，调用方须检查 `stale`。
 - 测试见 `tests/test_realtime_retry.py`，用假时钟和 MockTransport，不请求真实上游。
 
 ## 陆续披露表的覆盖
@@ -287,13 +287,13 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 公开目录的 `updated` 只表示最新一期覆盖达标，日线阈值为 98%，分批披露表须全部覆盖。`complete_date` 是最近一次达标日期，`coverage_ratio` 是最新一期的覆盖比例。日线即使达标，检测仍会列出缺失代码。覆盖核对按窗口读库，整个目录最多等待覆盖计算 250 毫秒。超时返回 `coverage_pending`，失败返回 `coverage_unavailable`，下次查询再取结果。实现见 `financedb/coverage.py` 和 `financedb/public_query.py`。
 
-公开目录标注 `point_in_time`。带公告日的表可用只读参数 `as_of` 过滤。默认仍是最新入库值。`as_of` 不返回公告日为空的行。业务表只留最新修订时，若当前行公告日晚于 `as_of`，从 `dataset_revisions` 取当时可见版本；取不到就不返回更新后的行。
+公开目录标注 `point_in_time`。带公告日的表可用只读参数 `as_of` 过滤。默认仍是最新入库值。`as_of` 不返回公告日为空的行。业务表只留最新修订时，若当前行公告日晚于 `as_of`，从 `dataset_revisions` 取当时可见版本；取不到就不返回更新后的行。JSON 和 CSV 按筛选、还原后的可见记录分页。翻页时保持相同的 `as_of`。核对修订需要公告日字段和完整业务键的读取权限。
 
 看板对陆续披露表只用 `complete_date` 推进刷新。没有覆盖完整日期时，不用表级 `max_date`。
 
 `index_member_all`、`us_basic`、`report_rc` 仍无业务键：已入库 Tushare 表不改业务键；`report_rc` 触顶核验按整行重现；`us_basic` 要保留代码复用。公开读取返回全部并存行，不按代码收成一行。不加生产 UNIQUE。
 
-历史已完成分片用工作台「重核这些日期」（`POST /ops/date-rechecks`），只重置分片、保留行。输入表重核或日期清除后，受影响派生表对应窗口的分片一并重置。不要在生产终端做这些操作。
+工作台「重核这些日期」（`POST /ops/date-rechecks`）重置所选范围内各状态的分片记录并保留业务行。确认后按同一范围启动单表回刷。`etf_tracker_curve` 仅在显式重核后重新请求已完整的多日曲线。输入表重核或清除日期时，受影响的派生分片也会重置。原表补齐后，需在工作台另行回刷派生表，覆盖受影响的后续滚动窗口。不要在生产终端做这些操作。
 
 ## 运营工作台的数据完整性检测
 

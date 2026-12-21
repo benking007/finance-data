@@ -16,6 +16,7 @@ from .catalog import catalog_snapshot, is_tushare_link, load_profiles, public_pr
 from .public_accounts import mount_public_accounts
 from .realtime import realtime_catalog
 from .realtime_query import PLATFORM_REFRESH_SECONDS, STALE_SECONDS
+from .storage import as_of_field_name
 from .web import fields_for
 
 
@@ -286,7 +287,8 @@ def _realtime_guide(entries, realtime, website, api):
 <h3>合成响应示例</h3><pre><code>{_pack(quote_example)}</code></pre>
 <p>示例中，<code>600000.SH</code> 命中了平台保存的旧快照，<code>000001.SZ</code> 未能取得行情。返回状态为 HTTP 200，<code>status</code> 为 <code>partial</code>。</p></section>
 <section id="response"><h2>返回字段与行情来源</h2>
-<p>服务逐代码依次尝试已启用的互联网行情、Tushare 直取和平台快照。同一次查询可能使用多个来源。市场字段的实际返回范围由数据集和来源共同决定。</p>
+<p>服务按代码先查已启用的互联网行情，再查平台快照。只有账号开通「Tushare 实时穿透」后，服务才会向 Tushare 补查仍缺失或快照已过期的代码。</p>
+<p>未取得新行情时，接口会保留已有的平台快照，并用 <code>stale: true</code> 标记过期行情。同一次查询可能返回多个来源的数据，字段以各来源实际提供的内容为准。</p>
 <p><code>rt_cb_k</code> 查询使用已启用的互联网行情和平台快照。该表的上游额度由后台统一使用，按每小时 1 次轮换更新沪市和深市。</p>
 {_realtime_fields(REALTIME_RESPONSE_FIELDS, REALTIME_RESPONSE_FIELDS)}
 <p>平台在各市场交易时段每 {PLATFORM_REFRESH_SECONDS} 秒尝试更新。休市时可在数据运营手动刷新，调用方仍可读取最后一条平台快照，并按 <code>stale</code> 判断新鲜度。</p></section>
@@ -354,7 +356,8 @@ def _dataset_page(entries, doc, api):
 <h1>{escape(doc['title'])}</h1><p><code class="dataset-id">{escape(doc['id'])}</code></p>
 <p class="lead">{escape(doc['description'])}</p>
 <p><a href="/#quickstart">获取 API Key 与调用指南</a></p>
-<section><h2>字段字典</h2><div class="table-scroll"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th>
+<section><h2>字段字典</h2><p>单位以数据集标注为准。破折号表示该字段没有单位或未明确标注，接口保留原始数值。</p>
+<div class="table-scroll"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th>
 <th scope="col">单位</th><th scope="col">说明</th></tr></thead><tbody>{fields}</tbody></table></div></section>
 {''.join(_operation(api, operation) for operation in doc['operations'])}</article></div>"""
 
@@ -425,7 +428,8 @@ def create_public_site(role, *, website_url, docs_url, api_url, openapi, account
                     website, docs), status_code=404)
             columns = business_tables[dataset_id].c.keys()
             fields = [field for field in fields_for(profiles[dataset_id]) if field["name"] in columns]
-            detail = reference_dataset(entries[dataset_id], fields, local=False, admin=False)
+            field = as_of_field_name(profiles[dataset_id], business_tables[dataset_id])
+            detail = reference_dataset(entries[dataset_id], fields, local=False, admin=False, as_of_field=field)
             return _page(f"{detail['title']} · API 说明书", role, _dataset_page(entries, detail, api), website, docs)
 
         @app.get("/openapi.json")

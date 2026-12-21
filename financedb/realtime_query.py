@@ -61,6 +61,7 @@ class RealtimeQuery:
 
     def quotes(self, dataset_id, codes, *, allow_tushare=False):
         found = {}
+        fallback = {}
 
         def pending():
             return tuple(code for code in codes if code not in found)
@@ -74,7 +75,12 @@ class RealtimeQuery:
             now = datetime.now(timezone.utc)
             for code in pending():
                 quote = _quote(rows.get(code), code, layer, now=now, stale_seconds=stale_after(code))
-                if quote is not None and (keep_stale or layer == "platform" or not quote["stale"]):
+                if quote is None:
+                    continue
+                if layer == "platform" and quote["stale"]:
+                    # Leave this code pending until any permitted direct read finishes.
+                    fallback[code] = quote
+                elif keep_stale or not quote["stale"]:
                     found[code] = quote
 
         # rt_us_k has no stored snapshot, so its only quote is the direct one, stale or not
@@ -117,6 +123,8 @@ class RealtimeQuery:
                     pass
             finally:
                 self._live_slots.release()
+        for code, snapshot in fallback.items():
+            found.setdefault(code, snapshot)
         if not found:
             raise RealtimeUnavailable("指定标的暂无可用实时行情")
         missing = list(pending())
