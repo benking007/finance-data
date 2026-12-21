@@ -105,6 +105,7 @@ class MarketPayloadTest(unittest.TestCase):
 
         with closing(SeriesCache(":memory:")) as cache:
             service = DashboardService(None, cache, today=lambda: DATES[-1])
+            service.catalog = {"index_daily": {}, "global_asset_daily": {}}
             def put(key, days):
                 cache.replace_rows("close:" + key, [(d, "", {"close": 100 + i}) for i, d in enumerate(days)],
                                    since="2026-01-01", keep_from="2026-01-01")

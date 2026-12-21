@@ -184,7 +184,8 @@ class DashboardService:
             visible = (market or {}).get("visible_fields")
             if (market is not None and not market.get("date_field", True)
                     or visible is not None and not set(MARKET_DAILY.fields.split(",")).issubset(visible)
-                    or market is None and MARKET_DAILY.dataset in (self._last_grants or ())):
+                    or market is None and (MARKET_DAILY.dataset in (self._last_grants or ())
+                                           or self.cache.last_day(MARKET_DAILY.key))):
                 self._clear_market()
             self.tracker_backfill.catalog(self.catalog.get(TRACKER_CURVE_DATASET))
             self._tracker_catalog_ok = True
@@ -303,6 +304,10 @@ class DashboardService:
             return
         if info.get("staggered"):
             # Table max_date only means at least one instrument reached that day.
+            if info.get("coverage_pending") or info.get("coverage_unavailable"):
+                reason = "暂时无法核对覆盖范围" if info.get("coverage_unavailable") else "正在核对覆盖范围"
+                self.cache.set_state(spec.key, attempted_at=now, seen_max=None, error=reason)
+                return
             latest = iso_day(info.get("complete_date"))
             if latest is None:
                 self.cache.set_state(spec.key, attempted_at=now, seen_max=None,
@@ -481,6 +486,8 @@ class DashboardService:
                     self._deny_tracker(*TRACKER_DATASETS)
                 else:
                     self._deny_tracker(spec.dataset)
+            elif spec.key == MARKET_DAILY.key and denied:
+                self._clear_market()
             elif spec.key in FLOW_TAILS and denied:
                 self.cache.reset(spec.key, spec.version)
                 self.payloads = {k: v for k, v in self.payloads.items() if k != "flow"}
@@ -733,6 +740,8 @@ class DashboardService:
     def _missing_reason(self, key, dataset):
         state = self.cache.state(key)
         if not self._granted(dataset):
+            if key in FLOW_TAILS and not self.catalog and self._last_grants is None:
+                return f"正在核对 {dataset} 读取权限"
             return f"看板账号未获授权读取 {dataset}，请在开放站点「用户管理」勾选"
         if state.get("error"):
             return f"{dataset}：{state['error']}"
@@ -966,7 +975,7 @@ class DashboardService:
         self._market_live = None
         self.cache.reset(MARKET_DAILY.key, MARKET_DAILY.version)
         if "flow" in self.payloads:
-            self.payloads["flow"] = {**self.payloads["flow"], "market": {"reason": "盘后数据不可用", "unavailable": True}}
+            self.payloads["flow"] = {**self.payloads["flow"], "market": daily_market([], "看板账号未授权大盘日表")}
 
     def _publish_flow_extras(self):
         def allowed(key):
@@ -978,9 +987,16 @@ class DashboardService:
                             calendar=read_calendars(self.cache).get("SSE") if self._granted("trade_cal") else None,
                             reason=self._missing_reason("flow:etf", "etf_share_size"))
 
+        def market():
+            # No successful catalog yet. Do not read the cache or report a revocation.
+            if not self.catalog and self._last_grants is None:
+                return {"reason": "正在核对大盘日表读取权限", "unavailable": False}
+            if not self._granted(MARKET_DAILY.dataset):
+                return daily_market([], "看板账号未授权大盘日表")
+            return daily_market(self.cache.rows(MARKET_DAILY.key))
+
         build = {
-            "market": lambda: daily_market(allowed(MARKET_DAILY.key),
-                                           None if self._granted(MARKET_DAILY.dataset) else "看板账号未授权大盘日表"),
+            "market": market,
             "rotation": lambda: rotation_readings(allowed("flow:rotation"),
                                                  self._missing_reason("flow:rotation", "sw_industry_rotation")),
             "etf": etfs,

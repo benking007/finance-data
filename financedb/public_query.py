@@ -2,7 +2,7 @@
 
 import base64
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
 import csv
 from datetime import date
 import hashlib
@@ -23,6 +23,7 @@ from .api_reference import MAX_QUERY_YEARS
 from .business_schema import INDUSTRY_VALUATION
 from .business_tables import business_tables
 from .catalog import public_profiles
+from .coverage import code_checked, table_coverage
 from .web import csv_cell, fields_for, parse_date_filter
 
 
@@ -194,8 +195,14 @@ class PublicQuery:
         self._cache = _QueryCache(max_bytes=cache_bytes, max_entries=cache_entries,
                                   max_entry_bytes=cache_entry_bytes, max_queries=max_db_queries,
                                   wait_seconds=wait_seconds)
+        # Coverage is shared across grants. Only schedule visible, dated tables,
+        # and keep slow scans out of the interactive query slots.
+        self._coverage_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="catalog-coverage")
+        self._coverage_lock = Lock()
+        self._coverage = {}
 
     def close(self):
+        self._coverage_pool.shutdown(wait=True, cancel_futures=True)
         self._cache.close()
 
     def _as_of_field(self, profile, columns):
@@ -257,22 +264,42 @@ class PublicQuery:
         self._repair_revisions.update({name: span["id"] for name, span in repairs.items()})
         return repairs
 
-    def _coverage_fields(self, dataset_id, stats, dated):
-        from .coverage import code_checked, table_coverage
-        if not dated or not code_checked(dataset_id):
-            return {}
-        try:
-            coverage = table_coverage(self.store, dataset_id)
-        except Exception:
-            return {"coverage_basis": "code", "updated": False}
-        return {
-            "coverage_basis": coverage.get("coverage_basis"),
-            "complete_date": coverage.get("complete_date"),
-            "coverage_ratio": coverage.get("coverage_ratio"),
-            "expected_codes": coverage.get("expected_codes"),
-            "covered_codes": coverage.get("covered_codes"),
-            "updated": coverage.get("updated"),
-        }
+    def _attach_coverage(self, rows):
+        # Only enrich freshly decoded copies. A pending result must never be
+        # frozen into the five-minute catalog cache or leak into another scope.
+        deadline = monotonic() + 0.25
+        for row in rows:
+            name = row["id"]
+            if not row["date_field"] or not code_checked(name):
+                continue
+            row.update(coverage_basis="code", complete_date=None, coverage_ratio=None,
+                       covered_codes=None, expected_codes=None, updated=False)
+            if not row["max_date"]:
+                continue
+            stamp = (row["max_date"], row["row_count"])
+            with self._coverage_lock:
+                previous, expires, task = self._coverage.get(name, (None, 0, None))
+                if task is None or (task.done() and (previous != stamp or expires <= monotonic())):
+                    task = self._coverage_pool.submit(table_coverage, self.store, name,
+                                                      stats={"max_date": row["max_date"]})
+                    self._coverage[name] = stamp, monotonic() + 300, task
+                elif previous != stamp:
+                    row["coverage_pending"] = True
+                    continue
+            if not task.done() and wait([task], timeout=max(0, deadline - monotonic())).not_done:
+                row["coverage_pending"] = True
+                continue
+            try:
+                summary = task.result()
+            except (SQLAlchemyError, RuntimeError, ValueError, AttributeError, TimeoutError):
+                logging.getLogger(__name__).warning("暂时无法核对 %s 的代码覆盖范围", name)
+                row["coverage_unavailable"] = True
+                with self._coverage_lock:
+                    if self._coverage.get(name, (None, None, None))[2] is task:
+                        del self._coverage[name]
+            else:
+                for key in ("complete_date", "coverage_ratio", "expected_codes", "covered_codes", "updated"):
+                    row[key] = summary[key]
 
     def _describe(self, dataset_id, columns, stats, csv_allowed, repairs):
         profile = self.profiles[dataset_id]
@@ -303,7 +330,6 @@ class PublicQuery:
             "coexistence": not bool(profile.get("key")),
             **({"read_policy": "返回全部并存行，不按代码合并成一行"} if not profile.get("key") else {}),
             "staggered": bool(profile.get("staggered_disclosure")),
-            **self._coverage_fields(dataset_id, stats, date_field in columns),
             "last_sync": None,
             **({"dashboard_repair": repairs[dataset_id]} if date_field in columns and dataset_id in repairs else {}),
             "queryable": True,
@@ -322,7 +348,9 @@ class PublicQuery:
                                  for name, columns in visible]}
 
         key = _digest(["datasets", visible, policy.csv])
-        return self._cache.read(key, 300, load)
+        result = self._cache.read(key, 300, load)
+        self._attach_coverage(result["datasets"])
+        return result
 
     def dataset(self, dataset_id, policy):
         columns = self._columns(dataset_id, policy)
@@ -338,7 +366,9 @@ class PublicQuery:
             }
 
         key = _digest(["dataset", dataset_id, columns, policy.csv])
-        return self._cache.read(key, 300, load)
+        result = self._cache.read(key, 300, load)
+        self._attach_coverage([result])
+        return result
 
     def _sign_cursor(self, query, cursor):
         payload = _encode(_json([1, self._generation, query, int(time()) + self._cursor_seconds, cursor]))

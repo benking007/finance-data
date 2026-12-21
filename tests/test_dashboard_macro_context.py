@@ -2,7 +2,7 @@
 from contextlib import closing
 import unittest
 
-from financedb.dashboard import DashboardService
+from financedb.dashboard import DashboardService, SERIES_DATASETS
 from financedb.dashboard_data import SeriesCache
 
 
@@ -25,6 +25,7 @@ class MonthlyContextTest(unittest.TestCase):
         self.service = DashboardService(None, self.cache)
 
     def card(self, key, observations):
+        self.service.catalog = {SERIES_DATASETS["macro:" + key]: {}}
         rows = [(month + "-01", "", {"month": month.replace("-", ""), FIELDS[key]: value})
                 for month, value in observations]
         self.cache.replace_rows("macro:" + key, rows, since="2000-01-01", keep_from="2000-01-01")

@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from uuid import uuid4
 
 from .computed import DXY_PAIRS
+from .coverage import CODE_COMPLETE_TABLES, STAGGERED_TABLES, CoverageWindow, staggered
 from .dashboard_data import GLOBAL_CODES, INDEX_CODES
 from .dashboard_repair import FX_CODES, MONTHLY_FIELDS, Step, notify_dashboard, prepare_step
 from .freshness import MARKET_DAILY_TABLES, _business_date, _calendar_for
@@ -31,6 +32,13 @@ def view(job):
         return dict(initial(), id=None, status="idle", message="", started_at=None, finished_at=None)
     state = {key: job.get(key) for key in ("id", "status", "started_at", "finished_at", "message", "start", "end")}
     state.update(job["recent"])
+    # Reports saved before this upgrade may include disclosure observations
+    # among the approved targets. Never turn them into automatic repairs.
+    gaps, notes = _split_findings(state.get("gaps", []))
+    if notes:
+        state.update(gaps=gaps, issues=list(state.get("issues", [])) + notes,
+                     can_fix=bool(gaps) and state.get("can_fix", False),
+                     message=f"可修复缺口 {len(gaps)} 处。其余项目请查看核对提示。")
     if state["status"] == "starting":
         state["status"] = "queued"
     if state["status"] not in ("complete", "partial"):
@@ -39,7 +47,7 @@ def view(job):
 
 
 def targets(gaps):
-    names = {gap["dataset_id"] for gap in gaps}
+    names = {gap["dataset_id"] for gap in gaps if not _advisory(gap)}
     if "daily_basic" in names:
         names.update(("industry_peer_valuation", "index_ew_pe"))
     if any(item["dataset_id"] == "fx_daily" and item["code"] in DXY_CODES for item in gaps):
@@ -47,15 +55,31 @@ def targets(gaps):
     return [key for key in ORDER if key in names] + sorted(names - set(ORDER))
 
 
+def _advisory(gap):
+    return gap.get("advisory") or staggered(gap.get("dataset_id"))
+
+
+def _split_findings(findings):
+    gaps, notes = [], []
+    for item in findings:
+        if _advisory(item):
+            label = "陆续披露" if staggered(item["dataset_id"]) else "范围待核实"
+            notes.append(f"{item.get('title') or item['dataset_id']} · {item['date']} · {label}。{item['reason']}")
+        else:
+            gaps.append(item)
+    return gaps, notes
+
+
 def other_daily_gaps(store, profiles, start, end, now, cancelled, progress=None):
     """Use the existing market calendars for initialized daily tables outside the dashboard."""
     sessions = {}
     gaps = []
     daily_keys = sorted((MARKET_DAILY_TABLES & profiles.keys()) - set(ORDER))
+    code_count = len((CODE_COMPLETE_TABLES.keys() | STAGGERED_TABLES.keys()) & profiles.keys())
     for index, key in enumerate(daily_keys):
         _check_cancelled(cancelled)
         if progress:
-            progress(key, index, len(daily_keys))
+            progress(key, index, len(daily_keys) + code_count)
         profile = profile_for_mode(profiles[key], "incremental")
         try:
             _, cutoff = incremental_date_range(profile, now)
@@ -76,40 +100,53 @@ def other_daily_gaps(store, profiles, start, end, now, cancelled, progress=None)
             if not counts.get(day.isoformat()):
                 gaps.append({"dataset_id": key, "title": profile["title"], "date": day.isoformat(),
                              "code": "", "reason": "交易日历确认开市，整日没有记录"})
-    gaps.extend(code_coverage_gaps(store, profiles, start, end, now, cancelled, progress=progress))
+    def code_progress(key, index, total):
+        if progress:
+            progress(key, len(daily_keys) + index, len(daily_keys) + total)
+
+    gaps.extend(code_coverage_gaps(store, profiles, start, end, now, cancelled, progress=code_progress))
     return gaps
 
 
 def code_coverage_gaps(store, profiles, start, end, now, cancelled, progress=None):
     """Missing codes on daily bars, and incomplete coverage on staggered tables."""
-    from .coverage import CODE_COMPLETE_TABLES, STAGGERED_TABLES, day_coverage, expected_codes
-
     gaps = []
     keys = sorted((set(CODE_COMPLETE_TABLES) | set(STAGGERED_TABLES)) & profiles.keys())
+    sessions = {}
     for index, key in enumerate(keys):
         _check_cancelled(cancelled)
         if progress:
             progress(key, index, len(keys))
         profile = profiles[key]
-        first, last = start, end
-        expected_cache = {}
-        day = last
-        while day >= first:
-            _check_cancelled(cancelled)
-            expected = expected_cache.get(day) or expected_codes(store, key, day)
-            expected_cache[day] = expected
-            snapshot = day_coverage(store, key, day, expected)
-            if key in STAGGERED_TABLES and snapshot["present"] == 0:
-                day -= timedelta(days=1)
+        first = max(start, _business_date(profile.get("history_start")) or start)
+        last = end
+        if not staggered(key):
+            try:
+                _, cutoff = incremental_date_range(profile, now)
+            except CollectionRangeError:
                 continue
-            if snapshot["expected"] and snapshot["missing"] and snapshot["present"]:
+            last = min(end, cutoff)
+            if not sessions:
+                sessions = store.calendar_sessions(start, end, exchange="SSE", dataset_id="trade_cal")
+        if first > last:
+            continue
+        window = CoverageWindow(store, key, first, last, cancelled)
+        for day in sorted(window.days, reverse=True):
+            _check_cancelled(cancelled)
+            if not first <= day <= last or (not staggered(key) and sessions.get(day) is False):
+                continue
+            snapshot = window.snapshot(day)
+            if snapshot["missing"]:
                 sample = "、".join(snapshot["missing_codes"][:5])
+                ratio = f"{snapshot['coverage_ratio']:.2%}"
+                if ratio == "100.00%":
+                    ratio = "不足 100%"
                 reason = (f"覆盖 {snapshot['covered']}/{snapshot['expected']}"
-                          f"（{snapshot['coverage_ratio']:.0%}），缺 {snapshot['missing']} 只"
+                          f"（{ratio}），未见 {snapshot['missing']} 只"
                           + (f"：{sample}" if sample else ""))
+                advisory = staggered(key) or not window.roster or not sessions.get(day)
                 gaps.append({"dataset_id": key, "title": profile.get("title") or key,
-                             "date": day.isoformat(), "code": "", "reason": reason})
-            day -= timedelta(days=1)
+                             "date": day.isoformat(), "code": "", "reason": reason, "advisory": advisory})
     return gaps
 
 
@@ -122,6 +159,8 @@ def _steps(store, gaps, end):
     grouped = defaultdict(set)
     fx_days = set()
     for gap in gaps:
+        if _advisory(gap):
+            continue
         key, stamp, code = _identity(gap)
         if key not in ORDER and key not in MARKET_DAILY_TABLES:
             raise ValueError("检测结果中存在未登记的数据集")
@@ -163,27 +202,31 @@ def execute(store, profiles, job, *, approved, collect, update, cancelled, fresh
 
     def inspect(label, offset, weight):
         def progress(completed, total, current):
-            pct = int(offset + weight * completed / (total + 2))
+            pct = int(offset + weight * 0.8 * completed / max(1, total))
             publish(current=f"{label} · {current}", completed=completed, total=total + 2, progress=pct)
         gaps, warnings = inspect_recent(store, start=start, end=end, cancelled=cancelled, progress=progress)
         _check_cancelled(cancelled)
-        publish(current=f"{label} · 已初始化的其他日频表", completed=max(0, data["total"] - 2))
+        completed = max(0, data["total"] - 2)
+        publish(current=f"{label} · 已初始化的其他日频表", completed=completed)
 
         def other_progress(dataset_id, index, total):
             span = max(total, 1)
             base = int(offset + weight * 0.8)
             publish(current=f"{label} · {dataset_id}",
-                    completed=max(0, data["total"] - 2) + index,
+                    completed=completed + index, total=completed + total + 1,
                     progress=min(int(offset + weight) - 1, base + int(weight * 0.15 * index / span)))
 
-        gaps.extend(other_daily_gaps(store, eligible, start, end, now, cancelled, progress=other_progress))
+        extra, notes = _split_findings(other_daily_gaps(
+            store, eligible, start, end, now, cancelled, progress=other_progress))
+        gaps.extend(extra)
+        warnings.extend(notes)
         gaps.sort(key=lambda gap: gap["date"], reverse=True)
         return gaps, warnings
 
     gaps, warnings = inspect("修复前复核" if fixing else "检测", 0, 15 if fixing else 95)
     failed = []
     if fixing:
-        allowed = {_identity(gap) for gap in approved}
+        allowed = {_identity(gap) for gap in approved if not _advisory(gap)}
         pending = [gap for gap in gaps if _identity(gap) in allowed]
         steps = list(_steps(store, pending, end))
         revisions = {}

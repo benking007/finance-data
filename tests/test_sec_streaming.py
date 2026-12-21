@@ -20,6 +20,14 @@ CONTACT = {"FINANCEDB_SEC_CONTACT": "Test Contact tester@example.com"}
 FILINGS = 6
 
 
+def previous_weekday():
+    # SEC daily indexes exclude weekends, including the day before a Monday run.
+    day = datetime.now(SHANGHAI).replace(tzinfo=None) - timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
 def accession(number):
     return f"0000900000-24-{number:06d}"
 
@@ -158,7 +166,7 @@ class SecFilingStreamTest(unittest.TestCase):
 
     def test_audit_and_repair_compare_one_filing_at_a_time(self):
         dataset_id = "sec_13f_holding"
-        day = datetime.now(SHANGHAI).replace(tzinfo=None) - timedelta(days=1)
+        day = previous_weekday()
         stamp = day.strftime("%Y-%m-%d")
         values = {number: 100 * number for number in range(1, FILINGS + 1)}
         downloads = []
@@ -201,7 +209,7 @@ class SecFilingStreamTest(unittest.TestCase):
         self.assertEqual(sorted(row["value_reported"] for row in stored), ["9000", "9001", "9002", "9003"])
 
     def test_company_facts_audit_plans_one_company(self):
-        day = datetime.now(SHANGHAI).replace(tzinfo=None) - timedelta(days=1)
+        day = previous_weekday()
         filed = day.strftime("%Y-%m-%d")
         stamp = day.strftime("%Y%m%d")
         values = {"0000320193": 1, "0000789019": 2}

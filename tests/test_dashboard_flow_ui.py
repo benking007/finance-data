@@ -135,6 +135,12 @@ const update=async (live,market)=>{
 
   await update(data,{...market,check:{state:'unavailable'}});
   assert.match(card(),/盘后净额暂不可核对/);
+  await update(data,{...market,check:{state:'pending',reason:'正在核对大盘日表读取权限'}});
+  assert.match(card(),/正在核对大盘日表读取权限/);
+  assert.doesNotMatch(card(),/未授权/);
+  await update(data,{...market,check:{state:'unavailable',reason:'未授权 <日表>'}});
+  assert.match(card(),/未授权 &lt;日表&gt;/);
+  assert.doesNotMatch(card(),/<日表>/);
   await update(data,{...market,stale:true,lastFailure:failed});
   assert.match(card(),/历史快照/);
   assert.match(card(),/东财 HTTP 502/);
