@@ -36,6 +36,7 @@ class RealtimePublicApiTest(unittest.TestCase):
         self.accounts_path = directory / "accounts.sqlite3"
         self.accounts = Accounts(self.accounts_path)
         user, _ = self.accounts.register("realtime-reader", "fixture-only-password")
+        self.user_id = user["id"]
         self.key, _ = self.accounts.generate_api_key(user["id"])
         self.header = {"X-API-Key": self.key}
         with closing(Store(self.database_url)) as store:
@@ -59,6 +60,62 @@ class RealtimePublicApiTest(unittest.TestCase):
 
     def get(self, browser, codes, path=PATH):
         return browser.get(path, headers=self.header, params={"codes": ",".join(codes)})
+
+    def allow_tushare(self):
+        admin, _ = self.accounts.register("site-admin", "fixture-only-password")
+        self.accounts.promote_user("site-admin")
+        self.accounts.set_user_tushare_realtime(admin["id"], self.user_id, True)
+        return admin["id"]
+
+    def test_authorized_reads_refresh_only_expired_or_absent_quotes_and_honour_revocation(self):
+        admin_id = self.allow_tushare()
+        codes = [SHANGHAI_CODE, SHENZHEN_CODE, BEIJING_CODE, MISSING_CODE]
+        self.internet.fetch.return_value = {SHANGHAI_CODE: quote(SHANGHAI_CODE)}
+        self.snapshot.return_value = {SHENZHEN_CODE: quote(SHENZHEN_CODE),
+                                      BEIJING_CODE: quote(BEIJING_CODE, seconds_ago=480)}
+        self.direct.return_value = {BEIJING_CODE: quote(BEIJING_CODE, close=12),
+                                    MISSING_CODE: quote(MISSING_CODE)}
+        with self.browser() as browser:
+            payload = self.get(browser, codes).json()
+            self.assertEqual(self.direct.call_args.args[2], (BEIJING_CODE, MISSING_CODE))
+            self.assertEqual([r["source_layer"] for r in payload["rows"]],
+                             ["internet", "platform", "tushare", "tushare"])
+            self.assertFalse(payload["rows"][2]["stale"])
+            self.assertEqual(payload["rows"][2]["close"], 12)
+            self.assertEqual(payload["missing_codes"], [])
+            self.accounts.set_user_tushare_realtime(admin_id, self.user_id, False)
+            payload = self.get(browser, codes).json()
+            self.direct.assert_called_once()
+            self.assertEqual(payload["missing_codes"], [MISSING_CODE])
+            self.assertTrue(payload["rows"][2]["stale"])
+            self.assertEqual(payload["rows"][2]["source_layer"], "platform")
+
+    def test_authorized_fallback_keeps_stale_platform_snapshot_when_no_fresh_quote_arrives(self):
+        self.allow_tushare()
+        old = quote(SHANGHAI_CODE, seconds_ago=480)
+        self.snapshot.return_value = {SHANGHAI_CODE: old}
+        self.direct.side_effect = [httpx.ConnectError("offline"), {},
+                                   {SHANGHAI_CODE: quote(SHANGHAI_CODE, seconds_ago=360, close=13)}]
+        with self.browser() as browser:
+            for _ in range(3):
+                payload = self.get(browser, [SHANGHAI_CODE]).json()
+                row, = payload["rows"]
+                self.assertTrue(row["stale"])
+                self.assertEqual(row["source_layer"], "platform")
+                self.assertEqual(row["source_time"], old["source_time"])
+                self.assertEqual(payload["missing_codes"], [])
+            self.assertEqual(self.direct.call_count, 3)
+
+    def test_per_user_tushare_permission_never_bypasses_bond_or_restricted_sources(self):
+        self.allow_tushare()
+        self.accounts.set_dataset_grants("realtime-reader", ["rt_market_flow"])
+        with patch.dict("os.environ", {"FINANCEDB_REALTIME_PUBLISHED_DATASETS": "rt_cb_k"}), self.browser() as browser:
+            for key, code in (("rt_cb_k", "113688.SH"), ("rt_market_flow", "SHSZ")):
+                self.snapshot.return_value = {code: quote(code, seconds_ago=480)}
+                row, = self.get(browser, [code], "/v1/realtime/" + key).json()["rows"]
+                self.assertTrue(row["stale"])
+                self.assertEqual(row["source_layer"], "platform")
+            self.direct.assert_not_called()
 
     def test_uses_each_tier_only_for_missing_codes_and_reports_provenance(self):
         self.internet.fetch.return_value = {SHANGHAI_CODE: quote(SHANGHAI_CODE, source="tencent")}

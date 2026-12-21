@@ -4,13 +4,14 @@ from datetime import date, datetime, time, timedelta
 
 from .business_tables import BusinessFieldError
 from .ingest import (SHANGHAI, CollectionRangeError, IngestError, MissingSourceData, Partition, RequestError,
-                     _bounds, _check_cancelled)
+                     _bounds, _check_cancelled, _partition_id)
 from .official_tracker_curve import TencentDateUnavailable
 from .tracker_curve_write import curve_version
 from .tracker_minutes import build_curves
 
 
 DATASET = "etf_tracker_curve"
+RECHECK_OPERATION = "etf_tracker_curve_recheck"
 # Even 31 full calendar days of 241 bars would stay under the 8,000-row limit.
 WINDOW_DAYS = 31
 
@@ -37,7 +38,31 @@ def daily_partitions(request, codes, days, report_size):
                                     expected_keys=frozenset({(code, day.strftime("%Y%m%d"))})), request)
 
 
-def completed_days(store, profile, start, end, codes):
+def _pending_rechecks(store):
+    """A successful history receipt retires a request, including after a restart or a single-day retry."""
+    ids = store.read_operation(RECHECK_OPERATION, [])
+    pending = set(ids)
+    for offset in range(0, len(ids), 500):
+        receipts = store.completed_partition_receipts(DATASET, ids[offset:offset + 500])
+        pending.difference_update(key for key, (status, _) in receipts.items() if status == "complete")
+    return pending
+
+
+def _receipt_id(profile, code, day):
+    partition = next(daily_partitions(profile["request"], [code], [day], None))
+    return _partition_id(profile, partition, "history")
+
+
+def mark_recheck(store, profile, start, end):
+    """Complete live rows may never have had a historical checkpoint to delete."""
+    pending = _pending_rechecks(store)
+    codes = profile["request"]["fixed_codes"]
+    for code, day in _valid_days(store, profile, start, end, codes):
+        pending.add(_receipt_id(profile, code, day))
+    store.write_operation(RECHECK_OPERATION, sorted(pending))
+
+
+def _valid_days(store, profile, start, end, codes):
     complete = set()
     for row in store.scan_rows(DATASET, profile["fields"], start=start, end=end, codes=codes):
         if row["amount_1500"] is None:
@@ -48,6 +73,14 @@ def completed_days(store, profile, start, end, codes):
             continue
         complete.add((row["ts_code"], date.fromisoformat(row["trade_date"])))
     return complete
+
+
+def completed_days(store, profile, start, end, codes):
+    complete = _valid_days(store, profile, start, end, codes)
+    pending = _pending_rechecks(store)
+    if not pending:
+        return complete
+    return {(code, day) for code, day in complete if _receipt_id(profile, code, day) not in pending}
 
 
 class CurveHistory:

@@ -83,28 +83,23 @@ def preview(store, profile, first, last) -> dict:
             "_partition_ids": [item["partition_id"] for item in checkpoints]}
 
 
-def clear(store, profile, plan) -> dict:
-    """Delete the checkpoints in ``plan`` first, then the rows day by day."""
+def clear(store, profile, plan, profiles=None) -> dict:
+    """Invalidate derived and source checkpoints first, then delete source rows day by day."""
+    from .catalog import load_profiles
+    from .date_recheck import reset_dependents
+
     owner = workbench_store_owner(store)
     if owner and not WORKBENCH_JOB.get():
         raise WorkbenchOnly(owner)
     dataset_id = profile.get("id") or profile["api_name"]
     if dataset_id not in business_tables:
         raise ValueError("该数据表没有业务表")
-    reset = store.delete_partitions(dataset_id, plan["_partition_ids"])
     first, last = date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"])
+    dependents = reset_dependents(store, dataset_id, first, last, profiles if profiles is not None else load_profiles())
+    reset = store.delete_partitions(dataset_id, plan["_partition_ids"])
     deleted = 0
     day = first
     while day <= last:
         deleted += store.delete_rows_between(dataset_id, day.isoformat(), day.isoformat())
         day += timedelta(days=1)
-    dependents = []
-    try:
-        from .catalog import load_profiles
-        from .date_recheck import _dependent_partitions
-        for dependent, ids in _dependent_partitions(store, dataset_id, first, last, load_profiles()):
-            count = store.delete_partitions(dependent, ids) if ids else 0
-            dependents.append({"dataset_id": dependent, "partitions_reset": count})
-    except Exception:
-        dependents = []
     return {"rows_deleted": deleted, "partitions_reset": reset, "dependents": dependents}

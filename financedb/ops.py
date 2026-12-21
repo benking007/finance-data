@@ -461,7 +461,7 @@ class JobManager:
                 raise RuntimeError("请先停止当前走查或补齐再切换数据库")
             if self._migration_active():
                 raise RuntimeError("请先停止当前代码迁移再切换数据库")
-            if self._active_runs():
+            if self._active_runs() or self._dataset_owners:
                 raise RuntimeError("请先停止当前采集任务再切换数据库")
             store = None
             previous = None
@@ -1318,6 +1318,39 @@ class JobManager:
         if any(str(value).strip() for value in codes or ()):
             raise ValueError("清除日期数据会删除这张表这些日期的全部代码，不能只清部分代码；请先清空代码清单")
 
+    @contextmanager
+    def _hold_date_change(self, job):
+        """Reserve the source and all affected tables before resetting any checkpoints."""
+        dataset_id = job["dataset_id"]
+        action = "重核" if job["lane"] == DATE_RECHECK else "清除"
+        keys = (dataset_id, *date_recheck.DERIVED_DEPENDENTS.get(dataset_id, ()))
+        owner = _CollectionRun(job=job, datasets={key: {"dataset_id": key, "dependency": False} for key in keys})
+        with self._lock:
+            store = self.query_store()
+            if self._shutdown.is_set():
+                raise RuntimeError("采集服务正在关闭")
+            if self._repair_active():
+                raise RuntimeError(f"请等待当前补齐结束再{action}")
+            runs = self._active_runs()
+            for key in keys:
+                # A full-offline job may have already finished this table.
+                busy = self._dataset_owners.get(key) or next(
+                    (run for run in runs if (run.datasets.get(key) or {}).get("status") in {"queued", "running"}), None)
+                if busy is not None:
+                    raise RuntimeError(f"{key} 在「{self._job_label(busy.job)}」里，请等任务结束再{action}")
+            self._dataset_owners.update(dict.fromkeys(keys, owner))
+        token = WORKBENCH_JOB.set(True)
+        try:
+            yield store
+        finally:
+            WORKBENCH_JOB.reset(token)
+            with self._slots:
+                for key in keys:
+                    if self._dataset_owners.get(key) is owner:
+                        del self._dataset_owners[key]
+                self._slots.notify_all()
+                self._status_cache.invalidate(calendar=True)
+
     def preview_date_reset(self, *, dataset_id, start, end, codes=None):
         """Count what clearing a date range would remove. Writes nothing."""
         self._reject_reset_codes(codes)
@@ -1337,27 +1370,13 @@ class JobManager:
             raise ValueError(f"请输入「{phrase}」确认清除")
         job = {"id": uuid4().hex, "mode": DATE_RESET, "lane": DATE_RESET, "trigger": DATE_RESET,
                "title": f"{dataset_id} {first.isoformat()}～{last.isoformat()}", "dataset_id": dataset_id}
-        owner = _CollectionRun(job=job, datasets={dataset_id: {"dataset_id": dataset_id, "dependency": False}})
-        with self._lock:
-            store = self.query_store()
-            if self._shutdown.is_set():
-                raise RuntimeError("采集服务正在关闭")
-            if self._repair_active():
-                raise RuntimeError("请等待当前补齐结束再清除")
-            # A long full-offline job lists every table; one it already finished can be cleared.
-            busy = self._dataset_owners.get(dataset_id) or next(
-                (run for run in self._active_runs()
-                 if (run.datasets.get(dataset_id) or {}).get("status") in {"queued", "running"}), None)
-            if busy is not None:
-                raise RuntimeError(f"{dataset_id} 在「{self._job_label(busy.job)}」里，请等任务结束再清除")
-            self._dataset_owners[dataset_id] = owner
         fields = self._job_log_fields(job)
-        token = WORKBENCH_JOB.set(True)
         try:
-            plan = date_reset.preview(store, profile, first, last)
-            if plan["fingerprint"] != fingerprint:
-                raise RuntimeError("预览之后表里的数据或分片记录有变化，没有清除。请重新预览。")
-            result = date_reset.clear(store, profile, plan)
+            with self._hold_date_change(job) as store:
+                plan = date_reset.preview(store, profile, first, last)
+                if plan["fingerprint"] != fingerprint:
+                    raise RuntimeError("预览之后表里的数据或分片记录有变化，没有清除。请重新预览。")
+                result = date_reset.clear(store, profile, plan, self.profiles)
         except RuntimeError:
             raise
         except Exception as error:
@@ -1366,14 +1385,6 @@ class JobManager:
                                    message=f"{user} 清除 {dataset_id} {phrase.split(' ', 1)[1]} 失败："
                                            f"{type(error).__name__}；已删除的分片记录不恢复，重新预览后可再清除")
             raise RuntimeError(f"清除失败（{type(error).__name__}），重新预览后可再清除") from None
-        finally:
-            WORKBENCH_JOB.reset(token)
-            with self._slots:
-                if self._dataset_owners.get(dataset_id) is owner:
-                    del self._dataset_owners[dataset_id]
-                self._slots.notify_all()
-            with self._lock:
-                self._status_cache.invalidate(calendar=True)
         self.ops_log.emit(
             "data.dates_cleared", "WARN", **fields, status="complete",
             message=(f"{user} 清除了 {dataset_id} {first.isoformat()}～{last.isoformat()} 的数据：删除 "
@@ -1395,7 +1406,7 @@ class JobManager:
         return {key: value for key, value in plan.items() if not key.startswith("_")}
 
     def recheck_dates(self, *, dataset_id, start, end, fingerprint, confirm, user, codes=None):
-        """Forget completed checkpoints so the next backfill fetches the range again. Rows stay."""
+        """Forget matching checkpoints so the next backfill fetches the range again. Rows stay."""
         self._reject_reset_codes(codes)
         profile = self._date_reset_profile(dataset_id)
         first, last = date_recheck.parse_recheck_range(start, end)
@@ -1404,26 +1415,13 @@ class JobManager:
             raise ValueError(f"请输入「{phrase}」确认重核")
         job = {"id": uuid4().hex, "mode": DATE_RECHECK, "lane": DATE_RECHECK, "trigger": DATE_RECHECK,
                "title": f"{dataset_id} {first.isoformat()}～{last.isoformat()}", "dataset_id": dataset_id}
-        owner = _CollectionRun(job=job, datasets={dataset_id: {"dataset_id": dataset_id, "dependency": False}})
-        with self._lock:
-            store = self.query_store()
-            if self._shutdown.is_set():
-                raise RuntimeError("采集服务正在关闭")
-            if self._repair_active():
-                raise RuntimeError("请等待当前补齐结束再重核")
-            busy = self._dataset_owners.get(dataset_id) or next(
-                (run for run in self._active_runs()
-                 if (run.datasets.get(dataset_id) or {}).get("status") in {"queued", "running"}), None)
-            if busy is not None:
-                raise RuntimeError(f"{dataset_id} 在「{self._job_label(busy.job)}」里，请等任务结束再重核")
-            self._dataset_owners[dataset_id] = owner
         fields = self._job_log_fields(job)
-        token = WORKBENCH_JOB.set(True)
         try:
-            plan = date_recheck.preview(store, profile, first, last)
-            if plan["fingerprint"] != fingerprint:
-                raise RuntimeError("预览之后表里的数据或分片记录有变化，没有重核。请重新预览。")
-            result = date_recheck.recheck(store, profile, plan, self.profiles)
+            with self._hold_date_change(job) as store:
+                plan = date_recheck.preview(store, profile, first, last)
+                if plan["fingerprint"] != fingerprint:
+                    raise RuntimeError("预览之后表里的数据或分片记录有变化，没有重核。请重新预览。")
+                result = date_recheck.recheck(store, profile, plan, self.profiles)
         except RuntimeError:
             raise
         except Exception as error:
@@ -1431,14 +1429,6 @@ class JobManager:
             self.ops_log.exception("data.dates_recheck_failed", error, **fields,
                                    message=f"{user} 重核 {dataset_id} 失败：{type(error).__name__}")
             raise RuntimeError(f"重核失败（{type(error).__name__}），重新预览后可再重核") from None
-        finally:
-            WORKBENCH_JOB.reset(token)
-            with self._slots:
-                if self._dataset_owners.get(dataset_id) is owner:
-                    del self._dataset_owners[dataset_id]
-                self._slots.notify_all()
-            with self._lock:
-                self._status_cache.invalidate(calendar=True)
         self.ops_log.emit(
             "data.dates_rechecked", "WARN", **fields, status="complete",
             message=(f"{user} 重核了 {dataset_id} {first.isoformat()}～{last.isoformat()}："

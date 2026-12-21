@@ -321,7 +321,7 @@ def _membership_empty_key(dataset_id, code):
 VERSIONED_DATASETS = {"income", "balancesheet", "cashflow", "fina_indicator", "cn_cpi"}
 
 
-def _as_of_field_name(profile, table):
+def as_of_field_name(profile, table):
     for name in (profile.get("revision_field"), "f_ann_date", "ann_date"):
         if name and name in table.c:
             return name
@@ -1270,7 +1270,8 @@ class Store:
             for partition_id, params, status in conn.execute(query.execution_options(yield_per=5000)):
                 covered = span(json.loads(params))
                 if covered is not None and covered[0] <= end and covered[1] >= start:
-                    matched.append({"partition_id": partition_id, "status": status})
+                    matched.append({"partition_id": partition_id, "status": status,
+                                    "start": max(start, covered[0]), "end": min(end, covered[1])})
         return matched
 
     def delete_partitions(self, dataset_id, partition_ids):
@@ -1416,16 +1417,19 @@ class Store:
         query_id = _digest(json_text([dataset_id, code, date_start, date_end, as_of_day, visible_fields]))[:20]
         columns = [column for column in business_columns(table)
                    if (fields is None or column.name in fields) and (visible_fields is None or column.name in visible_fields)]
-        as_of_name = _as_of_field_name(profile, table) if as_of_day else None
-        versioned = _versioned_profile(profile)
+        requested = tuple(column.name for column in columns)
+        restore = False
         if as_of_day:
-            if as_of_name is None:
+            as_of_name = as_of_field_name(profile, table)
+            if not as_of_name or (visible_fields is not None and as_of_name not in visible_fields):
                 raise ValueError("该数据集不支持按公告日做 as-of 筛选")
-            if as_of_name not in {column.name for column in columns}:
-                columns = [*columns, table.c[as_of_name]]
-            for key in _key_fields(profile):
-                if key in table.c and key not in {column.name for column in columns}:
-                    columns = [*columns, table.c[key]]
+            keys = _key_fields(profile)
+            # An announcement in the business key cannot change across revisions.
+            restore = _versioned_profile(profile) and as_of_name not in keys
+            if restore:
+                if visible_fields is not None and not set(keys).issubset(visible_fields):
+                    raise ValueError("按公告日还原修订需要完整业务键")
+                columns.extend(table.c[name] for name in (*keys, as_of_name) if name not in requested)
         event_date = event_date_column(table, profile, self.backend, visible_fields)
         query = select(*columns, event_date).select_from(table)
         if code is not None:
@@ -1435,30 +1439,26 @@ class Store:
             query = query.where(event_date >= date_start)
         if date_end:
             query = query.where(func.nullif(event_date, "") <= date_end)
-        if as_of_day:
-            if not versioned:
-                as_of_field = table.c[as_of_name]
-                stamp = as_of_day.replace("-", "")
-                query = query.where(
-                    as_of_field.isnot(None), as_of_field != "",
-                    (as_of_field <= as_of_day) | (as_of_field <= stamp),
-                )
+        if as_of_day and not restore:
+            announced = event_date_column(table, {"date_field": as_of_name}, self.backend)
+            query = query.where(func.nullif(announced, "") <= as_of_day)
         offset = 0
         cursor_date = None
         if cursor:
             cursor_date, offset = _parse_cursor(cursor, query_id)
-            query = query.where(event_date <= cursor_date).offset(offset)
-        upper = min(date_end, cursor_date) if date_end and cursor_date else date_end or cursor_date
-        candidates = indexed_date_filter(table, profile, date_start, upper, visible_fields)
-        if candidates is not None:
-            query = query.where(candidates)
         ordering = business_row_order(table, profile, self.backend, visible_fields)
-        query = query.order_by(event_date.desc(), *ordering).limit(limit + 1)
-        with self._read_connection() as conn:
-            batch = []
+        batch_size = min(512, max(128, limit + 1)) if restore else limit + 1
+        query = query.order_by(event_date.desc(), *ordering).limit(batch_size)
+
+        def read_batch(conn, day, skip):
+            page = query if day is None else query.where(event_date <= day).offset(skip)
+            upper = min(date_end, day) if date_end and day else date_end or day
+            candidates = indexed_date_filter(table, profile, date_start, upper, visible_fields)
+            if candidates is not None:
+                page = page.where(candidates)
             date_field = profile.get("date_field")
             if not date_start and date_field and (visible_fields is None or date_field in visible_fields):
-                hint = upper if cursor else date_end or conn.scalar(select(dataset_counts.c.max_date).where(
+                hint = upper if day is not None else date_end or conn.scalar(select(dataset_counts.c.max_date).where(
                     dataset_counts.c.dataset_id == dataset_id))
                 try:
                     lower = (date.fromisoformat(hint) - timedelta(days=31)).isoformat() if hint else None
@@ -1468,58 +1468,71 @@ class Store:
                 if recent is not None:
                     # A recent slice can answer a full page without sorting the
                     # entire history. A short result falls back to all dates.
-                    batch = conn.execute(query.where(recent, event_date >= lower)).all()
-            if len(batch) <= limit:
-                batch = conn.execute(query).all()
-        token = None
-        if len(batch) > limit:
-            batch = batch[:limit]
-            last_date = batch[-1][-1]
-            consumed = sum(row[-1] == last_date for row in batch)
-            token = _cursor([query_id, last_date, consumed + (offset if last_date == cursor_date else 0)])
-        rows = [business_row(table, row._mapping) for row in batch]
-        if as_of_day:
-            rows = self._visible_as_of(profile, rows, as_of_day, as_of_name, versioned)
-        return {"rows": rows, "next_cursor": token}
+                    batch = conn.execute(page.where(recent, event_date >= lower)).all()
+                    if len(batch) == batch_size:
+                        return batch
+            return conn.execute(page).all()
 
-    def _visible_as_of(self, profile, rows, as_of_day, field, versioned):
-        visible = []
+        # The cursor counts physical rows within a date. Only visible rows count
+        # toward the page size, including the extra row proving a next page exists.
+        rows, token = [], None
         with self._read_connection() as conn:
-            for row in rows:
-                announced = _announced_on(row, field)
-                if announced and announced <= as_of_day:
-                    visible.append(row)
-                    continue
-                if not versioned:
-                    continue
-                restored = self._revision_as_of(conn, profile, row, as_of_day, field)
-                if restored is not None:
-                    table = business_tables[_profile_id(profile)]
-                    visible.append(business_row(table, project_fields(table, restored)))
-        return visible
+            while True:
+                batch = read_batch(conn, cursor_date, offset)
+                items = [business_row(table, row._mapping) for row in batch]
+                if restore:
+                    items = self._visible_as_of(conn, profile, items, as_of_day, as_of_name)
+                for raw, item in zip(batch, items, strict=True):
+                    offset = offset + 1 if raw[-1] == cursor_date else 1
+                    cursor_date = raw[-1]
+                    if item is None:
+                        continue
+                    if len(rows) == limit:
+                        return {"rows": rows, "next_cursor": token}
+                    rows.append({key: item[key] for key in requested if key in item} if restore else item)
+                    if len(rows) == limit:
+                        token = _cursor([query_id, cursor_date, offset])
+                if len(batch) < batch_size:
+                    return {"rows": rows, "next_cursor": None}
 
-    def _revision_as_of(self, conn, profile, row, as_of_day, field):
+    @staticmethod
+    def _visible_as_of(conn, profile, rows, as_of_day, field):
+        """Resolve a batch against the (dataset_id, record_key) primary-key prefix."""
         dataset_id = _profile_id(profile)
+        table = business_tables[dataset_id]
         keys = _key_fields(profile)
-        instrument = str(row.get(profile.get("code_field")) or "")
-        event = normalize_date(row.get(profile.get("date_field")))
-        payloads = conn.execute(select(revisions.c.payload).where(
-            revisions.c.dataset_id == dataset_id,
-            revisions.c.instrument == instrument,
-            revisions.c.event_date == event,
-        )).scalars()
-        best, best_day, best_flag = None, "", False
-        for payload in payloads:
-            item = json.loads(payload)
-            if keys and any(str(item.get(key) or "") != str(row.get(key) or "") for key in keys):
-                continue
-            day = _announced_on(item, field)
-            if not day or day > as_of_day:
-                continue
-            flag = str(item.get("update_flag")) == "1"
-            if best is None or day > best_day or (day == best_day and flag and not best_flag):
-                best, best_day, best_flag = item, day, flag
-        return best
+        visible = [None] * len(rows)
+        pending = {}
+        for index, row in enumerate(rows):
+            announced = _announced_on(row, field)
+            if announced and announced <= as_of_day:
+                visible[index] = row
+            elif keys and all(row.get(key) not in (None, "") for key in keys):
+                # Revisions hash the original source values, while SQL stores
+                # text keys. E.g. providers send report_type as both 1 and "1".
+                variants = [{key: row[key] for key in keys}]
+                for name, value in variants[0].items():
+                    if (isinstance(value, str) and len(value) <= 18 and value.isascii()
+                            and value.isdigit() and str(int(value)) == value):
+                        variants += [variant | {name: int(value)} for variant in variants]
+                for variant in variants:
+                    pending[_revision_key(profile, variant, None)] = index
+        priorities = {}
+        record_keys = list(pending)
+        for start in range(0, len(record_keys), 900):
+            history = select(revisions.c.record_key, revisions.c.payload).where(
+                revisions.c.dataset_id == dataset_id, revisions.c.record_key.in_(record_keys[start:start + 900]))
+            for key, payload in conn.execute(history):
+                item = json.loads(payload)
+                day = _announced_on(item, field)
+                if not day or day > as_of_day:
+                    continue
+                index = pending[key]
+                priority = _version_priority(profile, item)
+                if index not in priorities or priority > priorities[index]:
+                    priorities[index] = priority
+                    visible[index] = business_row(table, project_fields(table, item))
+        return visible
 
     def scan_rows(self, dataset_id, fields, *, start=None, end=None, codes=None):
         """Yield stored rows ordered by code and normalized date, with the ISO date in ``_date``.

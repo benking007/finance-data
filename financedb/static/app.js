@@ -1315,6 +1315,9 @@ async function openDateRecheck() {
     .map(([status, count]) => `${jobLabel(status)} ${number.format(count)}`).join("、");
   element("date-recheck-partitions").textContent = `重置 ${number.format(plan.partitions)} 个分片记录`
     + (statuses ? `（${statuses}）。` : "。");
+  if (plan.dependents?.length) {
+    element("date-recheck-partitions").textContent += `涉及派生表 ${plan.dependents.join("、")}。`;
+  }
   element("date-recheck-phrase").textContent = plan.confirm_phrase;
   const input = element("date-recheck-input");
   input.value = "";
@@ -1325,13 +1328,25 @@ async function openDateRecheck() {
   input.focus();
 }
 
+function dependentBackfillNotice(done) {
+  const affected = (done.dependents || []).filter(item => item.partitions_reset > 0);
+  if (!affected.length) return "";
+  const labels = affected.map(item => {
+    if (item.snapshot) return `${item.dataset_id}（最新快照）`;
+    if (!item.start || !item.end) return item.dataset_id;
+    const range = item.start === item.end ? item.start : `${item.start} 至 ${item.end}`;
+    return `${item.dataset_id}（${range}）`;
+  });
+  return `原表补齐后，请另行更新派生表 ${labels.join("、")}。`;
+}
+
 function submitDateRecheck(plan) {
   const body = {dataset_id: plan.dataset_id, start: plan.start, end: plan.end,
     fingerprint: plan.fingerprint, confirm: element("date-recheck-input").value};
   return performOperation("/ops/date-rechecks", "POST", body, (result) => {
     const done = result.date_recheck;
     return `已保留 ${number.format(done.rows_kept)} 行，重置 ${number.format(done.partitions_reset)} 个分片记录。`
-      + "用同一日期点「启动回刷」即可重新核对上游。";
+      + "请按同一日期范围点击「启动回刷」重新核对上游。" + dependentBackfillNotice(done);
   }, "history-backfill-feedback").then(() => loadHistoryTableCoverage());
 }
 
@@ -1341,7 +1356,7 @@ function submitDateReset(plan) {
   return performOperation("/ops/date-resets", "POST", body, (result) => {
     const done = result.date_reset;
     return `已删除 ${number.format(done.rows_deleted)} 行，重置 ${number.format(done.partitions_reset)} 个分片记录。`
-      + "用同一日期点「启动回刷」即可重新采集。";
+      + "请按同一日期范围点击「启动回刷」重新采集。" + dependentBackfillNotice(done);
   }, "history-backfill-feedback").then(() => loadHistoryTableCoverage());
 }
 
