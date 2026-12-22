@@ -10,7 +10,7 @@ from io import BytesIO
 import json
 import re
 
-from .ingest import SHANGHAI, IngestError, _check_cancelled
+from .ingest import SHANGHAI, IngestError, SourceRows, _check_cancelled
 from .official_next import _Page, _require
 from .official_sources import _num, _today
 
@@ -25,10 +25,17 @@ SNAPSHOTS = {
 DATASET_IDS = (*SNAPSHOTS, "fund_fee_change")
 NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 MISSING = {"", "-", "--", "---", "—"}
+FEE_ACTION = r"(?:调低|调整|降低)"
+FEE_CHANGE_TITLE = re.compile(rf"{FEE_ACTION}.{{0,20}}费率|费率.{{0,20}}{FEE_ACTION}")
 
 
 def _get(client, dataset_id, url, cancelled, *, limit=8_000_000, **kwargs):
     response = client._send(dataset_id, "GET", url, cancelled=cancelled, follow_redirects=False, **kwargs)
+    # A missing pingzhongdata file may have a permanent redirect to the error page.
+    # Never follow it or use another share class as a substitute.
+    if (dataset_id == "fund_peer_return" and response.status_code == 301
+            and response.headers.get("location") == "https://fund.eastmoney.com/notfound.html"):
+        return None
     if response.status_code == 404 and url != INDEX:
         raise IngestError("该基金页面或公告原件不存在（HTTP 404）")
     _require(response, "东方财富基金")
@@ -63,11 +70,15 @@ def _compact(text):
 class _FundPage(_Page):
     """Keep header/table boundaries in addition to the common plain-text cells."""
 
-    def __init__(self, document, code):
+    def __init__(self, document, code, *, profile=False):
         super().__init__()
+        self.profile = profile
         self.sections = [("", [])]
+        self.empty_sections = set()
+        self.in_notice = False
         self.heading = None
         self.table_start = None
+        self.tip_depth = 0
         self.feed(document)
         self.close()
         if re.findall(r"\(([0-9]{6})\)", "".join(self.title)) != [code]:
@@ -76,6 +87,18 @@ class _FundPage(_Page):
             raise IngestError("基金页面表格不完整")
 
     def handle_starttag(self, tag, attrs):
+        # F10 profiles omit </td> before the next <th> in these two rows only.
+        # Do not repair ambiguous cells in the legal name or fee tables.
+        if (self.profile and self.table_start is not None and tag == "th" and self._in_cell
+                and len(self._row) == 1 and self._row[0][1] in {"基金代码", "净资产规模"}):
+            super().handle_endtag("td")
+        if tag == "label" and self.table_start is None:
+            self.in_notice = "tbnull" in (dict(attrs).get("class") or "").split()
+        if self.heading is not None and tag == "div":
+            attributes = dict(attrs)
+            if self.tip_depth or (attributes.get("id") == "gzpmTips"
+                                  and "FLTip" in (attributes.get("class") or "").split()):
+                self.tip_depth += 1
         if self.table_start is not None and ((tag == "tr" and self._in_row)
                                              or (tag in {"td", "th"} and self._in_cell)):
             raise IngestError("基金页面表格行或单元格未闭合")
@@ -89,10 +112,22 @@ class _FundPage(_Page):
 
     def handle_data(self, data):
         super().handle_data(data)
-        if self.heading is not None and not self._skip:
+        if self.heading is not None and not self._skip and not self.tip_depth:
             self.heading.append(data)
+        if self.in_notice and not self._skip and _compact(data).rstrip("!！") == "暂无数据":
+            self.empty_sections.add(len(self.sections) - 1)
 
     def handle_endtag(self, tag):
+        if tag == "label":
+            self.in_notice = False
+        if self.tip_depth:
+            if tag == "h4":
+                raise IngestError("基金费率标题提示未闭合")
+            if tag == "div":
+                self.tip_depth -= 1
+        # An ETF operating-cost table can close its last row with </tbody>.
+        if (tag == "tbody" and self._in_row and not self._in_cell and self.sections[-1][0] == "运作费用"):
+            super().handle_endtag("tr")
         if self.table_start is not None and ((tag == "table" and self._in_row)
                                              or (tag == "tr" and self._in_cell)):
             raise IngestError("基金页面表格行或单元格未闭合")
@@ -184,10 +219,17 @@ def _original_fee(text, category, label):
 def _tiers(page):
     rows = []
     seen = set()
-    for category, tables in page.sections:
+    missing = []
+    for index, (category, tables) in enumerate(page.sections):
+        category = category.replace("(", "（").replace(")", "）")
         if not re.fullmatch(r"(?:申购|认购|赎回)费率(?:（[前后]端）)?", category):
-            if category.startswith(("申购费率", "认购费率", "赎回费率")):
+            if (re.search(r"(?:申购|认购|赎回).*费", category)
+                    or any(_compact(cell).startswith(("原费率", "费率", "申购费率", "认购费率", "赎回费率"))
+                           for table in tables if table for cell in table[0])):
                 raise IngestError("申认赎费率标题格式不明")
+            continue
+        if not tables and index in page.empty_sections:
+            missing.append(category)
             continue
         if len(tables) != 1 or len(tables[0]) < 2:
             raise IngestError("费率阶梯表缺失或不唯一")
@@ -214,6 +256,8 @@ def _tiers(page):
                 row.update(_criterion(text, i))
                 row[f"criterion{i}_label"] = header[i - 1]
             rows.append(row)
+    if missing:
+        return SourceRows(pending="、".join(missing) + "暂无数据，整组费率待复核")
     if not rows:
         raise IngestError("没有明确的申认赎费率阶梯或免收费披露")
     return rows
@@ -253,10 +297,14 @@ def _curve(curve, today):
 def _peer_returns(document, code, today):
     if _script_value(document, "fS_code") != code:
         raise IngestError("同类曲线基金代码不符")
+    name = _script_value(document, "fS_name")
     curves = _script_value(document, "Data_grandTotal")
     if (not isinstance(curves, list) or not all(isinstance(curve, dict) for curve in curves)
             or [i for i, curve in enumerate(curves) if curve.get("name") == "同类平均"] != [1]):
         raise IngestError("无法确认同类平均曲线")
+    if (not isinstance(name, str) or name.strip() in MISSING
+            or [i for i, curve in enumerate(curves) if curve.get("name") == name] != [0]):
+        raise IngestError("首条曲线与该基金名称不符或不唯一")
     fund, peer = (_curve(curve, today) for curve in curves[:2])
     end = max(fund)
     if end != max(peer):
@@ -308,7 +356,7 @@ def _announcements(client, code, start, end, cancelled):
                 raise IngestError("费率公告基金身份不符、标题缺失或编号异常")
             seen.add(item["ID"])
             day = _publish_day(item.get("PUBLISHDATE"))
-            if start <= day <= end and re.search(r"(?:调低|调整|降低).{0,20}费率", item["TITLE"]):
+            if start <= day <= end and FEE_CHANGE_TITLE.search(_compact(item["TITLE"])):
                 if not re.fullmatch(r"AN[0-9]{18}", item["ID"]) or len(candidates) >= 50:
                     raise IngestError("费率公告编号格式不符或候选超过 50 份")
                 candidates.append((item["ID"], day))
@@ -383,7 +431,13 @@ def _changes(client, ts_code, params, cancelled):
     if not candidates:
         return []
     raw = _get(client, "fund_fee_change", F10 + f"jbgk_{code}.html", cancelled)
-    page = _FundPage(raw.decode("utf-8"), code)
+    page = _FundPage(raw.decode("utf-8"), code, profile=True)
+    for row in page.rows:
+        if row[0][1] == "基金代码":
+            entries = _compact(row[1][1]).split("、") if len(row) > 1 else []
+            if (not all(re.fullmatch(r"[0-9]{6}(?:（(?:主代码|前端|后端)）)?", item) for item in entries)
+                    or code not in [item[:6] for item in entries]):
+                raise IngestError("基金概况代码栏不明确或与请求不符")
     names = [_compact(row[i + 1][1]) for row in page.rows for i, (_, text) in enumerate(row[:-1])
              if text == "基金全称"]
     if len(names) != 1 or names[0] in MISSING:
@@ -411,6 +465,8 @@ def query(client, profile, params, cancelled):
         if dataset_id == "fund_fee_change":
             return _changes(client, ts_code, params, cancelled)
         raw = _get(client, dataset_id, SNAPSHOTS[dataset_id].format(code), cancelled)
+        if raw is None:
+            return SourceRows(pending="东财同类收益曲线跳转至缺页提示（HTTP 301），待复核")
         document = raw.decode("utf-8")
         today = _today()
         if dataset_id == "fund_peer_return":
@@ -418,6 +474,8 @@ def query(client, profile, params, cancelled):
         else:
             page = _FundPage(document, code)
             rows = _tenures(page, today) if dataset_id == "fund_manager_tenure" else _tiers(page)
+            if getattr(rows, "pending", None):
+                return rows
     except (UnicodeError, DecimalException):
         raise IngestError("基金页面编码或数值无效") from None
     # Upserts do not delete vanished tiers. Keep complete daily versions, not a union of old/new rows.

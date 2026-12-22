@@ -1896,6 +1896,12 @@ class JobManager:
                 final_status, message = self._run_dashboard_task(run, client, today, options)
                 return
             profiles = self.profiles
+            if job["trigger"] == "table_schedule":
+                profiles = profiles | {
+                    key: {**profiles[key], "_fund_target_day": _date_input(target[:10])}
+                    for key, target in (job.get("table_targets") or {}).items()
+                    if target and profiles[key].get("fund_module") and profiles[key]["request"]["strategy"] == "code_window"
+                }
             # Only automated quarter-hour checks can take the RSS shortcut. Manual runs,
             # backfills and the first slot of each hour also check the full regional listings.
             speeches = "fed_official_speeches"
@@ -2306,6 +2312,14 @@ class JobManager:
                          "last_progress_at": result.get("last_progress_at") or previous.get("last_progress_at"),
                          "last_finished_at": job["finished_at"],
                          "last_trigger": job["trigger"]}
+            metrics = result.get("metrics") or {}
+            if self.profiles[key].get("fund_module") and status in ("partial", "failed"):
+                # Only suppress the same slot's automatic replay when the sweep
+                # finished and all issues need new disclosures or corrected data.
+                settled = sum(result.get(field) or 0 for field in ("completed", "skipped", "failed"))
+                settled += metrics.get("pending_partitions", 0) + metrics.get("identity_partitions", 0)
+                if settled and settled == result.get("planned") and metrics.get("transient_failures") == 0:
+                    runs[key]["await_new_data"] = True
         if runs != state["runs"]:
             self._save_table_schedules(state | {"runs": runs})
 
@@ -2550,7 +2564,7 @@ class JobManager:
                 and cache.current.covers(now.date(), self._calendar_keys(self._table_schedule)))
 
     def _table_retry_at(self, now, plan, run, target):
-        if (not target or run.get("last_target") != table_target_key(target, plan)
+        if (not target or run.get("await_new_data") or run.get("last_target") != table_target_key(target, plan)
                 or run.get("last_status") not in TABLE_RETRY_STATUSES
                 or run.get("attempts", 0) != 1 or not run.get("last_finished_at")
                 or not self._due(now, target, plan | {"last_target": None})):
@@ -3053,6 +3067,8 @@ class JobManager:
                                        if dependency in datasets and datasets[dependency]["status"] in {"queued", "running"})
             summary.append({"name": name, "datasets_total": len(entries), "datasets_finished": finished,
                             "partitions_done": sum(entry["completed"] + entry["skipped"] for entry in entries),
+                            "partitions_pending": sum((entry.get("metrics") or {}).get(field, 0) for entry in entries
+                                                      for field in ("pending_partitions", "identity_partitions")),
                             "partitions_failed": sum(entry["failed"] for entry in entries), "rows": sum(entry["rows"] for entry in entries),
                             "partitions_total": sum(planned) if all(number is not None for number in planned) else None,
                             "status": status, "current_dataset": current_dataset,

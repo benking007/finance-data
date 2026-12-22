@@ -1,10 +1,12 @@
 """离线合成报告：HTTP、PDF 文本提取、身份/分列和目录投影。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 import json
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -15,9 +17,13 @@ from sqlalchemy import MetaData, create_engine, select
 
 from financedb import fund_reports as reports
 from financedb.business_tables import _define_table, project_fields
-from financedb.catalog import CATALOG_DIR
-from financedb.ingest import IngestCancelled, IngestError, _validated_rows, plan_partitions
+from financedb.catalog import CATALOG_DIR, load_profiles
+from financedb.ingest import (
+    IngestCancelled, IngestError, Partition, _grid, _partition_id, _validated_rows, plan_partitions, run_ingestion,
+    snapshot_scope_for,
+)
 from financedb.official_sources import OfficialClient
+from financedb.storage import Store
 
 
 PROFILES = {p["id"]: p for p in json.loads((CATALOG_DIR / "fund_reports_profiles.json").read_text())["profiles"]}
@@ -112,7 +118,7 @@ def synthetic_pdf(text):
 
 
 class FundReportTests(unittest.TestCase):
-    def fetch(self, kind, pages, pdf=None, *, params=PARAMS, cancelled=None):
+    def fetch(self, kind, pages, pdf=None, *, params=PARAMS, cancelled=None, cache=None):
         profile = PROFILES[f"fund_report_{kind}"]
         self.requests = []
 
@@ -133,7 +139,7 @@ class FundReportTests(unittest.TestCase):
             return httpx.Response(200, content=pdf)
 
         with OfficialClient(transport=httpx.MockTransport(respond), min_interval=0) as client:
-            rows = reports.query(client, profile, params, cancelled)
+            rows = reports.query(client, dict(profile, _report_cache=cache), params, cancelled)
         partition, = plan_partitions(None, profile, mode="history", today=date(2026, 12, 1),
                                      start=date(2026, 4, 1), end=date(2026, 4, 30), codes=[params["ts_code"]])
         self.assertEqual(partition.params, params)
@@ -193,11 +199,170 @@ class FundReportTests(unittest.TestCase):
             [first, listing(page=2, total=2)], [first, listing(announcement(), page=2, total=2)],
             [first, listing(announcement(2), page=2, total=3)], [listing(announcement(), page=2)],
             [listing(announcement(ID="https://invalid.test/"))], [listing(announcement(FUNDCODE="000001"))],
-            [listing(announcement(PUBLISHDATE="2026-03-01"))], [listing(announcement(PUBLISHDATE="bad"))],
+            [listing(announcement(title="合成基金2026年第2季度报告"))], [listing(announcement(PUBLISHDATE="bad"))],
             [listing(total=True)], [listing(ErrCode=1)], [listing(total=2001)], [listing(announcement(), total=0)],
         ):
             with self.subTest(pages=pages), self.assertRaises(IngestError):
                 self.fetch("quarter", pages)
+
+    def test_filter_old_announcements_before_title_but_always_check_identity_and_dates(self):
+        old = announcement(title="合成基金2007年度报告", PUBLISHDATE="2007-04-19")
+        first = listing(old, announcement(2, QUARTER + ANNUAL, PUBLISHDATE="2019-03-29"), total=3)
+        current = announcement(3)
+        result = self.fetch("index", [first, listing(current, page=2, total=3)])
+        self.assertEqual([r["ann_id"] for r in result], [current["ID"]])
+        for broken in (dict(old, PUBLISHDATE="bad"), dict(old, FUNDCODE="000001"),
+                       dict(old, ID="bad"), dict(old, ID=current["ID"])):
+            with self.subTest(row=broken), self.assertRaises(IngestError):
+                self.fetch("index", [listing(broken, current)])
+
+    def test_report_periods_are_unique_after_normalization(self):
+        titles = [
+            QUARTER + " 合成基金2026年第一季度报告（更正）",
+            "合成基金2025年第二季度报告", "合成基金2025年第三季度报告", "合成基金2025年第四季度报告",
+            "合成基金2025年度报告 " + ANNUAL, "合成基金2025年中期报告 合成基金2025年半年度报告",
+            "合成基金2025年度报告摘要", "合成基金2026年第一季度报告提示性公告", "合成基金2025年度报告（摘要）",
+        ]
+        rows = self.fetch("index", [listing(*(announcement(i, title) for i, title in enumerate(titles)))])
+        self.assertEqual([r["report_type"] for r in rows], ["Q1", "Q2", "Q3", "Q4", "FY", "H1"])
+        self.assertEqual(rows[0]["is_revision"], 1)
+        self.assertEqual(rows[4]["title"], titles[4])
+        # 相同期末的四季报和年报、二季报和中报也不能合并。
+        for title in [QUARTER + ANNUAL, titles[3] + titles[4], titles[1] + titles[5]]:
+            with self.subTest(title=title), self.assertRaisesRegex(IngestError, "不能唯一确定"):
+                self.fetch("index", [listing(announcement(title=title))])
+
+    def test_run_cache_shares_only_validated_index_and_announcement_text_across_seven_tables(self):
+        cache = reports.ReportCache()
+        pages = [listing(announcement(), announcement(2, ANNUAL))]
+        quarter = synthetic_pdf("\n".join((QUARTER, MULTI, FINANCIAL, FLOW, FOF)))
+        annual = synthetic_pdf("\n".join((ANNUAL, SINGLE, TOTALS, STOCK, HOLDER)))
+        index = self.fetch("index", pages, cache=cache)
+        self.assertEqual(len(self.requests), 1)
+        index[0]["title"] = "改写返回值不应影响其他表"
+        for kind, expected, pdf in [
+            ("relation", 1, quarter), ("quarter", 0, quarter), ("fof", 0, quarter), ("flow", 0, quarter),
+            ("holder", 1, annual), ("stock", 0, annual),
+        ]:
+            with self.subTest(kind=kind):
+                rows = self.fetch(kind, [], pdf, cache=cache)
+                self.assertEqual(len(self.requests), expected)
+                self.assertEqual(rows[0]["pdf_sha256"], sha256(pdf).hexdigest())
+        with self.assertRaises(IngestCancelled):
+            self.fetch("index", [], cache=cache, cancelled=lambda: True)
+        self.assertFalse(self.requests)
+
+    def test_workbench_batch_shares_empty_window_but_next_run_rechecks_even_on_same_client(self):
+        profiles = load_profiles()
+        day = date(2026, 4, 30)
+        store = Store("sqlite://")
+        self.addCleanup(store.close)
+        store.initialize()
+        master = profiles["fund_basic"]
+        for params in _grid(master["request"]):
+            data = [dict(ts_code=PARAMS["ts_code"], **params)] if params == {"market": "O", "status": "L"} else []
+            part = _partition_id(master, Partition(params), snapshot_scope_for(master, day))
+            store.commit_partition(master, part, params, data, status="complete" if data else "empty")
+        replies = iter([listing(), listing(announcement())])
+
+        def respond(request):
+            self.assertEqual(str(request.url).split("?")[0], reports.INDEX)
+            return httpx.Response(200, json=next(replies))
+
+        with OfficialClient(transport=httpx.MockTransport(respond), min_interval=0) as client:
+            options = dict(client=client, today=day, mode="history", start="20260401", end=day, codes=[PARAMS["ts_code"]])
+            first = run_ingestion(store, profiles, ["fund_report_flow", "fund_report_relation"], **options)
+            self.assertEqual(first["status"], "complete", first)
+            self.assertEqual(sum(item["metrics"]["requests"] for item in first["datasets"]), 1)
+            second = run_ingestion(store, profiles, ["fund_report_index"], **options)
+            self.assertEqual(second["status"], "complete", second)
+            self.assertEqual(store.row_count("fund_report_index"), 1)
+
+    def test_cache_isolated_by_run_window_and_subject_and_empty_index_is_reused(self):
+        cache = reports.ReportCache()
+        self.assertEqual(self.fetch("index", [listing()], cache=cache), [])
+        self.assertEqual(self.fetch("flow", [], cache=cache), [])
+        self.assertFalse(self.requests)
+        self.assertTrue(self.fetch("index", [listing(announcement())], cache=reports.ReportCache()))
+        self.assertEqual(len(self.requests), 1)
+
+        def respond(request):
+            return httpx.Response(200, json=listing(announcement(FUNDCODE=request.url.params["fundcode"])))
+
+        profile = dict(PROFILES["fund_report_index"], _report_cache=cache)
+        with OfficialClient(transport=httpx.MockTransport(respond), min_interval=0) as client:
+            for change in ({"start_date": "2026-04-02"}, {"end_date": "2026-04-29"},
+                           {"ts_code": "000002.SZ"}, {"ts_code": "000003.OF"}):
+                params = {**PARAMS, **change}
+                row, = reports.query(client, profile, params)
+                self.assertEqual(row["ts_code"], params["ts_code"])
+
+    def test_cached_pdf_rechecks_share_and_title(self):
+        cache = reports.ReportCache()
+        pdf = synthetic_pdf(QUARTER + "\n" + MULTI)
+        self.fetch("relation", [listing(announcement())], pdf, cache=cache)
+
+        def respond(request):
+            self.assertEqual(str(request.url).split("?")[0], reports.INDEX)
+            code = request.url.params["fundcode"]
+            title = QUARTER + "（修订版）" if code == "000004" else QUARTER
+            return httpx.Response(200, json=listing(announcement(title=title, FUNDCODE=code)))
+
+        profile = dict(PROFILES["fund_report_relation"], _report_cache=cache)
+        with OfficialClient(transport=httpx.MockTransport(respond), min_interval=0) as client:
+            row, = reports.query(client, profile, dict(PARAMS, ts_code="000001.OF"))
+            self.assertEqual(row["related_code"], "000002")
+            with self.assertRaisesRegex(IngestError, "不属于"):
+                reports.query(client, profile, dict(PARAMS, ts_code="000003.OF"))
+            with self.assertRaisesRegex(IngestError, "标题"):
+                reports.query(client, profile, dict(PARAMS, ts_code="000004.OF"))
+
+    def test_cache_failure_does_not_poison_retry_or_hide_request_errors(self):
+        cache = reports.ReportCache()
+        with self.assertRaises(IngestError):
+            self.fetch("index", [listing(announcement(), total=2), listing(page=2, total=2)], cache=cache)
+        with self.assertRaises(reports.RequestError) as caught:
+            self.fetch("relation", [listing(announcement())], httpx.Response(401), cache=cache)
+        self.assertTrue(caught.exception.stop_dataset)
+        with self.assertRaisesRegex(IngestError, "标题"):
+            self.fetch("relation", [], synthetic_pdf(ANNUAL + "\n" + MULTI), cache=cache)
+        self.assertTrue(self.fetch("relation", [], synthetic_pdf(QUARTER + "\n" + MULTI), cache=cache))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_cache_limits_results_by_total_size_and_count(self):
+        cache = reports.ReportCache(index_entries=2, pdf_bytes=5)
+        self.assertEqual(cache.pdf.read("a", lambda: "x", None), "x")
+        self.assertEqual(cache.pdf.read("b", lambda: "y", None), "y")
+        self.assertEqual(cache.pdf.read("a", lambda: "z", None), "z")
+        for key in range(3):
+            self.assertEqual(cache.index.read(key, lambda: [], None), [])
+        self.assertEqual(cache.index.read(0, lambda: [1], None), [1])
+        for _ in range(2):
+            self.assertTrue(self.fetch("relation", [listing(announcement())],
+                                       synthetic_pdf(QUARTER + "\n" + MULTI), cache=cache))
+            self.assertIn("pdf.dfcfw.com", str(self.requests[-1].url))
+
+    def test_cache_coalesces_concurrent_loads_and_waiters_can_cancel(self):
+        started, release = Event(), Event()
+        cache = reports.ReportCache()
+
+        def load():
+            started.set()
+            self.assertTrue(release.wait(3))
+            return [1]
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            owner = pool.submit(cache.index.read, "a", load, None)
+            try:
+                self.assertTrue(started.wait(2))
+                waiter = pool.submit(cache.index.read, "a", lambda: [2], None)
+                checks = iter([False, True])
+                with self.assertRaises(IngestCancelled):
+                    cache.index.read("a", lambda: [3], lambda: next(checks))
+            finally:
+                release.set()
+            self.assertEqual(owner.result(), [1])
+            self.assertEqual(waiter.result(), [1])
 
     def test_invalid_codes_and_cancellation_never_request(self):
         for code in ("000002", "000002.HK", "000002.OF,000003.OF", None):

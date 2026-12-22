@@ -120,7 +120,7 @@ PR #2，合并提交 `06628736`。
 | `fund_bond_holdings` | `ts_code`,`end_date`,`symbol` | 东财列示债券，不推算数量 | 同上 |
 | `fund_announcements` | `ts_code`,`ann_id` | 东财公告索引，只收 2 分红、3 定期报告、4 人事 | 22:00，14610 天窗，回看 10 天。三类索引每类最多 20 页 |
 | `fund_report_index` | `ts_code`,`ann_id` | 发行人定期报告索引，按公告日保留版本 | 21:00，2000-01-01 起，366 天窗，回看 10 天 |
-| `fund_report_relation` | 另加 `related_code` | 季报明确同级，代码保持六位 | 21:10。七表合计约 `7P+4Q+2L` 次/代码/窗 |
+| `fund_report_relation` | 另加 `related_code` | 季报明确同级，代码保持六位 | 21:10。七表分开运行约 `7P+4Q+2L` 次，同任务全部复用约 `P+Q+L` 次/代码/窗 |
 | `fund_report_flow` | `ts_code`,`ann_id` | 季报份额流量，单位份。不用余额差补申购、赎回 | 21:20 |
 | `fund_report_holder` | `ts_code`,`ann_id` | 年报、中报，且只有单一份额 | 21:30 |
 | `fund_report_quarter` | `ts_code`,`ann_id` | 季报利润和净值，单位元、元/份 | 21:40 |

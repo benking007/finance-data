@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
+import json
 import re
+from threading import Condition
 import unicodedata
 
 from pypdf import PdfReader
@@ -17,7 +20,8 @@ from .ingest import SHANGHAI, IngestCancelled, IngestError, RequestError, Source
 
 INDEX = "https://api.fund.eastmoney.com/f10/JJGG"
 PDF = "https://pdf.dfcfw.com/pdf/H2_{}_1.pdf"
-PERIOD = re.compile(r"(20[0-9]{2})年(?:第([1-4])季度|(年度|中期|半年度))报告")
+PERIOD = re.compile(r"(20[0-9]{2})(?:年第([1-4一二三四])季度|(年年度|年度|年中期|年半年度|半年度))报告")
+QUARTER_DIGITS = str.maketrans("一二三四", "1234")
 CODE = re.compile(r"[0-9]{6}")
 NUMBER = re.compile(r"-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?")
 
@@ -36,22 +40,30 @@ def _day(value):
     raise IngestError("基金报告日期无效")
 
 
-def _metadata(row, ts_code):
+def _metadata(row, ts_code, published=None):
     title = row.get("TITLE")
     if not isinstance(title, str) or not title.strip():
         raise IngestError("报告索引缺标题")
     compact = _compact(title)
-    periods = PERIOD.findall(compact)
-    if not periods or re.search(r"报告摘要|提示性公告|关于.+报告.+公告", compact):
+    if re.search(r"报告(?:\(|【|:|-)?摘要|提示性公告|关于.+报告.+公告", compact):
+        return None
+    periods = set()
+    for year, quarter, longer in PERIOD.findall(compact):
+        if quarter:
+            kind = "Q" + quarter.translate(QUARTER_DIGITS)
+        else:
+            kind = "FY" if longer in {"年度", "年年度"} else "H1"
+        periods.add((int(year), kind))
+    if not periods:
         return None
     if len(periods) != 1:
         raise IngestError("报告标题不能唯一确定报告期")
-    year, quarter, longer = periods[0]
-    kind = "Q" + quarter if quarter else "FY" if longer == "年度" else "H1"
-    quarter_number = int(quarter) if quarter else 4 if kind == "FY" else 2
-    month, day = ((3, 31), (6, 30), (9, 30), (12, 31))[quarter_number - 1]
-    end = date(int(year), month, day)
-    published = _day(row.get("PUBLISHDATE"))
+    year, kind = periods.pop()
+    month, day = {"Q1": (3, 31), "Q2": (6, 30), "Q3": (9, 30), "Q4": (12, 31),
+                  "H1": (6, 30), "FY": (12, 31)}[kind]
+    end = date(year, month, day)
+    if published is None:
+        published = _day(row.get("PUBLISHDATE"))
     if published < end:
         raise IngestError("公告日早于报告期末")
     return {
@@ -70,7 +82,7 @@ def _get(client, dataset, url, cancelled, **options):
     return response
 
 
-def _index(client, dataset, ts_code, cancelled):
+def _index(client, dataset, ts_code, start, end, cancelled):
     # 完整主档的六位唯一性由共享入口核验；在这里再次逐条校验来源回显。
     code = ts_code[:6]
     seen, reports, total = set(), [], None
@@ -100,7 +112,11 @@ def _index(client, dataset, ts_code, cancelled):
             if not isinstance(identifier, str) or not re.fullmatch(r"AN[0-9]{18}", identifier) or identifier in seen:
                 raise IngestError("基金报告索引公告编号异常或重复")
             seen.add(identifier)
-            report = _metadata(row, ts_code)
+            # 全部页都要核验代码、公告编号和公告日。旧公告的标题异常只影响它所属的窗口。
+            published = _day(row.get("PUBLISHDATE"))
+            if not start <= published <= end:
+                continue
+            report = _metadata(row, ts_code, published)
             if report:
                 reports.append(report)
         if len(seen) == total:
@@ -420,6 +436,71 @@ PARSERS = {
 LONG_REPORTS = {"fund_report_holder", "fund_report_stock"}
 
 
+class _ReportEntries:
+    """同键只取一次。序列化后按大小淘汰，避免某张表后续写入时改到其他表的索引。"""
+
+    def __init__(self, max_entries, max_bytes):
+        self.max_entries, self.max_bytes = max_entries, max_bytes
+        self.entries = OrderedDict()
+        self.size = 0
+        self.loading = set()
+        self.changed = Condition()
+
+    def read(self, key, load, cancelled, project=lambda value: value):
+        while True:
+            _check_cancelled(cancelled)
+            with self.changed:
+                cached = self.entries.get(key)
+                if cached is not None:
+                    self.entries.move_to_end(key)
+                    break
+                if key not in self.loading:
+                    self.loading.add(key)
+                    break
+                self.changed.wait(timeout=0.1)
+        if cached is not None:
+            return project(json.loads(cached))
+        try:
+            value = load()
+            result = project(value)
+            _check_cancelled(cancelled)
+            payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(errors="backslashreplace")
+            if len(payload) <= self.max_bytes:
+                with self.changed:
+                    self.entries[key] = payload
+                    self.size += len(payload)
+                    while len(self.entries) > self.max_entries or self.size > self.max_bytes:
+                        self.size -= len(self.entries.popitem(last=False)[1])
+            return result
+        finally:
+            with self.changed:
+                self.loading.remove(key)
+                self.changed.notify_all()
+
+
+class ReportCache:
+    """仅由同一次采集的报告表共享。索引按完整代码和公告日窗口，PDF 按公告编号。"""
+
+    def __init__(self, *, index_entries=50_000, index_bytes=32 << 20, pdf_bytes=64 << 20):
+        self.index = _ReportEntries(index_entries, index_bytes)
+        self.pdf = _ReportEntries(2_000, pdf_bytes)
+
+
+def _document(client, dataset, metadata, cancelled, cache):
+    def fetch():
+        content = _get(client, dataset, metadata["pdf_url"], cancelled).content
+        return _pdf_text(content, cancelled), sha256(content).hexdigest()
+
+    def identify(document):
+        # 多个份额可能用同一公告，只复用 PDF 提取的原文和摘要，每次重新验证标题与份额列。
+        pages, digest = document
+        return _identify(pages, metadata), digest
+
+    if cache is None:
+        return identify(fetch())
+    return cache.pdf.read(metadata["ann_id"], fetch, cancelled, identify)
+
+
 def query(client, profile, params, cancelled=None):
     """按北京时间公告日选窗，保留同一期的每个公告版本，不按公告 ID 猜修订顺序。"""
     dataset = profile["id"]
@@ -431,19 +512,22 @@ def query(client, profile, params, cancelled=None):
     start, end = _day(params.get("start_date")), _day(params.get("end_date"))
     if start > end:
         raise IngestError("基金报告窗口无效")
-    reports = [row for row in _index(client, dataset, code, cancelled)
-               if start.isoformat() <= row["ann_date"] <= end.isoformat()]
+    cache = profile.get("_report_cache")
+
+    def fetch():
+        return _index(client, dataset, code, start, end, cancelled)
+
+    reports = fetch() if cache is None else cache.index.read((code, start, end), fetch, cancelled)
     if dataset == "fund_report_index":
         return reports
     records, warnings = [], []
     for metadata in reports:
         if (dataset in LONG_REPORTS) != (metadata["report_type"] in {"H1", "FY"}):
             continue
-        content = _get(client, dataset, metadata["pdf_url"], cancelled).content
         try:
-            report = _identify(_pdf_text(content, cancelled), metadata)
+            report, digest = _document(client, dataset, metadata, cancelled, cache)
             rows = PARSERS[dataset](report)
-        except IngestCancelled:
+        except (IngestCancelled, RequestError):
             raise
         except IngestError as exc:
             raise IngestError(f"{metadata['ann_id']}：{exc}") from None
@@ -451,7 +535,7 @@ def query(client, profile, params, cancelled=None):
             warnings.append(f"{metadata['ann_id']} 未见该项明细，不推断为零")
         common = {
             **metadata, "main_code": report.main, "class_codes": ",".join(report.classes),
-            "shared_portfolio": int(len(report.classes) > 1), "pdf_sha256": sha256(content).hexdigest(),
+            "shared_portfolio": int(len(report.classes) > 1), "pdf_sha256": digest,
         }
         records.extend({**common, **row} for row in rows)
     return SourceRows(records, warnings)

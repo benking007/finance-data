@@ -2,7 +2,8 @@
 
 import re
 
-from .ingest import IngestError, Partition, _grid, _partition_id, snapshot_scope_for
+from . import ops_log
+from .ingest import IngestError, Partition, SourceRows, _grid, _partition_id, snapshot_scope_for
 
 
 def master_roles(store, master, day):
@@ -58,11 +59,46 @@ def require_role(profile, code, *, short=False):
 
 def map_subjects(profile, rows):
     """Only the subject is resolved; related share classes and holdings stay raw."""
-    for row in rows:
-        if profile["id"] in ("fund_purchase_status", "fund_classification"):
-            code = require_role(profile, row.get("fund_code"), short=True)
-            if row.get("ts_code") not in (None, code):
-                raise IngestError("基金完整代码与来源六位代码不符")
-            row["ts_code"] = code
-        else:
+    if profile["id"] not in ("fund_purchase_status", "fund_classification"):
+        for row in rows:
             require_role(profile, row.get("ts_code"))
+        return rows
+
+    # Validate the entire source batch before reducing it to the verified sample.
+    stamps = {row.get("observed_at") for row in rows}
+    if len(stamps) != 1 or not all(stamps):
+        raise IngestError("东财基金快照为空或混有不同观察时间，保留上一批")
+    verified, excluded, seen = [], [], set()
+    for row in rows:
+        raw = row.get("fund_code")
+        if not isinstance(raw, str) or not re.fullmatch("[0-9]{6}", raw) or raw in seen:
+            raise IngestError("东财基金快照代码无效或重复")
+        seen.add(raw)
+        role = profile["_fund_roles"].get(raw)
+        if row.get("ts_code") is not None and (not role or row["ts_code"] != role[0]):
+            raise IngestError("基金完整代码与来源六位代码不符")
+        if not role:
+            excluded.append(raw)
+            continue
+        verified.append(dict(row, ts_code=role[0]))
+    for offset in range(0, len(excluded), 100):
+        ops_log.emit("fund.identity_unmatched", "WARN", kind="data", dataset_id=profile["id"],
+                     message=f"主档未唯一匹配，共隔离 {len(excluded)} 个东财代码",
+                     detail={"offset": offset, "codes": excluded[offset:offset + 100]})
+    if not verified:
+        raise IngestError("东财基金快照没有唯一匹配的基金，保留上一批")
+    if profile["id"] == "fund_purchase_status":
+        fields = (("subscribe_status", "申购"), ("redeem_status", "赎回"))
+    else:
+        fields = (("fund_type", "分类"),)
+    warnings = []
+    if excluded:
+        warnings.append(f"已核验 {len(verified)}/{len(rows)} 个代码，隔离 {len(excluded)} 个身份待核代码"
+                        f"（含 {'、'.join(excluded[:3])}）")
+    for key, label in fields:
+        missing = sum(not row.get(key) for row in verified)
+        if missing == len(verified):
+            raise IngestError(f"身份核验后{label}信息全部缺失，保留上一批")
+        if missing:
+            warnings.append(f"{label}未知 {missing} 个")
+    return SourceRows(verified, warnings)

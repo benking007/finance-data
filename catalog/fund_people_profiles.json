@@ -118,6 +118,7 @@
         "pdf_sha256": {"type": "str", "default": true, "description": "公告原件 SHA-256 摘要"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window",
         "code_source": "fund_basic",
         "code_param": "ts_code",

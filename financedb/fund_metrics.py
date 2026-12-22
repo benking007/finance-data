@@ -13,7 +13,7 @@ import math
 import re
 from statistics import fmean, stdev
 
-from .ingest import SHANGHAI, _check_cancelled
+from .ingest import SHANGHAI, SourceRows, _check_cancelled
 from .storage import normalize_date
 
 
@@ -175,7 +175,8 @@ def _performance(store, profile, params, cancelled):
     risk = profile["id"] == "fund_risk_snapshot"
     # A reviewed pair binds the full role AND the exact current benchmark
     # text. Neither a similar name nor the ETF tracking index is evidence.
-    bindings = {code: item["index_code"] for code, item in profile.get("benchmark_bindings", {}).items()
+    configured = profile.get("benchmark_bindings", {})
+    bindings = {code: item["index_code"] for code, item in configured.items()
                 if item.get("benchmark") and item["benchmark"] == master.get(code)}
     result = []
     for batch in _batches(master, cancelled):
@@ -223,7 +224,18 @@ def _performance(store, profile, params, cancelled):
                     continue
                 result.append(dict(base, period=label, base_date=_stamp(days[i]), observations=len(days) - i - 1,
                                    index_code=index, **metrics))
-    return result
+    if not risk:
+        return result
+    indexed = [r["ts_code"] for r in result if r["index_code"]]
+    correlated = [r["ts_code"] for r in result if r.get("correlation") is not None]
+    notes = [f"基准配置 {len(configured)} 个代码，主档核对通过 {len(bindings)} 个，"
+             f"有基准的区间 {len(indexed)} 行（{len(set(indexed))} 个代码），"
+             f"有效相关系数 {len(correlated)} 行（{len(set(correlated))} 个代码）"]
+    if not result:
+        notes.append("未得到有效风险区间，请核对主档、复权净值和基准日期")
+    elif not indexed:
+        notes.append("本批结果仅含绝对风险收益指标")
+    return SourceRows(result, warnings=notes)
 
 
 def _stock_returns(store, profile, params, cancelled):
