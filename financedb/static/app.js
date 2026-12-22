@@ -930,7 +930,7 @@ function progressOf(groups, datasets = [], status) {
   if (groups.length && groups.every((group) => Number.isInteger(group.partitions_total) && group.partitions_total >= 0)) {
     const total = sumGroups(groups, (group) => group.partitions_total);
     if (total > 0) {
-      return {done: sumGroups(groups, (group) => (group.partitions_done || 0) + (group.partitions_failed || 0)), total, unit: "分片"};
+      return {done: sumGroups(groups, (group) => (group.partitions_done || 0) + (group.partitions_failed || 0) + (group.partitions_pending || 0)), total, unit: "分片"};
     }
   }
   const total = sumGroups(groups, (group) => group.datasets_total);
@@ -971,6 +971,7 @@ function resultDetails(group, datasets = [], currentDataset) {
   const metrics = [];
   if (group.datasets_total) metrics.push(`${number.format(processedDatasets([group], datasets, group.datasets_total))} / ${number.format(group.datasets_total)} 个数据集`);
   if (group.partitions_done) metrics.push(`${number.format(group.partitions_done)} 个分片完成`);
+  if (group.partitions_pending) metrics.push(`${number.format(group.partitions_pending)} 个分片待核`);
   if (group.partitions_failed) metrics.push(`${number.format(group.partitions_failed)} 个分片失败`);
   if (group.rows) metrics.push(`${number.format(group.rows)} 行入库`);
   details.append(node("span", metrics.join(" · ") || "—"));
@@ -1730,7 +1731,9 @@ function updateTableScheduleProgress(row, progress, status) {
   row.activity.hidden = !progress || ["queued", "starting", "unstarted"].includes(progress.status);
   if (row.activity.hidden) return;
 
-  const done = (progress.completed || 0) + (progress.skipped || 0) + (progress.failed || 0);
+  const pending = progress.metrics?.pending_partitions || 0;
+  const isolated = progress.metrics?.identity_partitions || 0;
+  const done = (progress.completed || 0) + (progress.skipped || 0) + (progress.failed || 0) + pending + isolated;
   const total = progress.planned;
   const measured = Number.isInteger(total) && total > 0;
   const count = measured ? `${number.format(done)} / ${number.format(total)}` : number.format(done);
@@ -1739,6 +1742,9 @@ function updateTableScheduleProgress(row, progress, status) {
   drawProgress(row.progressBar, row.progressSummary, measured ? {done, total, unit: "分片"} : null, status);
   row.progressSummary.textContent = [
     planning ? "分片总数统计中" : `已处理 ${count} 个分片`,
+    pending > 0 && `${number.format(pending)} 个披露待核`,
+    isolated > 0 && `${number.format(isolated)} 个身份待核`,
+    progress.metrics?.empty_partitions > 0 && `${number.format(progress.metrics.empty_partitions)} 个空分片`,
     progress.failed > 0 && `${number.format(progress.failed)} 个失败`,
     `${number.format(progress.rows || 0)} 行入库`,
   ].filter(Boolean).join(" · ");
@@ -2154,13 +2160,17 @@ function renderFundSources(state) {
   element("fund-source-panel").hidden = !rows.length;
   if (!rows.length) return;
   const stats = new Map((state.database || []).map((item) => [item.dataset_id, item]));
-  asTable(element("fund-sources"), ["数据表", "采集", "粒度", "采集范围", "已入库记录", "已入库日期范围", "来源与口径"],
+  const schedules = new Map((state.table_schedules || []).map((item) => [item.dataset_id, item]));
+  asTable(element("fund-sources"), ["数据表", "采集", "粒度", "采集范围", "已入库记录", "已入库日期范围", "最近一次按表更新", "来源与口径"],
     rows.map((row) => {
+      const last = schedules.get(row.dataset_id);
+      const check = last?.last_status ? [jobLabel(last.last_status), last.last_message,
+        last.await_new_data && !last.active_job_id && "本次不自动重试，等待下次更新"].filter(Boolean).join(" · ") : "—";
       return [freshnessTableName(row), row.enabled ? "已启用" : "未启用",
         row.strategy.endsWith("snapshot") ? "观察快照" : "历史",
         row.trial_codes?.length ? `限 ${row.trial_codes.length} 个代码` :
           row.strategy.startsWith("code_") ? "按主档逐代码" : "整批",
-        ...databaseStats(state, stats.get(row.dataset_id)), row.description];
+        ...databaseStats(state, stats.get(row.dataset_id)), check, row.description];
     }), "");
 }
 

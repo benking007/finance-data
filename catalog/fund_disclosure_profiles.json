@@ -68,6 +68,7 @@
         "cumulative_nav_return_pct": {"type": "float", "default": true, "description": "基金份额累计净值增长率（%）"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window",
         "code_source": "fund_basic",
         "code_param": "ts_code",
@@ -104,6 +105,7 @@
         "market_value_10k": {"type": "float", "default": true, "description": "债券持仓市值（万元）"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window",
         "code_source": "fund_basic",
         "code_param": "ts_code",
@@ -172,6 +174,7 @@
         "shares_10k": {"type": "float", "default": true, "description": "持股数（万股）"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window",
         "code_source": "fund_basic",
         "code_param": "ts_code",

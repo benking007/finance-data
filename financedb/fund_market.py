@@ -37,6 +37,12 @@ def _text(value):
     return value.strip()
 
 
+def _status(value):
+    if value is None or isinstance(value, str) and value.strip() in MISSING:
+        return None
+    return _text(value)
+
+
 def _source_day(value):
     text = _text(value)
     day = date.fromisoformat(text)
@@ -141,8 +147,8 @@ def _snapshot(client, dataset_id, cancelled):
             raise IngestError("东财基金快照代码无效或重复")
         seen.add(code)
         if purchase:
-            fields = {"name": _text(row[1]), "subscribe_status": _text(row[5]),
-                      "redeem_status": _text(row[6]), "subscribe_limit": _number(row[9], yuan=True)}
+            fields = {"name": _text(row[1]), "subscribe_status": _status(row[5]),
+                      "redeem_status": _status(row[6]), "subscribe_limit": _number(row[9], yuan=True)}
         else:
             category = row[3]
             if category is not None and (not isinstance(category, str) or len(category) > 100):
@@ -150,6 +156,8 @@ def _snapshot(client, dataset_id, cancelled):
             category = (category or "").strip()
             fields = {"name": _text(row[2]), "fund_type": None if category in MISSING else category}
         result.append({"fund_code": code, "observed_at": observed_at, **fields})
+    if purchase and not all(any(row[key] for row in result) for key in ("subscribe_status", "redeem_status")):
+        raise IngestError("东财申购或赎回状态整列缺失，保留上一批")
     if not purchase and not any(row["fund_type"] for row in result):
         raise IngestError("东财基金分类全部缺失")
     return result

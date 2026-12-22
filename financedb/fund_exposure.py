@@ -1,12 +1,12 @@
 """Current, explicitly scoped classifications over full issuer stock reports."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from decimal import Decimal
 
 from .business_tables import business_tables
 from .fund_metrics import STOCK, _batches, _day, _stamp, _today
-from .ingest import SHANGHAI, Partition, _check_cancelled, _grid, _partition_id, snapshot_scope_for
+from .ingest import SHANGHAI, Partition, SourceRows, _check_cancelled, _grid, _partition_id, snapshot_scope_for
 
 
 def _verified_directory(store, name, today):
@@ -133,12 +133,50 @@ def _classify(base, rows, directory, mapping):
             for (code, name), weight in sorted(weights.items())]
 
 
+_REASONS = {
+    "ambiguous_version": "公告版本不明确", "missing_detail": "缺同版全持股明细",
+    "mixed_pdf": "PDF 版本不一致或缺失", "missing_gross_assets": "总资产或股票总额未核实",
+    "incomplete_detail": "明细不完整", "ambiguous_stock": "股票身份不明确",
+    "missing_classification": "缺分类映射",
+}
+
+
+def _coverage(rows, *, em_codes=None, etfs_verified=True):
+    """一个完整份额代码可匹配多个分类。未匹配时正向表只保留该代码在该体系下的一条原因行。"""
+    matched = defaultdict(set)
+    counts = Counter()
+    reasons = defaultdict(Counter)
+    for row in rows:
+        kind, status = row["taxonomy"], row["status"]
+        if status == "matched":
+            matched[kind].add(row["ts_code"])
+            counts[kind] += 1
+        else:
+            reasons[kind][status] += 1
+
+    notes = []
+    for kind in ("SW1", "THS_N"):
+        if not counts[kind] and not reasons[kind]:
+            if em_codes is not None:
+                notes.append(f"{kind} 无当日正向暴露记录")
+            elif kind == "SW1":
+                notes.append("SW1 无符合条件的 ETF 年报" if etfs_verified else "SW1 当日 ETF 名录未核验")
+            continue
+        message = f"{kind} 匹配 {len(matched[kind])} 个代码（{counts[kind]} 行），未匹配 {reasons[kind].total()} 个"
+        if reasons[kind]:
+            detail = "、".join(f"{_REASONS.get(reason, reason)} {count}" for reason, count in reasons[kind].most_common())
+            message += f"（{detail}）"
+        notes.append(message)
+    if em_codes is not None:
+        notes.append(f"EM 库内样本 {len(em_codes)} 个代码，当日匹配 {len(matched['EM'])} 个（{counts['EM']} 行），"
+                     f"当日未匹配 {len(em_codes - matched['EM'])} 个")
+    return SourceRows(rows, warnings=notes)
+
+
 def exposure_rows(store, profile, params, cancelled):
     today = _today(profile)
-    etfs = set(store.instrument_codes("etf_basic")) if _verified_directory(store, "etf_basic", today) else set()
-    directory = _security_directory(store, today)
-    industry = _industries(store, today, cancelled) if etfs else {}
-    themes = _themes(store, today, cancelled)
+    etfs_verified = _verified_directory(store, "etf_basic", today)
+    etfs = set(store.instrument_codes("etf_basic")) if etfs_verified else set()
     latest = {}
     fields = ("ts_code", "ann_id", "ann_date", "end_date", "report_type")
     for batch in _batches(store.instrument_codes("fund_report_index"), cancelled):
@@ -155,6 +193,11 @@ def exposure_rows(store, profile, params, cancelled):
                     latest[key] = order, row
                 elif latest[key][0] == order:
                     latest[key] = order, None
+    if not latest:
+        return SourceRows(warnings=["fund_report_index 未见截至观察日已公告的年报或中报，无法计算分类暴露"])
+    directory = _security_directory(store, today)
+    industry = _industries(store, today, cancelled) if etfs else {}
+    themes = _themes(store, today, cancelled)
     result = []
     detail_fields = (*fields, "market", "market_evidence", "stock_code", "strategy", "market_value", "nav_ratio",
                      "gross_assets", "stock_total", "value_unit", "is_complete", "pdf_sha256")
@@ -182,22 +225,23 @@ def exposure_rows(store, profile, params, cancelled):
             base.update(ann_id=row["ann_id"], ann_date=row["ann_date"], end_date=row["end_date"])
             result.extend(_classify(base, details[code, row["ann_id"]], directory,
                                     industry if kind == "SW1" else themes))
-    return result
+    return _coverage(result, etfs_verified=etfs_verified)
 
 
 def reverse_rows(store, profile, params, cancelled):
-    """Only matched members of today's observed sample, never a market census."""
+    """Keep today's classification reasons separate from the observed EM sample."""
     today = _today(profile)
     result = []
     for row in store.scan_rows("fund_exposure", profile["fields"], start=today, end=today):
         _check_cancelled(cancelled)
         row.pop("_date")
         result.append(row)
-    for batch in _batches(store.instrument_codes("fund_industry_allocation"), cancelled):
+    em_codes = set(store.instrument_codes("fund_industry_allocation"))
+    for batch in _batches(em_codes, cancelled):
         current = _current_members(store, "fund_industry_allocation", batch, today)
         fields = ("ts_code", "end_date", "con_code", "industry_name", "nav_ratio_pct")
         for row in store.scan_rows("fund_industry_allocation", fields, codes=current):
             result.append(dict(ts_code=row["ts_code"], class_code=row["con_code"], class_name=row["industry_name"],
                                status="matched", taxonomy="EM", weight_pct=row["nav_ratio_pct"],
                                end_date=row["end_date"], observed_date=_stamp(today)))
-    return result
+    return _coverage(result, em_codes=em_codes)

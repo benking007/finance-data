@@ -32,6 +32,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import ops_log, ops_settings
 from .business_tables import BusinessFieldError, business_tables, project_fields
 from .catalog import needs_tushare, retention_policy
+from .fund_quality import FundQuality
 from .announcement_scope import (
     AnnouncementScopeError, SCOPE_OPERATION, SCOPE_RETRY_COOLDOWN, SCOPE_SOURCE, SCOPE_VERSION,
     directory_label, fetch_exchange_codes, valid_codes,
@@ -65,7 +66,8 @@ ENDPOINT_QUOTA_COOLDOWN = 60
 # A deadline-bound client does not start an attempt with less time than this left.
 DEADLINE_MIN_ATTEMPT_SECONDS = 2.0
 NO_ROWS_BEYOND_PAGINATION_SAMPLE = "分页未返回触顶样本以外的记录，无法验证覆盖范围"
-PARTITION_LOG_LEVELS = {"split": "INFO", "partial": "WARN", "failed": "WARN", "blocked": "WARN"}
+PARTITION_LOG_LEVELS = {"split": "INFO", "partial": "WARN", "failed": "WARN", "blocked": "WARN",
+                        "isolated": "INFO", "pending": "INFO"}
 # One day can carry thousands of SEC documents. These datasets are written,
 # audited and repaired one company or one filing at a time.
 STREAMED_SEC_DATASETS = frozenset({"sec_company_facts", "sec_form4_trade", "sec_13f_holding"})
@@ -161,14 +163,12 @@ class DeadlineExceeded(RequestError):
 
 
 class SourceRows(list):
-    """Rows from a source that skipped some documents or conflicting keys.
+    """Warnings accompany a completed batch. A pending disclosure needs another observation."""
 
-    The warnings are saved with the partition checkpoint, which still completes.
-    """
-
-    def __init__(self, rows=(), warnings=()):
+    def __init__(self, rows=(), warnings=(), *, pending=None):
         super().__init__(rows)
         self.warnings = tuple(dict.fromkeys(str(item) for item in warnings if item))
+        self.pending = pending
 
 
 class EndpointQuotaError(RequestError):
@@ -1886,6 +1886,7 @@ class DatasetProgress:
     retired_partitions: int = 0
     storage_seconds: float = 0.0
     client_metrics: Mapping[str, int | float] = field(default_factory=dict, repr=False)
+    fund: FundQuality | None = field(default=None, repr=False)
     _baseline: dict[str, int | float] = field(default_factory=dict, init=False, repr=False)
     _started: float = field(default_factory=time.monotonic, init=False, repr=False)
 
@@ -1932,6 +1933,7 @@ class DatasetProgress:
                 "storage_seconds": round(self.storage_seconds, 3),
                 "empty_partitions": self.empty_partitions, "split_partitions": self.split_partitions,
                 "retired_partitions": self.retired_partitions,
+                **(self.fund.metrics() if self.fund else {}),
             },
         }
 
@@ -2245,16 +2247,19 @@ def fetch_validated_partition(client, profile, partition, cancelled):
                 raise IngestError("基金分片与代码参数不一致")
     raw = _fetch_partition(client, request_profile, partition.params, cancelled)
     _check_cancelled(cancelled)
-    if profile.get("fund_module"):
-        map_subjects(profile, raw)
-    if profile.get("versioned_snapshot"):
+    sample = map_subjects(profile, raw) if profile.get("fund_module") else raw
+    pending = getattr(sample, "pending", None) if profile.get("fund_module") in ("disclosure", "people") else None
+    if profile.get("versioned_snapshot") and not (pending and not sample):
         versions = {(r.get("observed_date"), r.get("snapshot_id")) for r in raw}
         if len(versions) != 1 or not all(next(iter(versions))):
             raise IngestError("单基金快照缺少完整的同日同版本观测组")
     is_fund_snapshot = profile.get("fund_module") and request["strategy"] == "code_snapshot"
-    if (profile.get("replace_snapshot") or is_fund_snapshot) and not raw:
-        raise IngestError("基金快照没有可核验的完整结果，保留上一批")
-    warnings = getattr(raw, "warnings", ())
+    warnings = getattr(sample, "warnings", ())
+    if pending and request["strategy"] in SNAPSHOT_STRATEGIES and sample:
+        raise IngestError("待核快照不能发布部分记录，保留上一批")
+    if (profile.get("replace_snapshot") or is_fund_snapshot) and not sample and not pending:
+        reason = "；".join(warnings) or "基金快照没有可核验的完整结果"
+        raise IngestError(f"{reason}，保留上一批")
     capped = bool(cap and len(raw) >= cap and not paginated)
     if capped and partition.batch_codes:
         raise IngestError(f"批量代码分片达到单次行数上限 {cap}，无法核验代码筛选和覆盖")
@@ -2283,7 +2288,8 @@ def fetch_validated_partition(client, profile, partition, cancelled):
             return _FetchedPartition(raw, [], capped, paginated, incomplete_reason=reason, partial_rows=partial_rows)
         raw = cleaned
     try:
-        rows = [] if capped else _validated_rows(profile, partition, raw)
+        # Other adapters can replace raw during pagination or date validation above.
+        rows = [] if capped else _validated_rows(profile, partition, sample if profile.get("fund_module") else raw)
         if profile.get("id") == "fund_share_otc":
             # Filter only after checking the complete cross-market page walk.
             if any(not re.fullmatch(r"[0-9]{6}\.(OF|SH|SZ)", str(row["ts_code"])) for row in rows):
@@ -2301,6 +2307,8 @@ def fetch_validated_partition(client, profile, partition, cancelled):
     if partition.control_codes:
         code_field = request.get("partition_code_field", profile.get("code_field"))
         rows = [row for row in rows if row[code_field] not in partition.control_codes]
+    if pending and not capped:
+        return _FetchedPartition(raw, rows, False, paginated, incomplete_reason=pending, partial_rows=rows)
     return _FetchedPartition(raw, rows, capped, paginated, pagination_error=pagination_error, warnings=warnings)
 
 
@@ -2462,6 +2470,18 @@ class _DatasetPull:
     def _prepare(self, partition):
         _check_cancelled(self.cancelled)
         partition_id = _partition_id(self.profile, partition, self.scope)
+        if self.meter.fund and partition.code:
+            # Explicit lists have already failed closed during planning. Keep the rest
+            # of an automatic universe usable, without completing ambiguous codes.
+            from .fund_identity import require_role
+            try:
+                require_role(self.profile, partition.code)
+            except IngestError as exc:
+                self.meter.fund.isolated += 1
+                self.meter.fund.note(str(exc), partition.code)
+                self.meter.emit("partition_progress", partition_status="isolated", row_count=0,
+                                partition_id=partition_id, params=partition.params, message=str(exc))
+                return None
         cap = self.profile.get("row_limit")
         split_scope = split_scope_message(self.profile, partition.params)
         expected_code_day = None
@@ -2846,6 +2866,28 @@ class _DatasetPull:
 
         raw, rows = result.raw, result.rows
         error = result.verification_error
+        if self.meter.fund and self.profile.get("replace_snapshot"):
+            self.meter.fund.unmatched = len(raw) - len(rows)
+        if self.meter.fund and result.incomplete_reason and getattr(raw, "pending", None):
+            # A late quarter must remain eligible for another read. Never publish
+            # an empty industry group or update its last-observed watermark.
+            message = result.incomplete_reason
+            count = 0
+            if request["strategy"] not in SNAPSHOT_STRATEGIES:
+                saved = self._save_partial(partition_id, partition, raw, message,
+                                           validated_rows=rows, report=False)
+                if saved is None and self.auditor is None:
+                    return False
+                count = saved["row_count"] if saved else 0
+            elif self.auditor is None and not self.membership_preview:
+                self._stored(self.store.record_failure, self.profile, partition_id,
+                             partition.params, message, status="partial")
+            self.meter.rows += count
+            self.meter.fund.pending += 1
+            self.meter.fund.note(message, partition.code)
+            self.meter.emit("partition_progress", partition_status="pending", row_count=count,
+                            message=message, **details, _trace=self._trace(partition_id))
+            return False
         if self.current_membership and (result.capped or error or result.incomplete_reason
                                         or (not rows and not result.confirmed_empty)):
             failure = error or IngestError(result.incomplete_reason or (
@@ -3068,6 +3110,8 @@ class _DatasetPull:
         return isinstance(error, RequestError) and error.stop_dataset
 
     def _mark_issue(self, partition_id, partition, status, message, rows, *, error=None):
+        if self.meter.fund:
+            self.meter.fund.note(message, partition.code, transient=isinstance(error, (RequestError, SQLAlchemyError)))
         self.meter.failed += 1
         self.meter.rows += rows
         self.meter.message = message
@@ -3473,13 +3517,24 @@ def run_ingestion(
                 is_snapshot = request["strategy"] in SNAPSHOT_STRATEGIES
                 if profile.get("fund_module"):
                     from .fund_identity import master_roles, require_role
+                    meter.fund = FundQuality()
                     roles = master_roles(store, profiles.get("fund_basic"), today)
                     profile = {**profile, "_fund_roles": roles}
+                    if profile["fund_module"] == "reports":
+                        profile["_report_cache"] = report_cache
                     for code in dataset_codes.get(dataset_id, unique_codes):
                         require_role(profile, code)
                 if profile.get("fund_review") and profile.get("provider") == "computed":
                     profile = {**profile, "_observation_day": today}
                 dataset_scope = snapshot_scope_for(profile, snapshot_day(profile)) if is_snapshot else scope
+                planning_day, planning_time = today, clock.time()
+                if mode == "incremental" and profile.get("_fund_target_day") and request["strategy"] == "code_window":
+                    # Pin only the historical query. Master receipts and snapshots
+                    # still belong to the actual observation day after midnight.
+                    planning_day = profile["_fund_target_day"]
+                    if planning_day < today:
+                        planning_time = time_of_day.max
+                    dataset_scope = f"incremental:{planning_day.isoformat()}"
                 planning_end = end_date
                 if periodic_refresh and not is_snapshot:
                     completed_period = _completed_incremental_period(request, today, clock.time())
@@ -3522,7 +3577,6 @@ def run_ingestion(
                     membership_recheck=membership_recheck,
                     membership_day=today,
                 )
-                planning_day = today
                 if history_policy_today is not None and mode == "history" and request.get("history_lookback_days"):
                     planning_day = history_policy_today
                 selection = (history_selection or {}).get(dataset_id)
@@ -3543,7 +3597,7 @@ def run_ingestion(
                     store, profile, mode=mode, today=planning_day,
                     start=None if (recent_history and dataset_id in CALENDAR_DATASETS
                                    or refresh_dataset and dataset_id != refresh_dataset) else start_date,
-                    end=planning_end, codes=dataset_codes.get(dataset_id, unique_codes), current_time=clock.time(),
+                    end=planning_end, codes=dataset_codes.get(dataset_id, unique_codes), current_time=planning_time,
                     universe=verified_universe, dated_universe=verified_date_universe,
                     report_size=meter.set_planned if selection is None else None,
                     allow_range_probes=max_partitions is None and selection is None,
@@ -3553,8 +3607,11 @@ def run_ingestion(
                     partitions = [item for item in partitions if (item.start.date(), item.code) in selection]
                     meter.set_planned(len(partitions))
                 planned, _ = runner.pull_all(partitions, concurrency)
-                meter.planned = meter.completed + meter.skipped + meter.failed
-                if meter.failed:
+                deferred = meter.fund.deferred if meter.fund else 0
+                meter.planned = meter.completed + meter.skipped + meter.failed + deferred
+                if deferred:
+                    meter.status = "partial"
+                elif meter.failed:
                     meter.status = "partial" if meter.completed or meter.skipped or meter.rows else "failed"
                 elif planned or request.get("date_code_source") or selection is not None:
                     meter.status = "complete"
@@ -3590,10 +3647,15 @@ def run_ingestion(
         except SQLAlchemyError as exc:
             meter.status = "partial" if meter.completed or meter.skipped or meter.rows else "failed"
             meter.message, _ = storage_error_details(exc, getattr(store, "backend", None))
+        if meter.fund:
+            meter.fund.finish(meter)
         meter.emit("dataset_finished")
         return meter.summary()
 
     targets = _ordered_targets(profiles, dataset_ids, initialized)
+    if any(profiles.get(key, {}).get("fund_module") == "reports" for key in targets):
+        from .fund_reports import ReportCache
+        report_cache = ReportCache()
     if category_workers > 1:
         reports = _pull_by_category(targets, profiles, category_workers, pull, abort,
                                     parallel_in_category=mode == "incremental" and auditor is None)

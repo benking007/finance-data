@@ -153,6 +153,8 @@ YOY_QUANTUM = Decimal("1e-18")
 SEC_MIN_INTERVAL = 0.125
 _SEC_PACE_LOCK = Lock()
 _sec_next_request = 0.0
+_FUND_PACE_LOCK = Lock()
+_fund_next_request = 0.0
 _COMPANY_FACT_KEYS = (
     "cik", "taxonomy", "tag", "unit", "start_date", "end_date", "accession", "frame", "filed_date",
 )
@@ -1421,14 +1423,20 @@ class OfficialClient:
             for name, value in changes.items():
                 bucket[name] += value
 
-    def _pace(self, cancelled):
+    def _pace(self, cancelled, *, fund=False):
+        global _fund_next_request
         if self._min_interval <= 0:
             _check_cancelled(cancelled)
             return
-        with self._lock:
+        # Jobs have separate clients but share the same East Money request budget.
+        with _FUND_PACE_LOCK if fund else self._lock:
             now = time.monotonic()
-            delay = max(0.0, self._next_request - now)
-            self._next_request = max(now, self._next_request) + self._min_interval
+            if fund:
+                delay = max(0.0, _fund_next_request - now)
+                _fund_next_request = max(now, _fund_next_request) + self._min_interval
+            else:
+                delay = max(0.0, self._next_request - now)
+                self._next_request = max(now, self._next_request) + self._min_interval
         if delay:
             started = time.monotonic()
             _wait(delay, cancelled)
@@ -1442,7 +1450,7 @@ class OfficialClient:
         for attempt in range(3):
             _check_cancelled(cancelled)
             host = urlsplit(url).hostname or ""
-            waited = self._pace(cancelled) or 0.0
+            waited = self._pace(cancelled, fund=dataset_id in FUND_ADAPTERS) or 0.0
             if _is_sec(host):
                 waited += self._pace_sec(cancelled)
             self._add(dataset_id, rate_wait_seconds=waited, requests=1)
@@ -1470,7 +1478,13 @@ class OfficialClient:
                 self._add(dataset_id, http_seconds=time.monotonic() - started)
                 status = response.status_code
                 trace["http_status"] = status
-                if status in {408, 429, 500, 502, 503, 504} and attempt < 2:
+                if status == 514 and dataset_id in FUND_ADAPTERS:
+                    error = RequestError("东财基金 HTTP 514", retryable=True, stop_dataset=True)
+                    if attempt >= 1:
+                        ops_log.emit("request.failed", "WARN", **trace, **ops_log.error_fields(error),
+                                     message="东财基金仍返回 HTTP 514，暂停该表")
+                        raise error
+                elif status in {408, 429, 500, 502, 503, 504} and attempt < 2:
                     error = RequestError(f"上游 HTTP {status}", retryable=True, stop_dataset=True)
                 elif status == 421:
                     # Misdirected Request: RFC 9110 allows a retry on a new connection.

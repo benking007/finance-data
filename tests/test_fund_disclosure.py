@@ -160,6 +160,26 @@ class DisclosureTest(unittest.TestCase):
         self.assertEqual(row["net_assets"], 123456789)
         self.assertIsNone(row["depositary_receipt_pct"])
 
+    def test_asset_five_columns_with_tooltip_and_reordered_headers(self):
+        popup = "<div class='gzpmTips' style='display:none'><span>债券占比说明<a>[×关闭]</a></span></div>"
+        header = ["报告期", "股票占净比", "债券占净比" + popup, "现金占净比", "净资产（亿元）"]
+        raw = ["2024-09-30", "---", "88.22%", "4.32%", "0.80"]
+        title = "<title>样本(000071)</title>"
+        for order in ([0, 1, 2, 3, 4], [4, 3, 0, 2, 1]):
+            document = title + table([header[i] for i in order], [raw[i] for i in order])
+            row, = self.query(ASSETS, document)
+            self.assertEqual(row["net_assets"], 80_000_000)
+            self.assertEqual(row["bond_pct"], Decimal("88.22"))
+            self.assertEqual(row["cash_pct"], Decimal("4.32"))
+            self.assertIsNone(row["stock_pct"])
+            self.assertIsNone(row["depositary_receipt_pct"])
+        for bad in (popup.replace("gzpmTips", "other"), popup.removesuffix("</div>"), "（万元）"):
+            with self.subTest(bad=bad), self.assertRaises(IngestError):
+                self.query(ASSETS, document.replace(popup, bad))
+        for bad in ("股票占净比", "其他占净比"):
+            with self.assertRaises(IngestError):
+                self.query(ASSETS, assets().replace("存托凭证占净比", bad))
+
     def test_asset_schema_identity_and_period_fail_closed(self):
         for old, new in [("000071", "000072"), ("亿元", "万元"), ("111.2%", "NaN"), ("1.23456789", "1,2"),
                          ("2024-09-30", "2024-12-31"), ("2024-09-30", "2025-03-31")]:
@@ -183,8 +203,20 @@ class DisclosureTest(unittest.TestCase):
                                    current_membership_observed_at=f"2025-02-0{index + 1}T00:00:00Z")
         self.assertEqual([r["con_code"] for r in store.query_rows(PROFILES[INDUSTRY])["rows"]], ["AB"])
 
+    def test_industry_empty_periods_and_details_remain_pending_without_zero_or_fallback(self):
+        no_period = industry("01")
+        no_period["Data"]["QuarterInfos"] = []
+        for payload, reason in ((no_period, "暂无报告期"), (industry(), "2024-12-31 暂无明细")):
+            rows = self.query(INDUSTRY, payload)
+            self.assertEqual(rows, [])
+            self.assertIn(reason, rows.pending)
+        for key, value in (("FundCode", "000072"), ("QuarterInfos", None)):
+            invalid = {"ErrCode": 0, "Data": no_period["Data"] | {key: value}}
+            with self.assertRaises(IngestError):
+                self.query(INDUSTRY, invalid)
+
     def test_industry_no_cross_fund_period_duplicate_or_empty_zero(self):
-        for payload in (industry(), industry("01", "01"), industry("01") | {"ErrCode": 1}):
+        for payload in (industry("01", "01"), industry("01") | {"ErrCode": 1}):
             with self.assertRaises(IngestError):
                 self.query(INDUSTRY, payload)
         for key, value in [("FSRQ", "2024-09-30"), ("BZDM", "000072"), ("ZJZBL", "101"), ("HYDM", None)]:
@@ -215,6 +247,38 @@ class DisclosureTest(unittest.TestCase):
         with self.assertRaises(IngestError):
             self.query(FINANCIAL, financial(), financial() | {"FundCode": "000072"})
 
+    def test_financial_rolling_year_responses_are_aligned_before_deduplication(self):
+        current = financial(FSRQ=["2024-06-30", "2023-12-31"])
+        overlap = financial(FSRQ=["2023-06-30", "2023-12-31"])
+        rows = self.query(FINANCIAL, current, overlap, current, start="2023-12-01", end="2024-06-30")
+        self.assertEqual([r.url.params["year"] for r in self.requests], ["", "2023", "2024"])
+        self.assertEqual({r["end_date"]: r["profit"] for r in rows},
+                         {"2023-12-31": Decimal(10), "2024-06-30": Decimal("-1000.1")})
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(getattr(rows, "pending", None))
+        overlap["Data"]["data"]["NETPROFIT"][1] = 11
+        with self.assertRaisesRegex(IngestError, "版本冲突"):
+            self.query(FINANCIAL, current, overlap, current, start="2023-12-01", end="2024-06-30")
+        # Do not treat an older revision outside the window as an in-window conflict.
+        revised = financial(FSRQ=["2024-06-30", "2023-12-31"], NETPROFIT=["-1,000.1", "9"])
+        row, = self.query(FINANCIAL, current, revised, start="2024-01-01", end="2024-06-30")
+        self.assertEqual(row["end_date"], "2024-06-30")
+        with self.assertRaisesRegex(IngestError, "其他基金"):
+            self.query(FINANCIAL, current, financial(FSRQ=["2024-06-30", "2023-12-31"],
+                                                      FCODE=[CODE[:6], "000072"]), end="2024-06-30")
+
+    def test_financial_missing_requested_period_stays_pending(self):
+        history = financial(FSRQ=["2024-06-30", "2023-12-31"])
+        rows = self.query(FINANCIAL, history, history)
+        self.assertEqual([r["end_date"] for r in rows], ["2024-06-30"])
+        self.assertIn("2024-12-31", rows.pending)
+        rows = self.query(FINANCIAL, history, history, start="2024-07-01")
+        self.assertEqual(rows, [])
+        self.assertIn("2024-12-31", rows.pending)
+        self.requests.clear()
+        self.assertEqual(self.query(FINANCIAL, end="2024-03-31"), [])
+        self.assertFalse(self.requests)
+
     def test_advertised_financial_year_requires_matching_rows(self):
         empty = financial()
         empty["Data"]["data"] = {key: [] for key in empty["Data"]["data"]}
@@ -244,7 +308,26 @@ class DisclosureTest(unittest.TestCase):
         rows = self.query(BOND, archive(holdings(2023, stock=False, quarter=4), 2023),
                           archive(holdings(stock=False, quarter=1)), start="2023-12-31", end="2024-03-31")
         self.assertEqual([r["end_date"] for r in rows], ["2023-12-31", "2024-03-31"])
+        self.assertFalse(getattr(rows, "pending", None))
         self.assertEqual(self.query(STOCK, start="2024-02-01", end="2024-02-29"), [])
+
+    def test_unreported_quarters_stay_pending_even_with_other_quarters_or_empty_content(self):
+        rows = self.query(STOCK, archive(holdings()), end="2024-03-31")
+        self.assertEqual(rows, [])
+        self.assertIn("2024-03-31", rows.pending)
+        self.assertNotIn("2024-06-30", rows.pending)
+        rows = self.query(BOND, archive("", 2023), archive(holdings(stock=False, quarter=1)),
+                          start="2023-12-31", end="2024-03-31")
+        self.assertEqual([r["end_date"] for r in rows], ["2024-03-31"])
+        self.assertIn("债券持仓", rows.pending)
+        self.assertIn("2023-12-31", rows.pending)
+        self.assertNotIn("2024-03-31", rows.pending)
+        rows = self.query(STOCK, archive(""), end="2024-03-31")
+        self.assertEqual(rows, [])
+        self.assertIn("响应正文为空", rows.pending)
+        for invalid in (archive(None), archive("", 2023), archive("").replace("curyear:", 'code:"000072",curyear:')):
+            with self.assertRaises(IngestError):
+                self.query(STOCK, invalid)
 
     def test_holdings_schema_empty_identity_duplicates_and_nonliteral_input(self):
         for raw in [archive("暂无数据"), archive(holdings(2023)), archive(holdings(stock=False)),

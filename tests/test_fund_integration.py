@@ -1,11 +1,11 @@
 """Offline synthetic workbench, permissions and local computation contracts."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -14,7 +14,7 @@ from financedb.catalog import catalog_snapshot, load_profiles, public_profiles
 from financedb.computed import ComputedClient
 from financedb.fund_identity import master_roles, require_role
 from financedb.fund_migration import preview_export
-from financedb.ingest import IngestError, Partition, _grid, _partition_id, run_ingestion, snapshot_scope_for
+from financedb.ingest import IngestError, Partition, SourceRows, _grid, _partition_id, run_ingestion, snapshot_scope_for
 from financedb.official_sources import OfficialClient, RoutingClient
 from financedb.ops import JobManager, full_offline_member, historical_table, history_backfill_tree, parse_backfill_codes
 from financedb.public_query import PublicQuery, PublicQueryError
@@ -40,9 +40,9 @@ class FundIntegrationTest(unittest.TestCase):
     def seed(self, key, rows):
         self.store.apply_business_rows(self.profiles[key], rows)
 
-    def master(self, rows):
+    def master(self, rows, day=DAY):
         p = self.profiles["fund_basic"]
-        scope = snapshot_scope_for(p, DAY)
+        scope = snapshot_scope_for(p, day)
         for params in _grid(p["request"]):
             items = [dict(row, status="L") for row in rows if row["market"] == params["market"] and params["status"] == "L"]
             self.store.commit_partition(p, _partition_id(p, Partition(params), scope), params, items,
@@ -92,8 +92,8 @@ class FundIntegrationTest(unittest.TestCase):
 
     def test_operations_page_states_report_budget_and_dedup_limits(self):
         page = (Path(__file__).resolve().parents[1] / "financedb" / "static" / "index.html").read_text()
-        self.assertIn("7P+4Q+2L", page)
-        self.assertIn("没有跨表去重", page)
+        self.assertIn("同一任务内共享", page)
+        self.assertIn("只发布当天主档能唯一匹配的样本", page)
         self.assertIn("持有人只收单一份额", page)
         self.assertIn("is_complete", page)
         self.assertIn("不回退旧版", page)
@@ -242,7 +242,9 @@ class FundIntegrationTest(unittest.TestCase):
         self.master([dict(ts_code=CODE, market="O"), dict(ts_code="000002.SZ", market="E")])
         for key in ("fund_purchase_status", "fund_classification"):
             def batch(*raw_codes):
-                return [dict(fund_code=raw, observed_at="2024-03-31T10:30:00.000000+08:00", name="示例基金")
+                details = (dict(subscribe_status="开放", redeem_status="开放") if key == "fund_purchase_status"
+                           else dict(fund_type="债券型"))
+                return [dict(fund_code=raw, observed_at="2024-03-31T10:30:00.000000+08:00", name="示例基金", **details)
                         for raw in raw_codes]
             for rows, success, expected in [
                 (batch("000001", "000002"), True, [CODE, "000002.SZ"]),
@@ -250,12 +252,114 @@ class FundIntegrationTest(unittest.TestCase):
                 ([], False, [CODE, "000002.SZ"]),
                 ([*batch("000001"), dict(batch("000002")[0], observed_at="2024-03-31T11:30:00.000000+08:00")],
                  False, [CODE, "000002.SZ"]),
-                (batch("000002"), True, ["000002.SZ"]),
+                (batch("000002"), False, [CODE, "000002.SZ"]),
             ]:
                 report = self.pull(key, Mock(return_value=rows), refresh_dataset=key)
                 self.assertEqual(report["status"] == "complete", success, report)
                 self.assertEqual(self.store.instrument_codes(key), expected)
                 self.assertEqual(self.store.row_count(key), len(expected))
+
+    def test_bulk_observations_isolate_only_unresolved_identities_and_report_coverage(self):
+        self.master([dict(ts_code=CODE, market="O"), dict(ts_code="000002.OF", market="O"),
+                     dict(ts_code="000002.SZ", market="E"), dict(ts_code="000003.SH", market="E")])
+        for key in ("fund_purchase_status", "fund_classification"):
+            def batch(p, params, **kw):
+                fields = dict(subscribe_status="开放", redeem_status="开放") if key == "fund_purchase_status" else dict(fund_type="混合型")
+                return [dict(fund_code=code, name="示例", observed_at="2024-03-31T11:00:00.000000+08:00", **fields)
+                        for code in ("000001", "000002", "000003", "000999")]
+            result, = self.pull(key, batch)["datasets"]
+            self.assertEqual(result["status"], "complete", result)
+            self.assertEqual(self.store.instrument_codes(key), [CODE, "000003.SH"])
+            self.assertEqual(result["metrics"]["unmatched_subjects"], 2)
+            self.assertIn("2/4", result["message"])
+            self.assertIn("000002", result["message"])
+            self.assertEqual(self.store.list_partitions(key)[0]["source_count"], 4)
+
+    def test_no_partial_batch_if_verified_status_column_empty_or_all_codes_unresolved(self):
+        self.master([dict(ts_code=CODE, market="O")])
+        key = "fund_purchase_status"
+        obs = dict(name="示例", observed_at="2024-03-31T11:00:00.000000+08:00", subscribe_status="开放", redeem_status="开放")
+        extra = dict(obs, fund_code="999999")
+        for batch in ([extra], [extra, dict(obs, fund_code="000001", subscribe_status=None)],
+                      [extra, extra, dict(obs, fund_code="000001")]):
+            result = self.pull(key, Mock(return_value=batch))
+            self.assertEqual(result["status"], "failed", result)
+            self.assertEqual(self.store.row_count(key), 0)
+
+    def test_automatic_identity_quarantine_is_visible_and_never_checkpointed(self):
+        self.master([dict(ts_code=CODE, market="O"), dict(ts_code="000002.OF", market="O"),
+                     dict(ts_code="000002.SZ", market="E")])
+        key = "fund_report_index"
+        client = Mock(return_value=[])
+        summary, = self.pull(key, client, mode="history", start="20240301", end="20240331")["datasets"]
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual((summary["planned"], summary["completed"], summary["failed"]), (3, 1, 0))
+        self.assertEqual(summary["metrics"]["identity_partitions"], 2)
+        self.assertIn("身份待核 2 片", summary["message"])
+        self.assertEqual(len(self.store.list_partitions(key)), 1)
+        self.assertEqual([call.args[1]["ts_code"] for call in client.call_args_list], [CODE])
+
+    def test_missing_quarter_is_rechecked_despite_legacy_empty_and_partial_rows_are_preserved(self):
+        key = "fund_stock_holdings"
+        self.master([dict(ts_code=CODE, market="O")])
+        params = dict(ts_code=CODE, start_date="2023-12-31", end_date="2024-03-31")
+        p = self.profiles[key]
+        legacy = dict(p, request=dict(p["request"], version=1))
+        legacy_id = _partition_id(legacy, Partition(params), "history")
+        self.store.commit_partition(legacy, legacy_id, params, [], status="empty")
+        rows = [dict(ts_code=CODE, end_date=d, symbol="600001", name="示例", rank=1)
+                for d in ("2023-12-31", "2024-03-31")]
+        client = Mock(side_effect=[SourceRows(pending="未见两期持仓"),
+                                   SourceRows(rows[:1], pending="缺 2024-03-31"), rows])
+        def collect():
+            return self.pull(key, client, mode="history", start="20231231", end="20240331")["datasets"][0]
+        for count in (0, 1):
+            result = collect()
+            self.assertEqual((result["status"], result["failed"], result["metrics"]["pending_partitions"]),
+                             ("partial", 0, 1), result)
+            self.assertEqual(self.store.row_count(key), count)
+        self.assertEqual(collect()["status"], "complete")
+        self.assertEqual(self.store.row_count(key), 2)
+        self.assertEqual(collect()["skipped"], 1)
+        self.assertEqual(client.call_count, 3)
+
+    def test_pending_industry_and_peer_snapshots_never_publish_empty_values(self):
+        self.master([dict(ts_code=CODE, market="O")])
+        for key in ("fund_industry_allocation", "fund_peer_return"):
+            def query(p, params, **kw):
+                self.assertEqual(p["id"], key)
+                return SourceRows(pending="待复核")
+            result = self.pull(key, query)
+            entry = next(item for item in result["datasets"] if item["dataset_id"] == key)
+            self.assertEqual(entry["status"], "partial", result)
+            self.assertEqual(entry["metrics"]["pending_partitions"], 1)
+            self.assertEqual(entry["completed"], 0)
+            self.assertEqual(self.store.row_count(key), 0)
+        self.assertFalse(self.store.current_membership_observations("fund_industry_allocation", [CODE]))
+
+    def test_scheduled_history_retry_uses_original_target_after_midnight_and_current_master(self):
+        key = "fund_report_index"
+        master = [dict(ts_code=code, market="O") for code in (CODE, "000002.OF")]
+        self.master(master)
+        self.profiles[key] = dict(self.profiles[key], _fund_target_day=DAY)
+        client = Mock(side_effect=[[], IngestError("标题异常"), [], [], []])
+        class Clock(datetime):
+            now = Mock()
+
+        with patch("financedb.ingest.datetime", Clock) as clock:
+            clock.now.return_value = datetime(2024, 3, 31, 23, 55)
+            self.assertEqual(self.pull(key, client)["status"], "partial")
+            tomorrow = DAY + timedelta(days=1)
+            clock.now.return_value = datetime(2024, 4, 1, 0, 35)
+            self.assertEqual(self.pull(key, client, today=tomorrow)["status"], "failed")
+            self.master(master, day=tomorrow)
+            result, = self.pull(key, client, today=tomorrow)["datasets"]
+            self.assertEqual((result["skipped"], result["completed"]), (1, 1), result)
+            self.assertEqual(client.call_args_list[1].args[1], client.call_args_list[2].args[1])
+            self.assertEqual(client.call_args_list[2].args[1]["end_date"], "2024-03-31")
+            self.profiles[key]["_fund_target_day"] = tomorrow
+            clock.now.return_value = clock.now.return_value.replace(hour=23)
+            self.assertEqual(self.pull(key, client, today=tomorrow)["attempted_partitions"], 2)
 
     def test_team_same_day_versions_are_not_union_or_last_writer_wins(self):
         key = "fund_manager_tenure"

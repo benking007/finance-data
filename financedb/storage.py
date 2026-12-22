@@ -318,6 +318,20 @@ def _membership_empty_key(dataset_id, code):
     return f"{MEMBERSHIP_EMPTY_PREFIX}{_digest(json_text([dataset_id, code]))}"
 
 
+def _check_fund_period(code, rows, old):
+    # A later fetch can still be an older report. Same-period corrections are valid.
+    try:
+        periods = {date.fromisoformat(row["end_date"]) for row in rows}
+        previous = max((date.fromisoformat(row["end_date"]) for row in old), default=None)
+    except (KeyError, TypeError, ValueError):
+        raise BusinessFieldError(f"{code} 基金配置报告期无效，保留上一批") from None
+    if len(periods) != 1:
+        raise BusinessFieldError(f"{code} 基金配置报告期缺失或混杂，保留上一批")
+    period = periods.pop()
+    if previous and period < previous:
+        raise BusinessFieldError(f"{code} 基金配置报告期从 {previous} 倒退至 {period}，保留上一批")
+
+
 VERSIONED_DATASETS = {"income", "balancesheet", "cashflow", "fina_indicator", "cn_cpi"}
 
 
@@ -881,6 +895,7 @@ class Store:
             "row_count": len(current) if row_count is None else int(row_count),
             "message": message[:1024], "updated_at": checkpoint_observed_at or observed_at,
         }
+        snapshot_issue = None
         with self._write_transaction() as conn:
             if current_membership_observed_at is not None and status == "retired":
                 # The board keeps its last list; only its observation advances.
@@ -894,15 +909,19 @@ class Store:
                 if latest != current_membership_observed_at:
                     batch.update(row_count=0, message="已采用较新批次的板块成分")
             elif profile.get("replace_snapshot"):
-                self._replace_fund_snapshot(conn, table, profile, params, current, status)
+                snapshot_issue = self._replace_fund_snapshot(conn, table, profile, params, current, status)
             else:
                 self._write_business_rows(conn, table, profile, key_fields, current, history)
                 if dataset_id == "us_event_calendar" and status == "complete" and current:
                     self._reconcile_calendar(conn, table, params, current)
             # A timed snapshot can renew its empty check while preserving verified data.
-            self._save_partition(conn, batch, keep_complete=status in {"empty", "partial"}, row_limit=profile.get("row_limit"),
-                                 split_scope=split_scope_message(profile, params),
-                                 keep_empty=status != "empty" or checkpoint_observed_at is None)
+            if not snapshot_issue:
+                self._save_partition(conn, batch, keep_complete=status in {"empty", "partial"},
+                                     row_limit=profile.get("row_limit"), split_scope=split_scope_message(profile, params),
+                                     keep_empty=status != "empty" or checkpoint_observed_at is None)
+        if snapshot_issue:
+            # Persist the check across runs, never the suspect batch or a completion receipt.
+            raise BusinessFieldError(snapshot_issue)
         return {**batch, "params": params}
 
     @staticmethod
@@ -938,10 +957,49 @@ class Store:
         previous = conn.scalar(select(func.max(table.c[field])))
         if len(stamps) != 1 or not all(stamps) or (previous and previous > next(iter(stamps))):
             raise BusinessFieldError("基金快照批次混杂、缺失或早于已保存批次")
+        if table.name in {"fund_purchase_status", "fund_classification"} and previous:
+            issue = self._fund_snapshot_gap(conn, table, profile, rows, previous, stamps.pop())
+            if issue:
+                return issue
         conn.execute(table.delete())
         self._insert_rows(conn, table, rows)
         totals.update(conn.execute(self.business_summary(table)).mappings().one())
         self._upsert(conn, dataset_counts, [totals], ["row_count", "min_date", "max_date"])
+
+    def _fund_snapshot_gap(self, conn, table, profile, rows, previous, observed_at):
+        """Confirm lost subjects under the dataset lock before replacing a whole East Money sample."""
+        key = f"fund_snapshot_gap:{table.name}"
+        marker = operations.c.name == key
+        old = set(conn.scalars(select(table.c.ts_code)))
+        missing = sorted(old.difference(row["ts_code"] for row in rows))
+        if not missing:
+            conn.execute(operations.delete().where(marker))
+            return None
+
+        roles = profile.get("_fund_roles", {})
+        for code in missing:
+            role = roles.get(code[:6])
+            if not role or role[0] != code:
+                conn.execute(operations.delete().where(marker))
+                return f"旧代码 {code} 的主档身份缺失、冲突或市场变化，保留上一批"
+        # Conservative local publication policy, not a source guarantee. Even a repeated
+        # response cannot retire a majority of the previous sample automatically.
+        gap = f"旧批 {len(old)} 个代码中有 {len(missing)} 个未返回（含 {missing[0]}）"
+        if len(missing) * 2 > len(old):
+            conn.execute(operations.delete().where(marker))
+            return f"{gap}，缺失超过半数，请核对来源，保留上一批"
+
+        pending = conn.scalar(select(operations.c.payload).where(marker).with_for_update())
+        pending = json.loads(pending) if pending else {}
+        if observed_at <= max(previous, pending.get("observed_at", "")):
+            return f"{gap}，需在新的观察批次复核，保留上一批"
+        fingerprint = _digest(json_text([previous, missing]))
+        if pending.get("fingerprint") == fingerprint:
+            conn.execute(operations.delete().where(marker))
+            return None
+        payload = json_text({"fingerprint": fingerprint, "observed_at": observed_at})
+        self._upsert(conn, operations, [{"name": key, "payload": payload}], ["payload"])
+        return f"{gap}，等待下一批复核，保留上一批"
 
     def complete_verified_code_scope(self, profile, checkpoint, detail):
         """Advance a saved sample after its code shards have been verified."""
@@ -992,6 +1050,8 @@ class Store:
         if self.backend == "mysql":
             filters.append(cast(column, mysql.BINARY) == cast(literal(code), mysql.BINARY))
         old = conn.execute(select(table).where(*filters)).mappings().all()
+        if table.name == "fund_industry_allocation":
+            _check_fund_period(code, rows, old)
         if len(old) != len(rows) or {tuple(row.values()) for row in old} != {tuple(row.values()) for row in rows}:
             conn.execute(table.delete().where(*filters))
             self._insert_rows(conn, table, rows)
@@ -1107,6 +1167,8 @@ class Store:
                     before[identity].append(dict(existing))
         for identity, (priority, new) in current.items():
             old_rows = before.get(identity, ())
+            if table.name in {"fund_asset_allocation", "fund_industry_allocation"}:
+                _check_fund_period(new["ts_code"], [new], old_rows)
             # RSS can abbreviate the same speaker to a surname after the annual index
             # has already supplied a full name. Keep the full attribution on this URL.
             if table.name == "fed_official_speeches" and len(old_rows) == 1:

@@ -215,6 +215,46 @@ class TableSchedulerTest(unittest.TestCase):
         manager._check_schedule()
         self.assertEqual(runs, ["daily", "daily"])
 
+    def test_fund_table_data_issues_defer_to_next_day_but_network_failures_retry(self):
+        keys = ["fund_report_index", "fund_report_flow"]
+        profiles = load_profiles()
+        for key in [*keys, "fund_basic"]:
+            self.profiles[key] = profiles[key]
+        runs = []
+
+        def runner(store, profiles, datasets, **options):
+            for key in datasets:
+                if key not in keys:
+                    options["progress"]({"event": "dataset_finished", "dataset_id": key, "status": "complete"})
+                    continue
+                runs.append((key, profiles[key]["_fund_target_day"]))
+                transient = int(key == keys[1])
+                options["progress"]({"event": "dataset_finished", "dataset_id": key, "status": "partial",
+                                     "planned": 2, "completed": 1, "failed": transient, "skipped": 0,
+                                     "metrics": {"pending_partitions": 1 - transient, "transient_failures": transient}})
+            return {"status": "partial"}
+
+        manager = self.manager(runner)
+        manager.set_token(TOKEN)
+        for key in keys:
+            manager.set_table_schedule(dataset_id=key, time="23:45", enabled=True)
+        Clock.current = Clock.current.replace(hour=23, minute=45)
+        target = Clock.current.date()
+        manager._check_schedule()
+        for key in keys:
+            self.assertEqual(self.wait_for_table(manager, key, "partial")["attempts"], 1)
+        self.assertTrue(self.row(manager, keys[0])["await_new_data"])
+        Clock.current = Clock.current.replace(day=4, hour=0, minute=16)
+        manager._check_schedule()
+        self.assertEqual(self.wait_for_table(manager, keys[1], "partial")["attempts"], 2)
+        self.assertCountEqual(runs, [(keys[0], target), (keys[1], target), (keys[1], target)])
+        self.assertNotIn("_fund_target_day", self.profiles[keys[1]])
+        Clock.current = Clock.current.replace(hour=23, minute=45)
+        manager._check_schedule()
+        for key in keys:
+            self.wait_for_table(manager, key, "partial")
+            self.assertIn((key, Clock.current.date()), runs)
+
     def test_http_plan_accepts_default_clock_and_manual_run(self):
         manager = self.manager(lambda store, profiles, datasets, **options: self.finish(datasets, options))
         app = create_app(self.url, job_manager=manager, accounts_path=self.accounts_path)

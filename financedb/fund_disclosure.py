@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 import json
 import re
 
-from .ingest import SHANGHAI, IngestError, _check_cancelled
+from .ingest import SHANGHAI, IngestError, SourceRows, _check_cancelled
 
 
 F10 = "https://fundf10.eastmoney.com/"
@@ -16,6 +16,13 @@ API = "https://api.fund.eastmoney.com/f10/"
 CODE_PATTERN = r"[0-9]{6}\.(?:OF|SH|SZ)"
 ECHO_FIELDS = ("FundCode", "FUNDCODE", "fundCode", "fundcode", "FCODE", "BZDM")
 QUARTER_ENDS = ("03-31", "06-30", "09-30", "12-31")
+FINANCIAL_PERIODS = {"06-30": "I", "12-31": "F"}
+ASSET_RATIOS = {
+    "股票占净比": "stock_pct",
+    "债券占净比": "bond_pct",
+    "现金占净比": "cash_pct",
+    "存托凭证占净比": "depositary_receipt_pct",
+}
 FINANCIAL_FIELDS = {
     "COMPROFIT": "realized_profit",
     "NETPROFIT": "profit",
@@ -86,9 +93,17 @@ class _Tables(HTMLParser):
         self.heading = None
         self.table = self.row = self.cell = None
         self.in_title = self.in_heading = self.skip = False
+        self.tip_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style"):
+        # The F10 bond ratio heading sometimes embeds a tooltip about leverage.
+        # Restrict this exception to the known popup in the asset header row.
+        if self.tip_depth:
+            self.tip_depth += int(tag == "div")
+        elif (tag == "div" and not self.headings and self.cell is not None and not self.table
+              and "gzpmTips" in (dict(attrs).get("class") or "").split()):
+            self.tip_depth = 1
+        elif tag in ("script", "style"):
             self.skip = True
         elif tag == "title":
             self.in_title = True
@@ -107,7 +122,7 @@ class _Tables(HTMLParser):
             self.cell = []
 
     def handle_data(self, data):
-        if self.skip:
+        if self.skip or self.tip_depth:
             return
         if self.in_title:
             self.title.append(data)
@@ -117,7 +132,11 @@ class _Tables(HTMLParser):
             self.cell.append(data)
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style"):
+        if self.tip_depth:
+            if tag in ("th", "td", "tr", "table"):
+                raise IngestError("东财资产配置表头提示未闭合")
+            self.tip_depth -= int(tag == "div")
+        elif tag in ("script", "style"):
             self.skip = False
         elif tag == "title":
             self.in_title = False
@@ -147,39 +166,52 @@ def _assets(document, code, today):
     page = _Tables.parse(document)
     if re.findall(r"[(（]([0-9]{6})[)）]", "".join(page.title)) != [code]:
         raise IngestError("东财资产配置页基金身份不符")
-    header = ["报告期", "股票占净比", "债券占净比", "现金占净比", "存托凭证占净比", "净资产（亿元）"]
-    tables = [table for _, table in page.tables if table and table[0] == header]
-    if len(tables) != 1 or len(tables[0]) < 2:
+    full = {"报告期", "净资产（亿元）", *ASSET_RATIOS}
+    tables = []
+    for _, table in page.tables:
+        if not table:
+            continue
+        header = ["".join(cell.split()) for cell in table[0]]
+        if len(header) == len(set(header)) and set(header) in (full, full - {"存托凭证占净比"}):
+            tables.append((header, table[1:]))
+    if len(tables) != 1 or not tables[0][1]:
         raise IngestError("东财资产配置表缺失或表头变化")
+    header, body = tables[0]
     reports = {}
-    for row in tables[0][1:]:
-        if len(row) != len(header):
+    for cells in body:
+        if len(cells) != len(header):
             raise IngestError("东财资产配置列数异常")
-        period = _day(row[0])
+        row = dict(zip(header, cells, strict=True))
+        period = _day(row["报告期"])
         if period in reports or period > today:
             raise IngestError("东财资产配置报告期重复或在未来")
         reports[period] = row
     latest = max(reports)
     row = reports[latest]
-    ratios = ("stock_pct", "bond_pct", "cash_pct", "depositary_receipt_pct")
-    values = {key: _number(raw, percent=True) for key, raw in zip(ratios, row[1:5], strict=True)}
-    assets = _number(row[5], nonnegative=True)
+    values = {key: _number(row.get(label), percent=True) for label, key in ASSET_RATIOS.items()}
+    assets = _number(row["净资产（亿元）"], nonnegative=True)
     if assets is None and all(value is None for value in values.values()):
         raise IngestError("东财最新资产配置没有实际指标")
     return [{"end_date": latest.isoformat(), **values, "net_assets": assets * 100_000_000 if assets is not None else None}]
 
 
 def _industry(data, code, today):
+    if not isinstance(data, dict) or data.get("FundCode") != code:
+        raise IngestError("东财行业配置缺少基金代码或身份不符")
     quarters = data.get("QuarterInfos")
-    if data.get("FundCode") != code or not isinstance(quarters, list) or not quarters:
-        raise IngestError("东财行业配置基金身份不符或缺少报告期")
+    if not isinstance(quarters, list):
+        raise IngestError("东财行业配置报告期列表缺失或格式异常")
+    if not quarters:
+        return SourceRows(pending="东财行业配置暂无报告期，待复核")
     periods = [_day(item["JZRQ"]) for item in quarters]
     latest = max(periods)
     if latest > today or periods.count(latest) != 1:
         raise IngestError("东财最新行业报告期重复或在未来")
     items = quarters[periods.index(latest)]["HYPZInfo"]
-    if not isinstance(items, list) or not items:
-        raise IngestError("东财行业配置为空，不能证明未持有股票")
+    if not isinstance(items, list):
+        raise IngestError("东财行业配置明细格式异常")
+    if not items:
+        return SourceRows(pending=f"东财行业配置 {latest} 暂无明细，待复核")
     rows = {}
     for item in items:
         if item["BZDM"] != code or _day(item["FSRQ"]) != latest:
@@ -206,7 +238,7 @@ def _financial(data, code):
             raise IngestError("东财财务指标混入其他基金")
     for index, stamp in enumerate(dates):
         period = _day(stamp).isoformat()
-        report_type = {"06-30": "I", "12-31": "F"}.get(period[5:])
+        report_type = FINANCIAL_PERIODS.get(period[5:])
         if not report_type:
             raise IngestError("东财财务指标不是半年报或年报")
         values = {name: _number(columns[key][index], percent=name.endswith("_pct"))
@@ -252,7 +284,12 @@ def _holdings(document, code, year, stock):
     if "curyear" in data and str(data["curyear"]) != str(year):
         raise IngestError("东财持仓返回年份与请求不符")
     kind = "股票" if stock else "债券"
-    page = _Tables.parse(_text(data["content"]), headings=True)
+    content = data.get("content")
+    if not isinstance(content, str):
+        raise IngestError(f"东财{kind}持仓正文缺失或格式异常")
+    if not content.strip():
+        return SourceRows(pending=f"东财{kind}持仓 {year} 年响应正文为空")
+    page = _Tables.parse(_text(content), headings=True)
     rows = {}
     periods = set()
     for heading, table in page.tables:
@@ -373,28 +410,50 @@ def query(client, profile, params, cancelled=None):
             if start > end or end.year - start.year >= 50:
                 raise IngestError("东财披露查询日期范围异常")
             if dataset == "fund_announcements":
-                rows = _announcements(fetch, code)
-            elif dataset == "fund_financial_indicators":
-                rows = _financial_window(fetch, code, start, end)
-            elif dataset in ("fund_stock_holdings", "fund_bond_holdings"):
-                stock = dataset == "fund_stock_holdings"
-                page = "ccmx" if stock else "ccmx1"
-                options = {"type": "jjcc", "topline": 100, "month": ""} if stock else {"type": "zqcc"}
-                rows = []
-                for year in range(start.year, end.year + 1):
-                    if not any(start.isoformat() <= f"{year}-{day}" <= end.isoformat() for day in QUARTER_ENDS):
-                        continue
-                    raw = get(F10 + "FundArchivesDatas.aspx", f"{page}_{code}.html", code=code, year=year, **options)
-                    rows.extend(_holdings(raw, code, year, stock))
+                rows = [row for row in _announcements(fetch, code)
+                        if start.isoformat() <= row["ann_date"] <= end.isoformat()]
+            elif dataset in ("fund_financial_indicators", "fund_stock_holdings", "fund_bond_holdings"):
+                rows = _period_window(get, fetch, dataset, code, start, end)
             else:
                 raise IngestError("未知基金披露数据集")
-            rows = [row for row in rows if start.isoformat() <= row[profile["date_field"]] <= end.isoformat()]
-        return [{"ts_code": ts_code, **row} for row in rows]
+        for row in rows:
+            row["ts_code"] = ts_code
+        return rows
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError, ArithmeticError):
         raise IngestError(f"东财披露 {dataset} 响应结构、数值或日期格式异常") from None
 
 
-def _financial_window(fetch, code, start, end):
+def _period_window(get, fetch, dataset, code, start, end):
+    """A response for a year does not prove coverage of every requested period."""
+    financial = dataset == "fund_financial_indicators"
+    dates = FINANCIAL_PERIODS if financial else QUARTER_ENDS
+    targets = {f"{year:04d}-{day}" for year in range(start.year, end.year + 1) for day in dates
+               if start.isoformat() <= f"{year:04d}-{day}" <= end.isoformat()}
+    if not targets:
+        return []
+    years = {int(period[:4]) for period in targets}
+    notes = []
+    if financial:
+        rows = _financial_window(fetch, code, years, targets)
+    else:
+        stock = dataset == "fund_stock_holdings"
+        page = "ccmx" if stock else "ccmx1"
+        options = {"type": "jjcc", "topline": 100, "month": ""} if stock else {"type": "zqcc"}
+        rows = []
+        for year in sorted(years):
+            raw = get(F10 + "FundArchivesDatas.aspx", f"{page}_{code}.html", code=code, year=year, **options)
+            holdings = _holdings(raw, code, year, stock)
+            if getattr(holdings, "pending", ""):
+                notes.append(holdings.pending)
+            rows.extend(row for row in holdings if row["end_date"] in targets)
+    missing = targets.difference(row["end_date"] for row in rows)
+    if missing:
+        notes.append("东财披露缺少目标报告期 " + "、".join(sorted(missing)) + "，待复核")
+        return SourceRows(rows, pending="；".join(notes))
+    return rows
+
+
+def _financial_window(fetch, code, target_years, targets):
     def reports(year):
         return fetch(API + "GetArrayCwzb", f"cwzb_{code}.html", fundcode=code, showtype=0, year=year)["Data"]
 
@@ -405,16 +464,19 @@ def _financial_window(fetch, code, start, end):
             or len(set(years)) != len(years)):
         raise IngestError("东财财务披露年份列表异常")
     unique = {}
-    selected = [year for year in years if start.year <= year <= end.year]
+    selected = [year for year in years if year in target_years]
     for year in [None, *selected]:
         data = current if year is None else reports(year)
         rows = list(_financial(data, code))
         if year is not None and not rows:
             raise IngestError("东财已列出的财务披露年份没有明细")
+        # GetArrayCwzb can return a rolling series anchored at the selected year.
+        if year is not None and not any(int(row["end_date"][:4]) == year for row in rows):
+            raise IngestError("东财财务披露仅返回了其他年份")
         for row in rows:
             period = row["end_date"]
-            if year is not None and int(period[:4]) != year:
-                raise IngestError("东财财务披露返回了其他年份")
+            if period not in targets:
+                continue
             if unique.setdefault(period, row) != row:
                 raise IngestError("同一报告期的东财财务披露版本冲突")
     return list(unique.values())

@@ -71,7 +71,8 @@ def curves(fund, peer):
                 for day, value in items]
 
     data = [{"name": "合成基金", "data": points(fund)}, {"name": "同类平均", "data": points(peer)}]
-    return 'var fS_code="009999";var Data_grandTotal=' + json.dumps(data, ensure_ascii=False) + ";"
+    return ('var fS_code="009999";var fS_name="合成基金";var Data_grandTotal='
+            + json.dumps(data, ensure_ascii=False) + ";")
 
 
 class FundPeopleTest(unittest.TestCase):
@@ -138,6 +139,19 @@ class FundPeopleTest(unittest.TestCase):
         with self.assertRaisesRegex(IngestError, "404"):
             self.read("fund_fee_tier", httpx.Response(404))
 
+    def test_known_missing_curve_redirect_only_marks_that_fund_pending(self):
+        missing = "https://fund.eastmoney.com/notfound.html"
+        result = self.read("fund_peer_return", httpx.Response(301, headers={"Location": missing}))
+        self.assertEqual(result, [])
+        self.assertIn("301", result.pending)
+        for location in ("https://fund.eastmoney.com/pingzhongdata/009998.js",
+                         "https://other.invalid/notfound.html", missing + "?other=1", "http:" + missing[6:]):
+            with self.subTest(location=location), self.assertRaisesRegex(IngestError, "301"):
+                self.read("fund_peer_return", httpx.Response(301, headers={"Location": location}))
+        with self.assertRaisesRegex(IngestError, "301"):
+            self.read("fund_fee_tier", httpx.Response(301, headers={"Location": missing}))
+        self.assertEqual(len(self.requests), 6)
+
     def test_team_whole_and_unreported_return(self):
         current, former = self.read("fund_manager_tenure", TENURES, code="009999.SZ")
         self.assertEqual(str(self.requests[0].url), "https://fundf10.eastmoney.com/jjjl_009999.html")
@@ -181,6 +195,27 @@ class FundPeopleTest(unittest.TestCase):
             with self.subTest(page=page), self.assertRaises(IngestError):
                 self.read("fund_fee_tier", page)
 
+    def test_tier_tooltip_and_optional_operating_cost_row_end_do_not_hide_fee_categories(self):
+        tip = ('<div id="gzpmTips" class="FLTip"><div>◆</div>'
+               '<div>后端收费说明<a>[×关闭]</a></div></div>')
+        operating = "<h4>运作费用</h4><table><tbody><tr><td>管理费率</td><td>1%</td></tbody></table>"
+        html = TIERS.replace(TITLE, TITLE + operating).replace("申购费率（前端）", "申购费率(后端)" + tip)
+        rows = self.read("fund_fee_tier", html)
+        self.assertEqual((rows[1]["fee_type"], rows[1]["fee_value"]), ("申购费率（后端）", "1.5"))
+        for bad in ("前端申购费率", "其他收费", "申购费率（后端）" + tip.removesuffix("</div>")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(IngestError, "标题"):
+                self.read("fund_fee_tier", TIERS.replace("申购费率（前端）", bad))
+        with self.assertRaisesRegex(IngestError, "未闭合"):
+            self.read("fund_fee_tier", TIERS.replace("<td>1.5%</td>", "<td>1.5%"))
+
+    def test_explicit_missing_section_does_not_publish_a_partial_tier_snapshot(self):
+        partial = TIERS.split("<h4>赎回")[0] + "<h4>赎回费率</h4>"
+        rows = self.read("fund_fee_tier", partial + "<div><label class='tbnull'>暂无数据!</label></div>")
+        self.assertEqual(rows, [])
+        self.assertIn("赎回费率暂无数据", rows.pending)
+        with self.assertRaisesRegex(IngestError, "缺失"):
+            self.read("fund_fee_tier", partial)
+
     def test_common_base_shanghai_leap_month_and_seven_day_limit(self):
         fund = [("2024-01-01", 0), ("2024-02-29", 10), ("2024-03-17", 20),
                 ("2024-03-24", 30), ("2024-03-31", 32)]
@@ -209,6 +244,9 @@ class FundPeopleTest(unittest.TestCase):
         valid = curves(points, points)
         for script in (valid.replace("009999", "000000"), valid.replace("同类平均", "参考指数"),
                        valid.replace("合成基金", "同类平均"),
+                       valid.replace('"name": "合成基金"', '"name": "参考指数"'),
+                       valid.replace('var fS_name="合成基金";', ""), valid.replace("合成基金", "--"),
+                       valid.replace("];", ', {"name": "合成基金"}];'),
                        valid + valid, valid[:-1] + ".reverse();", curves(points, points[:-1]),
                        curves(points, points * 2), curves(points, [("2024-03-31", -100)]),
                        curves(points[-1:], points[-1:])):
@@ -231,6 +269,21 @@ class FundPeopleTest(unittest.TestCase):
         self.assertEqual((custody["fee_type"], custody["old_rate_pct"], custody["new_rate_pct"]),
                          ("托管费率", "0.3", "0.25"))
         self.assertEqual(custody["pdf_sha256"], sha256(pdf).hexdigest())
+
+    def test_amendment_reverse_title_and_only_known_profile_cell_can_omit_closing_tag(self):
+        candidate = dict(ANN, TITLE="关于管理费率及托管费率调整的公告")
+        row = "<tr><th>基金代码</th><td>009999（前端）、009998（后端）<th>基金类型</th><td>债券型</td></tr>"
+        assets = "<tr><th>净资产规模</th><td>1.00亿元<th>份额规模</th><td>2.00亿份</td></tr>"
+        profile = PROFILE.replace("</table>", row + assets + "</table>")
+        rates = self.read("fund_fee_change", index(candidate), profile, pdf_bytes())
+        self.assertEqual([r["fee_type"] for r in rates], ["管理费率", "托管费率"])
+        for invalid in (profile.replace("009999（前端）", "000001（前端）"),
+                        profile.replace("009999（前端）", "000001（前端）").replace("（后端）<th>", "（后端）</td><th>"),
+                        profile.replace("基金代码", "基金全称"), profile.replace("基金代码", "未知栏")):
+            with self.subTest(invalid=invalid), self.assertRaises(IngestError):
+                self.read("fund_fee_change", index(candidate), invalid)
+        with self.assertRaisesRegex(IngestError, "PDF"):
+            self.read("fund_fee_change", index(candidate), profile, b"html")
 
     def test_empty_requires_complete_index_and_unknown_candidates_fail(self):
         self.assertEqual(self.read("fund_fee_change", index(dict(ANN, TITLE="其他公告"))), [])

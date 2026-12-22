@@ -26,6 +26,7 @@
         "pdf_url": {"type": "str", "default": true, "description": "按公告编号生成的 PDF 地址"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window", "code_source": "fund_basic", "code_param": "ts_code",
         "code_pattern": "[0-9]{6}\\.(?:SH|SZ|OF)", "date_format": "%Y-%m-%d",
         "window_days": 366, "sample_days": 10, "incremental_days": 10,
@@ -64,6 +65,7 @@
         "relation_type": {"type": "int", "default": true, "description": "关系类型：10 同级份额"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window", "code_source": "fund_basic", "code_param": "ts_code",
         "code_pattern": "[0-9]{6}\\.(?:SH|SZ|OF)", "date_format": "%Y-%m-%d",
         "window_days": 366, "sample_days": 10, "incremental_days": 10,
@@ -105,6 +107,7 @@
         "end_share": {"type": "float", "default": true, "description": "期末份额（份）"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window", "code_source": "fund_basic", "code_param": "ts_code",
         "code_pattern": "[0-9]{6}\\.(?:SH|SZ|OF)", "date_format": "%Y-%m-%d",
         "window_days": 366, "sample_days": 10, "incremental_days": 10,
@@ -149,6 +152,7 @@
         "staff_ratio": {"type": "float", "default": true, "description": "管理人从业人员持有比例（%，可空）"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window", "code_source": "fund_basic", "code_param": "ts_code",
         "code_pattern": "[0-9]{6}\\.(?:SH|SZ|OF)", "date_format": "%Y-%m-%d",
         "window_days": 366, "sample_days": 10, "incremental_days": 10,
@@ -191,6 +195,7 @@
         "fair_value_change": {"type": "float", "default": true, "description": "公允价值变动收益（元，本期利润减已实现收益）"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window", "code_source": "fund_basic", "code_param": "ts_code",
         "code_pattern": "[0-9]{6}\\.(?:SH|SZ|OF)", "date_format": "%Y-%m-%d",
         "window_days": 366, "sample_days": 10, "incremental_days": 10,
@@ -233,6 +238,7 @@
         "section_title": {"type": "str", "default": true, "description": "报告投资明细章节标题（含披露范围）"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window", "code_source": "fund_basic", "code_param": "ts_code",
         "code_pattern": "[0-9]{6}\\.(?:SH|SZ|OF)", "date_format": "%Y-%m-%d",
         "window_days": 366, "sample_days": 10, "incremental_days": 10,
@@ -283,6 +289,7 @@
         "section_title": {"type": "str", "default": true, "description": "报告全股票章节标题"}
       },
       "request": {
+        "version": 2,
         "strategy": "code_window", "code_source": "fund_basic", "code_param": "ts_code",
         "code_pattern": "[0-9]{6}\\.(?:SH|SZ|OF)", "date_format": "%Y-%m-%d",
         "window_days": 366, "sample_days": 10, "incremental_days": 10,

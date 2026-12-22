@@ -112,6 +112,41 @@ class FundMarketTests(unittest.TestCase):
                                    "redeem_status": "开放赎回", "subscribe_limit": Decimal("12345.67"),
                                    "observed_at": rows[0]["observed_at"]})
 
+    def test_unknown_status_is_nullable_but_not_an_unusable_column(self):
+        other = purchase("000013", "--")
+        other[5:7] = ["", None]
+        observed = self.read("fund_purchase_status", purchase_index(purchase(), other))
+        for field in ("subscribe_status", "redeem_status", "subscribe_limit"):
+            self.assertIsNone(observed[1][field])
+        with self.assertRaisesRegex(IngestError, "整列缺失"):
+            self.read("fund_purchase_status", purchase_index(other))
+        other[5] = 0
+        with self.assertRaises(IngestError):
+            self.read("fund_purchase_status", purchase_index(purchase(), other))
+
+    @patch("financedb.official_sources._wait")
+    def test_fund_514_has_one_bounded_retry_then_stops_the_table(self, wait):
+        key = "fund_purchase_status"
+        rows = self.read(key, httpx.Response(514), purchase_index(purchase()))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(wait.call_count, 1)
+        with self.assertRaises(RequestError) as caught:
+            self.read(key, httpx.Response(514), httpx.Response(514))
+        self.assertTrue(caught.exception.stop_dataset)
+        self.assertTrue(caught.exception.retryable)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(wait.call_count, 2)
+
+    @patch("financedb.official_sources._fund_next_request", 0.0)
+    @patch("financedb.official_sources.time.monotonic", return_value=12.0)
+    @patch("financedb.official_sources._wait")
+    def test_fund_clients_share_pacing_without_delaying_other_sources(self, wait, _clock):
+        with OfficialClient(min_interval=.125) as a, OfficialClient(min_interval=.125) as b:
+            a._pace(None, fund=True)
+            b._pace(None, fund=True)
+            b._pace(None)
+        wait.assert_called_once_with(.125, None)
+
     def test_purchase_rejects_partial_ambiguous_and_nonliteral_batches(self):
         good = purchase_index(purchase())
         for bad in (good.replace('pages:"1"', 'pages:"2"'), good.replace('curpage:"1"', 'curpage:"2"'),

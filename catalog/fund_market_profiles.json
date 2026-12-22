@@ -7,7 +7,7 @@
       "provider": "official",
       "source_url": "https://fund.eastmoney.com/Data/Fund_JJJZ_Data.aspx",
       "doc_url": "https://fund.eastmoney.com/Fund_sgzt_bzdm.html",
-      "description": "东方财富天天基金当前申购、赎回状态原文及日累计申购限额。按实际观测批次记录，不能回溯首次采集前的状态或推定变更日期。限额不明时为空，不表示零或不限额。采集及再分发权限须另行确认。",
+      "description": "东方财富天天基金当前申购、赎回状态原文及日累计申购限额。仅含当日主档唯一匹配的样本，申赎状态为空表示未知。按实际观测批次记录，不能回溯首次采集前的状态或推定变更日期。限额不明时为空，不表示零或不限额。采集及再分发权限须另行确认。",
       "api_name": "fund_purchase_status",
       "mode": "snapshot",
       "key": ["ts_code", "observed_at"],
@@ -17,8 +17,8 @@
         "fund_code": {"type": "str", "default": true, "description": "东财六位代码，保留前导零"},
         "observed_at": {"type": "str", "default": true, "description": "本批采集时间（北京时间，ISO 8601），不是生效日"},
         "name": {"type": "str", "default": true, "description": "东财基金简称"},
-        "subscribe_status": {"type": "str", "default": true, "description": "当前申购状态原文"},
-        "redeem_status": {"type": "str", "default": true, "description": "当前赎回状态原文"},
+        "subscribe_status": {"type": "str", "default": true, "description": "当前申购状态原文，未知为空"},
+        "redeem_status": {"type": "str", "default": true, "description": "当前赎回状态原文，未知为空"},
         "subscribe_limit": {"type": "float", "default": true, "description": "日累计申购限额（元），未知为空"}
       },
       "request": {
@@ -38,7 +38,7 @@
       "provider": "official",
       "source_url": "https://fund.eastmoney.com/js/fundcode_search.js",
       "doc_url": "https://fund.eastmoney.com/",
-      "description": "东方财富天天基金当次字典的基金类型原文。缺失不按名称或其他来源推测，不覆盖主档，不代表历史分类或上市记录。采集及再分发权限须另行确认。",
+      "description": "东方财富天天基金当次字典的基金类型原文。仅含当日主档唯一匹配的样本。缺失不按名称或其他来源推测，不覆盖主档，不代表历史分类或上市记录。采集及再分发权限须另行确认。",
       "api_name": "fund_classification",
       "mode": "snapshot",
       "key": ["ts_code", "observed_at"],
