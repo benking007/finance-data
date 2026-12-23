@@ -119,7 +119,8 @@ const update=async (live,market)=>{
   assert.match(html(),/494 \/ 495/);
   assert.match(html(),/2026-12-16 名单.*&lt;行业&gt;.*BK0001.DC.*未进入本轮快照/);
   assert.match(html(),/采集成功 2026-12-18 14:45:35/);
-  assert.match(html(),/14:51:00.*东财 HTTP 502/);
+  assert.match(html(),/未更新.*14:51:00/);
+  assert.doesNotMatch(html(),/HTTP|502/);
   assert.doesNotMatch(html(),/<行业>|fund-ring/);
 
   await update({placeholder:true,reason:'行业榜未授权'}, {...market,check:{state:'matched'}});
@@ -143,7 +144,8 @@ const update=async (live,market)=>{
   assert.doesNotMatch(card(),/<日表>/);
   await update(data,{...market,stale:true,lastFailure:failed});
   assert.match(card(),/历史快照/);
-  assert.match(card(),/东财 HTTP 502/);
+  assert.match(card(),/未更新.*14:51:00/);
+  assert.doesNotMatch(card(),/HTTP|502/);
   assert.doesNotMatch(card(),/收盘快照|盘后核对/);
   assert.match(html(),/fund-ring/);
   await update(data,noMarket.market);
@@ -192,6 +194,22 @@ class FundsUiTest(unittest.TestCase):
 
     def test_stale_switching_cancellation_and_escaping(self):
         self.run_script(FIXTURE)
+
+    def test_history_hint_is_separate_for_turnover_and_traded_amount(self):
+        self.run_script(r"""
+(async()=>{
+  activate(true);
+  const item={code:'A',name:'甲',amount_share_n:244,turnover_rate_n:12,breadth:[],heat:[]};
+  latest('daily').ok({rotation:{asOf:'2026-12-22',items:[item],dates:[]}});
+  latest('market').ok(noMarket);
+  latest('live').ok({live:data});
+  await tick();
+  click({fund:'crowd'});
+  assert.match(el('fund-crowd').innerHTML,/等权换手有 1 个行业仅 12 日，还差 232 日/);
+  assert.doesNotMatch(el('fund-crowd').innerHTML,/成交占比有 1 个/);
+  activate(false);
+})().catch(e=>{console.error(e);process.exitCode=1});
+""")
 
     def test_industry_periods(self):
         html = SCRIPT.with_name("index.html").read_text(encoding="utf-8")

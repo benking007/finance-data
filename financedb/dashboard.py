@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from threading import Event, Lock, Thread
 import time
@@ -22,9 +23,9 @@ import httpx
 from . import dashboard_studies as studies
 from .dashboard_calendars import read_calendars, sync_calendars
 from .dashboard_data import (
-    ANNUAL_DAYS, BOND_MONTHS, CHART_MONTHS, CREDIT_CURVES, INDUSTRY_FIELDS, MACRO_MONTHS, NEWS_KEYWORDS,
+    ANNUAL_DAYS, BOND_MONTHS, CHART_MONTHS, CREDIT_CURVES, INDUSTRY_FIELDS, MACRO_MONTHS,
     OFFLINE_DATASETS, POSITION_MONTHS, REALTIME_SOURCES, REPO_MONTHS, PublicApiClient, SeriesCache, SeriesSpec,
-    UpstreamError, _number, deviation_block, holding_block, iso_day, months_before, news_matches,
+    UpstreamError, _number, deviation_block, holding_block, iso_day, months_before,
     now_text, portfolio, position_block, series_specs, spark, trend_block, volatility_block,
     within,
 )
@@ -38,10 +39,11 @@ from .dashboard_flow import (
 from .dashboard_industry import DEFAULT_WINDOW, METHOD as INDUSTRY_METHOD, WINDOWS as INDUSTRY_WINDOWS, industry_item
 from .dashboard_market import crowding_calendar, daily_leader, due_dates, market_coverage, verified_crowding
 from .dashboard_metals import build_metals, metal_specs
-from .dashboard_news import MetalNews
+from .dashboard_news import DashboardNews, asset_headlines, focus_headlines
 from .dashboard_tracker_backfill import DATASET as TRACKER_CURVE_DATASET, TrackerBackfill
 from .dashboard_valuation import index_valuation, sync_index_samples
-from .dashboard_readings import month_context, paired_spread, portfolio_coverage, reading
+from .dashboard_readings import (dxy_change, month_context, paired_spread, portfolio_coverage, portfolio_waiting,
+                                 reading)
 from .public_transport import matches_public_origin, public_authority
 from .realtime_sector_flow import sector_flow_open
 
@@ -54,6 +56,8 @@ TRACKER_CODES = tuple(f"{item['code']}.{item['tcode'][:2].upper()}" for item in 
 TRACKER_SPECS = tracker_specs(TRACKER_CODES)
 LIVE_SECONDS = 55
 RETRY_LAGGING_SECONDS = 3600
+# A later row for another code can advance the catalog before the selected close/rate arrives.
+LATE_CODES = {"close:bond", "metal:effr", "study:target"}
 HEAD_RECHECK_SECONDS = 86400
 # Revisions to published values need not change max_date or row_count.
 MACRO_RECHECK_SECONDS = 6 * 3600
@@ -121,6 +125,13 @@ def _month_label(day):
     return f"{day[:4]}年{int(day[5:7])}月"
 
 
+def _public_error(error):
+    # Older caches may still contain raw transport messages.
+    if error and re.search(r"(?i)\bHTTP(?:/\d(?:\.\d)?)?\s*[45]\d{2}\b|https?://|(?:Timeout|ConnectError)\b", error):
+        return "数据暂未更新"
+    return error
+
+
 class DashboardService:
     def __init__(self, client, cache, *, history_start=None, clock=time.time, today=None):
         self.client = client
@@ -148,7 +159,7 @@ class DashboardService:
         self._market_live = None
         self._market_live_at = 0.0
         self._market_lock = Lock()
-        self.metal_news = MetalNews(self)
+        self.metal_news = DashboardNews(self)
         self.tracker_curves = None
         self.tracker_backfill = TrackerBackfill(cache, TRACKER_CODES)
         self._tracker_catalog_ok = False
@@ -394,8 +405,9 @@ class DashboardService:
             if not pending:
                 self._recheck_macro_tail(spec, floor, latest, state, now)
             return
+        retry_after = DEFAULT_REFRESH_SECONDS if spec.key in LATE_CODES else RETRY_LAGGING_SECONDS
         if not (recheck_news or recheck_tail) and (
-                (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now)):
+                (last >= latest and not state.get("error")) or self._recently_seen(state, latest, now, retry_after)):
             return
         since = max(floor, (date.fromisoformat(last) - timedelta(days=spec.lookback_days)).isoformat())
         rows = self._fetch(spec, since, None, latest, now, replace_from=since, floor=floor)
@@ -454,9 +466,9 @@ class DashboardService:
         return any(day == latest for day, _, _ in rows)
 
     @staticmethod
-    def _recently_seen(state, latest, now):
+    def _recently_seen(state, latest, now, interval=RETRY_LAGGING_SECONDS):
         return (state.get("seen_max") == latest and not state.get("error")
-                and now - (state.get("attempted_at") or 0) < RETRY_LAGGING_SECONDS)
+                and now - (state.get("attempted_at") or 0) < interval)
 
     def _floor(self, spec, latest, catalog_min):
         """First day kept: ``keep_months`` before the series' latest day, or the table's ``min_date``
@@ -505,6 +517,14 @@ class DashboardService:
             day = iso_day(row.get(spec.date_field))
             if day is None or day < start or (end and day > end) or (spec.keep and not spec.keep(row)):
                 continue
+            if spec.key == "close:bond" and (row.get("ts_code") != spec.code or (_number(row.get("close")) or 0) <= 0):
+                continue
+            if spec.key == "metal:effr" and _number(row.get("percent_rate")) is None:
+                continue
+            if spec.key == "study:target":
+                low, high = _number(row.get("target_rate_from")), _number(row.get("target_rate_to"))
+                if low is None or high is None or low > high:
+                    continue
             rows.append((day, "|".join(str(row.get(name)) for name in spec.ident), row))
         return rows
 
@@ -524,7 +544,7 @@ class DashboardService:
             LOGGER.warning("dashboard sync %s failed: %s", spec.key, exc)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest, error=str(exc))
             return None
-        if spec.key.startswith("study:"):
+        if spec.key.startswith("study:") or (spec.key in LATE_CODES and end is None):
             self.cache.upsert_observations(spec.key, rows)
             self.cache.set_state(spec.key, attempted_at=now, seen_max=latest)
         elif end is None:
@@ -744,7 +764,7 @@ class DashboardService:
                 return f"正在核对 {dataset} 读取权限"
             return f"看板账号未获授权读取 {dataset}，请在开放站点「用户管理」勾选"
         if state.get("error"):
-            return f"{dataset}：{state['error']}"
+            return f"{dataset}：{_public_error(state['error'])}"
         return f"{dataset} 暂无数据"
 
     def _yields(self):
@@ -813,11 +833,8 @@ class DashboardService:
     def _assets(self, bonds=None):
         assets, series = [], {}
         y10, spread, credit = bonds or self._bond_reads()
-        headlines = sorted((row for _day, row in self.cache.rows("news")),
-                           key=lambda row: str(row.get("pub_time") or ""), reverse=True)
-        if not self._granted("sina_flash_news"):
-            headlines = []
-        news_reason = None if headlines else self._missing_reason("news", "sina_flash_news")
+        headlines = focus_headlines(self)
+        news = asset_headlines(headlines, None if headlines else self._missing_reason("news", "sina_flash_news"))
         calendars = read_calendars(self.cache)
         history = {}
         for meta in ASSET_META:
@@ -844,7 +861,7 @@ class DashboardService:
                     "vol": volatility_block(points) if check["volatilityReady"] else None,
                     "source": ASSET_SOURCES[asset]}
             item["spark"], item["sparkD"] = spark(chart)
-            item["news"] = {"items": news_matches(headlines, NEWS_KEYWORDS[asset]), "reason": news_reason}
+            item["news"] = news[asset]
             if asset in ("sse", "hs300", "cyb"):
                 item["val"] = index_valuation(self, asset, day)
             elif asset in ("nasdaq", "spx"):
@@ -874,8 +891,19 @@ class DashboardService:
         banner = daily_leader(series, coverage, latest)
         result, reason = self._portfolio(series)
         self._portfolio_coverage = portfolio_coverage(series, PORTFOLIO_WEIGHTS)
+        notice = None
+        if result and not result.get("stale"):
+            # Do not equate a stock session with a scheduled bond or FX session.
+            notice = portfolio_waiting(self._portfolio_coverage, result["stats"]["date"])
         return {"asOf": latest, "updatedAt": self.refreshed_at, "banner": banner, "assets": assets,
-                "portfolio": result, "portfolioReason": reason}
+                "portfolio": result, "portfolioReason": reason, "portfolioNotice": notice}
+
+    def dxy_comparison(self, points):
+        if not points:
+            return {}
+        reported = next((_number(row.get("dxy_pct_chg")) for day, row in self.cache.rows("dxy")
+                         if day == points[-1][0] and _number(row.get("dxy")) == points[-1][1]), None)
+        return dxy_change(points, reported)
 
     def _macro_card(self, key, field, *, digits=2, months=MACRO_MONTHS, **meta):
         points = self._points(key, field)
@@ -892,6 +920,8 @@ class DashboardService:
             card.update(month_context(within(points, months)))
             card["period"] = card["date"][:7]
             card["date"] = _month_label(card["date"])
+        elif key == "dxy":
+            card.update(self.dxy_comparison(points))
         elif key == "fx:usdcnh":
             card["chg"] = round((points[-1][1] / points[-2][1] - 1) * 100, 2) if len(points) > 1 else None
         elif key == "repo":
@@ -926,15 +956,6 @@ class DashboardService:
         cards.append(repo)
         dxy = self._macro_card("dxy", "dxy", id="dxy", name="美元指数", unit="", dataset="usd_index_daily",
                                note="六个币种同日买入收盘价复算", src="FXCM 六币种复算", digits=4)
-        if not dxy.get("placeholder"):
-            last = next(row for day, row in self.cache.rows("dxy")
-                        if day == dxy["date"] and _number(row.get("dxy")) is not None)
-            dxy["chg"] = _round(_number(last.get("dxy_pct_chg")))
-            if dxy["prev"] and dxy["chg"] is not None:
-                from_prior = 100 * (dxy["v"] / dxy["prev"] - 1)
-                if abs(from_prior - dxy["chg"]) > 0.01:
-                    dxy["changeMismatch"] = True
-                    dxy["timingNote"] = "涨跌幅与上次有效收盘不一致，暂不比较。"
         cards.append(dxy)
         cnh = self._macro_card("fx:usdcnh", "bid_close", id="usdcnh", name="美元兑离岸人民币", unit="",
                                dataset="fx_daily", note="数值下降＝人民币升值", src="FXCM USD/CNH 买入收盘", digits=4,
@@ -1114,7 +1135,7 @@ class DashboardService:
                 try:
                     body = self.client.realtime(dataset, list(mapping.values()))
                 except (UpstreamError, httpx.HTTPError) as exc:
-                    errors.append({"dataset": dataset, "message": str(exc)})
+                    errors.append({"dataset": dataset, "message": "报价暂未更新"})
                     continue
                 rows = {row.get("ts_code"): row for row in body.get("rows", [])}
                 for asset, code in mapping.items():
@@ -1151,15 +1172,15 @@ class DashboardService:
             series[spec.key] = {"dataset": spec.dataset, "code": spec.code, "keep": keeps,
                                 "last_success": state.get("last_success"),
                                 "first_day": self.cache.first_day(spec.key),
-                                "last_day": self.cache.last_day(spec.key), "error": state.get("error"),
+                                "last_day": self.cache.last_day(spec.key), "error": _public_error(state.get("error")),
                                 "head_checked_at": state.get("head_checked_at"),
-                                "head_error": state.get("head_error"),
+                                "head_error": _public_error(state.get("head_error")),
                                 "gap_checked_at": state.get("gap_checked_at"),
-                                "gap_error": state.get("gap_error"),
+                                "gap_error": _public_error(state.get("gap_error")),
                                 "repair_checked_at": state.get("repair_checked_at"),
-                                "repair_error": state.get("repair_error"),
+                                "repair_error": _public_error(state.get("repair_error")),
                                 "gaps": self.gaps(spec.key)[:MAX_GAPS_PER_PROBE]}
-        return {"refreshed_at": self.refreshed_at, "refresh_error": self.refresh_error,
+        return {"refreshed_at": self.refreshed_at, "refresh_error": _public_error(self.refresh_error),
                 "portfolio": getattr(self, "_portfolio_coverage", None),
                 "history_start": self.history_start, "windows": {**WINDOW_MONTHS, "industry_windows": INDUSTRY_WINDOWS},
                 "datasets": {dataset: {"granted": dataset in self.catalog,
@@ -1174,7 +1195,7 @@ class DashboardService:
                 "trackerIntraday": self.tracker_curves is not None,
                 "studyDatasets": {k: {"granted": k in self.catalog and k not in self.study_denied,
                                       "max_date": self.catalog.get(k, {}).get("max_date"),
-                                      "error": self.cache.state("study:" + k).get("error")}
+                                      "error": _public_error(self.cache.state("study:" + k).get("error"))}
                                   for k in sorted(studies.INPUTS)},
                 "flowDatasets": {dataset: {"granted": dataset in self.catalog,
                                            "max_date": (self.catalog.get(dataset) or {}).get("max_date")}
@@ -1345,6 +1366,10 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
         if request.app.state.service.metal_news.blocked:
             return {**body, "news": [], "newsReason": "看板暂时无权读取新浪快讯"}
         return body
+
+    @app.get("/api/assets/news")
+    def assets_news(request: Request):
+        return request.app.state.service.metal_news.read("assets")
 
     @app.get("/api/metals/news")
     def metals_news(request: Request):

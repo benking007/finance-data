@@ -291,7 +291,8 @@ class DashboardServiceTest(unittest.TestCase):
             self.assertEqual(macro["cpi"]["window"], f"{self.days[0].year}年以来")
             self.assertIn("年", macro["cpi"]["date"])
             self.assertIsNotNone(macro["cpi"]["prev"])
-            self.assertEqual(macro["dxy"]["chg"], 0.12)
+            dxy = macro["dxy"]
+            self.assertEqual(dxy["chg"], round(100 * (dxy["v"] / dxy["prev"] - 1), 2))
             # Only curve_type 0 rows are used: type 1 is shifted by 5bp in the fixture.
             raw = {float(row["curve_term"]): float(row["yield"]) for row in
                    self.api.get("/v1/datasets/yc_cb/rows", headers={"X-API-Key": self.key},

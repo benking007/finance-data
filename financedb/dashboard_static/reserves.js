@@ -145,7 +145,7 @@
     slider.step=1;
     slider.setAttribute('aria-label','平移历史月份区间');
     range.append(dates,slider);
-    const help=tag('div','rv-sub','滚轮缩放，拖动平移。悬停、轻触或按方向键查看每月读数。');
+    const help=tag('div','rv-sub');
     panel.append(readout,box,range,help);
     const heading=tag('div','rv-chart-head');
     heading.append(title,periods);
@@ -197,6 +197,7 @@
       dates.replaceChildren(tag('span','',data[start].month),tag('span','',data[end].month));
       for (const [n,b] of presets) {
         b.disabled=n>data.length;
+        b.title=b.disabled?'当前序列跨度 '+data.length+' 个月，未满 '+n+' 个月。':'';
         b.setAttribute('aria-pressed',count===(n||data.length)&&end===data.length-1);
       }
       box.setAttribute('aria-valuemin',start);
@@ -271,7 +272,12 @@
       title.textContent=row.name+' · 历史持有量';
       empty.hidden=ready;
       periods.hidden=panel.hidden=!ready;
-      if (ready) setWindow(data.length-36,36);
+      if (ready) {
+        const available=data.filter(r=>valid(r.value)).length;
+        help.textContent='覆盖 '+data.length+' 个月，其中 '+available+' 个月有读数。'+
+          (data.length<60?'跨度不足的区间不可选。':'')+'滚轮缩放，拖动平移。悬停、轻触或按方向键查看每月读数。';
+        setWindow(data.length-36,36);
+      }
       else {
         box.replaceChildren();
         empty.textContent=row.name+' · '+row.month+(row.estimated?' 估算值 ':' 持有量 ')+fmt(row.tonnes,2)+' 吨。暂无足够的历史数据绘图。';

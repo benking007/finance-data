@@ -190,3 +190,41 @@ renderFreshness({...state, dashboard_check:{...state.dashboard_check, id:"next-c
 assert.equal(app.freshness.stale_tables.length, 2);
 console.log("done");
 """)
+
+    def test_manual_ranges_prefill_exact_table_and_code_without_submitting_or_enlarging_fix(self):
+        self.run_js(r"""
+Node.prototype.dispatchEvent = function (event) { this[event.type](event); };
+Node.prototype.scrollIntoView = () => {};
+const get = name => elements.get("history-backfill-" + name);
+get("codes").value = "";
+app.historyTree = [
+  {title: "指数", children: [{dataset_id:"index_daily", title:"指数日线", code_list:{param:"ts_code"}}]},
+  {title: "派生指标", group:"computed", children:[{dataset_id:"sw_industry_rotation", title:"轮动",
+    needs_token:false, code_list:{reason:"按日期采集"}}]}];
+const manual = [
+  {dataset_id:"index_daily", code:"H11001.CSI", start:"2025-12-22", end:"2025-12-22", reason:"请核对"},
+  {dataset_id:"sw_industry_rotation", code:"", start:"2022-12-22", end:"2025-12-22", reason:"核对历史"}];
+const render = check_id => renderOperations({has_token:false, dashboard_check:{
+  status:"complete", check_id, manual, can_fix:true, needs_token:false,
+  gaps:[{dataset_id:"usd_index_daily", date:"2025-12-22", reason:"涨跌幅"}]}});
+render("first");
+assert(!elements.get("dashboard-check-fix").disabled);
+const rows = elements.get("dashboard-manual-rows").children[0].children[1].children;
+const select = i => rows[i].children[3].children[0].onclick();
+select(0);
+assert.equal(app.historyTable.dataset_id, "index_daily");
+assert.equal(get("codes").value, "H11001.CSI");
+assert(get("submit").disabled);
+select(1);
+assert.equal(app.historyTable.dataset_id, "sw_industry_rotation");
+assert.equal(get("codes").value, "");
+assert.equal(get("start").value, "2022-12-22");
+assert.equal(get("end").value, "2025-12-22");
+assert(!get("submit").disabled);
+render("later");
+select(0);
+assert.equal(app.historyTable.dataset_id, "sw_industry_rotation");
+assert.equal(calls.length, 2);
+assert(calls.every(([path]) => path.endsWith("/coverage")));
+console.log("done");
+""")

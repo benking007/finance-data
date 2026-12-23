@@ -248,6 +248,10 @@
               </div>
               <p id="dashboard-check-message" class="fine"></p>
               <div id="dashboard-check-gaps" class="table-scroller audit-results" tabindex="0" aria-label="近期数据缺口" hidden></div>
+              <div id="dashboard-manual" hidden>
+                <p class="fine">单独核对与回刷 · 以下范围不在「修复已检测缺口」中。历史数据每次列出最长连续缺口。预填后请核对表名、日期和代码，再决定是否启动回刷。</p>
+                <div id="dashboard-manual-rows" class="table-scroller audit-results" tabindex="0" aria-label="建议单独核对的历史范围"></div>
+              </div>
               <details id="dashboard-check-issues" class="freshness-details" hidden>
                 <summary id="dashboard-check-summary"></summary>
                 <ul id="dashboard-check-list" class="fine"></ul>
@@ -525,6 +529,7 @@
                 <option value="partition">分片</option>
                 <option value="request">上游请求</option>
                 <option value="realtime">实时</option>
+                <option value="dashboard">行情看板</option>
                 <option value="schedule">定时计划</option>
                 <option value="freshness">更新日期与名录</option>
                 <option value="audit">走查补齐</option>

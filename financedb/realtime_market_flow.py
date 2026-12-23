@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import ops_log
 from .ingest import SHANGHAI
 from .realtime import RESTRICTED_REALTIME, _number, _utc_stamp, _version, read_realtime, write_realtime
-from .realtime_precious import _failure
+from .realtime_flow_poll import flow_failure
 from .realtime_sector_flow import snapshot_is_fresh
 
 
@@ -62,13 +62,12 @@ def update_market_flow(store, *, transport=None, now=None):
         phase = "validate"
         row = parse_market_flow(response.json(), observed=now or datetime.now(timezone.utc))
     except (httpx.HTTPError, OSError, ValueError) as exc:
-        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        failure = flow_failure(exc, now) if phase == "fetch" else {"message": str(exc)[:160]}
         host, path = ops_log.upstream(FLOW_URL)
-        message = f"东方财富 {_failure(exc)}" if phase == "fetch" else str(exc)[:160]
         ops_log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id=DATASET_ID,
-                     source="东方财富大盘", upstream_host=host, upstream_path=path, http_status=status,
-                     phase=phase, message=message, **ops_log.error_fields(exc))
-        return report | {"message": message}
+                     source="东方财富大盘", upstream_host=host, upstream_path=path, http_status=failure.get("http_status"),
+                     phase=phase, message=failure["message"], **ops_log.error_fields(exc))
+        return report | failure
     try:
         previous = read_realtime(store, DATASET_ID, (MARKET_CODE,)).get(MARKET_CODE)
         if previous and _version(row) < _version(previous):
@@ -76,4 +75,6 @@ def update_market_flow(store, *, transport=None, now=None):
         write_realtime(store, DATASET_ID, {MARKET_CODE: row})
     except SQLAlchemyError:
         return report | {"message": "沪深大盘资金流快照读写失败"}
-    return report | {"status": "complete", "rows": 1, "message": None}
+    return report | {"status": "complete", "rows": 1, "message": None,
+                     "source_start": row["source_time"], "source_end": row["source_time"],
+                     "collected_at": row["collected_at"]}

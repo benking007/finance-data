@@ -45,6 +45,8 @@ class MarketFlowTest(unittest.TestCase):
                              "2026-12-18 15:00,-34780490547,28378813136,6401676730,-20118676866,-14661813681",
                              now=at(15, 3))
         self.assertEqual((report["id"], report["status"], report["rows"]), ("rt_market_flow", "complete", 1))
+        self.assertEqual(report["source_end"], self.read()["source_time"])
+        self.assertEqual(report["collected_at"], self.read()["collected_at"])
         row = self.read()
         self.assertEqual((row["net_amount"], row["buy_lg_amount"], row["buy_elg_amount"]),
                          (-34780490547, -20118676866, -14661813681))

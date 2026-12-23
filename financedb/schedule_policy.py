@@ -12,7 +12,15 @@ PERIOD_CADENCES = {"week": "weekly", "month": "monthly"}
 US_FINANCIAL_TABLES = {"us_income", "us_balancesheet", "us_cashflow", "us_fina_indicator"}
 WEEKEND_RELEASE_TABLES = {"margin", "margin_detail"}
 LOW_FREQUENCY_TRADE_DATE_TABLES = {"fut_inv_weekly", "index_weight"}
-DAILY_REFERENCE_RATES = {"shibor", "shibor_quote", "hibor", "libor"}
+DAILY_REFERENCE_RATES = {"shibor", "shibor_quote", "hibor", "libor", "us_tycr", "us_trycr", "nyfed_reference_rate"}
+# Beijing polling recommendations, not hard release gates. An operator may
+# intentionally choose the previous day's window (e.g. SGE the next morning).
+# NY Fed's prior-business-day EFFR follows SOFR by about an hour, at 09:00 ET.
+DASHBOARD_POLL_TIMES = {
+    "sge_daily": time(21, 30), "yc_cb": time(21, 45), "nyfed_reference_rate": time(22, 30),
+    "us_tycr": time(8, 15), "us_trycr": time(8, 20),
+    "fx_daily": time(8, 30), "usd_index_daily": time(9, 30),
+}
 DAY = timedelta(days=1)
 
 
@@ -33,7 +41,7 @@ def table_schedule_policy(profile):
         # The ingest planner assigns the closed period only after this cutoff.
         period_cutoff = time.fromisoformat(request.get("incremental_release_time", "21:30"))
         release = max(release or period_cutoff, period_cutoff)
-    elif request.get("incremental_include_today") and same_day is None:
+    elif request.get("incremental_include_today") and same_day is None and dataset_id not in DASHBOARD_POLL_TIMES:
         release = max(release or DEFAULT_POLL_TIME, DEFAULT_POLL_TIME)
 
     calendar_name = None
@@ -54,7 +62,8 @@ def table_schedule_policy(profile):
              or dataset_id in DAILY_REFERENCE_RATES)
     )
     kind = "current" if retention != "history" else "daily" if day_data else "history"
-    default = release or (time(7) if dataset_id in US_FINANCIAL_TABLES else DEFAULT_POLL_TIME)
+    default = DASHBOARD_POLL_TIMES.get(dataset_id, release or (
+        time(7) if dataset_id in US_FINANCIAL_TABLES else DEFAULT_POLL_TIME))
     interval = request.get("incremental_interval_minutes")
     if interval is not None:
         if type(interval) is not int or not 15 <= interval <= 720 or 1440 % interval or scheduled != "daily":

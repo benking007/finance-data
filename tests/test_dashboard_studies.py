@@ -1,9 +1,11 @@
 """Dashboard studies use public API fixtures, dated references and disposable local caches only."""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -147,6 +149,40 @@ class StudyEndpointTest(unittest.TestCase):
         self.assertTrue(service.refresh())
         return service
 
+    def test_exports_only_advance_on_sync_and_do_not_replace_public_feeds(self):
+        root = self.cache.parent
+        self.add("fred_us_macro", "obs_date", [
+            dict(obs_date="2026-11-01", series_id="CPIAUCSL", transform="yoy", value="3.7"),
+        ], "series_id")
+        with patch.dict(os.environ, {"FINANCEDB_DASHBOARD_STUDY_DIR": str(root)}), self.dashboard() as browser:
+            service = browser.app.state.service
+            service.today = lambda: date(2026, 12, 21)
+            service.clock = lambda: datetime(2026, 12, 21, 3, tzinfo=timezone.utc).timestamp()
+            reference = self.read(browser, "dividend/reference")
+            rows = [{"name": r["name"], "gross": 4.2, "percentile": 12} for r in reference["indices"]]
+            (root / "dividend-2026-12-21.json").write_text(json.dumps({
+                "asOf": "2026-12-21", "source": "Wind", "metric": "index_gross_yield_pct_5y_percentile",
+                "indices": rows,
+            }), encoding="utf8")
+            self.assertEqual(self.read(browser, "dividend"), {})
+            self.assertTrue(service.refresh())
+            self.assertEqual(self.read(browser, "dividend")["dividend"]["asOf"], "2026-12-21")
+            self.assertEqual(self.read(browser, "dividend/reference"), reference)
+            before = self.read(browser, "fedscope")["observed"]
+            self.assertEqual(before[0]["value"], 3.7)
+            (root / "fedwatch-2026-12-21.json").write_text(json.dumps({
+                "asOf": "2026-12-21", "source": "CME FedWatch", "metric": "target_range_probability_pct",
+                "meeting": "2027-01-27", "ranges": [{"lowerBp": 350, "upperBp": 375, "probability": 100}],
+            }), encoding="utf8")
+            with self.assertLogs("financedb.dashboard_study_exports", "WARNING"):
+                self.assertTrue(service.refresh())
+            self.assertNotIn("fedwatch", self.read(browser, "fedscope"))  # still Dec 20 in New York
+            service.clock = lambda: datetime(2026, 12, 21, 7, tzinfo=timezone.utc).timestamp()
+            self.assertTrue(service.refresh())
+            payload = self.read(browser, "fedscope")
+            self.assertEqual(payload["observed"], before)
+            self.assertEqual(payload["fedwatch"]["asOf"], "2026-12-21")
+
     def test_reference_endpoints_never_trigger_fetches_or_serve_unlisted_files(self):
         with self.dashboard() as browser:
             for key in TOPICS:
@@ -213,8 +249,12 @@ class StudyEndpointTest(unittest.TestCase):
             self.assertEqual([e["t"] for e in revised["calendar"]], ["09:45"])
             service.clock = lambda: now + 3900
             self.errors["us_event_calendar"] = 503
-            self.sync(browser)
+            with self.assertLogs("financedb.dashboard_feeds", "WARNING") as logs:
+                self.sync(browser)
+            self.assertIn("dataset=us_event_calendar type=UpstreamError status=503", logs.output[0])
+            self.assertNotIn("private-study-key", logs.output[0])
             previous = self.read(browser, "fedscope")
+            self.assertNotIn("status=503", str(previous))
             self.assertEqual(previous["calendar"], revised["calendar"])
             self.assertEqual(previous["synced"]["us_event_calendar"], revised["synced"]["us_event_calendar"])
             self.assertEqual(previous["feedWarnings"], ["us_event_calendar"])

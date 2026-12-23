@@ -140,8 +140,16 @@
         if (data.latest > data.asOf) messages.push(`${data.latest} 的份额数据暂无法比较，沿用上一个可比区间。`);
         else if (data.behindIndex > 1) messages.push(`可比份额滞后上证指数日线 ${data.behindIndex} 个交易日。`);
         if (!data.totals) messages.push('可估算金额的产品数未达汇总要求，暂不合计。');
+        const excluded = data.matched - data.valued;
+        if (excluded > 0) {
+          const counts = Object.entries(issueText).map(([code, text]) => {
+            const n = data.items.filter(i => i.amount == null && i.issue === code).length;
+            return n ? text + ' ' + n + ' 只' : '';
+          }).filter(Boolean);
+          messages.push(`可比样本中 ${excluded} 只未计入金额${counts.length ? '（'+counts.join('、')+'）' : ''}。`);
+        }
         if (data.checked < data.matched) {
-          messages.push(`${data.matched - data.checked} 只缺少复权因子，拆分及折算风险未完全核实。`);
+          messages.push(`${data.matched - data.checked} 只缺少复权因子，拆分及折算风险未完全核实。该项单独提示，不重复扣减。`);
         }
         ['net', 'in', 'out'].forEach((key, i) => {
           const value = data.totals?.[key];

@@ -29,7 +29,8 @@ from .ingest import (
     run_ingestion, table_size, wide_table,
 )
 from .realtime import REALTIME_DATASETS, REALTIME_INTERVAL, RESTRICTED_REALTIME, initialize_realtime, realtime_request_settings, update_realtime
-from .realtime_flow_health import record_attempt
+from .realtime_flow_health import FLOW_TABLES
+from .realtime_flow_poll import FlowPoll
 from .realtime_market_flow import update_market_flow
 from .realtime_participation import Participation, participation_enabled
 from .realtime_precious import precious_enabled, precious_open, update_precious
@@ -37,7 +38,7 @@ from .realtime_sector_flow import sector_flow_enabled, sector_flow_open, update_
 from .realtime_sina import global_quote_enabled, update_global_quote
 from .realtime_tencent import global_index_open, tencent_enabled, update_global_index
 from .realtime_tracker_curve import DATASET as TRACKER_CURVE, TrackerCurveSync, target_slots, tracker_enabled
-from .realtime_sessions import active_cash_dataset, realtime_schedule
+from .realtime_sessions import active_cash_dataset, mainland_trading_day, realtime_schedule
 from .schedule_policy import table_schedule_policy, table_schedule_target, table_target_key
 from .schedule_state import DEFAULT_TABLE_PLAN, TABLE_SCHEDULE_OPERATION, inherit_table_plans, normalize_table_schedule
 from .storage import measure_ops_reads, timestamp
@@ -177,6 +178,11 @@ def parse_backfill_codes(profile, values):
 def history_backfill_tree(profiles, inventory):
     def leaf(dataset_id):
         item = {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
+        # Local calculations and public series without collector dependencies
+        # can run directly. Keep the credential guard for upstream directories.
+        if not needs_tushare_profile(profiles[dataset_id]) and not any(
+                request_dependencies(profiles[dataset_id]["request"])):
+            item["needs_token"] = False
         if profiles[dataset_id].get("manual_backfill_only"):
             request = profiles[dataset_id]["request"]
             item["needs_token"] = needs_tushare_profile(profiles[dataset_id])
@@ -2795,6 +2801,8 @@ class JobManager:
         tracker = TrackerCurveSync(self.profiles[TRACKER_CURVE])
         calendar_window = None
         calendar_attempts = {}
+        flows = FlowPoll()
+        regular_due, regular_generation = 0, None
         while not self._shutdown.is_set():
             with self._lock:
                 if self._shutdown.is_set():
@@ -2809,6 +2817,11 @@ class JobManager:
                 continue
 
             start = monotonic()
+            # An intermediate flow poll must not reschedule the two-minute quote and ETF jobs.
+            flow_only = not manual and generation == regular_generation and start < regular_due
+            if not flow_only:
+                regular_due, regular_generation = start + REALTIME_INTERVAL, generation
+            flow_session = False
             ops_log.enter(log=self.ops_log, run_id=cycle, trigger="manual" if manual else "automatic", source=None)
 
             def cancelled():
@@ -2824,7 +2837,7 @@ class JobManager:
             client = None
             try:
                 now = datetime.now(LOCAL_ZONE)
-                scopes, missing_calendars, curve_slots = schedule(now)
+                scopes, missing_calendars, curve_slots = ({}, (), 0) if flow_only else schedule(now)
                 window = (generation, now.date())
                 if calendar_window != window:
                     calendar_window = window
@@ -2845,10 +2858,12 @@ class JobManager:
                                                        f"{type(exc).__name__}: {exc}")
                     now = datetime.now(LOCAL_ZONE)
                     scopes, missing_calendars, curve_slots = schedule(now)
-                precious = precious_enabled() and precious_open(now)
-                global_indexes = tencent_enabled() and global_index_open(now)
-                global_quotes = global_quote_enabled()
-                sector_flow = sector_flow_enabled() and sector_flow_open(now)
+                precious = not flow_only and precious_enabled() and precious_open(now)
+                global_indexes = not flow_only and tencent_enabled() and global_index_open(now)
+                global_quotes = not flow_only and global_quote_enabled()
+                flow_session = (sector_flow_enabled() and sector_flow_open(now)
+                                and mainland_trading_day(store, now.date()) is not False)
+                sector_flow = flow_session and flows.remaining(now) <= 0
                 with self._lock:
                     if cancelled():
                         continue
@@ -2858,11 +2873,15 @@ class JobManager:
                     # A manual refresh may have arrived while we checked the calendars.
                     if manual and cycle != self._realtime_state["run_id"]:
                         cycle = self._realtime_state["run_id"]
+                        flow_only = False
+                        global_quotes = global_quote_enabled()
                         ops_log.enter(log=self.ops_log, run_id=cycle, trigger="manual", source=None)
                     active = manual or scopes or precious or global_indexes or global_quotes or sector_flow or curve_slots
                     if active:
                         self._realtime_state.update(status="running", started_at=timestamp(),
                                                     trigger="manual" if manual else "automatic", message=None, run_id=cycle)
+                    elif flow_only or flow_session:
+                        continue
                     elif missing_calendars:
                         self._realtime_state.update(status="calendar_unavailable", message="交易日历待同步，可手动刷新。")
                     else:
@@ -2889,14 +2908,11 @@ class JobManager:
                     reports.append(update_global_index(store))
                 if global_quotes and not cancelled():
                     reports.append(update_global_quote(store))
-                if (sector_flow or (manual and sector_flow_enabled())) and not cancelled():
-                    reports.append(update_market_flow(store))
-                    record_attempt(store, reports[-1])
-                    if not cancelled():
-                        reports.append(update_sector_flow(store))
-                        record_attempt(store, reports[-1])
+                if (manual and sector_flow_enabled()) or (flow_session and sector_flow_open(datetime.now(LOCAL_ZONE))):
+                    reports.extend(flows.collect(store, (("rt_market_flow", update_market_flow),
+                                                         ("rt_sector_flow", update_sector_flow)), cancelled, manual))
                 # Use the time after quote collection. A new five-minute point may now be final.
-                if tracker_enabled() and not cancelled():
+                if not flow_only and tracker_enabled() and not cancelled():
                     sampled_at = datetime.now(LOCAL_ZONE)
                     if (sampled_at.date() != now.date() or target_slots(sampled_at) != target_slots(now)
                             or (manual and not curve_slots)):
@@ -2930,12 +2946,20 @@ class JobManager:
                             item["last_complete_at"] = completed.get(item["id"])
                             if item["id"] == TRACKER_CURVE:
                                 self._realtime_state["tracker_curve"] = item
-                        self._realtime_state.update(status=status, datasets=reports, finished_at=finished_at,
+                        # Preserve the other cadence's last status in the console only. The log and
+                        # completion timestamps above reflect requests made in this cycle.
+                        sampled = {item["id"] for item in reports}
+                        previous = [item for item in self._realtime_state.get("datasets", ())
+                                    if item["id"] not in sampled
+                                    and (flow_only or (flow_session and item["id"] in FLOW_TABLES))]
+                        self._realtime_state.update(status=status, datasets=previous + reports, finished_at=finished_at,
                                                     run_id=cycle)
                 self._log_realtime_cycle(cycle, "manual" if manual else "automatic", status, reports,
                                          int((monotonic() - start) * 1000))
             except Exception as exc:
                 initialized_store = None
+                # An unexpected worker failure must not induce an immediate retry loop.
+                flow_session = False
                 with self._lock:
                     if not cancelled() and self._realtime_state["status"] != "queued":
                         LOGGER.warning("Realtime snapshot cycle failed (%s)", type(exc).__name__, extra=QUIET)
@@ -2953,7 +2977,11 @@ class JobManager:
                 finally:
                     store._release_ref(suppress_errors=True)
                 if not self._shutdown.is_set():
-                    self._realtime_wake.wait(max(0, start + REALTIME_INTERVAL - monotonic()))
+                    delay = regular_due - monotonic()
+                    if flow_session and sector_flow_open(datetime.now(LOCAL_ZONE)):
+                        # The second endpoint can become due while we write the first batch.
+                        delay = min(delay, flows.remaining(datetime.now(LOCAL_ZONE)))
+                    self._realtime_wake.wait(max(0, delay))
 
     def _log_realtime_cycle(self, cycle, trigger, status, reports, duration):
         summary = [{key: item.get(key) for key in ("id", "status", "rows", "message")} for item in reports]

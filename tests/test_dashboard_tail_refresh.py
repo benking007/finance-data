@@ -33,6 +33,22 @@ class MacroTailRefreshTest(unittest.TestCase):
         self.client.rows.reset_mock()
         return spec
 
+    def test_late_bond_retries_its_own_code_and_keeps_valid_prices(self):
+        row = {"ts_code": "H11001.CSI", "trade_date": "20261214", "close": 271.0}
+        spec = self.seed("close:bond", [row], first="2026-12-14", last="2026-12-15")
+        self.client.rows.return_value = [dict(row, close=None), dict(row, trade_date="20261215", ts_code="000001.SH")]
+        self.now = 600
+        self.service._sync(spec)
+        self.assertEqual(self.service._points(spec.key, "close"), [("2026-12-14", 271.0)])
+        self.client.rows.reset_mock()
+        self.client.rows.return_value = [dict(row, trade_date="20261215", close=272.0)]
+        self.now += 599
+        self.service._sync(spec)
+        self.client.rows.assert_not_called()
+        self.now += 1
+        self.service._sync(spec)
+        self.assertEqual(self.service._points(spec.key, "close"), [("2026-12-14", 271.0), ("2026-12-15", 272.0)])
+
     def test_all_monthly_series_recheck_the_tail_without_a_new_max_or_row_count(self):
         fields = {"macro:cpi": "nt_yoy", "macro:ppi": "ppi_yoy", "macro:pmi": "pmi010000",
                   "macro:m2": "m2_yoy"}

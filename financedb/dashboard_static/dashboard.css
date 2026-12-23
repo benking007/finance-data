@@ -19,7 +19,11 @@ body { margin: 0; background: var(--bg); color: var(--ink); font-size: 14px; -we
 @keyframes pulse { 50% { opacity: .3; } }
 .asof { background: #eef0f3; padding: 4px 10px; border-radius: 999px; }
 .asof .warn { color: #b45309; font-weight: 600; }
-.tabs-in { display: flex; gap: 28px; overflow-x: auto; }
+.tabs-in { display: flex; gap: 28px; overflow-x: auto; scroll-padding-inline: 14px; }
+@media (max-width: 640px) {
+  .tabs-in { gap: 18px; scroll-snap-type: x proximity; }
+  .tabs-in .tab { flex: none; scroll-snap-align: start; }
+}
 .tab { border: 0; background: none; padding: 10px 0 12px; font-size: 14px; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; font-family: inherit; }
 .tab.active { color: var(--ink); font-weight: 700; border-bottom-color: var(--ink); }
 

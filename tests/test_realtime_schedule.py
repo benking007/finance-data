@@ -1,13 +1,56 @@
+from contextvars import copy_context
+from datetime import datetime, timedelta
 import os
 from threading import Event
 from time import monotonic
 import unittest
 from unittest.mock import patch
 
-from financedb.ops import REALTIME_INTERVAL, JobManager
+from financedb.ops import LOCAL_ZONE, REALTIME_INTERVAL, JobManager
 
 
 class RealtimeScheduleTest(unittest.TestCase):
+    def test_flow_wake_does_not_reschedule_other_quotes_or_poll_a_known_holiday(self):
+        origin = datetime(2026, 12, 18, 10, 0, tzinfo=LOCAL_ZONE)
+        elapsed = 0
+        regular, market, sector = [], [], []
+        # Drive the real loop with a virtual clock and no scheduler threads doing work.
+        def advance(seconds):
+            nonlocal elapsed
+            self.assertGreater(seconds, 0)
+            elapsed += seconds
+            if elapsed > 540:
+                manager._shutdown.set()
+
+        def collect(times, key):
+            times.append(elapsed)
+            return {"id": key, "status": "complete", "rows": 1}
+
+        with (patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token", "FINANCEDB_SECTOR_FLOW_REALTIME": "1",
+                                      "FINANCEDB_PRECIOUS_REALTIME": "", "FINANCEDB_TENCENT_REALTIME": "",
+                                      "FINANCEDB_GLOBAL_QUOTE_REALTIME": "", "FINANCEDB_TRACKER_INTRADAY": ""}),
+              patch.object(JobManager, "_watch_schedule"),
+              patch("financedb.ops.realtime_schedule", return_value=({"rt_k": None}, ())),
+              patch("financedb.ops.mainland_trading_day", side_effect=lambda *_: elapsed < 540),
+              patch("financedb.ops.update_realtime", side_effect=lambda *a, **k: [collect(regular, "rt_k")]),
+              patch("financedb.ops.update_market_flow", side_effect=lambda _: collect(market, "rt_market_flow")),
+              patch("financedb.ops.update_sector_flow", side_effect=lambda _: collect(sector, "rt_sector_flow"))):
+            manager = JobManager("sqlite://", client_factory=lambda token: token, realtime_enabled=False)
+            try:
+                with (patch("financedb.ops.monotonic", side_effect=lambda: elapsed),
+                      patch("financedb.ops.datetime") as clock,
+                      patch("financedb.realtime_flow_poll.datetime", clock),
+                      patch.object(manager._realtime_wake, "wait", side_effect=advance)):
+                    clock.now.side_effect = lambda _: origin + timedelta(seconds=elapsed)
+                    copy_context().run(manager._watch_realtime)
+                self.assertEqual(regular, [0, 120, 240, 360, 480])
+                self.assertEqual(market, [0, 180, 360])
+                self.assertEqual(sector, market)
+                self.assertEqual({r["id"] for r in manager._realtime_state["datasets"]},
+                                 {"rt_k", "rt_market_flow", "rt_sector_flow"})
+            finally:
+                manager.close()
+
     def test_manual_sector_refresh_obeys_the_reported_switch_outside_trading_hours(self):
         for enabled in (False, True):
             checks = []

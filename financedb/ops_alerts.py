@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import json
 import secrets
+import sqlite3
 import threading
 
 from . import ops_log
@@ -57,7 +58,6 @@ RULE_TITLES = {
     "log_health": "运行日志异常",
 }
 PARTITION_FAILURES = {"partition.failed", "partition.write_failed"}
-REALTIME_BAD = {"partial", "failed", "unavailable"}
 
 
 def _now(now=None):
@@ -81,7 +81,7 @@ class OpsAlerts:
         self._partition_streak = Counter()
         self._dataset_streak = Counter()
         self._realtime_streak = Counter()
-        self._source_streak = Counter()
+        self._source_streak = {}
         self._last_prune = None
         try:
             with log._db_lock:
@@ -89,6 +89,20 @@ class OpsAlerts:
             self.ready = True
         except Exception:
             self.ready = False
+        try:
+            # Restore open subjects so a successful first poll after a restart can close them.
+            for alert in self.list(rule="realtime_source"):
+                filters = alert["filters"]
+                dataset = filters.get("dataset_id")
+                if not dataset:
+                    # Older alerts only tracked the source name, which is ambiguous by itself.
+                    event = log.get(alert["last_event_id"]) or {}
+                    dataset = event.get("dataset_id")
+                if dataset and filters.get("source"):
+                    key = (alert["target_id"], dataset, filters["source"])
+                    self._source_streak[key] = (0, None, alert["subject"])
+        except (sqlite3.Error, ValueError, TypeError):
+            log.emit("alert.restore_failed", "WARN", kind="alert", message="未能恢复实时来源告警，本次重新计数。")
         log.subscribe(self.observe)
 
     # Event rules
@@ -157,15 +171,20 @@ class OpsAlerts:
             self._observe_realtime_cycle(row, target, stamp)
         elif event == "realtime.cycle_crashed":
             self._realtime_failure(row, target, stamp)
-        elif event == "realtime.source_failed" and row.get("source"):
-            key = (target, row["source"])
+        elif event == "realtime.source_failed" and dataset and row.get("source"):
+            # Both the metal feed and industry flow use 东方财富. Similarly jin.js can
+            # appear in two datasets. Their individual failures must never be added together.
+            source = row["source"]
+            key = (target, dataset, source)
             with self._lock:
-                self._source_streak[key] += 1
-                streak = self._source_streak[key]
+                previous, _, subject = self._source_streak.get(key, (0, None, f"{dataset} · {source}"))
+                streak = previous + 1
+                self._source_streak[key] = (streak, row.get("run_id"), subject)
             if streak >= SOURCE_STREAK:
-                self.raise_alert("realtime_source", row["source"], "WARN",
-                                 f"实时来源 {row['source']} 连续 {streak} 次失败：{row['message'] or ''}",
-                                 target_id=target, filters={"event": "realtime.source_failed", "source": row["source"]},
+                self.raise_alert("realtime_source", subject, "WARN",
+                                 f"{dataset} 的实时来源 {source} 连续 {streak} 次失败：{row['message'] or ''}",
+                                 target_id=target,
+                                 filters={"event": "realtime.source_failed", "dataset_id": dataset, "source": source},
                                  event_id=row["event_id"], ts=stamp)
 
         if event in ("log.dropped", "log.write_failed", "log.prune_failed"):
@@ -179,18 +198,20 @@ class OpsAlerts:
         if row.get("status") == "failed":
             self._realtime_failure(row, target, stamp)
             return
+        if row.get("status") not in ("complete", "partial"):
+            return
+        reports = _detail(row).get("reports") or []
+        healthy = {item.get("id") for item in reports if item.get("status") == "complete"}
+        run_id = row.get("run_id")
         with self._lock:
             self._realtime_streak.pop(target, None)
+            # A fallback can complete a dataset despite one source failing on this very run.
+            recovered = [key for key, (_, failed_run, _) in self._source_streak.items()
+                         if key[0] == target and key[1] in healthy and (not run_id or run_id != failed_run)]
+            subjects = [self._source_streak.pop(key)[2] for key in recovered]
         self.resolve("realtime_failing", "realtime", target_id=target)
-        reports = _detail(row).get("reports") or []
-        healthy = {item.get("id") for item in reports if item.get("status") not in REALTIME_BAD}
-        if "rt_precious" in healthy:
-            with self._lock:
-                sources = [key for key in self._source_streak if key[0] == target]
-                for key in sources:
-                    self._source_streak.pop(key, None)
-            for _, source in sources:
-                self.resolve("realtime_source", source, target_id=target)
+        for subject in subjects:
+            self.resolve("realtime_source", subject, target_id=target)
 
     def _realtime_failure(self, row, target, stamp):
         with self._lock:

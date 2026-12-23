@@ -41,7 +41,7 @@ class DividendRankingTest(unittest.TestCase):
     def check_js(self, code):
         setup = """
 const assert = require('node:assert/strict');
-const {calculate, rank, filtered, ranking, scatter, renderDividend} = require(process.argv[1]);
+const {calculate, rank, filtered, ranking, scatter, renderDividend, withRates} = require(process.argv[1]);
 const data = require(process.argv[2]);
 const saved = JSON.stringify(data), model = calculate(data);
 const {indices,funds} = model;
@@ -54,6 +54,57 @@ const near = (actual,expected)=>assert.ok(Number.isFinite(actual) && Math.abs(ac
         result = subprocess.run(["node", "-e", setup + code, str(STATIC / "dividend.js"), str(SNAPSHOT)],
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_same_day_rates_reprice_related_funds_without_overwriting_reference(self):
+        self.check_js("""
+const batch={asOf:'2026-12-20',indices:Object.fromEntries(data.indices.map(r=>
+  [r.name,{gross:3,percentile:30}]))};
+batch.indices[data.indices[0].name]={gross:11.5,percentile:90};
+batch.indices[data.indices[31].name]={gross:null,percentile:null};
+const update=withRates(data,batch), current=calculate(update);
+assert.equal(update.yieldDate,batch.asOf);
+assert.equal(update.navDate,data.navDate);
+assert.equal(rank(current.indices,'gross')[0].id,0);
+assert.equal(current.indices[0].percentile,90);
+assert.ok(current.indices[0].funds.every(r=>r.gross===11.5));
+assert.equal(current.indices[31].after,null);
+assert.equal(current.indices[31].percentile,null);
+assert.equal(current.indices[0].annual,data.indices[0].annual);
+assert.equal(withRates(data,null),data);
+assert.equal(JSON.stringify(data),saved);
+""")
+
+    def test_switch_reference_and_refresh_keep_filters_and_clear_retracted_rates(self):
+        self.check_js("""
+const elements=new Map();
+function get(name) {
+  if (!elements.has(name)) elements.set(name,{querySelector:get,querySelectorAll:()=>[],contains:()=>true,focus(){}});
+  return elements.get(name);
+}
+const batch={asOf:'2026-12-20',source:'Wind',indices:Object.fromEntries(data.indices.map(r=>
+  [r.name,{gross:9.5,percentile:30}]))};
+const mount=get('root');
+renderDividend(mount,data,{dividend:batch});
+assert.match(get('.dv-dates').textContent,/Wind.*2026-12-20/);
+assert.match(get('.dv-list').innerHTML,/9.50%/);
+const search=get('.dv-search');
+search.value='中证红利';
+search.oninput();
+const toggle=()=>get('.dv-panel').onclick({target:{closest:()=>({dataset:{dvArchive:''}})}});
+toggle();
+assert.match(get('.dv-dates').textContent,/参考快照.*2026-11-30/);
+assert.equal(search.value,'中证红利');
+renderDividend(mount,data,{dividend:{...batch,asOf:'2026-12-21'}});
+assert.match(get('.dv-dates').textContent,/参考快照/);
+toggle();
+assert.match(get('.dv-dates').textContent,/2026-12-21/);
+renderDividend(mount,data,{exportWarning:true});
+assert.match(get('.dv-source').innerHTML,/未通过核验/);
+assert.doesNotMatch(get('.dv-source').innerHTML,/data-dv-archive/);
+assert.match(get('.dv-dates').textContent,/参考快照/);
+assert.equal(search.value,'中证红利');
+assert.equal(JSON.stringify(data),saved);
+""")
 
     def test_rates_choose_fund_after_costs_without_mutating_history(self):
         self.check_js("""

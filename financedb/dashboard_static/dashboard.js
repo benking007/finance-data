@@ -91,7 +91,9 @@
       ? `${esc(leader.date)} 日线领涨 · ${esc(leader.name)} ${fmtChg(leader.chgPct)}`
       : '选择资产查看价格和日线指标';
     const reason = DATA.portfolioReason || DATA.portfolio?.reason || '七项资产的共同日线不足';
-    const note = pa && !pa.stale ? '' : `<div class="portfolio-note" role="status">组合暂停更新 · ${esc(reason)}${pa ? `。沿用 ${esc(pa.date)} 的净值` : ''}</div>`;
+    const message = pa && !pa.stale ? DATA.portfolioNotice :
+      '组合暂停更新 · ' + reason + (pa ? '。沿用 ' + pa.date + ' 的净值' : '');
+    const note = message ? `<div class="portfolio-note" role="status">${esc(message)}</div>` : '';
     return note + '<div class="alist-options">' + (pa ? row(pa) : '') + DATA.assets.map(row).join('') +
       `</div><div class="alist-foot" title="仅比较同日、前收日期相同的日线涨幅">${summary}</div>`;
   }
@@ -351,26 +353,49 @@
       + one('spread', '期限利差 · 10Y−2Y', v.spread, 'bp', v.spreadPct, '同日 10 年减 2 年国债收益率')
       + one('credit', '信用利差 · ' + esc(v.creditLabel), v.credit, 'bp', v.creditPct, '同日 3 年中票减 3 年国债收益率');
   }
-  function newsStrip(a) {
-    const n = a.news || {};
-    const items = n.items || [];
-    if (!items.length) {
-      return `<div class="news-ph">相关资讯：${esc(n.reason || '近一周快讯里没有提到这项资产')}</div>`;
+  let latestNews = null, newsOffline = false;
+  function paintNews() {
+    for (const a of DATA?.assets || []) {
+      const list = document.getElementById('news-' + a.id);
+      const meta = document.getElementById('news-meta-' + a.id);
+      if (!list || !meta) continue;
+      // The daily response only fills the initial wait. Never let it undo a denial or a newer poll.
+      const n = latestNews ? latestNews.assets[a.id] : a.news;
+      const items = n?.items || [];
+      const signature = JSON.stringify(items);
+      if (list.dataset.signature !== signature) {
+        list.dataset.signature = signature;
+        const link = item => /^https:\/\/(?:[a-z0-9-]+\.)*sina\.(?:com\.cn|cn)\//.test(item.url || '')
+          ? `<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(item.title)}</a>` : esc(item.title);
+        list.innerHTML = items.map(item => `<li><span class="news-time">${esc(item.time)}</span>${link(item)}</li>`).join('');
+        list.hidden = !items.length;
+      }
+      if (latestNews?.status === 'forbidden') {
+        meta.textContent = '看板暂时无权读取新浪快讯';
+        continue;
+      }
+      const checked = latestNews && window.focusNews.checked(latestNews);
+      const note = newsOffline ? '快讯连接中断，稍后重试' : latestNews?.status === 'stale'
+        ? latestNews.newsReason || '快讯暂未更新' : !latestNews ? '正在检查快讯…' : '';
+      meta.textContent = [
+        '新浪财经 7×24（北京）',
+        items.length ? '本栏最新 ' + items[0].time : n?.reason || '近一周暂无相关快讯',
+        latestNews?.sourceLatest && '最新焦点 ' + latestNews.sourceLatest.slice(5),
+        checked && '上次成功检查 ' + checked,
+        note && (items.length ? note + '，显示缓存' : note)
+      ].filter(Boolean).join(' · ');
     }
-    const link = (item) => (/^https:\/\//.test(item.url || '')
-      ? `<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(item.title)}</a>` : esc(item.title));
-    return `<ul class="news">${items.map((item) => `<li><span class="news-time">${esc(item.time)}</span>${link(item)}</li>`).join('')}
-      <li class="news-src">新浪财经 7×24 焦点快讯 · 标题含关键词即列出</li></ul>`;
   }
   function assetRow(a) {
     const head = `<section class="asset" id="asset-${esc(a.id)}"><div class="asset-head">${icon(a)}
       <span class="asset-name">${esc(a.name)}</span>${quoteFields('asset', 'chg-pill')}</div>`;
+    const news = `<ul id="news-${esc(a.id)}" class="news" hidden></ul><div class="news-ph" id="news-meta-${esc(a.id)}"></div>`;
     if (a.placeholder) {
-      return head + `<div class="placeholder">历史日线：${esc(a.reason)}</div></section>`;
+      return head + news + `<div class="placeholder">历史日线：${esc(a.reason)}</div></section>`;
     }
     const cards = a.id === 'bond' ? bondCards(a)
       : cardPos(a) + cardVal(a) + cardVol(a) + (a.id === 'hs300' ? cardCrowd(a) : cardTrend(a));
-    return head + `${newsStrip(a)}<div class="cards">${cards}</div></section>`;
+    return head + news + `<div class="cards">${cards}</div></section>`;
   }
 
   function renderMarket(d) {
@@ -383,6 +408,7 @@
     $('#hero').innerHTML = `<div class="hero-crumb">行情看板 · 全部资产</div><div class="hero-title">全球大类资产 · 行情与日线指标</div>
       <div class="hero-body"><div class="alist" id="alist"></div><div class="adetail" id="adetail"></div></div>`;
     $('#rows').innerHTML = d.assets.map(assetRow).join('');
+    paintNews();
     $('#alist').innerHTML = alistHTML();
     document.querySelectorAll('.arow').forEach((row) => {
       row.onclick = () => select(row.dataset.id);
@@ -443,7 +469,7 @@
   };
   const readingDate = (day, monthly) => monthly ? day?.slice(0, 7) : day;
   function describeChange(c) {
-    if (c.changeMismatch) return '';
+    if (c.changeMismatch && c.changeBasis !== 'adjacent_closes') return '';
     const delta = c.monthly ? c.delta : num(c.deltaBp) ? c.deltaBp : c.chg;
     if (!num(delta)) return '';
     const period = c.monthly ? '上月' : '前值';
@@ -657,7 +683,7 @@
         industryData = null;
         $('#industry-date').textContent = '数据未就绪';
       }
-      box.innerHTML = `<div class="err">数据加载失败（${esc(e.message)}），请稍后刷新重试。</div>`;
+      box.innerHTML = `<div class="err">数据加载失败，请稍后刷新重试。</div>`;
     } finally {
       pending.delete(key);
     }
@@ -698,7 +724,18 @@
     });
   });
 
+  const assetNews = window.focusNews?.subscribe('/api/assets/news', data => {
+    if (!data.assets || Array.isArray(data.assets) || typeof data.assets !== 'object') throw Error('invalid news');
+    latestNews = data;
+    newsOffline = false;
+    paintNews();
+  }, () => {
+    newsOffline = true;
+    paintNews();
+  });
+
   function syncFeed() {
+    assetNews?.(current === 'market' && !document.hidden);
     if (current === 'market' && !document.hidden) feed.start();
     else feed.stop();
     if (current !== 'flow') window.studyPages?.active(document.hidden ? '' : selectedStudy[current]);
@@ -711,6 +748,7 @@
   }
   document.addEventListener('visibilitychange', () => { syncFeed(); refreshReadings(); });
   window.addEventListener('pagehide', feed.stop);
+  window.addEventListener('pagehide', () => assetNews?.(false));
   window.addEventListener('pagehide', () => window.flowPage?.active(false));
   window.addEventListener('pagehide', () => window.trackerPage?.active(false));
   window.addEventListener('pagehide', () => window.metalsPage?.active(false));

@@ -205,7 +205,7 @@ class DashboardFlowTest(unittest.TestCase):
             "last_failure": {"at": "2026-12-16T01:59:05.123456Z", "reason": "东财返回 HTTP 502"}}
         view = self.service.flow_live()
         self.assertEqual([r["reason"] for r in view["missingBoards"]], ["缺少有效主力净额", "只有其他批次的快照"])
-        self.assertEqual(view["lastFailure"], {"at": "2026-12-16 09:59:05", "reason": "东财返回 HTTP 502"})
+        self.assertEqual(view["lastFailure"], {"at": "2026-12-16 09:59:05"})
 
     def test_rotation_rejects_incomplete_days_and_caps_history(self):
         day = date(2026, 12, 15)

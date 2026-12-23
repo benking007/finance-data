@@ -101,35 +101,52 @@
       <em style="left:${zero}%"></em></div><b>${esc(fmt(v,unit,sign))}</b></div>`;
     }).join('')}</div>`;
   }
-  function line(points,unit,precision,description) {
+  function line(points,unit,precision,description,monthly=false) {
     if (points.length<2) return '';
     const vals=points.map(p=>p[1]);
     const lo=Math.min(...vals),hi=Math.max(...vals), span=hi-lo;
-    const coords=vals.map((v,i)=>[(8+420*i/(vals.length-1)).toFixed(1),span?(102-90*(v-lo)/span).toFixed(2):57]);
+    const pos=points.map(([day],i)=>monthly?Number(day.slice(0,4))*12+Number(day.slice(5,7))-1:i);
+    const coords=vals.map((v,i)=>[(8+420*(pos[i]-pos[0])/(pos.at(-1)-pos[0]||1)).toFixed(1),span?(102-90*(v-lo)/span).toFixed(2):57]);
+    const segments=[[]], gaps=[];
+    const month=n=>Math.floor(n/12)+'-'+String(n%12+1).padStart(2,'0');
+    for (let i=0;i<coords.length;i++) {
+      if (i && pos[i]-pos[i-1]>1) {
+        const from=pos[i-1]+1, to=pos[i]-1;
+        gaps.push(from===to?month(from):month(from)+' 至 '+month(to));
+        segments.push([]);
+      }
+      segments.at(-1).push(coords[i]);
+    }
+    const curves=segments.filter(part=>part.length>1).map(part=>
+      `<polygon points="${part[0][0]},106 ${part.join(' ')} ${part.at(-1)[0]},106" fill="currentColor" opacity=".08"/>
+      <polyline points="${part.join(' ')}" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="2.5"/>`).join('');
     const dots=coords.map(([x,y],i)=>`<circle cx="${x}" cy="${y}" r="${i===coords.length-1?4:coords.length>40?1:2.6}"><title>${esc(points[i][0])} · ${esc(vals[i].toFixed(precision)+unit)}</title></circle>`).join('');
     return `<div class="fs-line"><svg viewBox="0 0 436 112" role="img" aria-label="${esc(description)}">
       <path d="M8 12H428M8 57H428M8 102H428" stroke="#e6e8ee" stroke-dasharray="4 4"/>
-      <polygon points="8,106 ${coords.join(' ')} 428,106" fill="currentColor" opacity=".08"/>
-      <polyline points="${coords.join(' ')}" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="2.5"/>
+      ${curves}
       <g fill="currentColor">${dots}</g></svg>
       <div><span>${esc(points[0][0])}</span><span>${esc(lo.toFixed(precision))}–${esc(hi.toFixed(precision)+unit)}</span>
-      <span>${esc(points.at(-1)[0])}</span></div></div>`;
+      <span>${esc(points.at(-1)[0])}</span></div></div>`+
+      (gaps.length?note(gaps.join('、')+' 缺少读数，图中保留空档。'):'');
   }
 
   function observations(macro,s) {
     const records=(Array.isArray(macro?.observed)?macro.observed:[]).filter(x=>x && Number.isFinite(x.value) && x.date);
     if (!records.length) return note('金融数据库暂无可用的美国指标，以下内容可按快照日期回看。');
     const current=records.find(x=>x.id===s.indicator)||records[0];
-    const points=(Array.isArray(current.points)?current.points:[]).filter(p=>Array.isArray(p)&&p[0]&&Number.isFinite(p[1]));
+    const monthly=r=>['cpi','coreCpi','balance','u6'].includes(r.id);
+    const period=(r,d)=>monthly(r)?d.slice(0,7):d;
+    const points=(Array.isArray(current.points)?current.points:[]).filter(p=>Array.isArray(p)&&p[0]&&Number.isFinite(p[1]))
+      .map(([day,v])=>[period(current,day),v]);
     const buttons=records.map(r=>`<button type="button" data-fs-indicator="${esc(r.id)}" aria-pressed="${r===current}">
-      <span>${esc(r.name)}</span><b>${esc(r.value.toFixed(2)+r.unit)}</b><small>${esc(r.date)} · ${esc(r.source)}</small>
+      <span>${esc(r.name)}</span><b>${esc(r.value.toFixed(2)+r.unit)}</b><small>${esc(period(r,r.date))} · ${esc(r.source)}</small>
       </button>`).join('');
-    const curve=line(points,current.unit,2,current.name);
+    const curve=line(points,current.unit,2,current.name,monthly(current));
     const notices=[macro.nyfedNotice];
     if (records.some(x=>x.id==='u6')) notices.push('BLS does not endorse any derived product or this redistribution.');
     return card('金融数据库 · 已同步读数', `<div class="fs-observed">
       <div class="fs-series">${buttons}</div>
-      ${curve?`<div class="fs-trend"><b>${esc(current.name)}</b>${curve}</div>`:''}</div>
+      ${curve?`<div class="fs-trend"><b>${esc(current.name)} · ${points.length} 期</b>${curve}</div>`:''}</div>
       ${notices.filter(Boolean).map(n=>`<div class="fs-notice"><p lang="en">${esc(n)}</p></div>`).join('')}`,
       '各项按自己的观察日或统计期显示。选择指标查看趋势，数据更新不改写下方快照。');
   }
@@ -144,6 +161,15 @@
       '以上为历史快照，数据与市场预期可能已修订。请以官方发布为准。',
     ].join('\n');
   }
+  function marketPricing(macro) {
+    const batch=macro?.fedwatch;
+    const warning=macro?.exportWarning?note('新一批会议概率未通过核验，请以标注日期为准。'):'';
+    const link='<a class="fs-link" href="https://www.cmegroup.com/markets/interest-rates/cme-fedwatch-tool" target="_blank" rel="noopener noreferrer">查看 CME FedWatch 最新定价 ↗</a>';
+    if (!batch) return warning+note('会议概率仅有历史快照，不代表当前市场预期。')+link;
+    const rows=batch.ranges.map(r=>row((r.lowerBp/100).toFixed(2)+'% 至 '+(r.upperBp/100).toFixed(2)+'%',r.probability.toFixed(2)+'%')).join('');
+    return card('CME FedWatch · '+batch.meeting+' 会议目标利率概率',warning+rows+link,
+      '观察日 '+batch.asOf+'（美东） · 按会后目标利率区间列示，非美联储预测。');
+  }
   function overview(d,s) {
     const p=d.policy,i=d.inflation,j=d.jobs.nov;
     const live=!!s.macro?.calendar?.length;
@@ -152,7 +178,7 @@
       ['联邦基金目标区间',p.range,p.last.date+' · '+p.last.action+' · '+p.last.vote],
       ['11 月核心 CPI 同比',fmt(i.nov.coreYoy),'预期 '+fmt(i.nov.fcCoreYoy)+' · 环比 '+fmt(i.nov.coreMom,'%',true)],
       ['11 月非农就业变动',fmt(j.nfp,' 万人',true),'预期 '+fmt(j.fc,' 万人',true)+' · 失业率 '+fmt(j.unemp)],
-      ['1 月加息 25 bp 概率',fmt(p.hikeProb.v),p.hikeProb.date+' · CME FedWatch'],
+      ['快照 · '+p.next.decision+' 加息 25 bp 概率',fmt(p.hikeProb.v),p.hikeProb.date+' · CME FedWatch'],
     ])+`<div class="fs-columns">
       ${card('快照简报', `<p class="fs-lead">11 月 PPI 环比下降，核心 PPI 仍在上涨</p>
         <p>11 月 PPI 同比 ${fmt(i.ppi.yoy)}，低于预期的 ${fmt(i.ppi.fcYoy)}。环比 ${fmt(i.ppi.mom,'%',true)}，核心 PPI 环比 ${fmt(i.ppi.coreMom,'%',true)}。</p>
@@ -185,7 +211,7 @@
       ${card('2026 年议息会议',meetings,'SEP 表示该次会议附经济预测。日期按美东时间。')}
       ${card('决议与投票',decisions+row('12 月会议纪要',p.next.minutes)+row('下次会议',p.next.start+' 至 '+p.next.decision))}
       </div>
-      <h4>市场定价 · CME FedWatch</h4>${note('12 月 10 日起，参考页将观察对象从 12 月会议切换到次年 1 月会议。两段概率分开显示。')}
+      <h4>历史快照 · CME FedWatch</h4>${note('12 月 10 日起，参考页将观察对象从 12 月会议切换到次年 1 月会议。两段概率分开显示。')}
       <div class="fs-columns">${charts}
       ${card('截至 2027 年 3 月的累计变动概率',bars(p.march,'%',false)+note('各档按快照四舍五入，合计可能不等于 100%。'),p.hikeProb.date+' 市场定价')}
       ${card('原页政策观察',reads(p.decWatch)+`<details class="fs-read"><summary>议息安排与政策框架</summary>${p.reforms.map(t=>`<p>${esc(t)}</p>`).join('')}</details>`)}
@@ -368,16 +394,18 @@
       <div class="fs-buttons"><span class="fs-zone"></span><button type="button" data-fs-copy>复制快照简报</button></div></header>
       <div class="fs-feedback" role="status" hidden></div>
       <div class="fs-current"></div>
+      <div class="fs-market"></div>
       <div class="fs-snapshot"></div>
       <nav class="fs-tabs" aria-label="美联储观察台栏目"></nav><div class="fs-body"></div>`;
     const find=selector=>el.querySelector(selector);
     function sync() {
       const d=state.data;
       find('.fs-current').hidden=state.tab!=='overview';
+      find('.fs-market').hidden=!['overview','policy'].includes(state.tab);
       const warn=state.macro?.feedWarnings?.length?'部分来源本次未更新，请核对各项日期。':'';
       const live=['calendar','speakers'].includes(state.tab);
       find('.fs-snapshot').hidden=live&&!warn;
-      find('.fs-snapshot').innerHTML=(live?'':`<b>参考快照 · ${esc(d.updatedAt)} 北京时间</b><span>会议概率、票委资料与简报沿用快照。日程和发言可在对应栏目查看。</span>`)+esc(warn);
+      find('.fs-snapshot').innerHTML=(live?'':`<b>参考快照 · ${esc(d.updatedAt)} 北京时间</b><span>下方会议概率、票委资料与简报均来自历史快照。日程和发言可在对应栏目查看。</span>`)+esc(warn);
       find('.fs-zone').innerHTML=button('zone','bj','北京',state.zone==='bj')+button('zone','ny','美东',state.zone==='ny');
       find('.fs-tabs').innerHTML=Object.entries(tabs).map(([key,title])=>button('tab',key,title,state.tab===key)).join('');
       find('.fs-body').innerHTML=pages[state.tab](d,state);
@@ -390,6 +418,7 @@
       state.data=d;
       state.macro=macro;
       find('.fs-current').innerHTML=observations(macro,state);
+      find('.fs-market').innerHTML=marketPricing(macro);
       if (changed) state.open.clear();
       if (changed || ['overview','calendar','speakers'].includes(state.tab)) {
         sync();
@@ -494,5 +523,5 @@
     view.update(data,macro);
   }
   if (typeof window!=='undefined') window.renderFedScope=renderFedScope;
-  if (typeof module!=='undefined') module.exports={eventStamp,timeline,brief,calendar,observations,pages,matches,liveEvents};
+  if (typeof module!=='undefined') module.exports={eventStamp,timeline,brief,calendar,observations,marketPricing,pages,matches,liveEvents};
 })();

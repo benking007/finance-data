@@ -2,7 +2,7 @@ from datetime import date, datetime, timezone
 import unittest
 
 from financedb.catalog import load_profiles
-from financedb.ingest import SHANGHAI
+from financedb.ingest import SHANGHAI, incremental_date_range
 from financedb.schedule_policy import table_schedule_policy, table_schedule_target
 
 
@@ -29,6 +29,22 @@ class TableSchedulePolicyTest(unittest.TestCase):
             with self.subTest(table=table):
                 policy = self.policy(table)
                 self.assertEqual((policy["default_time"], policy["earliest_time"]), (clock, clock))
+
+    def test_dashboard_recommendations_and_cutoffs_preserve_custom_morning_times(self):
+        expected = {"sge_daily": "21:30", "yc_cb": "21:45", "nyfed_reference_rate": "22:30",
+                    "us_tycr": "08:15", "us_trycr": "08:20", "fx_daily": "08:30", "usd_index_daily": "09:30"}
+        for table, clock in expected.items():
+            with self.subTest(table=table):
+                policy = self.policy(table)
+                self.assertEqual((clock, "daily"), (policy["default_time"], policy["kind"]))
+                self.assertEqual("08:00" if table == "usd_index_daily" else None, policy["earliest_time"])
+                at = datetime.fromisoformat(f"2026-12-23T{clock}").replace(tzinfo=SHANGHAI)
+                end = incremental_date_range(self.profiles[table], at)[1]
+                same = table in {"sge_daily", "yc_cb"}
+                self.assertEqual(end, date(2026, 12, 23 if same else 22))
+                if same:
+                    early = at.replace(hour=21, minute=29)
+                    self.assertEqual(incremental_date_range(self.profiles[table], early)[1], date(2026, 12, 22))
 
     def test_retention_and_polling_frequency_are_separate(self):
         cases = {

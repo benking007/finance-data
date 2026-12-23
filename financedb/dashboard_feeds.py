@@ -111,12 +111,14 @@ def sync(service, spec, inputs):
             cache.replace_rows(key, rows, since=start.isoformat(), keep_from=start.isoformat())
         cache.set_state(key, attempted_at=now, seen_max=info.get("max_date"))
     except Exception as exc:
+        status = exc.status if isinstance(exc, UpstreamError) and type(exc.status) is int else None
+        LOG.warning("Study feed not refreshed dataset=%s type=%s status=%s",
+                    dataset, type(exc).__name__, status if status is not None else "-")
         if isinstance(exc, UpstreamError) and exc.status in (401, 403, 422):
             service.study_readings = {}
             service.study_denied.update(inputs if exc.status == 401 else {dataset})
             cache.reset(key, spec.version)
             return
-        LOG.warning("Study feed %s not refreshed (%s)", dataset, type(exc).__name__)
         cache.set_state(key, attempted_at=now, seen_max=state.get("seen_max"), error="本次读取失败，保留上次记录")
 
 
