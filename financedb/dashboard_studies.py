@@ -1,13 +1,14 @@
 """Optional dashboard studies. Dated reference observations are served separately."""
 
 from bisect import bisect_left, bisect_right, insort
-from datetime import date
+from datetime import date, datetime
 from math import isfinite
 
 from . import dashboard_feeds as feeds
 from .dashboard_calendars import read_calendars
 from .dashboard_metal_drivers import reserve_tonnes
 from .dashboard_data import SeriesSpec, _number
+from .dashboard_study_exports import read_export
 
 TOPICS = ("fedscope", "reserves", "crowding", "dividend")
 # Keep extended reads separate: a restricted column must not break a previously available card.
@@ -107,6 +108,8 @@ def readings(service, topic):
                 result["synced"] = feeds.synced(service, feeds.GOLD)
                 result["warning"] = service.cache.state("study:" + feeds.GOLD).get("error")
         return result
+    if topic == "dividend":
+        return read_export(topic, service.today())
     if topic != "fedscope":
         return {}
 
@@ -139,5 +142,7 @@ def readings(service, topic):
     add("us10", "10 年期美债收益率", points("metal:nominal", "us_tycr", "y10"), "美国财政部")
     add("real10", "10 年期美债实际收益率", points("metal:real", "us_trycr", "y10"), "美国财政部")
     from .official_sources import NYFED_NOTICE
+    market_day = datetime.fromtimestamp(service.clock(), feeds.NY).date()
     return {"observed": observed, "nyfedNotice": NYFED_NOTICE if effr or low else None,
+            **read_export(topic, min(service.today(), market_day)),
             **feeds.fed_readings(allowed, service)}

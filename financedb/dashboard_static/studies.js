@@ -6,10 +6,10 @@
   const topics = {
     fedscope: {render:'renderFedScope', label:(r,c)=>{
       const latest=Object.values(c?.synced||{}).filter(Boolean).sort().at(-1);
-      return latest?'看板同步 '+latest:'快照 '+r.asOf;
+      return latest?'日程或发言最近同步 '+latest:'参考快照 '+r.asOf;
     }},
     reserves: {render:'renderReserves', label:(r,c)=>c?.global?.latest_month?c.global.latest_month+' 净变动':'全球快照 '+r.latest_month},
-    dividend: {render:'renderDividend', label:r=>'股息率 '+r.yieldDate, archiveOnly:true},
+    dividend: {render:'renderDividend', label:(r,c)=>c?.dividend?'最近股息率 '+c.dividend.asOf:'股息率快照 '+r.yieldDate},
     crowding: {render:'renderCrowding'},
   };
   const badge = document.getElementById('study-date');
@@ -30,8 +30,8 @@
 
   function loadModule(state, name) {
     const path='/assets/'+name;
-    state.script ??= asset(path+'.js?v=2','script').catch(e=>{state.script=null; throw e;});
-    state.style ??= asset(path+'.css?v=2','link').catch(e=>{state.style=null; throw e;});
+    state.script ??= asset(path+'.js?v=3','script').catch(e=>{state.script=null; throw e;});
+    state.style ??= asset(path+'.css?v=3','link').catch(e=>{state.style=null; throw e;});
     return Promise.all([state.script,state.style]);
   }
 
@@ -82,7 +82,7 @@
     try {
       const archive=state.ref || read(name+'/reference',request.signal);
       const [ref, current]=await Promise.all([archive,
-        state.archiveOnly?{}:read(name,request.signal).catch(()=>null),
+        read(name,request.signal).catch(()=>null),
         loadModule(state,name)]);
       if (pending!==request) return;
       state.ref=ref;
@@ -117,7 +117,7 @@
     badge.hidden=!active || name==='crowding';
     if (!active) return;
     refresh();
-    if (!topics[name].archiveOnly) timer=setInterval(refresh,600000);
+    timer=setInterval(refresh,600000);
   }
   window.studyPages={active:setTopic, refresh, leaveCrowding:()=>{if (active==='crowding') setTopic('');}};
 })();

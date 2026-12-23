@@ -73,6 +73,7 @@ assert.match(pick('rv-metrics').text(),/\+85.7.*2,435.4.*24 个月.*\+777.0/);
 assert.equal(root.find('rv-bar').length,15);
 assert.equal(root.find('rv-link').length,15);
 assert.match(pick('rv-readout').text(),/2026-10.*2,435.4.*\+25.8/);
+assert.match(root.text(),/覆盖 \d+ 个月，其中 \d+ 个月有读数/);
 const board=pick('rv-board');
 inject([['2026-10-01',2177.243376],['2026-12-01',2180.353724]]);
 assert.match(pick('rv-local').text(),/缺少可比/);

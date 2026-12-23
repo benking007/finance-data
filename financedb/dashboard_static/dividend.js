@@ -209,15 +209,25 @@
       <div class="dv-readout" aria-live="polite">悬停或聚焦查看数值，点选圆点查看指数详情。</div>`;
   }
 
-  function mount(root,data) {
+  // Never carry a missing rate or percentile forward from the archive.
+  function withRates(reference,batch) {
+    if (!batch) return reference;
+    return {...reference,yieldDate:batch.asOf,indices:reference.indices.map(r=>{
+      const {gross,percentile}=batch.indices[r.name];
+      return {...r,gross,percentile,shortHistory:percentile===null};
+    })};
+  }
+
+  function mount(root,reference) {
     const state={
       tab:'index',selected:null,region:'',channel:'',venue:'',large:false,months:12,restrict:null,
       tax:{...defaults},limit:30,query:'',sort:{index:'after',fund:'after'},asc:{index:false,fund:false},
     };
-    let model=calculate(data);
+    let data=reference, model=calculate(data), current={}, archive=false, signature;
     root.innerHTML=`<section class="dv-panel" aria-label="红利股息率排行榜">
       <div class="dv-title"><h2>红利股息率排行榜</h2>
-        <span>参考快照 · 股息率与分位 ${esc(data.yieldDate)} · 净值 ${esc(data.navDate)}</span></div>
+        <span class="dv-dates"></span></div>
+      <div class="dv-source"></div>
       <div class="dv-overview"></div>
       <div class="dv-board">
         <div class="dv-tabs" role="group" aria-label="红利排行范围">
@@ -251,7 +261,7 @@
       <details class="dv-chart">${scatter(model.indices)}</details>
       <details class="dv-method">
         <summary>数据来源与计算口径</summary>
-        <p>本页来自 ${esc(data.snapshotDate)} 《红利擂台 · 股息率排行榜（改版）》快照。按原页说明，股息率和分位主要来自 iFinD，4 个标普或富时指数由 Wind 补充。各份额类别按基金代码分别计数。数据未实时更新。</p>
+        <p>参考数据来自 ${esc(data.snapshotDate)} 《红利擂台 · 股息率排行榜（改版）》快照。按原页说明，股息率和分位主要来自 iFinD，4 个标普或富时指数由 Wind 补充。各份额类别按基金代码分别计数。更新批次只替换税前股息率和五年分位。</p>
         <p>股息率分位低于 20 时标为「偏贵」，达到 80 时标为「偏低」，其余为「适中」。分位只能反映自身历史位置。股息率历史不足五年不作分档，缺失指标始终排在末尾。</p>
         <p>指数五年业绩取参考页中跟踪历史最长的基金测算值，含分红再投并已扣费。最大回撤为区间内从峰值到其后低点的最大跌幅。卡玛比率为年化收益率除以最大回撤的绝对值，分档界限为 0.2、0.4 和 0.6。</p>
         <p>历史业绩不能预测未来表现。申购限制、销售折扣及税费以产品实际条款为准。</p>
@@ -302,12 +312,29 @@
       if (e.target.hasAttribute('data-dv-dot')) $('readout').textContent=e.target.getAttribute('aria-label');
     };
     const panel=$('panel');
+    function showBatch() {
+      const batch=!archive && current.dividend;
+      data=withRates(reference,batch);
+      model=calculate(data,state.tax);
+      $('dates').textContent=(batch?batch.source:'参考快照')+' · 股息率与分位 '+data.yieldDate+' · 净值 '+data.navDate;
+      const coverage=model.indices.filter(r=>valid(r.gross)).length;
+      $('source').innerHTML=(current.exportWarning?'<p class="dv-alert">新一批股息率未通过核验，请以标注日期为准。</p>':'')+
+        (batch?`<p>税前股息率覆盖 ${coverage} / ${model.indices.length} 个指数。费用、权重、规模和历史业绩沿用 ${esc(reference.snapshotDate)} 快照。</p>`:
+          '<p>以下为历史快照，不代表当前股息率。</p>')+
+        (current.dividend?`<button type="button" class="dv-link" data-dv-archive>${archive?'返回更新批次':'查看原始快照'}</button>`:'');
+      paint();
+    }
     panel.onclick=e=>{
       const button=e.target.closest('button');
       if (!button || !panel.contains(button) || button.type==='submit') return;
       const d=button.dataset, {sort,asc,tab}=state;
       let target;
-      if (d.dvChart!==undefined) {
+      if (d.dvArchive!==undefined) {
+        archive=!archive;
+        showBatch();
+        $('source').querySelector('button')?.focus({preventScroll:true});
+        return;
+      } else if (d.dvChart!==undefined) {
         chart.open=true;
         chart.querySelector('summary').scrollIntoView({block:'start'});
         chart.querySelector('summary').focus({preventScroll:true});
@@ -362,11 +389,18 @@
         }
       }
     };
-    paint();
+    return {reference,update(next) {
+      const key=JSON.stringify(next);
+      if (signature===key) return;
+      signature=key;
+      current=next;
+      if (!current.dividend) archive=false;
+      showBatch();
+    }};
   }
 
   const mounted=new WeakMap();
-  function renderDividend(root,data) {
+  function renderDividend(root,data,current={}) {
     if (!root || !data?.indices?.length || !data?.funds?.length) {
       if (root) {
         mounted.delete(root);
@@ -374,10 +408,13 @@
       }
       return;
     }
-    if (mounted.get(root)===data && root.querySelector('.dv-list')) return;
-    mount(root,data);
-    mounted.set(root,data);
+    let view=mounted.get(root);
+    if (view?.reference!==data || !root.querySelector('.dv-list')) {
+      view=mount(root,data);
+      mounted.set(root,view);
+    }
+    view.update(current);
   }
   if (typeof window!=='undefined') window.renderDividend=renderDividend;
-  if (typeof module!=='undefined') module.exports={calculate,rank,filtered,ranking,scatter,renderDividend};
+  if (typeof module!=='undefined') module.exports={calculate,rank,filtered,ranking,scatter,renderDividend,withRates};
 })();

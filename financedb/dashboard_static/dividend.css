@@ -31,7 +31,7 @@
 .dv-title, .dv-line { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 .dv-title h2 { font-size: 21px; margin: 0; }
 .dv-title span { color: var(--dv-muted); font-size: 13px; }
-.dv-title { margin-bottom: 14px; }
+.dv-source { margin-bottom: 14px; }
 .dv-overview { display: grid; gap: 14px; grid-template-columns: repeat(3,minmax(0,1fr)); margin-bottom: 14px; }
 .dv-overview > div, .dv-board, .dv-chart, .dv-method {
   background: #fff;

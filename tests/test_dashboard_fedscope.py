@@ -120,6 +120,41 @@ assert.match(ui.pages.speakers(d,s),/Bowman/);
 assert.doesNotMatch(ui.pages.speakers(d,{...s,search:'other'}),/Bowman/);
 """)
 
+    def test_monthly_gaps_do_not_bridge_lines_fills_or_endpoint_labels(self):
+        self.run_js(r"""
+const current={name:'美国 CPI 同比',date:'2026-12-01',unit:'%',value:2.9,source:'FRED',
+  points:[['2026-08-01',3],['2026-09-01',3.1],['2026-11-01',3.2],['2026-12-01',2.9]]};
+for (const id of ['cpi','coreCpi','u6','balance']) {
+  const graph=ui.observations({observed:[{...current,id}]},state);
+  assert.match(graph,/2026-10 缺少读数/);
+  assert.match(graph,/4 期/);
+  assert.equal(count(graph,/<polyline/g),2);
+  assert.equal(count(graph,/<polygon/g),2);
+  assert.match(graph,/cx="113.0"/);
+  assert.match(graph,/cx="323.0"/);
+}
+const daily=ui.observations({observed:[{...current,id:'us10'}]},state);
+assert.doesNotMatch(daily,/缺少读数/);
+assert.equal(count(daily,/<polyline/g),1);
+""")
+
+    def test_meeting_probabilities_and_archive_never_mix(self):
+        self.run_js(r"""
+const macro={exportWarning:true,fedwatch:{asOf:'2026-12-21',meeting:'2027-03-17',
+  ranges:[{lowerBp:350,upperBp:375,probability:33.4},{lowerBp:375,upperBp:400,probability:66.6}]}};
+const panel=ui.marketPricing(macro);
+assert.match(panel,/2027-03-17 会议/);
+assert.match(panel,/2026-12-21（美东）/);
+assert.match(panel,/3.50% 至 3.75%/);
+assert.match(panel,/66.60%/);
+assert.match(panel,/未通过核验/);
+assert.doesNotMatch(panel,/80.4%|加息/);
+assert.match(ui.marketPricing({}),/仅有历史快照/);
+assert.match(ui.marketPricing({}),/www.cmegroup.com/);
+assert.match(ui.brief(d),/80.4%/);
+assert.doesNotMatch(ui.pages.policy(d,{...state,macro}),/66.60%/);
+""")
+
     def test_market_observations_have_their_own_date_and_notice(self):
         self.run_js(r"""
 const archive=ui.brief(d);
