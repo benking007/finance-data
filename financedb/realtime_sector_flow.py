@@ -186,4 +186,6 @@ def update_sector_flow(store, *, transport=None, now=None):
         write_realtime(store, DATASET_ID, _rank(rows))
     except SQLAlchemyError:
         return report | {"message": "实时快照数据库操作失败"}
-    return report | {"status": "complete", "rows": len(rows), "message": None}
+    times = [row["source_time"] for row in rows.values()]
+    return report | {"status": "complete", "rows": len(rows), "message": None,
+                     "source_start": min(times), "source_end": max(times), "collected_at": _utc_stamp(observed)}

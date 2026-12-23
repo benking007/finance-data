@@ -63,8 +63,11 @@ class FlowPoll:
             if report.get("http_status") != 429 and not report.get("retry_after_seconds"):
                 for hour, minute in ((11, 30), (15, 0)):
                     close = finished.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                    if finished < close < next_at:
-                        next_at = max(close, finished + timedelta(seconds=FLOW_INTERVAL))
+                    # A response (or the start of the second request) can cross the
+                    # bell. sector_flow_open includes the whole 11:35 / 15:05 minute.
+                    probe = max(close, finished + timedelta(seconds=FLOW_INTERVAL))
+                    if probe < next_at and probe < close + timedelta(minutes=6):
+                        next_at = probe
                         break
         self.due[key] = next_at
         if report.get("http_status") == 429:
@@ -72,11 +75,11 @@ class FlowPoll:
                 self.due[other] = max(self.due.get(other, next_at), next_at)
 
     def collect(self, store, sources, cancelled, manual):
-        started = datetime.now(SHANGHAI)
         reports = []
         for key, update in sources:
             if cancelled():
                 break
+            started = datetime.now(SHANGHAI)
             due = self.due.get(key, started)
             if due > started:
                 if manual or (reports and reports[-1].get("http_status") == 429):
@@ -97,6 +100,8 @@ class FlowPoll:
                          http_status=report.get("http_status"), duration_ms=int((monotonic() - begin) * 1000),
                          message=report.get("message") or "东财资金流快照已更新",
                          detail={"normal_interval_seconds": FLOW_INTERVAL,
+                                 "source_start": report.get("source_start"), "source_end": report.get("source_end"),
+                                 "collected_at": report.get("collected_at"),
                                  "consecutive_transport_failures": self.failures[key],
                                  "delay_seconds": max(0, ceil((self.due[key] - finished).total_seconds())),
                                  "retry_after_seconds": report.get("retry_after_seconds"),

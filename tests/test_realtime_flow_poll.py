@@ -30,8 +30,70 @@ class FlowPollTest(unittest.TestCase):
 
     def collect(self, manual=False):
         with patch("financedb.realtime_flow_poll.datetime") as clock:
-            clock.now.return_value = self.now
+            clock.now.side_effect = lambda _: self.now
             return self.poll.collect(self.store, [(MARKET, self.market), (SECTOR, self.sector)], lambda: False, manual)
+
+    def test_attempt_log_distinguishes_source_and_collection_times(self):
+        fields = {"source_start": "2026-12-18T01:29:00Z", "source_end": "2026-12-18T01:29:30Z",
+                  "collected_at": "2026-12-18T01:30:00Z"}
+        self.sector.return_value = dict(success(SECTOR), **fields)
+        self.collect()
+        event = self.log.call_args
+        self.assertEqual(event.args[0], "realtime.flow_attempt")
+        self.assertEqual(event.kwargs["dataset_id"], SECTOR)
+        self.assertEqual({k: event.kwargs["detail"][k] for k in fields}, fields)
+
+    def test_slow_first_source_does_not_shorten_the_second_sources_interval(self):
+        def slow_market(store):
+            self.now += timedelta(seconds=5)
+            return success(MARKET)
+
+        start = self.now
+        self.market.side_effect = slow_market
+        self.collect()
+        self.market.side_effect = None
+        self.now = start + timedelta(seconds=180)
+        self.assertEqual(self.collect(), [success(MARKET)])
+        self.assertEqual(self.poll.remaining(self.now), 5)
+        self.assertEqual(self.collect(manual=True)[1]["status"], "quota_wait")
+        self.now += timedelta(seconds=5)
+        self.assertEqual(self.collect(), [success(SECTOR)])
+        self.assertEqual(self.sector.call_count, 2)
+
+    def test_second_source_becoming_due_while_first_returns_a_stale_close_is_not_skipped(self):
+        def stale_market(store):
+            self.now += timedelta(seconds=2)
+            return {"id": MARKET, "status": "failed", "rows": 0, "message": "行情时间已过期"}
+
+        self.now = self.now.replace(hour=14, minute=59, second=59)
+        self.poll.due[SECTOR] = self.now + timedelta(seconds=1)
+        self.market.side_effect = stale_market
+        self.sector.return_value = {"id": SECTOR, "status": "failed", "rows": 0, "http_status": 502}
+        self.poll.failures[SECTOR] = 3
+        self.assertEqual([r["id"] for r in self.collect()], [MARKET, SECTOR])
+        self.assertEqual(self.poll.due[SECTOR], self.now.replace(minute=3))
+        self.now = self.poll.due[SECTOR]
+        self.market.side_effect = None
+        self.collect()
+        # No more three-minute slots fit before the collector stops at 15:06.
+        self.assertEqual(self.poll.due[SECTOR], self.now + timedelta(minutes=30))
+
+    def test_failure_crossing_a_close_leaves_one_retry_unless_upstream_requests_wait(self):
+        def delayed_error(store):
+            self.now += timedelta(seconds=2)
+            return {"id": MARKET, "status": "failed", "rows": 0, **failure}
+
+        self.market.side_effect = delayed_error
+        for hour, minute in ((11, 29), (14, 59)):
+            for failure, delay in (({"http_status": 502}, 180), ({"network_error": True}, 180),
+                                   ({"http_status": 429}, 1800), ({"http_status": 503,
+                                                                    "retry_after_seconds": 2100}, 2100)):
+                with self.subTest(hour=hour, failure=failure):
+                    self.poll = FlowPoll()
+                    self.poll.failures[MARKET] = 3
+                    self.now = self.now.replace(hour=hour, minute=minute, second=59)
+                    self.collect()
+                    self.assertEqual(self.poll.due[MARKET], self.now + timedelta(seconds=delay))
 
     def test_gateway_errors_back_off_independently_then_recover(self):
         self.sector.side_effect = lambda store: update_sector_flow(

@@ -95,6 +95,75 @@ class AlertRulesTest(unittest.TestCase):
                   detail={"reports": [{"id": "rt_precious", "status": "complete"}]})
         self.assertEqual(self.open_alerts(), [])
 
+    def test_flow_streak_and_recovery_are_scoped_to_source_dataset_and_target(self):
+        def failed(dataset, source):
+            self.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id=dataset, source=source)
+
+        def finish(dataset, status="complete", target=TARGET):
+            self.emit("realtime.cycle_finished", kind="realtime", status="complete", target_id=target,
+                      detail={"reports": [{"id": dataset, "status": status}]})
+
+        for _ in range(3):
+            failed("rt_sector_flow", "东方财富")
+            failed("rt_precious", "东方财富")
+        self.assertEqual(self.open_alerts(), [])
+        finish("rt_precious")
+        for _ in range(2):
+            failed("rt_sector_flow", "东方财富")
+            finish("rt_precious")
+        alert, = self.open_alerts("realtime_source")
+        self.assertEqual(alert["filters"], {"event": "realtime.source_failed", "source": "东方财富",
+                                            "dataset_id": "rt_sector_flow"})
+        self.assertEqual(len(self.log.query(alert["filters"])["events"]), 5)
+        for _ in range(5):
+            failed("rt_market_flow", "东方财富大盘")
+            failed("rt_precious", "东方财富")
+        finish("rt_sector_flow", target="other")
+        for status in ("quota_wait", "closed", "empty", "partial", "skipped", "failed"):
+            finish("rt_sector_flow", status)
+        self.assertEqual(len(self.open_alerts("realtime_source")), 3)
+        finish("rt_market_flow")
+        finish("rt_precious")
+        alert, = self.open_alerts("realtime_source")
+        self.assertEqual(alert["filters"]["dataset_id"], "rt_sector_flow")
+        finish("rt_sector_flow")
+        self.assertEqual(self.open_alerts(), [])
+
+    def test_fallback_cannot_resolve_the_source_that_failed_this_cycle(self):
+        for i in range(5):
+            self.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id="rt_precious",
+                      source="腾讯汇率", run_id=str(i))
+            self.emit("realtime.cycle_finished", kind="realtime", status="complete", run_id=str(i),
+                      detail={"reports": [{"id": "rt_precious", "status": "complete"}]})
+        self.assertEqual(len(self.open_alerts("realtime_source")), 1)
+        self.emit("realtime.cycle_finished", kind="realtime", status="complete", run_id="recovered",
+                  detail={"reports": [{"id": "rt_precious", "status": "complete"}]})
+        self.assertEqual(self.open_alerts(), [])
+
+    def test_open_source_alerts_can_recover_after_restart(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "log.sqlite"
+            log = ops_log.OpsLog(path, interval=0.02)
+            try:
+                alerts = OpsAlerts(log)
+                event_id = log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id="rt_sector_flow",
+                                    source="东方财富", target_id=TARGET)
+                self.assertTrue(log.flush())
+                alerts.raise_alert("realtime_source", "东方财富", "WARN", "旧版告警", target_id=TARGET,
+                                   filters={"event": "realtime.source_failed", "source": "东方财富"}, event_id=event_id)
+            finally:
+                log.close()
+            log = ops_log.OpsLog(path, interval=0.02)
+            try:
+                alerts = OpsAlerts(log)
+                self.assertEqual(len(alerts.list()), 1)
+                log.emit("realtime.cycle_finished", kind="realtime", status="complete", target_id=TARGET,
+                         detail={"reports": [{"id": "rt_sector_flow", "status": "complete"}]})
+                self.assertTrue(log.flush())
+                self.assertEqual(alerts.list(), [])
+            finally:
+                log.close()
+
     def test_log_health_and_other_targets_are_separate(self):
         self.emit("log.dropped", "WARN", kind="system", message="丢弃 3 条")
         self.emit("target.unreachable", "ERROR", kind="target", target_id="target-two")

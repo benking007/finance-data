@@ -75,4 +75,6 @@ def update_market_flow(store, *, transport=None, now=None):
         write_realtime(store, DATASET_ID, {MARKET_CODE: row})
     except SQLAlchemyError:
         return report | {"message": "沪深大盘资金流快照读写失败"}
-    return report | {"status": "complete", "rows": 1, "message": None}
+    return report | {"status": "complete", "rows": 1, "message": None,
+                     "source_start": row["source_time"], "source_end": row["source_time"],
+                     "collected_at": row["collected_at"]}

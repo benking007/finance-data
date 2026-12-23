@@ -95,7 +95,10 @@ class UpdateTest(unittest.TestCase):
 
         report, rows = self.run_update(respond)
         self.assertEqual(report, {"id": "rt_sector_flow", "title": RESTRICTED_REALTIME["rt_sector_flow"],
-                                  "status": "complete", "rows": 3, "message": None})
+                                  "status": "complete", "rows": 3, "message": None,
+                                  "source_start": min(r["source_time"] for r in rows.values()),
+                                  "source_end": max(r["source_time"] for r in rows.values()),
+                                  "collected_at": rows["BK0428.DC"]["collected_at"]})
         self.assertEqual(seen, [(1, "m:90+t:2", "https://data.eastmoney.com/"),
                                 (2, "m:90+t:2", "https://data.eastmoney.com/")])
         self.assertEqual({code: row["flow_rank"] for code, row in rows.items()},
