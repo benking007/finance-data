@@ -62,6 +62,22 @@ class OfficialGoldTest(unittest.TestCase):
         self.assertTrue(date.fromisoformat(rows[1]["retrieved_on"]))
         self.assertEqual(set(rows[1]), set(self.profile["fields"]))
 
+    def test_empty_series_does_not_block_other_observations_or_physical_fallback(self):
+        blank = "FIN,IRFCLDT1_IRFCL56V_FTO,S1XS1311,,M,,,6\n"
+        il = _HEADER + _IL.replace("CHN", "FIN") + "BRA,RGV_REVS,,FTO,M,,,6\n"
+        rows = self.query(_HEADER + blank + _IRFCL, il)
+        self.assertEqual([(r["country_code"], r["month"], r["source"]) for r in rows],
+                         [("CHN", "202610", "IRFCL"), ("FIN", "202610", "IL")])
+        with self.assertRaisesRegex(RequestError, "未返回有效的月度实物量"):
+            self.query(_HEADER + blank)
+
+    def test_missing_period_with_a_value_and_malformed_empty_rows_still_fail(self):
+        for tail, message in ((",0,6", "报告月格式错误"), (",123,6", "报告月格式错误"),
+                              ("2026-M13,,6", "报告月格式错误"), (",", "CSV 行不完整")):
+            with self.subTest(tail=tail), self.assertRaisesRegex(RequestError, message) as raised:
+                self.query(_HEADER + _IRFCL + f"FIN,IRFCLDT1_IRFCL56V_FTO,S1XS1311,,M,{tail}\n")
+            self.assertTrue(raised.exception.stop_dataset)
+
     def test_broken_or_partial_bulk_reply_must_not_replace_valid_observations(self):
         for bad in (404, 206, "<html>retry</html>", _HEADER, _HEADER + _IL.replace("FTO", "USD"),
                     _HEADER + _IL.replace("RGV_REVS", "RGOLDMV_REVS"), _HEADER + _IL.replace("78000000", "bad"),

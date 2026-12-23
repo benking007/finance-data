@@ -75,8 +75,13 @@ def _parse(source, content, start, end, cancelled):
         if code not in REPORTERS or row.get("SECTOR", "") != SECTORS[source]:
             continue
         period = row["TIME_PERIOD"]
+        # SDMX can return just the series dimensions, with no observation.
+        # Only a complete CSV row with both observation fields empty qualifies.
+        if period == "" and row["OBS_VALUE"] == "":
+            _LOG.info("IMF %s 黄金储备跳过空序列（%s，%s 至 %s）", source, code, start, end)
+            continue
         if not re.fullmatch(r"\d{4}-M(0[1-9]|1[0-2])", period):
-            raise _invalid(source, "报告月格式错误")
+            raise _invalid(source, f"报告月格式错误（{code}，CSV 第 {reader.line_num} 行）")
         month = period.replace("-M", "")
         if not start <= month <= end or not row["OBS_VALUE"]:
             continue
