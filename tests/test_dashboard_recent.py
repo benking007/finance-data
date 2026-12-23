@@ -1,11 +1,11 @@
 """Recent checks use only an in-memory business store, with SQLite writes disabled during detection."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import unittest
 
 from financedb.catalog import load_profiles
 from financedb.dashboard_recent import RECENT_CHECKS, inspect_recent
-from financedb.ingest import IngestCancelled
+from financedb.ingest import IngestCancelled, SHANGHAI
 from financedb.storage import Store
 from tests.test_dashboard_repair_checks import DATES, END, OPEN, US_CLOSED, fixture
 
@@ -35,14 +35,14 @@ class RecentInspectionTest(unittest.TestCase):
     def remove(self, key, **fields):
         self.rows[key] = [row for row in self.rows[key] if not all(row[k] == v for k, v in fields.items())]
 
-    def inspect(self, start=START, end=END):
+    def inspect(self, start=START, end=END, **kwargs):
         for dataset, rows in self.rows.items():
             if rows:
                 self.store.apply_business_rows(self.profiles[dataset], rows)
         with self.store.engine.connect() as conn:
             conn.exec_driver_sql("PRAGMA query_only = ON")
         gaps, warnings = inspect_recent(self.store, start=start, end=end, cancelled=lambda: False,
-                                        progress=lambda *args: self.steps.append(args))
+                                        progress=lambda *args: self.steps.append(args), **kwargs)
         indexed = {(row["dataset_id"], row["date"], row["code"]): row["reason"] for row in gaps}
         self.assertEqual(len(gaps), len(indexed))
         self.assertTrue(all(row["title"] == self.profiles[row["dataset_id"]]["title"] for row in gaps))
@@ -92,6 +92,43 @@ class RecentInspectionTest(unittest.TestCase):
         self.assertEqual({("yc_cb", "2026-12-14", ""), ("cn_credit_curve", "2026-12-14", "")}, gaps.keys())
         self.assertIn("2、3、10", gaps["yc_cb", "2026-12-14", ""])
         self.assertIn("FDR007", warnings)
+
+    def test_wrong_nonempty_dollar_index_and_return_are_checked_against_same_six_closes(self):
+        self.rows["usd_index_daily"][-2]["dxy"] = 106.1
+        self.rows["usd_index_daily"][-1]["dxy_pct_chg"] = -0.02
+        gaps, _ = self.inspect()
+        self.assertEqual({("usd_index_daily", "2026-12-11", ""), ("usd_index_daily", "2026-12-14", "")},
+                         gaps.keys())
+        self.assertIn("涨跌幅", gaps["usd_index_daily", "2026-12-14", ""])
+
+    def test_fed_waits_after_sofr_but_detects_older_and_same_publication_missing_effr(self):
+        self.rows["nyfed_reference_rate"] = [
+            {"rate_code": code, "effective_date": day, "percent_rate": 4.14} for code, day in
+            (("SOFR", "2026-12-10"), ("OBFR", "2026-12-11"), ("SOFR", "2026-12-14"))]
+        gaps, warnings = self.inspect(now=datetime(2026, 12, 15, 21, 30, tzinfo=SHANGHAI))
+        self.assertEqual({("nyfed_reference_rate", "2026-12-10", "EFFR"),
+                          ("nyfed_reference_rate", "2026-12-11", "EFFR")}, gaps.keys())
+        self.assertIn("EFFR 可能仍待发布", warnings)
+
+    def test_manual_history_suggestions_never_join_the_approved_recent_gaps(self):
+        self.remove("index_daily", trade_date="20261214", ts_code="H11001.CSI")
+        self.rows["imf_gold_reserves"] = [
+            {"month": f"2026{m:02}", "country_code": "CHN", "tonnes": 100} for m in range(1, 12)]
+        self.rows["sw_industry_rotation"] = [
+            {"trade_date": "20261214", "ind_code": str(i), "ind_name": f"行业{i}", "amount_share": 1,
+             "turnover_rate": 2} for i in range(31)]
+        first = date(2023, 12, 14)
+        self.rows["trade_cal"].extend(
+            {"exchange": "SSE", "cal_date": day.strftime("%Y%m%d"), "is_open": int(day.weekday() < 5)}
+            for i in range((START - first).days) for day in [first + i * timedelta(days=1)])
+        suggestions = []
+        gaps, warnings = self.inspect(manual=suggestions)
+        self.assertFalse(gaps)
+        self.assertIn("index_basic 不含该代码", warnings)
+        self.assertEqual([("index_daily", "H11001.CSI", "2026-12-14", "2026-12-14"),
+                          ("sw_industry_rotation", "", "2023-12-14", "2026-12-11"),
+                          ("imf_gold_reserves", "", "2021-11-01", "2025-12-31")],
+                         [(i["dataset_id"], i["code"], i["start"], i["end"]) for i in suggestions])
 
     def test_btc_weekend_oil_session_and_incomplete_upstream(self):
         self.remove("global_asset_daily", trade_date="2026-11-28", ts_code="BTCUSD")

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from financedb import dashboard_check, dashboard_repair
-from financedb.ops import JobManager
+from financedb.ops import JobManager, history_backfill_tree
 from financedb.web import create_app
 from tests.test_dashboard_repair_checks import DATES, END, OPEN, fixture
 from tests.test_workbench_dashboard_repair import IndexClient, ORIGIN
@@ -202,6 +202,37 @@ class WorkbenchDashboardCheckTest(unittest.TestCase):
         self.assertEqual((result["status"], result["can_fix"]), ("complete", False), result)
         self.assertTrue(any("000002.OF" in note for note in result["issues"]))
         self.assertEqual([key for key, _ in self.client.requests], ["index_daily"])
+
+    def test_repair_missing_effr_and_wrong_dxy_does_not_expand_to_manual_history(self):
+        self.rows["index_daily"].append({"ts_code": "000001.SH", "trade_date": "20261127", "close": 100})
+        self.rows["index_daily"] = [r for r in self.rows["index_daily"]
+                                    if (r["ts_code"], r["trade_date"]) != ("H11001.CSI", "20261214")]
+        self.rows["nyfed_reference_rate"] = [
+            {"rate_code": "SOFR", "effective_date": "2026-12-11", "percent_rate": 4.05}]
+        self.rows["usd_index_daily"][-1]["dxy_pct_chg"] = -0.17
+        self.seed()
+        self.manager.start_dashboard_check()
+        report = self.finished()
+        self.assertFalse(report["needs_token"])
+        self.assertEqual({"nyfed_reference_rate", "usd_index_daily"}, {r["dataset_id"] for r in report["gaps"]})
+        self.assertEqual({"index_daily", "sw_industry_rotation", "imf_gold_reserves"},
+                         {r["dataset_id"] for r in report["manual"]})
+        with patch("financedb.official_sources.OfficialClient.query", return_value=[
+                {"rate_code": "EFFR", "effective_date": "2026-12-11", "percent_rate": 4.14}]) as fetch:
+            self.manager.start_dashboard_check(check_id=report["check_id"])
+            result = self.finished()
+        self.assertEqual(("complete", False), (result["status"], result["can_fix"]), result)
+        self.assertEqual(1, fetch.call_count)
+        self.assertEqual({"start_date": "2026-12-11", "end_date": "2026-12-11"}, fetch.call_args.args[1])
+        self.assertEqual([], self.client.requests)
+        self.assertEqual(report["manual"], result["manual"])
+
+    def test_manual_backfill_token_hint_keeps_external_directory_dependencies(self):
+        profiles = {key: self.manager.profiles[key] for key in
+                    ("imf_gold_reserves", "sw_industry_rotation", "fund_money_income")}
+        groups = history_backfill_tree(profiles, {"entries": [], "tree": []})
+        needs = {leaf["dataset_id"]: leaf.get("needs_token", True) for group in groups for leaf in group["children"]}
+        self.assertEqual({"imf_gold_reserves": False, "sw_industry_rotation": False, "fund_money_income": True}, needs)
 
     def test_staggered_empty_days_do_not_stall_coverage_scan(self):
         nav = self.manager.profiles["fund_nav"]

@@ -167,6 +167,14 @@ def _curves(read, first, end, issues):
         issues["warnings"].append(f"国债曲线到 {max(yields)}，3 年期 AAA 中票到 {max(credit)}，请核对发布时间。")
 
 
+def dollar_differences(expected, observed):
+    """Compare unrounded inputs at storage precision. A missing baseline is not a zero return."""
+    for key in ("dxy", "dxy_pct_chg"):
+        value = _float(observed.get(key))
+        if expected[key] is not None and (value is None or not isclose(expected[key], value, abs_tol=1e-7)):
+            yield key
+
+
 def _dollar_index(read, first, end, issues):
     pairs = tuple(code for _, code, _ in DXY_PAIRS)
     closes = {code: {} for code in pairs}
@@ -187,11 +195,8 @@ def _dollar_index(read, first, end, issues):
     for row in expected:
         day = normalize_date(row["trade_date"])
         observed = actual.pop(day, {})
-        for key in fields:
-            value = _float(observed.get(key))
-            if row[key] is not None and (value is None or not isclose(row[key], value, abs_tol=1e-7)):
-                bad.append(day)
-                break
+        if any(dollar_differences(row, observed)):
+            bad.append(day)
     if bad:
         issues["usd_index_daily"].append(f"美元指数或涨跌幅与六个汇率复算结果不符（{_dates(bad)}）。")
     if actual:

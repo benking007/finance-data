@@ -177,10 +177,15 @@ def parse_backfill_codes(profile, values):
 
 def history_backfill_tree(profiles, inventory):
     def leaf(dataset_id):
-        item = {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id,
-                "needs_token": needs_tushare_profile(profiles[dataset_id])}
+        item = {"title": profiles[dataset_id]["title"], "dataset_id": dataset_id}
+        # Local calculations and public series without collector dependencies
+        # can run directly. Keep the credential guard for upstream directories.
+        if not needs_tushare_profile(profiles[dataset_id]) and not any(
+                request_dependencies(profiles[dataset_id]["request"])):
+            item["needs_token"] = False
         if profiles[dataset_id].get("manual_backfill_only"):
             request = profiles[dataset_id]["request"]
+            item["needs_token"] = needs_tushare_profile(profiles[dataset_id])
             item["tracker_range"] = {"after": request["backfill_after"], "codes": len(request["fixed_codes"])}
         param = backfill_code_param(profiles[dataset_id])
         item["code_list"] = {"param": param} if param else {"reason": backfill_code_list_reason(profiles[dataset_id])}

@@ -2,15 +2,17 @@
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, time, timedelta
+from itertools import groupby
+from zoneinfo import ZoneInfo
 
 from .catalog import load_profiles
 from .computed import (DXY_LOOKBACK_DAYS, DXY_PAIRS, EW_CODE_BATCH, EW_SNAPSHOT_DAYS, _float, _industry_on,
-                       _memberships)
+                       _memberships, usd_index_rows)
 from .dashboard_data import (GLOBAL_ASSET_CODES, GLOBAL_CODES, GOLD_CODE, INDEX_CODES, INDUSTRY_FIELDS,
                              REPO_CODE, USDCNH_CODE, months_before)
 from .dashboard_repair import MONTHLY_FIELDS
-from .dashboard_repair_checks import CURVE_DAY, EW_CODES, confirmed_release, monthly_coverage
+from .dashboard_repair_checks import CURVE_DAY, EW_CODES, confirmed_release, dollar_differences, monthly_coverage
 from .ingest import _check_cancelled
 from .storage import normalize_date
 
@@ -24,11 +26,13 @@ def _positive(value):
 
 
 class _Inspection:
-    def __init__(self, store, start, end, cancelled):
+    def __init__(self, store, start, end, cancelled, now, manual):
         self.store = store
         self.start = start
         self.end = end
         self.cancelled = cancelled
+        self.now = now
+        self.manual = manual
         self.days = [start + i * DAY for i in range((end - start).days + 1)]
         self.sessions = {}
         self.gaps = defaultdict(list)
@@ -51,6 +55,11 @@ class _Inspection:
 
     def warn(self, message, *days):
         self.notes[message].update(days)
+
+    def suggest(self, dataset, first, last, reason, code=""):
+        if self.manual is not None:
+            self.manual.append({"dataset_id": dataset, "start": first, "end": last,
+                                "reason": reason, "code": code})
 
     def results(self):
         profiles = load_profiles()
@@ -78,6 +87,7 @@ class _Inspection:
 
     def indices(self):
         stocks = []
+        domestic = []
         bond_days = set()
         for key, codes in (("index_daily", INDEX_CODES), ("index_global", GLOBAL_CODES)):
             prices = defaultdict(dict)
@@ -88,31 +98,40 @@ class _Inspection:
                 if asset == "bond":
                     for day in sorted(prices[code].keys() - valid):
                         self.gap(key, day, "中证全债收盘价无效", code)
-                    bond_days = valid
+                    bond_days = set(prices[code])
                     continue
                 exchange = "US" if asset in GLOBAL_CODES else "SZSE" if asset == "cyb" else "SSE"
                 stocks.append(valid & self.sessions[exchange])
+                if key == "index_daily":
+                    domestic.append(stocks[-1])
                 for day in sorted(self.sessions[exchange] - valid):
                     if exchange == "US" and day == self.end.isoformat() and day not in prices[code]:
                         self.warn(f"{code} 尚无收盘价，请核对美股收盘和发布时间", day)
                     else:
                         self.gap(key, day, "开市日缺有效收盘价", code)
         self.stock_days = set.intersection(*stocks)
-        unconfirmed = self.stock_days - bond_days
+        # Overseas closures must not mask a gap in the domestic index.
+        unconfirmed = set.intersection(*domestic) - bond_days
         if unconfirmed:
-            self.warn("五只股票指数均有收盘，中证全债未对齐，请核对债券交易日", *unconfirmed)
+            code = INDEX_CODES["bond"]
+            reason = f"境内股票指数均有收盘，中证全债 {code} 缺记录。请先核对债券交易日"
+            if self.manual is not None and not self.store.instrument_values("index_basic", filters={"ts_code": [code]}):
+                reason += "。当前 index_basic 不含该代码，按名录增量不会采集它"
+            self.warn(reason, *unconfirmed)
+            for day in sorted(unconfirmed, reverse=True):
+                self.suggest("index_daily", day, day, reason, code)
 
     def fx(self):
-        rates = {code: set() for code in (*FX_PAIRS, GOLD_CODE, USDCNH_CODE)}
+        rates = {code: {} for code in (*FX_PAIRS, GOLD_CODE, USDCNH_CODE)}
         lower = self.start.isoformat()
         for row in self.read("fx_daily", ("ts_code", "bid_close"), tuple(rates),
                              since=self.start - DXY_LOOKBACK_DAYS * DAY):
             code, day = row["ts_code"], row["_date"]
             if _positive(row["bid_close"]):
-                rates[code].add(day)
+                rates[code][day] = float(row["bid_close"])
             elif day >= lower:
                 self.gap("fx_daily", day, "买入收盘价无效", code)
-        for day in sorted(self.stock_days - rates[GOLD_CODE]):
+        for day in sorted(self.stock_days - rates[GOLD_CODE].keys()):
             label = "周五" if date.fromisoformat(day).weekday() == 4 else ""
             self.warn(f"五只股票指数均有收盘，黄金{label}缺同日报价，请核对 GMT 日期", day)
 
@@ -130,19 +149,105 @@ class _Inspection:
         for code in rates:
             if not any(day >= lower for day in rates[code]):
                 self.warn(f"{code} 在检测范围内无有效买入收盘价")
-        complete = set.intersection(*(rates[c] for c in FX_PAIRS))
-        previous = max((day for day in complete if day < lower), default=None)
+        expected = usd_index_rows(rates, first=lower, last=self.end.isoformat())
         actual = {r["_date"]: r for r in self.read("usd_index_daily", ("dxy", "dxy_pct_chg"))}
-        for day in sorted(d for d in complete if d >= lower):
+        for row in expected:
+            day = normalize_date(row["trade_date"])
             observed = actual.pop(day, {})
-            if not _positive(observed.get("dxy")):
-                self.gap("usd_index_daily", day, "六对汇率齐全，缺美元指数")
-            elif (previous and date.fromisoformat(day) - date.fromisoformat(previous) <= DXY_LOOKBACK_DAYS * DAY
-                  and _float(observed.get("dxy_pct_chg")) is None):
-                self.gap("usd_index_daily", day, "已有前一完整日，缺美元指数涨跌幅")
-            previous = day
+            for key in dollar_differences(row, observed):
+                label = "美元指数" if key == "dxy" else "美元指数涨跌幅"
+                if _float(observed.get(key)) is None:
+                    self.gap("usd_index_daily", day, f"六对汇率齐全，缺{label}")
+                else:
+                    self.gap("usd_index_daily", day, f"{label}与六对汇率复算结果不符")
         if actual:
             self.warn("已有美元指数，但六对汇率不齐，请核对来源", *actual)
+
+    def nyfed(self):
+        reported = defaultdict(set)
+        for row in self.read("nyfed_reference_rate", ("rate_code", "percent_rate")):
+            if _float(row["percent_rate"]) is not None:
+                reported[row["_date"]].add(row["rate_code"])
+            elif row["rate_code"] == "EFFR":
+                self.gap("nyfed_reference_rate", row["_date"], "有效联邦基金利率无效", "EFFR")
+        # A US stock session is not evidence of a Fed publication. OBFR and
+        # EFFR are published together, about an hour after the secured rates.
+        ny = self.now.astimezone(ZoneInfo("America/New_York")) if self.now else None
+        latest = max(reported, default=None)
+        if not reported and self.manual is not None:
+            self.warn("检测期内没有纽约联储参考利率。缺少同日对照，请核对 nyfed_reference_rate 的采集状态")
+        for day, rates in reported.items():
+            if "EFFR" in rates:
+                continue
+            # Before today's 08:00 ET SOFR release, an already stored SOFR
+            # observation normally came from an earlier publication day.
+            if (day == latest and "OBFR" not in rates and
+                    (not ny or ny.date().isoformat() <= day or time(8) <= ny.time() < time(9, 30))):
+                self.warn("纽约联储同日已有担保利率，EFFR 可能仍待发布", day)
+                continue
+            self.gap("nyfed_reference_rate", day, "纽约联储同一生效日已有其他利率，缺 EFFR", "EFFR")
+
+    def history(self):
+        """Suggest separate, bounded history jobs. Never add years of data to an approved recent repair."""
+        if self.manual is None:
+            return
+        profiles = load_profiles()
+        key = "sw_industry_rotation"
+        start = max(profiles[key]["history_start"], months_before(self.end.isoformat(), 36))
+        if start <= self.end.isoformat():
+            self.rotation_history(date.fromisoformat(start))
+        key = "imf_gold_reserves"
+        # The five-year comparison requires its base month too. End at the
+        # latest observed closed month, not an assumed IMF release date.
+        last = ((self.end + DAY).replace(day=1) - DAY).replace(day=1)
+        first = max(profiles[key]["history_start"], months_before(last.isoformat(), 72))
+        if first > last.isoformat():
+            return
+        from .dashboard_gold_reserves import build
+        fields = ("month", "country_code", "tonnes", "source", "sector")
+        rows = [r for r in self.read(key, fields, since=date.fromisoformat(first))
+                if _positive(r["tonnes"]) and r["_date"] <= last.isoformat()]
+        months = {r["_date"][:7] + "-01" for r in rows}
+        hist = build(rows).get("hist", {})
+        short = [code for code, points in hist.items()
+                 if points[0][0] + "-01" > months_before(points[-1][0] + "-01", 60)]
+        if short:
+            self.warn(f"央行黄金储备榜有 {len(short)} 个经济体的记录不足 5 年，请按各自披露月核对（{'、'.join(short)}）")
+        anchor = max(months, default=last.isoformat())
+        expected = [m for i in range(60, -1, -1) if (m := months_before(anchor, i)) >= first]
+        if missing := _longest_missing(expected, months):
+            end = (date.fromisoformat(months_before(missing[-1], -1)) - DAY).isoformat()
+            reason = (f"近 5 年含基月有 {len(set(expected) & months)}/{len(expected)} 个月有记录。"
+                      "仅核对整月空缺，各经济体披露时间不同，缺报不按零计。")
+            self.suggest(key, missing[0], end, reason)
+
+    def rotation_history(self, start):
+        key = "sw_industry_rotation"
+        sessions = self.store.calendar_sessions(start, self.end, exchange="SSE", dataset_id="trade_cal")
+        expected = sorted(d.isoformat() for d, opened in sessions.items() if opened)
+        valid = defaultdict(set)
+        turnover = defaultdict(set)
+        for row in self.read(key, ("ind_code", "ind_name", "amount_share", "turnover_rate"), since=start):
+            code, day = row["ind_code"], row["_date"]
+            if code and row["ind_name"] and _float(row["amount_share"]) is not None:
+                valid[day].add(code)
+                if _float(row["turnover_rate"]) is not None:
+                    turnover[day].add(code)
+        complete = {day for day, codes in valid.items() if len(codes) == 31}
+        # Do not bridge unknown weekdays in a partially initialized calendar.
+        days = (start + i * DAY for i in range((self.end - start).days + 1))
+        unknown = {day.isoformat() for day in days if day.weekday() < 5 and day not in sessions}
+        if unknown or not expected:
+            self.warn("近 3 年上交所交易日历覆盖不足，行业轮动仅核对已确认的开市日")
+        if missing := _longest_missing(sorted(set(expected) | unknown), complete | unknown):
+            reason = (f"近 3 年已确认的 {len(expected)} 个开市日中，{len(set(expected) & complete)} 天"
+                      "有 31 个行业的成交额占比。请先核对成分、行情、复权因子和每日指标。")
+            self.suggest(key, missing[0], missing[-1], reason)
+        if complete:
+            counts = Counter(code for day in complete for code in turnover[day])
+            short = sum(counts[code] < 244 for code in valid[max(complete)])
+            if short:
+                self.warn(f"申万行业轮动有 {short} 个行业的换手率有效样本不足 244 天，无法计算相应分位")
 
     def curves(self):
         treasury = defaultdict(set)
@@ -288,6 +393,12 @@ class _Inspection:
                     self.gap(key, month, f"缺 {label}")
 
 
+def _longest_missing(expected, observed):
+    """Offer one contiguous missing interval at a time, without refetching good months/days."""
+    return max((list(days) for present, days in groupby(expected, key=observed.__contains__) if not present),
+               key=len, default=[])
+
+
 def _industry_valid(row, size):
     if not row or _float(row["n_constituents"]) != size:
         return False
@@ -304,16 +415,19 @@ def _industry_valid(row, size):
 
 _STEPS = (("交易日历", _Inspection.calendars), ("组合指数日线", _Inspection.indices),
           ("黄金、外汇和美元指数", _Inspection.fx), ("收益率曲线和回购定盘", _Inspection.curves),
+          ("纽约联储有效联邦基金利率", _Inspection.nyfed),
           ("原油、比特币、每日指标和行业资金流", _Inspection.market), ("指数等权 PE", _Inspection.index_pe),
-          ("申万行业估值", _Inspection.industries), ("月度宏观数据", _Inspection.monthly))
+          ("申万行业估值", _Inspection.industries), ("月度宏观数据", _Inspection.monthly),
+          ("行业轮动与央行黄金储备历史", _Inspection.history))
 RECENT_CHECKS = len(_STEPS)
 
 
-def inspect_recent(store, *, start: date, end: date, cancelled, progress) -> tuple[list[dict], list[str]]:
+def inspect_recent(store, *, start: date, end: date, cancelled, progress, now=None,
+                   manual=None) -> tuple[list[dict], list[str]]:
     """Detect closed-period omissions without querying external providers or changing business data."""
     if start > end:
         raise ValueError("检测开始日期不能晚于结束日期")
-    scan = _Inspection(store, start, end, cancelled)
+    scan = _Inspection(store, start, end, cancelled, now, manual)
     for i, (label, check) in enumerate(_STEPS):
         _check_cancelled(cancelled)
         progress(i, RECENT_CHECKS, label)

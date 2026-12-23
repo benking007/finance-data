@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from uuid import uuid4
 
+from .catalog import needs_tushare
 from .computed import DXY_PAIRS
 from .coverage import CODE_COMPLETE_TABLES, STAGGERED_TABLES, CoverageWindow, staggered
 from .dashboard_data import GLOBAL_CODES, INDEX_CODES
@@ -17,14 +18,15 @@ OPERATION = "latest_dashboard_check"
 BY_CODE = {"index_daily": tuple(INDEX_CODES.values()), "index_global": tuple(GLOBAL_CODES.values()),
            "fx_daily": FX_CODES}
 ORDER = ("trade_cal", "us_tradecal", "index_daily", "index_global", "fx_daily", "yc_cb", "cn_credit_curve",
-         *MONTHLY_FIELDS, "cn_repo_fixing", "global_asset_daily", "moneyflow_ind_dc",
+         *MONTHLY_FIELDS, "cn_repo_fixing", "nyfed_reference_rate", "global_asset_daily", "moneyflow_ind_dc",
          "daily_basic", "usd_index_daily", "index_ew_pe", "industry_peer_valuation")
 DXY_CODES = {code for _, code, _ in DXY_PAIRS}
 
 
 def initial(fix=False):
     return {"mode": "fix" if fix else "check", "check_id": None, "can_fix": False, "total": 0,
-            "completed": 0, "current": "等待任务开始", "progress": 0, "gaps": [], "issues": [], "freshness": None}
+            "completed": 0, "current": "等待任务开始", "progress": 0, "gaps": [], "issues": [], "manual": [],
+            "freshness": None}
 
 
 def view(job):
@@ -167,7 +169,9 @@ def _steps(store, gaps, end):
         if key in BY_CODE and code not in BY_CODE[key]:
             raise ValueError("缺口没有可用的标的代码")
         day = date.fromisoformat(stamp + "-01" if key in MONTHLY_FIELDS else stamp)
-        grouped[key, day].add(code)
+        # The NY Fed endpoint only accepts a date range. EFFR is the finding,
+        # not an upstream filter. Query exactly the affected effective date.
+        grouped[key, day].add("" if key == "nyfed_reference_rate" else code)
         if key == "daily_basic":
             grouped["index_ew_pe", day].add("")
             grouped["industry_peer_valuation", day].add("")
@@ -204,7 +208,10 @@ def execute(store, profiles, job, *, approved, collect, update, cancelled, fresh
         def progress(completed, total, current):
             pct = int(offset + weight * 0.8 * completed / max(1, total))
             publish(current=f"{label} · {current}", completed=completed, total=total + 2, progress=pct)
-        gaps, warnings = inspect_recent(store, start=start, end=end, cancelled=cancelled, progress=progress)
+        manual = []
+        gaps, warnings = inspect_recent(store, start=start, end=end, cancelled=cancelled, progress=progress,
+                                        manual=manual, now=now)
+        data["manual"] = manual
         _check_cancelled(cancelled)
         completed = max(0, data["total"] - 2)
         publish(current=f"{label} · 已初始化的其他日频表", completed=completed)
@@ -263,6 +270,7 @@ def execute(store, profiles, job, *, approved, collect, update, cancelled, fresh
     _check_cancelled(cancelled)
     problems = len(gaps)
     publish(current="复检完成" if fixing else "检测完成", progress=100, completed=data["total"], gaps=gaps,
+            needs_token=any(needs_tushare(profiles[key]) for key in targets(gaps)),
             issues=failed + warnings, check_id=job["id"], can_fix=bool(gaps), freshness=report)
     if fixing:
         msg = f"复检仍有 {problems} 处缺口。" if problems else "复检未发现可修复的近期缺口。"

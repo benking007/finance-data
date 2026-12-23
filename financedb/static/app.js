@@ -1105,7 +1105,7 @@ async function loadHistoryTableCoverage(state = app.ops) {
   }
 }
 
-function appendHistoryLevel(entries, root = false) {
+function appendHistoryLevel(entries, root = false, prefill = "") {
   const branches = entries.some((entry) => entry.children);
   const tables = entries.some((entry) => entry.dataset_id);
   const title = root ? "数据分类" : branches && tables ? "子分类或数据表" : branches ? "子分类" : "数据表";
@@ -1147,11 +1147,17 @@ function appendHistoryLevel(entries, root = false) {
     }
     if (selected?.children?.length) {
       const whole = {title: `整组回刷（${number.format(selected.children.length)} 张表）`, group: selected.group};
-      appendHistoryLevel(selected.group ? [whole, ...selected.children] : selected.children);
+      appendHistoryLevel(selected.group ? [whole, ...selected.children] : selected.children, false, prefill);
+      if (prefill) return;
     }
     updateHistoryBackfillControls();
     void loadHistoryTableCoverage();
   });
+  if (prefill) {
+    select.value = String(entries.findIndex(entry => findHistoryTable([entry], prefill)));
+    select.dispatchEvent(new Event("change"));
+    prefill = "";
+  }
 }
 
 async function loadHistoryDatasets() {
@@ -1410,6 +1416,23 @@ function renderDashboardTask(prefix, job) {
   log.onclick = () => showOpsLog({run_id: job.id});
 }
 
+function prefillHistoryBackfill(item, checkId) {
+  const table = findHistoryTable(app.historyTree, item.dataset_id);
+  if (!checkId || app.ops?.dashboard_check?.check_id !== checkId || app.targetSubmitting) return;
+  if (!table || (item.code && !table.code_list?.param)) {
+    feedback("dashboard-check-feedback", "请先确认单表历史回刷目录已加载且支持所选范围。", true);
+    return;
+  }
+  element("history-backfill-path").replaceChildren();
+  appendHistoryLevel(app.historyTree, true, item.dataset_id);
+  element("history-backfill-start").value = item.start;
+  element("history-backfill-end").value = item.end;
+  element("history-backfill-codes").value = item.code || "";
+  updateHistoryBackfillControls();
+  feedback("history-backfill-feedback", "已预填检测建议。请核对范围后再启动，回刷完成后重新检测。");
+  element("history-backfill-heading").scrollIntoView({block: "start"});
+}
+
 let dashboardGapSignature = "";
 
 function renderDashboardCheck(state) {
@@ -1425,10 +1448,12 @@ function renderDashboardCheck(state) {
   start.textContent = job.status === "idle" ? "检测近期缺失" : "重新检测";
   element("dashboard-check-blocked").textContent = blocked;
 
-  const gaps = ["complete", "partial"].includes(job.status) ? job.gaps || [] : [];
+  const finished = ["complete", "partial"].includes(job.status);
+  const gaps = finished ? job.gaps || [] : [];
+  const manual = finished ? job.manual || [] : [];
   const table = element("dashboard-check-gaps");
   table.hidden = !gaps.length;
-  const signature = JSON.stringify(gaps);
+  const signature = JSON.stringify([job.check_id, gaps, manual]);
   if (signature !== dashboardGapSignature) {
     dashboardGapSignature = signature;
     if (gaps.length) {
@@ -1436,14 +1461,23 @@ function renderDashboardCheck(state) {
         gaps.map(gap => [gap.title || gap.dataset_id, gap.date,
           gap.code || (gap.date.length === 7 ? "当月" : "见缺失原因"), gap.reason]), "");
     } else table.replaceChildren();
+    element("dashboard-manual").hidden = !manual.length;
+    asTable(element("dashboard-manual-rows"), ["数据表或代码", "建议日期", "核对说明", "操作"],
+      manual.map(item => {
+        const pick = node("button", "预填单表回刷", "button");
+        pick.type = "button";
+        pick.onclick = () => prefillHistoryBackfill(item, job.check_id);
+        const range = item.start === item.end ? item.start : `${item.start} 至 ${item.end}`;
+        return [[item.dataset_id, item.code].filter(Boolean).join(" · "), range, item.reason, pick];
+      }), "");
   }
   if (gaps.length || job.status === "complete") {
     pill("dashboard-check-state", `确认缺失 ${number.format(gaps.length)} 处`,
-      gaps.length || job.issues?.length ? "warning" : "ok");
+      gaps.length || manual.length || job.issues?.length ? "warning" : "ok");
   }
   const fix = element("dashboard-check-fix");
   const unavailable = !gaps.length || blocked ? "" : !job.can_fix || !job.check_id
-    ? "请重新检测后再修复。" : collectionUnavailableReason(state);
+    ? "请重新检测后再修复。" : collectionUnavailableReason(state, job.needs_token !== false);
   fix.hidden = !gaps.length;
   fix.disabled = fix.hidden || Boolean(blocked || unavailable) || app.targetSubmitting;
   element("dashboard-check-fix-blocked").textContent = unavailable;
