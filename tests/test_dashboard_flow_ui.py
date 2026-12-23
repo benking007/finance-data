@@ -119,7 +119,8 @@ const update=async (live,market)=>{
   assert.match(html(),/494 \/ 495/);
   assert.match(html(),/2026-12-16 名单.*&lt;行业&gt;.*BK0001.DC.*未进入本轮快照/);
   assert.match(html(),/采集成功 2026-12-18 14:45:35/);
-  assert.match(html(),/14:51:00.*东财 HTTP 502/);
+  assert.match(html(),/未更新.*14:51:00/);
+  assert.doesNotMatch(html(),/HTTP|502/);
   assert.doesNotMatch(html(),/<行业>|fund-ring/);
 
   await update({placeholder:true,reason:'行业榜未授权'}, {...market,check:{state:'matched'}});
@@ -143,7 +144,8 @@ const update=async (live,market)=>{
   assert.doesNotMatch(card(),/<日表>/);
   await update(data,{...market,stale:true,lastFailure:failed});
   assert.match(card(),/历史快照/);
-  assert.match(card(),/东财 HTTP 502/);
+  assert.match(card(),/未更新.*14:51:00/);
+  assert.doesNotMatch(card(),/HTTP|502/);
   assert.doesNotMatch(card(),/收盘快照|盘后核对/);
   assert.match(html(),/fund-ring/);
   await update(data,noMarket.market);

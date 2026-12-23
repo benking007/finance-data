@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
+from time import sleep
 
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
@@ -17,7 +18,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import ops_log
 from .ingest import SHANGHAI
 from .realtime import RESTRICTED_REALTIME, _number, _utc_stamp, _version, read_realtime, write_realtime
-from .realtime_precious import EASTMONEY_UT, _failure
+from .realtime_flow_poll import flow_failure
+from .realtime_precious import EASTMONEY_UT
 from .realtime_query import STALE_SECONDS
 
 
@@ -28,6 +30,7 @@ CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
 PAGE_SIZE = 100
 MAX_PAGES = 10
 TIMEOUT = 5.0
+PAGE_PAUSE = 0.4
 # f12 code, f14 name, f2 index level, f3 change %, f62 main-force net inflow (yuan),
 # f184 main-force net share %, f124 quote time (Unix seconds).
 FIELDS = "f12,f14,f2,f3,f62,f184,f124"
@@ -39,11 +42,11 @@ def sector_flow_enabled():
 
 
 def sector_flow_open(now):
-    """A-share continuous trading plus a few minutes for the closing prints, weekdays, Beijing time.
-    Holidays are not excluded; Eastmoney then repeats the last session and the rows turn stale."""
+    """The worker also checks the local trading calendar when available."""
     local = now.astimezone(SHANGHAI)
     minutes = local.hour * 60 + local.minute
-    return local.weekday() < 5 and 9 * 60 + 25 <= minutes <= 15 * 60 + 5
+    return local.weekday() < 5 and (9 * 60 + 25 <= minutes <= 11 * 60 + 35
+                                    or 13 * 60 <= minutes <= 15 * 60 + 5)
 
 
 def snapshot_is_fresh(earliest, latest, now, calendar):
@@ -138,6 +141,8 @@ def update_sector_flow(store, *, transport=None, now=None):
                           headers={"User-Agent": "Mozilla/5.0 financedb",
                                    "Referer": "https://data.eastmoney.com/"}) as client:
             for page in range(1, MAX_PAGES + 1):
+                if page > 1:
+                    sleep(PAGE_PAUSE)
                 # Net inflow can move a board across a page boundary between requests.
                 # Page by code instead and rank the complete snapshot locally by f62.
                 response = client.get(CLIST_URL, timeout=TIMEOUT, params={
@@ -156,15 +161,14 @@ def update_sector_flow(store, *, transport=None, now=None):
                 if not page_rows or len(rows) == total:
                     break
     except (httpx.HTTPError, OSError, ValueError) as exc:
-        error = _failure(exc)
-        LOGGER.warning("Sector flow realtime source failed: %s", error, extra={"ops_log": False})
-        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        failure = flow_failure(exc, now)
+        LOGGER.warning("Sector flow realtime source failed: %s", failure["message"], extra={"ops_log": False})
         host, path = ops_log.upstream(CLIST_URL)
         ops_log.emit("realtime.source_failed", "WARN", kind="realtime", dataset_id=DATASET_ID, source="东方财富",
-                     upstream_host=host, upstream_path=path, http_status=status,
-                     phase="fetch", message=f"盘中板块资金流请求失败：{error}",
+                     upstream_host=host, upstream_path=path, http_status=failure.get("http_status"),
+                     phase="fetch", message=f"盘中板块资金流请求失败：{failure['message']}",
                      detail={"page": page, "received": len(rows), "total": total}, **ops_log.error_fields(exc))
-        return report | {"message": f"东方财富 {error}"}
+        return report | failure
     # Publish only a complete, fresh list so all ranks describe the same batch.
     if len(rows) != total:
         return report | {"message": f"只取到 {len(rows)}/{total} 个板块，本轮不写"}

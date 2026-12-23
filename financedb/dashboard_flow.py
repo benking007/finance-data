@@ -57,7 +57,7 @@ def _local_stamp(value):
 def _failure_note(body):
     failure = body.get("last_failure")
     if isinstance(failure, dict) and (at := _local_stamp(failure.get("at"))) and failure.get("reason"):
-        return {"lastFailure": {"at": at, "reason": failure["reason"]}}
+        return {"lastFailure": {"at": at}}
     return {}
 
 
@@ -136,10 +136,10 @@ def live_sector(client, codes, batch_size, *, now, calendar, names=None):
             if exc.status == 503 and exc.code == "realtime_unavailable":
                 continue
             reason = ("看板账号未授权 rt_sector_flow" if exc.status == 403 else
-                      "行业资金服务繁忙" if exc.code == "query_busy" else f"行业资金读取失败（HTTP {exc.status}）")
+                      "行业资金服务繁忙" if exc.code == "query_busy" else "行业资金暂未更新")
             return {"placeholder": True, "reason": reason}
-        except httpx.HTTPError as exc:
-            return {"placeholder": True, "reason": f"读取失败：{type(exc).__name__}"}
+        except httpx.HTTPError:
+            return {"placeholder": True, "reason": "行业资金暂未更新"}
         diagnostics.update(_failure_note(body))
         rows.extend(row for row in body.get("rows", []) if row.get("ts_code") in batch and row.get("collected_at"))
     stamp = max((r["collected_at"] for r in rows), default=None)

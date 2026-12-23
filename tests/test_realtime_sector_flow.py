@@ -44,6 +44,9 @@ class ParseTest(unittest.TestCase):
 
     def test_session_and_switch(self):
         self.assertTrue(sector_flow_open(datetime(2026, 12, 8, 1, 30, tzinfo=timezone.utc)))
+        for hour, minute, expected in ((11, 35, True), (11, 36, False), (12, 59, False),
+                                       (13, 0, True), (15, 5, True), (15, 6, False)):
+            self.assertEqual(sector_flow_open(datetime(2026, 12, 8, hour, minute, tzinfo=SHANGHAI)), expected)
         self.assertFalse(sector_flow_open(datetime(2026, 12, 8, 7, 30, tzinfo=timezone.utc)))
         self.assertFalse(sector_flow_open(datetime(2026, 12, 12, 2, 0, tzinfo=timezone.utc)))
         with patch.dict(os.environ, {"FINANCEDB_SECTOR_FLOW_REALTIME": "1"}):
@@ -111,7 +114,10 @@ class UpdateTest(unittest.TestCase):
             items.sort(key=lambda item: item[request.url.params["fid"]], reverse=True)
             return httpx.Response(200, json=clist(items[(page-1)*100:page*100], total=len(items)))
 
-        report, rows = self.run_update(moving)
+        with patch("financedb.realtime_sector_flow.sleep") as pause:
+            report, rows = self.run_update(moving)
+        self.assertEqual(pause.call_count, 4)
+        pause.assert_called_with(0.4)
         self.assertEqual((report["status"], report["rows"]), ("complete", 415))
         self.assertEqual(pages, [1, 2, 3, 4, 5])
         self.assertEqual(rows["BK1201.DC"]["flow_rank"], 1)

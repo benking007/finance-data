@@ -24,8 +24,12 @@
   const yuan = x => amount(x).replace(/([亿万])$/, '$1元');
   const magnitude = x => yuan(Math.abs(x)).replace(/^\+/, '');
 
+  function publicReason(text) {
+    return /HTTP\s*\d{3}|读取失败[:：]/i.test(text || '') ? '数据暂未更新' : text;
+  }
+
   function failureText(failure) {
-    return failure?.reason ? [failure.at, '采集失败', failure.reason].filter(Boolean).join(' · ') : '';
+    return failure?.at ? '最近一次未更新 · ' + failure.at : '';
   }
 
   function marketCheck(check) {
@@ -45,7 +49,7 @@
     if (!(realtime ? liveMarket : daily) && !errors.has(part)) return '';
     const failure = failureText(m?.lastFailure);
     if (!m?.asOf || !valid(m.net)) {
-      const message = ['沪深主力净额暂缺', failure || m?.reason].filter(Boolean);
+      const message = ['沪深主力净额暂缺', failure || publicReason(m?.reason)].filter(Boolean);
       return `<div class="card fund-market-empty">${esc([...new Set(message)].join(' · '))}</div>`;
     }
     const stale = errors.has(part) || m.stale || (realtime && !['live','lunch','close'].includes(m.state));
@@ -133,7 +137,7 @@
     if (!d || d.placeholder || !d.total) {
       const waiting = !(realtime ? live : daily) && !errors.has(realtime ? 'live' : 'daily');
       const reason = d?.reason || (!realtime && daily?.reason) || (waiting ? '正在读取行业榜…' : '行业榜暂缺');
-      box.innerHTML = market + notice + pending(reason) +
+      box.innerHTML = market + notice + pending(publicReason(reason)) +
         (realtime && daily?.latest ? `<button type="button" data-open-close class="refresh-btn">查看 ${esc(daily.latest.asOf)} 盘后榜</button>` : '');
       return;
     }
@@ -148,7 +152,7 @@
     box.innerHTML = market + `<div class="fund-meta"><strong>东财 · ${d.total} 个行业板块</strong>
         <span>${realtime ? (stale ? '历史快照' : states[d.state]) + ' · ' : ''}${date}</span>
         ${realtime && d.collectedAt && !d.timeIsCollection ? `<span>上次采集成功 ${esc(d.collectedAt)}</span>` : ''}
-        <span>${realtime ? '每 60 秒检查 · 约 2 分钟采集一次' : period === 'month' ? '累计 ' + d.days + ' 个交易日' : '日线'}</span></div>
+        <span>${realtime ? '每 60 秒检查 · 正常采集间隔约 3 分钟' : period === 'month' ? '累计 ' + d.days + ' 个交易日' : '日线'}</span></div>
       ${notice}
       <div class="fund-columns">${ranking(d.outflow,'out',peak)}
         <div class="fund-center">${center}

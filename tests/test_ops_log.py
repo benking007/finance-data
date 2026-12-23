@@ -214,6 +214,24 @@ class OpsLogStoreTest(unittest.TestCase):
         self.assertEqual(self.log.get(event_id)["detail"], {"rows": 1})
         self.assertIsNone(self.log.get("missing"))
 
+    def test_dashboard_view_keeps_target_scope_and_follows_new_events(self):
+        self.log.emit("job.started", target_id="t1", lane="dashboard_check")
+        self.log.emit("partition.failed", target_id="t1", dataset_id="index_daily")
+        self.log.emit("job.started", target_id="t1", dataset_id="income")
+        self.log.emit("partition.failed", target_id="t2", dataset_id="index_daily")
+        self.log.flush()
+        filters = {"kind": "dashboard", "target_id": "t1"}
+        page = self.log.query(filters)
+        self.assertEqual(len(page["events"]), 2)
+        self.log.emit("realtime.flow_attempt", "WARN", target_id="t1", dataset_id="rt_sector_flow",
+                      http_status=502, detail={"delay_seconds": 300})
+        self.log.flush()
+        tail = self.log.query(filters, after_seq=page["latest_seq"])
+        self.assertEqual([e["http_status"] for e in tail["events"]], [502])
+        exported = list(self.log.export(dict(filters, dataset_id="rt_sector_flow"), "jsonl"))
+        self.assertEqual(len(exported), 1)
+        self.assertIn("delay_seconds", exported[0])
+
     def test_context_follows_thread_pool_submissions(self):
         ops_log.install(self.log)
         self.addCleanup(ops_log.uninstall, self.log)

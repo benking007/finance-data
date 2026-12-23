@@ -56,6 +56,17 @@ INTEGER_COLUMNS = {"http_status", "attempt", "retries", "retry_wait_ms", "retrya
 CONTEXT_FIELDS = ("run_id", "trigger", "lane", "mode", "dataset_id", "category", "partition_id", "source")
 FILTER_FIELDS = ("kind", "event", "run_id", "dataset_id", "category", "status", "error_code", "source",
                  "upstream_host", "target_id")
+# A virtual view over existing events. Keep the original kinds for alerts, exports and detail.
+DASHBOARD_INPUTS = tuple("""
+    rt_market_flow rt_sector_flow rt_global_idx rt_global_quote rt_idx_k rt_precious
+    moneyflow_ind_dc moneyflow_mkt_dc sw_industry_rotation etf_share_size etf_tracker_curve
+    fund_adj fund_daily index_daily index_basic index_dailybasic index_ew_pe index_global
+    industry_peer_valuation a_turnover_concentration trade_cal global_asset_daily
+    sina_flash_news sge_daily fx_daily usd_index_daily nyfed_reference_rate yc_cb us_trycr us_tycr
+    cn_cpi cn_credit_curve cn_m cn_pmi cn_ppi cn_repo_fixing cn_retail cftc_comex_gold cftc_futures_cot
+    issuer_bullion_holding gold_reserves imf_gold_reserves bls_release_calendar bls_u6
+    eco_cal fed_official_speeches fred_us_macro us_event_calendar
+""".split())
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS ops_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -545,6 +556,12 @@ class OpsLog:
         for name in FILTER_FIELDS:
             value = filters.get(name)
             if value in (None, "", []):
+                continue
+            if name == "kind" and value == "dashboard":
+                marks = ",".join("?" for _ in DASHBOARD_INPUTS)
+                clauses.append(f"(dataset_id IN ({marks}) OR lane IN ('dashboard_repair', 'dashboard_check') "
+                               "OR kind IN ('dashboard', 'realtime'))")
+                args.extend(DASHBOARD_INPUTS)
                 continue
             values = value if isinstance(value, (list, tuple)) else [value]
             clauses.append(f"{name} IN ({', '.join('?' for _ in values)})")
