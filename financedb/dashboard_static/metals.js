@@ -238,6 +238,7 @@ window.metalsPage = (() => {
         ${rate ? `<div class="pm-between pm-spot"><span>USD/CNH ${fmt(rate,4)}</span><span>${valid(localPrice) && valid(ref) ? '价差 '+signed(localPrice-ref,dp,' '+unit) : ''}</span></div>` : ''}
         <div class="pm-between pm-spot"><span>${products[spot][0]} 现货 ${fmt(last(spot)[1],dp)}</span><span>${last(spot)[0] || '暂无日线'}</span></div>
         ${!d && cd ? `<small>折算日 ${cd}</small>` : ''}
+        ${d && cd > d ? `<small class="pm-caution">外盘折算已到 ${cd}，价差仍按 ${d} 共同收盘计算。</small>` : ''}
       </div>`;
     }).join('');
     return `<button class="pm-ratio" type="button"><span class="pm-between"><strong>金银比</strong><small>${day || '缺少共同日'}</small></span>
@@ -249,10 +250,11 @@ window.metalsPage = (() => {
   function delta(d) {
     const [day, value] = d.points.at(-1) || [], prev = d.points.at(-2);
     if (!prev) return '';
+    if (d.id === 'dxy') return valid(d.chg) ? '较 ' + esc(d.prevDate) + '  ' + signed(d.chg) : '';
     const diff = value - prev[1];
     const move = d.unit === '%' && d.frequency === 'day' ? signed(diff*100, 0, ' bp')
       : d.unit === '%' ? signed(diff, d.digits, ' 个百分点')
-      : ['dxy','usdcnh','oil'].includes(d.id) ? signed(change(value, prev[1])) : signed(diff, d.digits, ' '+esc(d.unit));
+      : ['usdcnh','oil'].includes(d.id) ? signed(change(value, prev[1])) : signed(diff, d.digits, ' '+esc(d.unit));
     const stamp = d.frequency === 'month' ? prev[0].slice(0,7) : day.slice(0,4) === prev[0].slice(0,4) ? prev[0].slice(5) : prev[0];
     return `较 ${stamp}  ${move}`;
   }
@@ -269,7 +271,7 @@ window.metalsPage = (() => {
       <div class="pm-between"><h4>${esc(d.name)}</h4><small>${day ? monthly ? day.slice(0,7) : day : '暂缺'}</small></div>
       ${day ? `<div class="pm-between pm-observation"><span><strong>${fmt(v,d.digits)}<small> ${esc(d.unit)}</small></strong>
         <small>${delta(d)}</small></span>${spark(rows, color)}</div>` : `<p class="pm-muted">${esc(d.reason)}</p>`}
-      <p>${esc(d.note)}</p>
+      <p>${esc(d.timingNote || d.note)}</p>
       <div class="pm-between pm-factor-foot"><span>${links ? `联动 ${links}` : esc(d.source)}</span>
         ${d.points.length > 1 ? `<button type="button" class="pm-link" data-detail="${esc(d.id)}" aria-expanded="${active}">${active ? '收起' : '查看走势'} ${active ? '−' : '+'}</button>` : ''}</div>
       ${active ? `<div class="pm-detail"><small>${esc(d.source)} · ${esc(d.unit)} · ${d.points.length} 期</small><div class="pm-chart"></div>

@@ -183,6 +183,18 @@
       <div style="width:${x || 0}%"></div><span>${pct(x,1)}</span></div></td>`;
   }
 
+  function rankNotice(items) {
+    const groups = [];
+    for (const [field, label] of [['amount_share', '成交占比'], ['turnover_rate', '等权换手']]) {
+      const short = items.map(row => row[field+'_n']).filter(n => valid(n) && n < 244);
+      if (!short.length) continue;
+      const lo = Math.min(...short), hi = Math.max(...short);
+      const days = lo === hi ? lo : lo + '–' + hi;
+      groups.push(`${label}有 ${short.length} 个行业仅 ${days} 日，还差 ${244-hi}${lo === hi ? '' : '–'+(244-lo)} 日`);
+    }
+    return groups.length ? note('历史分位至少需要 244 个有效交易日。' + groups.join('。') + '。') : '';
+  }
+
   function rotation(crowd) {
     const box = $('fund-'+panel), data = daily?.rotation;
     $('flow-date').textContent = data?.asOf ? '行业数据 · '+data.asOf : '等待行业数据';
@@ -225,7 +237,7 @@
     box.innerHTML = `<div class="fund-heading"><h2>申万一级 · ${crowd?'交易拥挤度与市场宽度':'行业轮动'}</h2>
         <span>${esc(data.asOf)} · ${items.length} 个行业 · 成交股归类覆盖 ${pct(data.coverage,1)}</span></div>
       ${data.notice?note(data.notice):''}
-      ${crowd && validRanks.length<items.length ? note('历史分位至少需要 244 个有效交易日。样本不足的行业保留当日指标。') : ''}
+      ${crowd ? rankNotice(items) : ''}
       <div class="fund-stats card">${metrics}</div>
       <div class="fund-heading"><div class="fund-period" role="group" aria-label="排序方式">${buttons}</div>
         <span><button type="button" class="fund-jump" data-heat>查看热力图 →</button> 近 ${dates.length} 期 · ${crowd?'站上 MA20 的股票占比，红色高于 50%':'活跃股占比差，红色为正、绿色为负'}</span></div>

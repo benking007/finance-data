@@ -195,6 +195,22 @@ class FundsUiTest(unittest.TestCase):
     def test_stale_switching_cancellation_and_escaping(self):
         self.run_script(FIXTURE)
 
+    def test_history_hint_is_separate_for_turnover_and_traded_amount(self):
+        self.run_script(r"""
+(async()=>{
+  activate(true);
+  const item={code:'A',name:'甲',amount_share_n:244,turnover_rate_n:12,breadth:[],heat:[]};
+  latest('daily').ok({rotation:{asOf:'2026-12-22',items:[item],dates:[]}});
+  latest('market').ok(noMarket);
+  latest('live').ok({live:data});
+  await tick();
+  click({fund:'crowd'});
+  assert.match(el('fund-crowd').innerHTML,/等权换手有 1 个行业仅 12 日，还差 232 日/);
+  assert.doesNotMatch(el('fund-crowd').innerHTML,/成交占比有 1 个/);
+  activate(false);
+})().catch(e=>{console.error(e);process.exitCode=1});
+""")
+
     def test_industry_periods(self):
         html = SCRIPT.with_name("index.html").read_text(encoding="utf-8")
         section = html.partition('id="fund-main"')[2].partition("</section>")[0]

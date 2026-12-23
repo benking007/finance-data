@@ -16,6 +16,7 @@ except ImportError:
     sync_playwright = None
 
 
+CHROME_AVAILABLE = shutil.which("google-chrome") or Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").is_file()
 SCRIPT = Path(__file__).resolve().parents[1] / "financedb" / "dashboard_static" / "quotes.js"
 ORIGIN = "https://dashboard.example.test"
 KEY = "local-only-quote-test"
@@ -232,7 +233,7 @@ def dashboard():
     return TestClient(app, base_url=ORIGIN)
 
 
-@unittest.skipUnless(sync_playwright and shutil.which("google-chrome"), "optional Playwright + Chrome not installed")
+@unittest.skipUnless(sync_playwright and CHROME_AVAILABLE, "optional Playwright + Chrome not installed")
 class QuoteBrowserTest(unittest.TestCase):
     def test_dashboard_prices_spark_tooltip_flashes_and_disconnect(self):
         client = self.enterContext(dashboard())
@@ -269,6 +270,11 @@ class QuoteBrowserTest(unittest.TestCase):
                 if url.path == "/api/assets":
                     route.fulfill(json=payload)
                     return
+                if url.path == "/api/assets/news":
+                    route.fulfill(json={"status": "ok", "sourceLatest": "2026-12-14 10:20:00",
+                                        "checkedAt": "2026-12-14T02:21:00Z",
+                                        "assets": {"gold": {"items": [{"time": "12-14 10:19", "title": "黄金测试快讯"}]}}})
+                    return
                 if url.path not in ("/", "/api/macro") and not url.path.startswith("/assets/"):
                     errors.append(url.path)
                     route.abort()
@@ -294,6 +300,10 @@ class QuoteBrowserTest(unittest.TestCase):
         page.goto(ORIGIN)
         page.wait_for_function("document.querySelector('#live-ts')?.textContent.startsWith('2 项')")
         self.assertNotEqual(page.title(), "leaked")
+        page.get_by_text("黄金测试快讯", exact=False).first.wait_for()
+        meta = page.inner_text("#news-meta-gold")
+        for stamp in ("本栏最新 12-14 10:19", "最新焦点 12-14 10:20", "上次成功检查 12-14 10:21"):
+            self.assertIn(stamp, meta)
         self.assertEqual(page.inner_text("#asset-gold .asset-price"), "123.00")
         self.assertIn("日线", page.inner_text("#asset-btc .asset-date"))
         self.assertEqual(page.inner_text(".adetail-chg"), "-9.09%")

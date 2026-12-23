@@ -128,12 +128,48 @@ class NewsTest(unittest.TestCase):
 
         self.fetch.side_effect = blocking_read
         with ThreadPoolExecutor(5) as pool:
-            pending = [pool.submit(self.read) for _ in range(5)]
+            pending = [pool.submit(self.read, "assets" if i % 2 else "metals") for i in range(5)]
             self.assertTrue(entered.wait(2))
             finish.set()
-            for f in pending:
-                self.assertEqual(f.result()["news"][0]["title"], "金价走高")
+            for i, f in enumerate(pending):
+                rows = f.result()["assets"]["gold"]["items"] if i % 2 else f.result()["news"]
+                self.assertEqual(rows[0]["title"], "金价走高")
         self.fetch.assert_called_once()
+
+    def test_asset_and_metal_views_share_revisions_grants_and_retry_cache(self):
+        archive = item(9, "10:00:00", "黄金旧标题")
+        self.cache.replace_rows("news", [(DAY, "9", archive)], since=DAY, keep_from=DAY)
+        self.fetch.return_value = page(
+            self.now, item(1, "11:59:55", "与资产无关"), item(2, "11:58:32", "黄金期货反弹", link="https://sina.cn.invalid"),
+            item(3, "11:58:20", "黄金期货 反弹"), item(4, "11:42:00", "资金价格变动"),
+            item(5, "11:40:00", "黄金周出游"), item(6, "11:35:00", "美股午盘") | {"content": "private"},
+            item(7, "11:34:00", "btc上涨"), item(9, "10:00:00", "原油新标题"),
+            {"news_id": "10", "pub_time": "2026-12-09 09:40:00", "pub_date": "2026-12-09", "title": "黄金七天前"})
+        data = self.read("assets")
+        self.assertEqual(data["sourceLatest"], DAY + " 11:59:55")
+        self.assertEqual(data["checkedAt"], self.read()["checkedAt"])
+        assets = data["assets"]
+        self.assertEqual(assets["gold"]["items"], [{"title": "黄金期货反弹", "time": "12-16 11:58", "url": None}])
+        self.assertEqual(assets["nasdaq"]["items"], assets["spx"]["items"])
+        self.assertEqual(assets["oil"]["items"][0]["title"], "原油新标题")
+        self.assertEqual(assets["btc"]["items"][0]["title"], "btc上涨")
+        self.assertEqual(assets["bond"]["items"], [])
+        self.assertNotIn("private", str(data))
+        self.fetch.assert_called_once()
+        self.now += 30
+        self.fetch.side_effect = httpx.ReadTimeout("private")
+        with self.assertLogs("financedb.dashboard_news", "WARNING") as entries:
+            stale = self.read("assets")
+        self.assertIn("error=ReadTimeout", entries.output[0])
+        self.assertNotIn("private", entries.output[0])
+        self.assertEqual(stale["status"], "stale")
+        self.assertEqual(stale["assets"], assets)
+        self.assertEqual(self.read()["status"], "stale")
+        self.assertEqual(self.fetch.call_count, 2)
+        self.service.catalog = {"index_daily": {}}
+        self.assertEqual(self.read("assets")["assets"], {})
+        self.assertEqual(self.read()["news"], [])
+        self.assertEqual(self.fetch.call_count, 2)
 
     def test_dashboard_endpoint_obeys_retry_after_and_does_not_rebuild_daily_cards(self):
         replies = [httpx.Response(429, headers={"Retry-After": "90"}),
@@ -158,17 +194,27 @@ class NewsTest(unittest.TestCase):
         daily = service.payloads["metals"]
         self.assertEqual(calls, [])
         path = "/api/metals/news"
-        response = browser.get(path)
+        with self.assertLogs("financedb.dashboard_news", "WARNING") as entries:
+            response = browser.get(path)
+        self.assertIn("http_status=429", entries.output[0])
+        self.assertIn("retry_seconds=90", entries.output[0])
+        self.assertNotIn(API, entries.output[0])
         self.assertEqual(response.headers["cache-control"], "no-store")
         self.assertEqual(response.json()["news"][0]["title"], self.archived["title"])
         self.assertIsNone(response.json()["checkedAt"])
         self.now += 89
         self.assertEqual(browser.get(path).json()["status"], "stale")
+        assets = browser.get("/api/assets/news")
+        self.assertEqual(assets.headers["cache-control"], "no-store")
+        self.assertEqual(assets.json()["status"], "stale")
         self.assertEqual(len(calls), 1)
         self.now += 1
+        news = browser.get("/api/assets/news").json()
+        self.assertEqual(news["assets"]["gold"]["items"][0]["title"], "金价走高")
         self.assertEqual(browser.get(path).json()["news"][0]["title"], "金价走高")
         self.assertIs(service.payloads["metals"], daily)
         self.now += 30
         self.assertEqual(browser.get(path).json()["status"], "forbidden")
+        self.assertEqual(browser.get("/api/assets/news").json()["assets"], {})
         self.assertEqual(browser.get("/api/metals").json()["news"], [])
         self.assertEqual(calls, ["/v1/datasets/sina_flash_news/latest"] * 3)

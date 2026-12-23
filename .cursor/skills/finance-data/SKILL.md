@@ -104,7 +104,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 ## 行情看板缺数核对
 
-- 先比业务日期、标的代码和页面同步时间。整张表有新日期，不能证明某个代码也已更新。检测会核对 `index_daily` 中的 `H11001.CSI` 和 `index_basic` 名录、纽约联储 EFFR 的同日发布情况、六币种收盘与 DXY 的点位及涨跌幅。缺全债时先核实交易日，不能直接套用 A 股日历。
+- 先比业务日期、标的代码和页面同步时间。宏观页和金银页统一按未舍入的相邻有效 DXY 收盘点位复算，差异超过 0.01 个百分点时标明比较日期。整张表有新日期，不能证明某个代码也已更新。检测会核对 `index_daily` 中的 `H11001.CSI` 和 `index_basic` 名录、纽约联储 EFFR 的同日发布情况、六币种收盘与 DXY 的点位及涨跌幅。缺全债时先核实交易日，不能直接套用 A 股日历。
 - 「修复已检测缺口」不含历史预填。申万近 3 年、IMF 近 5 年含基月和全债指定日期只能在工作台核实后另行启动。复检时看每个行业的有效样本和各经济体的实际月份。
 - 北京时间 21:30 后上金所和中债增量才包含当天。核实工作台实际计划，尤其是跨日采集的外汇、美元指数和美国利率。建议时间见 `schedule_policy.DASHBOARD_POLL_TIMES`，不会改写已保存的自定义计划。
 
@@ -345,7 +345,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 缓存里还没有任何行的序列（例如表里还没回刷到的代码）在 `max_date` 不变时每小时最多再问 1 次。
 - 信用利差用 `cn_credit_curve` 的 `mtn_aaa` 3 年减国债 3 年；AAA 还没回刷到时退回 `mtn_aaplus`，卡片名写实际用的评级。资金面卡读 `cn_repo_fixing` 的 `FDR007`，显示当天和前值。
 - 原油、比特币：日线读 `global_asset_daily` 的 `OIL`、`BTCUSD`（新浪财经，见 [datasets.md](datasets.md)「行情看板加的官方表」）。不用 `fx_daily` 的 FXCM 代码：`fx_obasic` 有 COMMODITY、CRYPTO 两类，但 `UKOIL.FXCM`、`BTCUSD.FXCM` 是否入库、从哪年开始没法不连生产核对；以后要换，先在工作台「已入库」里看这两个代码的起止日期。比特币周末和节假日也有收盘，页面的「日线截至」和领涨标记只按其他资产的最新交易日算。
-- 相关资讯：每个资产标题下列近 7 天 `sina_flash_news` 里标题含关键词的最新 3 条（`dashboard_data.NEWS_KEYWORDS`；先去掉 `NEWS_NOISE` 里的「上证报」「黄金周」等再匹配），只显示时间、标题和 https 原文链接，不显示正文。没授权或没数据时那一行写原因。快讯表每天 11:45 增量一次，看板跟着 `max_date` 变化同步；要盘中更新就在工作台对这张表手动跑增量，不要在终端跑。改关键词时同步改 `tests/test_dashboard.py` 的资讯断言。
+- 相关资讯：每个资产标题下列近 7 天 `sina_flash_news` 里标题含关键词的最新 3 条（`dashboard_data.NEWS_KEYWORDS`；先去掉 `NEWS_NOISE` 里的「上证报」「黄金周」等再匹配），只显示时间、标题和 https 原文链接，不显示正文。没授权或没数据时那一行写原因。全球和金银页的 `/api/assets/news`、`/api/metals/news` 共用 30 秒新浪焦点缓存和请求锁。可见时轮询，撤权两页同时清除。11:45 的日增量负责归档。区分最新焦点、本栏最新和成功检查时间。改关键词时同步改 `tests/test_dashboard.py` 的资讯断言。
 - 检查：`GET /healthz` 只看进程；`GET /api/status` 列出起点、每张表是否已授权和 `min_date`、`max_date`，每条序列缓存的第一天、最后一天、上次向前补齐的时间、向前补齐失败的原因（`head_error`）、上次探测空洞的时间（`gap_checked_at`）和失败原因（`gap_error`）、还剩的空洞（`gaps`，最多 5 段）和最近的错误，部署后先看这个。页面只接受 GET/HEAD，`Host` 必须是配置的源地址。
 - 本地预览（只用本地开发库）：先按「公开站点」起 `serve-public api --preview`，在本地账号库注册账号、授权、生成 Key，然后 `FINANCEDB_DASHBOARD_API_KEY=<本地 Key> .venv/bin/python -m financedb serve-public dashboard --preview`，打开 `http://127.0.0.1:8773/`。
 - 测试：`.venv/bin/python -m unittest tests.test_dashboard tests.test_dashboard_quotes`。前者用 `tests/dashboard_fixture.py` 往临时 SQLite 写合成行，后者用 Node 测解析和时序、`TestClient` 测 CSP；装有 Python Playwright 和 Google Chrome 时还会在 Chrome 中拦截全部请求，用合成行情测闪色、断流恢复、手动刷新、图尾和悬浮提示。测试不请求外网。

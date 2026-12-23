@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
+import re
 import sqlite3
 from statistics import fmean, pstdev
 from threading import Lock
@@ -127,7 +128,7 @@ NEWS_KEYWORDS = {
     "btc": ("比特币", "加密货币", "BTC"),
 }
 # Phrases that contain a keyword without being about the asset (the newspaper 上证报, the holiday 黄金周).
-NEWS_NOISE = ("上证报", "上证e互动", "黄金周", "黄金时段", "黄金期")
+NEWS_NOISE = re.compile(r"上证报|上证e互动|黄金周|黄金时段|黄金时间|黄金期(?!货)|黄金赛道|[资基现租]金价", re.I)
 
 
 def series_specs():
@@ -628,13 +629,19 @@ def crowding_block(points, sessions=20):
 def news_matches(rows, keywords, limit=NEWS_PER_ASSET):
     """Latest headlines whose title mentions one of ``keywords``; ``rows`` must be newest first."""
     found = []
+    titles, links = set(), set()
     for row in rows:
         title = str(row.get("title") or "")
-        text = title
-        for phrase in NEWS_NOISE:
-            text = text.replace(phrase, " ")
+        key = title.replace(" ", "").upper()
+        url = row.get("url")
+        if key in titles or (url and url in links):
+            continue
+        text = NEWS_NOISE.sub(" ", key)
         if any(word in text for word in keywords):
-            found.append({"title": title, "time": str(row.get("pub_time") or "")[5:16], "url": row.get("url")})
+            titles.add(key)
+            if url:
+                links.add(url)
+            found.append({"title": title, "time": str(row.get("pub_time") or "")[5:16], "url": url})
             if len(found) == limit:
                 break
     return found

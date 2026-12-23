@@ -58,7 +58,8 @@ def _missing(service, key, dataset, default):
     return default
 
 
-def metal_headlines(service, recent=(), *, through=None):
+def focus_headlines(service, recent=(), *, through=None):
+    """One validated set of titles for the global and precious-metals views."""
     if not service._granted("sina_flash_news"):
         return []
     today = service.today()
@@ -66,7 +67,6 @@ def metal_headlines(service, recent=(), *, through=None):
     # A revision can change the headline or remove its topic. Resolve IDs before filtering.
     live_ids = {str(row["news_id"]) for row in recent}
     rows = [*recent, *(row for _, row in service.cache.rows("news") if str(row.get("news_id")) not in live_ids)]
-    counts, titles, links = Counter(), set(), set()
     items = []
     for row in sorted(rows, key=lambda item: str(item.get("pub_time")), reverse=True):
         stamp = str(row.get("pub_time") or "")
@@ -77,9 +77,19 @@ def metal_headlines(service, recent=(), *, through=None):
         if not cutoff <= published.date() <= today or (through and published > through):
             continue
         title = " ".join(str(row.get("title") or "").split())
-        key = title.replace(" ", "").upper()
         raw_url = str(row.get("url") or "")
         url = raw_url if SINA_ARTICLE_URL.fullmatch(raw_url) else None
+        if title:
+            items.append({"title": title, "url": url, "pub_time": stamp})
+    return items
+
+
+def metal_headlines(rows):
+    counts, titles, links = Counter(), set(), set()
+    items = []
+    for row in rows:
+        title, url = row["title"], row["url"]
+        key = title.replace(" ", "").upper()
         if key in titles or (url and url in links):
             continue
         text = _NOISE.sub(" ", key)
@@ -89,7 +99,7 @@ def metal_headlines(service, recent=(), *, through=None):
             if url:
                 links.add(url)
             counts[topic] += 1
-            items.append({"topic": topic, "title": title, "url": url, "time": published.strftime("%Y-%m-%d %H:%M")})
+            items.append({"topic": topic, "title": title, "url": url, "time": row["pub_time"][:16]})
     return items
 
 
@@ -117,6 +127,7 @@ def build_drivers(service):
     group = "美元与利率"
     add("dxy", "美元指数", "点", 2, "day", "FXCM", "按六个货币对的收盘买价复算，观察美元强弱。",
         read("dxy", "dxy", positive=True))
+    drivers[-1].update(service.dxy_comparison(drivers[-1]["points"]))
     add("usdcnh", "美元兑离岸人民币", "元", 4, "day", "FXCM", "美元金银价格不变时，汇率上升会抬高人民币折算价。",
         read("fx:usdcnh", "bid_close", positive=True))
     real, real_reason = read("metal:real", "y10")
@@ -159,6 +170,6 @@ def build_drivers(service):
     if effr:
         from .official_sources import NYFED_NOTICE
         notice = NYFED_NOTICE
-    news = metal_headlines(service)
+    news = metal_headlines(focus_headlines(service))
     news_reason = None if news else _missing(service, "news", "sina_flash_news", "近一周暂无匹配的焦点快讯")
     return {"drivers": drivers, "news": news, "newsReason": news_reason, "nyfedNotice": notice}

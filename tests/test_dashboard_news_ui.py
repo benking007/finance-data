@@ -8,6 +8,62 @@ import unittest
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class NewsPageTest(unittest.TestCase):
+    def test_global_news_replaces_only_matching_titles_and_respects_cross_tab_denial(self):
+        directory = Path(__file__).resolve().parents[1] / "financedb/dashboard_static"
+        js = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs');
+const nodes = {}, events = {}, calls = [];
+const node = () => ({dataset:{}, children:[], append(...els){this.children.push(...els);},
+  replaceChildren(...els){this.children=els;}});
+const el = key => nodes[key] ??= node();
+const document = {createElement:node, getElementById:el, querySelector:el, querySelectorAll:()=>[],
+  addEventListener:(name, cb)=>events[name]=cb, hidden:false};
+const window = {addEventListener(){}}, quotes = {createFeed:()=>({start(){},stop(){}})};
+const fetch = (url, opts) => new Promise((resolve,reject)=>{
+  if (url==='/api/assets') return;
+  calls.push({url, resolve, reject, signal:opts.signal});
+  opts.signal.addEventListener('abort',()=>reject(Error('abort')));
+});
+const read = file => fs.readFileSync(process.argv[1]+'/'+file,'utf8');
+const flush = () => new Promise(r=>setImmediate(r));
+const daily = {assets:[{id:'gold',news:{items:[{title:'离线'}]}},{id:'oil'}]};
+new Function('document','window','fetch',read('metals-news.js'))(document,window,fetch);
+const code = read('dashboard.js').replace('let DATA = null','let DATA = daily');
+new Function('document','window','marketQuotes','fetch','setInterval','daily',code)
+  (document,window,quotes,fetch,()=>{},daily);
+(async()=>{
+  assert.equal(calls.length,1);
+  const first=calls.shift();
+  assert.equal(first.url,'/api/assets/news');
+  first.resolve({ok:true,json:async()=>({status:'ok',sourceLatest:'2026-12-16 12:02:13',
+    checkedAt:'2026-12-16T04:03:00Z',assets:{gold:{items:[
+      {title:'黄金 <b>快讯</b>',time:'12-16 11:58',url:'https://sina.cn.invalid/a'}
+    ]},oil:{items:[]}}})});
+  await flush();
+  const list=el('news-gold'), meta=el('news-meta-gold');
+  assert.match(list.innerHTML,/黄金 &lt;b&gt;/);
+  assert.doesNotMatch(list.innerHTML,/href|离线/);
+  assert.equal(el('news-oil').hidden,true);
+  assert.match(meta.textContent,/本栏最新 12-16 11:58/);
+  assert.match(meta.textContent,/最新焦点 12-16 12:02:13/);
+  assert.match(meta.textContent,/上次成功检查 12-16 12:03:00/);
+  document.hidden=true; events.visibilitychange(); assert.equal(calls.length,0);
+  document.hidden=false; events.visibilitychange();
+  const pending = calls.shift();
+  document.hidden=true; events.visibilitychange(); await flush();
+  assert.ok(pending.signal.aborted);
+  window.metalsNews.active(true);
+  calls.shift().resolve({ok:false,status:403});
+  await flush();
+  assert.equal(list.hidden,true); assert.equal(list.innerHTML,''); assert.match(meta.textContent,/无权/);
+  window.metalsNews.active(false);
+  console.log('ok');
+})().catch(error=>{console.error(error); process.exit(1);});
+"""
+        result = subprocess.run(["node", "--unhandled-rejections=strict", "-e", js, str(directory)],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "ok"), result.stderr)
+
     def test_visible_only_cancellation_and_archive_race(self):
         script = Path(__file__).resolve().parents[1] / "financedb/dashboard_static/metals-news.js"
         js = r"""
@@ -48,6 +104,7 @@ const title=()=>list.children[0].children[2].textContent;
   queue.shift().resolve(response('<b>最新</b>')); await flush();
   assert.equal(checked.textContent,'上次成功检查 12-16 12:03:00');
   assert.equal(nodes['pm-news-latest'].textContent,'最新焦点 12-16 12:02:13');
+  assert.equal(nodes['pm-news-matched'].textContent,'本栏最新 12-16 11:02');
   assert.equal(list.children[0].children[2].children.length,0);
   archive({news:[{title:'晚到的日线'}]});assert.equal(title(),'<b>最新</b>');
   tick(30000);tick(9000);await flush();

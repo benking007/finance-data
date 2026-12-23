@@ -47,7 +47,40 @@ class DatedReadingTest(unittest.TestCase):
         self.put("dxy", [("2026-12-10", {"dxy": 100, "dxy_pct_chg": 0.5}),
                           ("2026-12-11", {"dxy": None, "dxy_pct_chg": -5})])
         dxy = next(c for c in self.service._macro()["cards"] if c["id"] == "dxy")
-        self.assertEqual((dxy["date"], dxy["chg"], dxy["pct"]), ("2026-12-10", 0.5, None))
+        self.assertEqual((dxy["date"], dxy["chg"], dxy["pct"]), ("2026-12-10", None, None))
+
+    def test_dxy_uses_the_same_unrounded_closes_on_both_pages(self):
+        self.service.catalog = {"usd_index_daily": {}}
+        for stored, mismatch in [(-0.02, True), (-0.17, False), (None, False)]:
+            self.put("dxy", [("2026-12-20", {"dxy": 106.3400746991}),
+                              ("2026-12-21", {"dxy": 106.1562328933, "dxy_pct_chg": stored})])
+            self.service.rebuild()
+            for group, key in (("macro", "cards"), ("metals", "drivers")):
+                item = next(c for c in self.service.payloads[group][key] if c["id"] == "dxy")
+                self.assertEqual((item["prevDate"], item["chg"]), ("2026-12-20", -0.17))
+                self.assertEqual(bool(item.get("changeMismatch")), mismatch)
+                self.assertEqual("复算" in item.get("timingNote", ""), mismatch)
+
+    def test_cached_upstream_message_is_not_a_public_error(self):
+        self.service.catalog = {"index_daily": {}}
+        self.cache.set_state("close:bond", attempted_at=1, seen_max=None, error="网关 HTTP 502 https://example.invalid")
+        self.assertNotIn("HTTP", self.service._missing_reason("close:bond", "index_daily"))
+        self.assertEqual(self.service.status()["series"]["close:bond"]["error"], "数据暂未更新")
+
+    def test_late_bond_explains_the_portfolio_date_until_the_same_day_close_arrives(self):
+        self.service.catalog = {"index_daily": {}, "index_global": {}, "fx_daily": {}}
+        days = [(date(2026, 11, 1) + timedelta(days=i)).isoformat() for i in range(52)]
+        for code in PORTFOLIO_WEIGHTS:
+            field = "bid_close" if code == "gold" else "close"
+            self.put("close:" + code, [(d, {field: 100}) for d in days if code != "bond" or d < days[-1]])
+        result = self.service._assets()
+        self.assertEqual(result["portfolio"]["stats"]["date"], days[-2])
+        for token in ("中证全债", days[-1], days[-2]):
+            self.assertIn(token, result["portfolioNotice"])
+        self.put("close:bond", [(d, {"close": 100}) for d in days])
+        result = self.service._assets()
+        self.assertIsNone(result["portfolioNotice"])
+        self.assertEqual(result["portfolio"]["stats"]["date"], days[-1])
 
     def test_never_reweight_or_replace_gold_by_a_weekend_quote(self):
         self.service.catalog = {"index_daily": {}, "index_global": {}, "fx_daily": {}}
