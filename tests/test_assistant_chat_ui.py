@@ -57,7 +57,11 @@ const selection={rangeCount:1,isCollapsed:false,toString:()=>'电子\n15.1 倍',
 const size={matches:false,addEventListener(){}};
 const copied=[];
 const navigator={clipboard:{writeText:async text=>{copied.push(text);}}};
-const schedule=(fn,delay)=>setTimeout(fn,delay).unref();
+let resetCopy;
+const schedule=(fn,delay)=>{
+  if (delay===1800) resetCopy=fn;
+  return setTimeout(fn,delay).unref();
+};
 const window={addEventListener:(name,fn)=>hooks[name]=fn, matchMedia:()=>size, getSelection:()=>selection,
   innerWidth:1024, innerHeight:768, navigator, setTimeout:schedule, clearTimeout};
 const shared = process.argv[1] + '/../static/';
@@ -152,9 +156,16 @@ async function test() {
   navigator.clipboard.writeText=async()=>{throw Error('clipboard denied');};
   await copyButton(second).onclick();
   assert.equal(status.textContent,'复制失败，请重试');
+  assert.equal(copyButton(second).dataset.state,'error');
   navigator.clipboard.writeText=write;
   await copyButton(second).onclick();
-  assert.equal(status.textContent,'已复制');
+  assert.equal(status.textContent,'');
+  assert.equal(copyButton(second).dataset.state,'copied');
+  assert.equal(copyButton(second).getAttribute('aria-label'),'复制成功');
+  assert.equal(copy.dataset.state,'idle');
+  resetCopy();
+  assert.equal(copyButton(second).dataset.state,'idle');
+  assert.equal(copyButton(second).getAttribute('aria-label'),copy.title);
   await copy.onclick();
   assert.deepEqual(copied,[
     '## 提问\n\n现在呢？\n\n## 回答\n\n'+secondAnswer,

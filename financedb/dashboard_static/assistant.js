@@ -155,19 +155,24 @@
     const copy = create('button', 'assistant-copy');
     copy.type = 'button';
     copy.title = '复制问答为 Markdown';
-    copy.setAttribute('aria-label', copy.title);
+    function feedback(state) {
+      copy.dataset.state = state;
+      copy.setAttribute('aria-label', state === 'copied' ? '复制成功' : copy.title);
+      status.textContent = state === 'error' ? '复制失败，请重试' : '';
+    }
+    feedback('idle');
     let reset;
     copy.onclick = async () => {
       const quote = selection ? selection.split(/\r?\n/).map(line => '> ' + line).join('\n') + '\n\n' : '';
       const text = '## 提问\n\n' + quote + message + '\n\n## 回答\n\n' + markdown;
       try {
         await navigator.clipboard.writeText(text);
-        status.textContent = '已复制';
+        feedback('copied');
       } catch {
-        status.textContent = '复制失败，请重试';
+        feedback('error');
       }
       clearTimeout(reset);
-      reset = setTimeout(() => { status.textContent = ''; }, 1800);
+      reset = setTimeout(() => feedback('idle'), 1800);
     };
     actions.append(status, copy);
     return actions;
