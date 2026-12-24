@@ -16,9 +16,12 @@ const nodes = {}, events = {}, calls = [];
 const node = () => ({dataset:{}, children:[], append(...els){this.children.push(...els);},
   replaceChildren(...els){this.children=els;}});
 const el = key => nodes[key] ??= node();
-const document = {createElement:node, getElementById:el, querySelector:el, querySelectorAll:()=>[],
+const tabs = [{dataset:{view:'market'},hash:'#market',classList:{toggle(){}},
+  setAttribute(k,v){this[k]=v;}}];
+const document = {createElement:node, getElementById:el, querySelector:el, querySelectorAll:s=>s==='.tab'?tabs:[],
   addEventListener:(name, cb)=>events[name]=cb, hidden:false};
-const window = {addEventListener(){}}, quotes = {createFeed:()=>({start(){},stop(){}})};
+const window = {location:{hash:''},addEventListener:(name,cb)=>events[name]=cb,scrollTo(){}};
+const quotes = {createFeed:()=>({start(){},stop(){}})};
 const fetch = (url, opts) => new Promise((resolve,reject)=>{
   if (url==='/api/assets') return;
   calls.push({url, resolve, reject, signal:opts.signal});

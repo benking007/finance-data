@@ -1,7 +1,7 @@
 #view-flow { font-variant-numeric: tabular-nums; }
 #view-flow button { font-family: inherit; cursor: pointer; }
 #view-flow button:disabled { cursor: wait; opacity: .6; }
-#view-flow button:focus-visible, .fund-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#view-flow button:focus-visible, .fund-switch a:focus-visible, .fund-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #view-flow .reading-warning { margin: 10px 0 14px; }
 .fund-market, .fund-market-empty { margin-bottom: 18px; padding: 16px 20px; overflow-wrap: anywhere; }
 .fund-market-empty { font-size: 13px; color: var(--muted); }
@@ -26,13 +26,14 @@
 .fund-switch { max-width: 100%; min-width: 0; overflow-x: auto; }
 .fund-switch, .fund-period { display: inline-flex; padding: 3px; background: #e9ebf2; border-radius: 10px; gap: 2px; }
 .fund-period { font-size: 12px; }
-.fund-switch button, .fund-period button {
+.fund-switch a { text-decoration: none; text-align: center; }
+.fund-switch a, .fund-period button {
   background: transparent; border: 0; padding: 8px 16px; font-size: inherit;
   font-weight: 500; border-radius: 7px; color: #50596d; white-space: nowrap;
 }
 .fund-period button { padding: 6px 12px; }
 .fund-nav .refresh-btn { padding: 7px 14px; }
-.fund-switch button[aria-pressed=true], .fund-period button[aria-pressed=true] {
+.fund-switch [aria-current="page"], .fund-period button[aria-pressed=true] {
   color: var(--accent); background: white; font-weight: 650; box-shadow: 0 1px 3px #16254b0a;
 }
 .fund-heading { margin-bottom: 12px; }
@@ -107,7 +108,7 @@
   .fund-nav { gap: 10px; margin-bottom: 14px; }
   .fund-nav .refresh-btn { margin-left: auto; padding: 5px 8px; }
   .fund-switch { display: flex; flex: 1 1 auto; }
-  .fund-switch button, .fund-period button { flex: 1; padding: 8px 5px; font-size: 12px; }
+  .fund-switch a, .fund-period button { flex: 1; padding: 8px 5px; font-size: 12px; }
   .fund-period { max-width: 100%; flex-wrap: wrap; }
   .fund-heading h2 { font-size: 16px; }
   .fund-meta { gap: 3px 8px; }

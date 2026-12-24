@@ -319,6 +319,21 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH=data/dev-public-accounts.sqlite3
 FINANCEDB_DASHBOARD_API_KEY=<本地预览账号的 API Key> .venv/bin/python -m financedb serve-public dashboard --preview
 ```
 
+#### 标签页直达链接
+
+点选标签后，复制地址栏链接即可分享当前页面。也可以右键点击标签，复制链接或在新标签页打开。刷新页面、浏览器前进和后退都会按网址恢复对应的标签。
+
+| 主标签 | 直达链接 | 二级标签 |
+| --- | --- | --- |
+| 全球市场读数 | [`#market`](https://hq.invstbot.com/#market) | |
+| 宏观数据读数 | [`#macro`](https://hq.invstbot.com/#macro) | [美联储观察台](https://hq.invstbot.com/#macro/fedscope) |
+| 行业数据读数 | [`#industry`](https://hq.invstbot.com/#industry) | [红利擂台](https://hq.invstbot.com/#industry/dividend) |
+| 资金与行业轮动 | [`#flow`](https://hq.invstbot.com/#flow) | [行业轮动](https://hq.invstbot.com/#flow/rotation)、[A 股拥挤度](https://hq.invstbot.com/#flow/crowding)、[行业拥挤度](https://hq.invstbot.com/#flow/crowd)、[ETF 申赎](https://hq.invstbot.com/#flow/etf) |
+| 金银读数 | [`#metals`](https://hq.invstbot.com/#metals) | [央行黄金储备](https://hq.invstbot.com/#metals/reserves) |
+| 汪汪队跟踪器 | [`#tracker`](https://hq.invstbot.com/#tracker) | |
+
+网址省略标签或主标签无效时，打开全球市场读数。二级标签无效时，打开所属主标签的默认页面。
+
 #### 看板日期和刷新
 
 宏观页显示最近一次服务端同步时间，各卡分别标出数据日期或统计月份。切回宏观页、恢复窗口以及页面可见期间每 10 分钟都会重新获取读数。请求失败时保留上次成功的页面并提示。国债、期限利差和信用利差在全球市场和宏观页共用同一份读数。两条曲线更新不同步时，利差取两者都有数据的最近日期，并列出各自截止日。
