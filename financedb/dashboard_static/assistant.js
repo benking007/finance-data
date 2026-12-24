@@ -6,7 +6,7 @@
   const launch = el('launch'), panel = el('panel'), log = el('log'), input = el('message');
   const quote = el('quote'), ask = el('ask'), mobile = window.matchMedia('(max-width: 640px), (max-height: 440px)');
   const starters = {
-    '#market': ['这个资产最近表现如何？', '组合净值和行情为什么日期不同？'],
+    '#market': ['这个资产最近表现如何？', '组合在成员休市日怎么计价？'],
     '#macro': ['最近哪些宏观指标变化最大？', '美元指数和美债收益率走势一致吗？'],
     '#macro/fedscope': ['最近一次议息会议有哪些看点？', '本周有哪些美国数据要公布？'],
     '#industry': ['目前哪些行业估值分位最低？', '换个历史区间，排名变化大吗？'],

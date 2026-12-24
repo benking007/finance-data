@@ -61,19 +61,30 @@ assert.doesNotMatch(api.alistHTML(),/🔥/);
 assert.match(api.alistHTML(),/2026-12-15 日线领涨 · 上证指数 \+1.25%/);
 """)
 
-    def test_only_common_days_share_the_baseline_without_interpolation_or_extension(self):
+    def test_union_days_share_the_baseline_without_interpolating_missing_overlay_points(self):
         self.run_chart(r"""
+api.load({...data, portfolio:{...portfolio,
+  d:["2026-11-27","2026-12-08","2026-12-09","2026-12-11","2026-12-14","2026-12-15"],
+  nav:[100,125,127.5,128,130,131], stats:{date:"2026-12-15", nav:131, chg:0.77}}});
 const geometry = api.chartGeometry(asset);
 assert.equal(geometry.port.base, 1);
 assert.deepEqual(geometry.sp.slice(0,2), [75,100]);
-assert.deepEqual(geometry.port.indexed, [null,100,102,null,104,null]);
+assert.deepEqual(geometry.port.indexed.map(v => v == null ? null : Number(v.toFixed(4))), [null,100,102,102.4,104,104.8]);
 api.drawChart(asset);
-assert.match(legend.innerHTML, /仅共同日.*2026-12-08.*100/);
+assert.match(legend.innerHTML, /休市沿用上日价格.*2026-12-08.*100/);
+assert.doesNotMatch(legend.innerHTML, /仅共同日/);
 const path = box.innerHTML.match(/<path d="([^"]+)"/)[1];
-assert.deepEqual(path.match(/[ML]/g), ["M","L","M"]); // New subpath after the missing Friday.
+assert.deepEqual(path.match(/[ML]/g), ["M","L","L","L","L"]);
 assert.doesNotMatch(box.innerHTML, /NaN|Infinity/);
-for (const i of [0,3,5]) assert.doesNotMatch(api.chartTooltip(asset, geometry, i), /组合/);
 assert.match(api.chartTooltip(asset, geometry, 4), /组合净值 130\.00.*折算指数 104\.00/);
+api.load(data);
+box.dataset.chart = "";
+const gapped = api.chartGeometry(asset);
+assert.deepEqual(gapped.port.indexed, [null,100,102,null,104,null]);
+api.drawChart(asset);
+const gappedPath = box.innerHTML.match(/<path d="([^"]+)"/)[1];
+assert.deepEqual(gappedPath.match(/[ML]/g), ["M","L","M"]);
+for (const i of [0,3,5]) assert.doesNotMatch(api.chartTooltip(asset, gapped, i), /组合/);
 box.onmousemove({clientX:8 + 704 * 3 / 5});
 assert.match(tip.innerHTML, /2026-12-11.*区间涨跌.*2026-12-09/);
 assert.doesNotMatch(tip.innerHTML, /组合/);
@@ -106,7 +117,7 @@ assert.equal(api.chartGeometry(asset).port, null);
 api.drawChart(asset);
 assert.doesNotMatch(box.innerHTML, /<path /);
 assert.doesNotMatch(legend.innerHTML, /<i /);
-assert.match(legend.innerHTML, /共同日不足/);
+assert.match(legend.innerHTML, /可对比的组合点不足/);
 api.load({...data, portfolio:null, portfolioReason:"缺少黄金的有效日线"});
 assert.match(api.alistHTML(), /组合暂停更新.*缺少黄金/);
 assert.doesNotMatch(api.alistHTML(), /data-id="__port"/);
@@ -118,9 +129,9 @@ api.load({...data, portfolio:{...portfolio, stale:true, missing:["gold"], reason
 assert.match(api.alistHTML(), /缺少&lt;黄金&gt;的有效日线.*沿用 2026-12-14 的净值/);
 const p = api.portAsset();
 assert.equal(p.date,"2026-12-14");
-assert.match(api.detailHTML(p), /最近共同交易日 · 2026-12-14.*每个共同交易日/s);
+assert.match(api.detailHTML(p), /最近组合交易日 · 2026-12-14.*每个组合交易日/s);
 assert.equal(api.chartGeometry(p).port, null);
-assert.match(api.chartTooltip(p, api.chartGeometry(p), 2), /组合净值.*较上一共同日 \+2\.00%/);
+assert.match(api.chartTooltip(p, api.chartGeometry(p), 2), /组合净值.*较上一组合日 \+2\.00%/);
 api.drawChart(p);
 assert.match(legend.innerHTML, /中证全债 50%.*6 项等权/);
 api.load({...data, portfolio:{...portfolio, members:portfolio.members.slice(1)}});

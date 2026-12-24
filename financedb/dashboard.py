@@ -810,9 +810,9 @@ class DashboardService:
             if result != previous:
                 self.cache.save_snapshot("portfolio_seven_v1", result)
             return result, None
-        reason = "缺少" + "、".join(names) + "的有效日线" if names else "七项资产的共同日线不足"
+        reason = "缺少" + "、".join(names) + "的有效日线" if names else "七项资产可计算净值的交易日不足"
         if result:
-            reason = "本次共同估值日早于上次结果"
+            reason = "本次估值日早于上次结果"
         if not previous:
             return None, reason
         return dict(previous, stale=True, missing=missing, reason=reason), reason

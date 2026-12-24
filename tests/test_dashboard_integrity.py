@@ -74,8 +74,9 @@ class DatedReadingTest(unittest.TestCase):
             field = "bid_close" if code == "gold" else "close"
             self.put("close:" + code, [(d, {field: 100}) for d in days if code != "bond" or d < days[-1]])
         result = self.service._assets()
-        self.assertEqual(result["portfolio"]["stats"]["date"], days[-2])
-        for token in ("中证全债", days[-1], days[-2]):
+        self.assertEqual(result["portfolio"]["stats"]["date"], days[-1])
+        self.assertIn(days[-1], result["portfolio"]["d"])
+        for token in ("中证全债", days[-1], "沿用上一交易日"):
             self.assertIn(token, result["portfolioNotice"])
         self.put("close:bond", [(d, {"close": 100}) for d in days])
         result = self.service._assets()
@@ -94,8 +95,9 @@ class DatedReadingTest(unittest.TestCase):
                          {"count": 1, "fridays": 1, "days": ["2026-11-06"]})
         good, reason = self.service._portfolio(series)
         self.assertIsNone(reason)
-        self.assertNotIn("2026-11-06", good["d"])
+        self.assertIn("2026-11-06", good["d"])
         self.assertIn("2026-11-07", good["d"])
+        self.assertNotIn("2026-11-06", {day for day, _ in series["gold"]})
         del series["gold"]
         kept, reason = DashboardService(None, self.cache)._portfolio(series)
         self.assertIn("黄金", reason)

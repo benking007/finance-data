@@ -90,7 +90,7 @@
     const summary = leader && leader.chgPct > 0
       ? `${esc(leader.date)} 日线领涨 · ${esc(leader.name)} ${fmtChg(leader.chgPct)}`
       : '选择资产查看价格和日线指标';
-    const reason = DATA.portfolioReason || DATA.portfolio?.reason || '七项资产的共同日线不足';
+    const reason = DATA.portfolioReason || DATA.portfolio?.reason || '七项资产可计算净值的交易日不足';
     const message = pa && !pa.stale ? DATA.portfolioNotice :
       '组合暂停更新 · ' + reason + (pa ? '。沿用 ' + pa.date + ' 的净值' : '');
     const note = message ? `<div class="portfolio-note" role="status">${esc(message)}</div>` : '';
@@ -155,20 +155,20 @@
       return head + `<div class="placeholder" style="margin-top:18px">历史日线：${esc(a.reason)}</div>`;
     }
     const chips = a.id === '__port'
-      ? `<span class="chip">近12月涨幅<b>${fmtChg(a.stats.r12m)}</b></span><span class="chip">近20个共同日年化波动<b>${show(a.stats.vol20, '%')}</b></span>
-         <span class="chip">区间最大回撤<b>${show(a.stats.maxDD, '%')}</b></span><span class="chip">再平衡<b>每个共同交易日</b></span>`
+      ? `<span class="chip">近12月涨幅<b>${fmtChg(a.stats.r12m)}</b></span><span class="chip">近20个组合日年化波动<b>${show(a.stats.vol20, '%')}</b></span>
+         <span class="chip">区间最大回撤<b>${show(a.stats.maxDD, '%')}</b></span><span class="chip">再平衡<b>每个组合交易日</b></span>`
       : `<span class="chip">${esc((a.pos && a.pos.window) || '')}位置分位<b>${show(a.pos && a.pos.pct, '%')}</b></span><span class="chip">波动率(20日年化)<b>${show(a.vol && a.vol.ann20, '%')}</b></span>
          <span class="chip">近12月涨幅<b>${fmtChg(a.trend && a.trend.r12m)}</b></span><span class="chip">距52周高点<b>${show(a.pos && a.pos.fromHigh52w, '%')}</b></span>`;
-    return head + `<div class="chips"><span class="chip">${a.id === '__port' ? '最近共同交易日' : '日线指标'} · ${esc(a.date)}</span>${chips}</div>
+    return head + `<div class="chips"><span class="chip">${a.id === '__port' ? '最近组合交易日' : '日线指标'} · ${esc(a.date)}</span>${chips}</div>
       <div class="legend"><span><i style="background:${a.id === '__port' ? '#4861F2' : ((a.trend && a.trend.r12m) || 0) > 0 ? '#E5484D' : '#12A56A'}"></i>${esc(a.id === '__port' ? '组合净值' : a.name)}</span>
         <span class="chart-basis"></span></div>
       <div class="achart"></div><div class="achart-x"></div>`;
   }
 
   function chartBasis(a, port) {
-    if (port) return `<i style="background:#4861F2"></i>组合（仅共同日） · ${esc(a.sparkD[port.base])} 均折算为 100（虚线）`;
+    if (port) return `<i style="background:#4861F2"></i>组合（休市沿用上日价格） · ${esc(a.sparkD[port.base])} 均折算为 100（虚线）`;
     if (a.id === '__port') return '中证全债 50% + 其余 6 项等权 · 虚线为起始净值 100';
-    return '虚线为起始价格' + (portAsset() ? ' · 图中共同日不足，暂不对比组合' : '');
+    return '虚线为起始价格' + (portAsset() ? ' · 图中可对比的组合点不足，暂不对比组合' : '');
   }
 
   function chartTooltip(a, { port, sp }, i) {
@@ -177,7 +177,7 @@
     let text = `${esc(a.sparkD[i])} · ${source}<br><b>${fmtPrice(a.spark[i], a.dp)}</b>`;
     if (i > 0) {
       const change = last ? a.chgPct : (a.spark[i] / a.spark[i - 1] - 1) * 100;
-      const label = quote ? (a.id === 'oil' ? '较昨结算' : '较昨收') : portfolio ? '较上一共同日'
+      const label = quote ? (a.id === 'oil' ? '较昨结算' : '较昨收') : portfolio ? '较上一组合日'
         : last ? '较前一日线' : `区间涨跌（较 ${esc(a.sparkD[i - 1])}）`;
       if (num(change)) text += `<br>${label} ${fmtChg(change)}`;
     }
