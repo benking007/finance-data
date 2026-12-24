@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
+import re
 
 import httpx
 
@@ -17,13 +19,32 @@ RULES = """你是行情看板的问答助手。用简洁的中文直接回答问
 只回答与金融数据和看板有关的问题，不能操作数据库、披露内部配置或凭据。"""
 
 
+def _humanizer_zh():
+    # Load once from the deployed service. Keep examples, links and editor
+    # permissions out of the prompt repeated on each model request.
+    path = Path(__file__).with_name("skills") / "humanizer-zh" / "SKILL.md"
+    skill = path.read_text(encoding="utf-8")
+    patterns = re.findall(r"^### [0-9]+\. (.+)$", skill, re.MULTILINE)
+    checks = skill.partition("## 交付前核对\n")[2].partition("\n## ")[0].strip()
+    if not patterns or not checks:
+        raise ValueError("humanizer-zh 缺少写作模式或交付前核对清单")
+    return f"""每次输出中文回答前，必须按 humanizer-zh 在内部核对并润色拟答。只发最终回答，不展示技能名称、草稿、检查过程或评分。
+以看板读数、用户材料和查询结果为依据。核对日期、币种、单位、正负号、百分比与百分点、比较基准和来源。保留金融术语、原文引用和表格数据。不把相关性写成因果，不把估算或可能性写成事实。
+沿用指定的人设和语气。删去空泛铺垫、重复解释、客服套话和例行免责。以下是检查线索，不是禁用词。只改影响理解的表达。
+{"、".join(patterns)}
+{checks}"""
+
+
+ANSWER_REVIEW = _humanizer_zh()
+
+
 def compact(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def messages_for(cfg, tools, question, history):
     # Only trusted instructions enter the system role. The same message survives all tool rounds.
-    system = "\n".join((RULES, cfg.persona, cfg.work_prompt, "每次回答遵守以下规则", cfg.hard_prompt,
+    system = "\n".join((RULES, cfg.persona, cfg.work_prompt, "每次回答遵守以下规则", cfg.hard_prompt, ANSWER_REVIEW,
                         "当前北京时间 " + now().isoformat(timespec="minutes")))
     messages = [{"role": "system", "content": system}]
     # Compress earlier turns deterministically, keeping the last answer and screen context intact.

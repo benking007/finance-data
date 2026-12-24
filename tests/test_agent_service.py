@@ -12,6 +12,7 @@ import httpx
 
 from financedb.agent_service import create_agent, COOKIE
 from financedb.agent_context import PAGES
+from financedb.agent_loop import ANSWER_REVIEW
 from financedb.web import create_app
 
 
@@ -152,6 +153,41 @@ class AgentTest(unittest.TestCase):
         self.chat(session)
         self.assertNotIn("成交放量", str(self.requests[-1]))
         self.assertNotIn("query_rows", str(self.requests[-1]["tools"]))
+
+    def test_answer_review_follows_each_config_and_tool_call_but_not_connection_probe(self):
+        state = self.configure()
+        draft = {**state["draft"], "persona": "宏观研究员", "work_prompt": "先讲利率变化", "hard_prompt": "标注基点"}
+        self.send("save", config=draft)
+        self.send("preview", message="利率如何变化？")
+        self.send("preview", published=True, message="利率如何变化？")
+        reply = "截至 12 月 23 日，估算净申购 **+171.39 亿元**。"
+        self.answers = [completion(tool=("calculate", {"operation": "sum", "values": [1, 2]})),
+                        completion(reply), completion("较前日增加。")]
+        events = self.chat()
+        self.assertEqual("".join(e["text"] for e in events if e["type"] == "delta"), reply)
+        self.chat(events[0]["session_id"], "跟前一天比呢？")
+        self.assertEqual(len(self.requests), 5)
+        for i, request in enumerate(self.requests):
+            config = draft if i == 0 else state["published"]
+            system = request["messages"][0]
+            self.assertEqual(system["role"], "system")
+            for field in ("persona", "work_prompt", "hard_prompt"):
+                self.assertIn(config[field], system["content"])
+            self.assertEqual(system["content"].count(ANSWER_REVIEW), 1)
+            for message in request["messages"][1:]:
+                self.assertNotIn(ANSWER_REVIEW, message.get("content") or "")
+        self.assertIn("humanizer-zh", ANSWER_REVIEW)
+        self.assertIn("百分比与百分点", ANSWER_REVIEW)
+        self.assertIn("套话收尾", ANSWER_REVIEW)
+        self.assertIn("有没有把“可能”写成“确定”", ANSWER_REVIEW)
+        self.assertNotIn("改写前", ANSWER_REVIEW)
+        self.assertNotIn("allowed-tools", ANSWER_REVIEW)
+
+        self.answers = [completion(tool=("calculate", {"operation": "sum", "values": [1, 2]})), completion("3")]
+        self.send("test")
+        self.assertEqual(len(self.requests), 7)
+        for probe in self.requests[5:]:
+            self.assertEqual(probe["messages"][0], {"role": "system", "content": draft["hard_prompt"]})
 
     def test_tracker_screen_stays_usable_without_a_published_summary(self):
         self.configure()
