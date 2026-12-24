@@ -3280,6 +3280,7 @@ async function initialize() {
     app.config = await request("/app-config");
     if (app.config.api_key_required) app.key = queryKeyStorage.read();
     element("ops-nav").hidden = !app.config.operations;
+    element("ops-agent-toggle").hidden = !app.config.operations || app.config.demo;
     if (app.config.user) {
       const accountNav = element("account-nav");
       accountNav.href = "/account";

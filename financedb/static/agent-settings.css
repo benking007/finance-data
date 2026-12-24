@@ -1,0 +1,36 @@
+#ops-agent-toggle[aria-expanded=true] { color: var(--accent); border-color: #b9d6ff; background: var(--accent-light); }
+#agent-panel { margin-bottom: 1rem; }
+#agent-panel h3 { font-size: 1rem; }
+#agent-panel #agent-feedback { padding: 0 1.15rem; overflow-wrap: anywhere; }
+#agent-panel .agent-row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .8rem; min-width: 0; }
+#agent-panel .agent-layout { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); align-items: start; gap: 1.4rem; }
+#agent-panel fieldset { padding: 0; margin: 0; min-inline-size: 0; border: 0; }
+#agent-panel .agent-group, #agent-panel .agent-trial { display: grid; gap: .8rem; min-width: 0; }
+#agent-panel .agent-pair, #agent-panel .agent-key { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; align-items: end; }
+#agent-panel .agent-key { grid-template-columns: minmax(0, 1fr) auto; }
+#agent-panel .agent-group + .agent-group, #agent-panel .agent-usage { border-top: 1px solid var(--faint); padding-top: 1rem; margin-top: 1rem; }
+#agent-panel :is(textarea, input, select) { width: 100%; font-weight: 400; }
+#agent-panel input:read-only:not([type=number]) { color: var(--muted); background: #f7f8fb; }
+#agent-panel textarea { resize: vertical; font: inherit; color: var(--ink); font-weight: 400; font-size: .94rem; line-height: 1.5; background: white; min-width: 0; min-height: 3.8rem; padding: .52rem .6rem; border: 1px solid #dcdde2; border-radius: .5rem; }
+#agent-panel textarea[name=datasets] { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+#agent-panel summary { color: var(--accent); font-size: .9rem; cursor: pointer; }
+#agent-panel details > :not(summary), #agent-panel .agent-usage + details { margin-top: .75rem; }
+#agent-panel .agent-trial { position: sticky; top: .8rem; border: 1px solid var(--faint); background: #f8faff; border-radius: .65rem; padding: 1rem; }
+#agent-panel .agent-trial .fine { font-size: .82rem; }
+#agent-results { display: grid; gap: .75rem; overflow-wrap: anywhere; }
+#agent-results > :empty { display: none; }
+#agent-results > div { border-top: 1px solid #dfe6f1; padding-top: .75rem; }
+#agent-results p { margin: .45rem 0; white-space: pre-wrap; }
+#agent-results ul { margin: 0; padding-left: 1.1rem; }
+#agent-panel #agent-logs td { white-space: normal; overflow-wrap: anywhere; }
+#agent-model { overflow-wrap: anywhere; }
+@media (max-width: 900px) {
+  #agent-panel .agent-layout { grid-template-columns: minmax(0, 1fr); }
+  #agent-panel .agent-trial { position: static; }
+  #operations-view > .page-header { flex-wrap: wrap; }
+}
+@media (max-width: 500px) {
+  #agent-panel .agent-pair { grid-template-columns: minmax(0, 1fr); }
+  #agent-panel .agent-trial { padding: .75rem; }
+  #agent-panel :is(textarea, input, select) { font-size: 1rem; }
+}

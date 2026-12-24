@@ -267,6 +267,10 @@ class QuoteBrowserTest(unittest.TestCase):
             request = route.request
             url = urlsplit(request.url)
             if url.hostname == "dashboard.example.test":
+                if url.path == "/api/agent/status":
+                    self.assertEqual(request.method, "GET")
+                    route.fulfill(json={"enabled": False})
+                    return
                 if url.path == "/api/assets":
                     route.fulfill(json=payload)
                     return
@@ -357,6 +361,7 @@ class QuoteBrowserTest(unittest.TestCase):
         page.click(".tab[data-view=macro]")
         self.assertFalse(page.evaluate("1000 in intervals"))
         self.assertEqual(page.locator("iframe").count(), 0)
+        self.assertTrue(page.is_hidden("#assistant-launch"))
         self.assertEqual(errors, [])
         self.assertEqual(len(external), 12)
         for _, headers in external:

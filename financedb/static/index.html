@@ -6,9 +6,11 @@
   <meta name="description" content="金融数据目录、查询与采集工作台">
   <title>金融数据台</title>
   <link rel="stylesheet" href="/assets/app.css">
+  <link rel="stylesheet" href="/assets/agent-settings.css">
   <script src="/assets/query-key.js" defer></script>
   <script src="/assets/table-schedule-filter.js" defer></script>
   <script src="/assets/app.js" defer></script>
+  <script src="/assets/agent-settings.js" defer></script>
 </head>
 <body>
   <header class="site-navigation">
@@ -122,6 +124,7 @@
           <p class="fine" id="ops-last-refresh">正在读取运营状态…</p>
         </div>
         <div class="page-header-actions">
+          <button type="button" id="ops-agent-toggle" class="button" aria-controls="agent-panel" aria-expanded="false" hidden>行情助手</button>
           <button type="button" id="ops-settings-toggle" class="button" aria-controls="settings-panel" aria-expanded="false">参数配置</button>
           <button type="button" id="ops-refresh" class="button">刷新状态</button>
         </div>
@@ -136,6 +139,110 @@
         </div>
         <button class="button" id="ops-alert-view" type="button">查看告警</button>
       </div>
+
+      <section class="panel" id="agent-panel" aria-labelledby="agent-heading" hidden>
+        <div class="ops-card-header">
+          <div class="agent-row">
+            <h2 id="agent-heading">行情助手</h2>
+            <span class="state-pill" id="agent-state"></span>
+            <span class="fine muted" id="agent-model"></span>
+          </div>
+          <div class="agent-row" id="agent-actions" hidden>
+            <button type="button" id="agent-rollback" class="link-button">回退到上一版</button>
+            <button type="submit" form="agent-form" id="agent-save" class="button">保存草稿</button>
+            <button type="button" id="agent-publish" class="primary">发布</button>
+          </div>
+        </div>
+        <p id="agent-feedback" class="feedback" role="status"></p>
+        <div class="ops-card-body" id="agent-content" hidden>
+          <div class="agent-layout">
+            <form id="agent-form" method="post" autocomplete="off">
+              <fieldset id="agent-fields">
+                <div class="agent-group">
+                  <label>发布范围<select name="mode">
+                    <option value="preview">仅后台试用</option><option value="public">向看板访客开放</option><option value="off">关闭助手</option>
+                  </select></label>
+                  <h3>模型配置</h3>
+                  <div class="agent-pair">
+                    <label>服务商
+                      <select name="provider">
+                        <option value="deepseek" data-url="https://api.deepseek.com/v1">DeepSeek</option>
+                        <option value="kimi" data-url="https://api.moonshot.cn/v1">Kimi</option>
+                        <option value="glm" data-url="https://open.bigmodel.cn/api/paas/v4">GLM</option>
+                        <option value="custom">自定义（OpenAI 兼容）</option>
+                      </select>
+                    </label>
+                    <label>模型名称<input name="model" maxlength="120" placeholder="填写模型 ID" spellcheck="false"></label>
+                  </div>
+                  <label>服务地址<input type="url" name="base_url" maxlength="300" spellcheck="false" placeholder="https://…" required></label>
+                  <div class="agent-key">
+                    <label>API Key<input type="password" name="api_key" maxlength="1024" autocomplete="new-password" spellcheck="false"></label>
+                    <button type="button" id="agent-test" class="button">测试连接</button>
+                  </div>
+                  <details>
+                    <summary>模型参数</summary>
+                    <div class="agent-pair">
+                      <label>温度<input type="number" name="temperature" min="0" max="2" step="any" required></label>
+                      <label>Top P<input type="number" name="top_p" min="0" max="1" step="any" placeholder="模型默认值"></label>
+                      <label>输出上限（tokens）<input type="number" name="max_tokens" min="128" max="16384" required></label>
+                      <label>工具调用上限（次）<input type="number" name="max_tools" min="1" max="16" required></label>
+                      <label>单轮超时（秒）<input type="number" name="timeout" min="5" max="120" required></label>
+                    </div>
+                  </details>
+                </div>
+                <div class="agent-group">
+                  <h3>人设与提示词</h3>
+                  <div class="agent-pair">
+                    <label>助手名称<input name="name" maxlength="20" required></label>
+                    <label>头像配色<select name="avatar">
+                      <option value="blue">蓝色</option><option value="jade">青绿</option><option value="amber">琥珀</option>
+                    </select></label>
+                  </div>
+                  <label>人设<textarea name="persona" rows="2" maxlength="2000"></textarea></label>
+                  <label>默认工作提示词<textarea name="work_prompt" rows="3" maxlength="4000"></textarea></label>
+                  <label>硬注入提示词（每次调用都带上）<textarea name="hard_prompt" rows="3" maxlength="4000"></textarea></label>
+                </div>
+                <div class="agent-group">
+                  <details>
+                    <summary>金融 API 与用量限制</summary>
+                    <label>可查询的数据集和字段（每行一张表，留空只读看板）
+                      <textarea name="datasets" rows="4" maxlength="12000" spellcheck="false" placeholder="daily:ts_code,trade_date,close&#10;rt_k:ts_code,close,source_time,stale"></textarea>
+                    </label>
+                    <div class="agent-pair">
+                      <label>每人每日提问次数<input type="number" name="visitor_limit" min="1" max="10000" required></label>
+                      <label>全站每日提问次数<input type="number" name="daily_limit" min="1" max="1000000" required></label>
+                      <label>全站每日 tokens 上限<input type="number" name="daily_tokens" min="1" max="1000000000" required></label>
+                    </div>
+                  </details>
+                </div>
+              </fieldset>
+            </form>
+            <div class="agent-trial">
+              <h3>试问</h3>
+              <label><span class="visually-hidden">试问内容</span><textarea id="agent-question" rows="3" maxlength="2000" placeholder="例如，汪汪队今天的成交额比平时高多少？"></textarea></label>
+              <div class="agent-row">
+                <button type="button" class="button" id="agent-preview">试问草稿</button>
+                <button type="button" class="button" id="agent-compare">试问线上版</button>
+                <span class="muted fine">试问草稿和测试连接会先保存修改</span>
+              </div>
+              <p id="agent-trial-feedback" class="feedback" role="status"></p>
+              <div id="agent-results" aria-live="polite">
+                <div id="agent-draft-answer"></div>
+                <div id="agent-live-answer"></div>
+              </div>
+            </div>
+          </div>
+          <div class="agent-row agent-usage">
+            <h3>今日用量</h3>
+            <span class="fine" id="agent-usage"></span>
+            <button type="button" class="link-button" id="agent-reload">刷新用量</button>
+          </div>
+          <details>
+            <summary>最近调用</summary>
+            <div class="table-scroller" id="agent-logs" tabindex="0" aria-label="行情助手调用记录"></div>
+          </details>
+        </div>
+      </section>
 
       <section class="panel settings-panel" id="settings-panel" aria-labelledby="settings-heading" hidden>
         <div class="ops-card-header">

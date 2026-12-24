@@ -26,6 +26,8 @@
 <script src="/assets/tracker-charts.js?v=2" defer></script>
 <script src="/assets/tracker.js?v=4" defer></script>
 <script src="/assets/dashboard.js?v=14" defer></script>
+<link rel="stylesheet" href="/assets/assistant.css?v=1">
+<script src="/assets/assistant.js?v=1" defer></script>
 </head>
 <body>
 <header class="top">
@@ -316,5 +318,48 @@
     <p>本页为市场读数工具，不构成投资建议。价格分位高不代表马上跌，低不代表马上涨。</p>
   </footer>
 </main>
+<div id="assistant" hidden>
+  <button type="button" id="assistant-launch" aria-label="打开行情助手" aria-expanded="false" aria-controls="assistant-panel">
+    <svg viewBox="0 0 48 48" aria-hidden="true">
+      <g id="assistant-face">
+        <path d="M8 22Q8 13 18 13H30Q40 13 40 23V26Q40 35 30 35H22L15 39V34Q8 32 8 25Z" fill="white"/>
+        <path d="M17 22v4m13-4v4M21 29q3 3 6 0" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" fill="none"/>
+        <path d="M33 3 35 9 41 11 35 13 33 19 31 13 25 11 31 9Z" fill="#96f3e7"/>
+      </g>
+    </svg>
+  </button>
+  <button type="button" id="assistant-ask" hidden>问问助手</button>
+  <aside id="assistant-panel" aria-labelledby="assistant-name" hidden>
+    <div class="assistant-head">
+      <svg viewBox="0 0 48 48" aria-hidden="true"><use href="#assistant-face"/></svg>
+      <div class="assistant-heading">
+        <h2 id="assistant-name">行情助手</h2>
+        <div id="assistant-page"></div>
+      </div>
+      <button type="button" id="assistant-new" hidden>新对话</button>
+      <button type="button" id="assistant-close" aria-label="收起对话">×</button>
+    </div>
+    <div id="assistant-log" role="log" aria-label="对话">
+      <div id="assistant-starters">
+        <strong>想了解什么？</strong>
+        <div id="assistant-questions"></div>
+      </div>
+    </div>
+    <form id="assistant-compose">
+      <div id="assistant-quote" hidden>
+        <span></span><button type="button" aria-label="移除引用">×</button>
+      </div>
+      <div class="assistant-input">
+        <textarea id="assistant-message" rows="1" maxlength="2000" aria-label="提问" placeholder="问问看板上的数据…"></textarea>
+        <button type="submit" id="assistant-send" aria-label="发送" disabled>
+          <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 20V4m-7 7 7-7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button type="button" id="assistant-stop" aria-label="停止生成" hidden>停止</button>
+      </div>
+    </form>
+  </aside>
+</div>
 </body>
 </html>

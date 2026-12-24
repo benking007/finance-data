@@ -5,7 +5,7 @@ import os
 
 
 PUBLIC_COMMANDS = {"serve-public", "public-admin", "public-grant"}
-ROLE_PORTS = {"website": 8770, "docs": 8771, "api": 8772, "dashboard": 8773}
+ROLE_PORTS = {"website": 8770, "docs": 8771, "api": 8772, "dashboard": 8773, "agent": 8774}
 
 
 def add_public_commands(commands):
@@ -50,7 +50,14 @@ def _serve(args):
         return value.rstrip("/")
 
     api_url = origin("api", args.api_url)
-    if args.role == "dashboard":
+    if args.role == "agent":
+        from .agent_service import agent_settings, create_agent
+
+        dashboard_url = origin("dashboard", args.dashboard_url)
+        if dashboard_url == api_url:
+            raise ValueError("行情看板和数据 API 需要使用独立入口")
+        app = create_agent(origin=dashboard_url, api_url=api_url, preview=args.preview, **agent_settings())
+    elif args.role == "dashboard":
         from .dashboard import create_dashboard, dashboard_settings
 
         dashboard_url = origin("dashboard", args.dashboard_url)
@@ -73,7 +80,7 @@ def _serve(args):
                                  accounts_path=public_accounts_path(), preview=args.preview)
     uvicorn.run(app, host="127.0.0.1", port=port, workers=1, proxy_headers=True,
                 forwarded_allow_ips="127.0.0.1,::1", access_log=False,
-                limit_concurrency=128 if args.role in {"api", "website", "dashboard"} else None)
+                limit_concurrency=128 if args.role in {"api", "website", "dashboard", "agent"} else None)
     return 0
 
 

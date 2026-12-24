@@ -27,20 +27,38 @@ server {
     client_max_body_size 1k;
     access_log /var/log/nginx/financedb-dashboard.access.log;
 
+    limit_req zone=financedb_dashboard burst=40 nodelay;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Connection "";
+    proxy_cache off;
+
+    # 只转发三个公开路由。管理请求由数据运营服务通过回环地址发起。
+    location = /api/agent/status {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8774/api/agent/status;
+    }
+
+    location = /api/agent/chat {
+        limit_except POST { deny all; }
+        client_max_body_size 48k;
+        proxy_pass http://127.0.0.1:8774/api/agent/chat;
+        proxy_buffering off;
+        proxy_read_timeout 135s;
+        gzip off;
+    }
+
+    location = /api/agent/clear {
+        limit_except POST { deny all; }
+        proxy_pass http://127.0.0.1:8774/api/agent/clear;
+    }
+
     location / {
-        limit_req zone=financedb_dashboard burst=40 nodelay;
         limit_except GET HEAD { deny all; }
-
         proxy_pass http://127.0.0.1:8773;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header Connection "";
         proxy_read_timeout 30s;
-
-        # 看板自己带 Cache-Control，代理不另外缓存。
         proxy_buffering on;
-        proxy_cache off;
     }
 }
