@@ -280,6 +280,6 @@ class DashboardRepairRefreshTest(unittest.TestCase):
                   for k in PORTFOLIO_WEIGHTS}
         self.assertEqual(portfolio(series, PORTFOLIO_WEIGHTS)["stats"]["nav"], 105)
         series["gold"].pop()
-        self.assertEqual(portfolio(series, PORTFOLIO_WEIGHTS)["stats"]["date"], days[-2])
+        self.assertEqual(portfolio(series, PORTFOLIO_WEIGHTS)["stats"]["date"], days[-1])
         del series["gold"]
         self.assertIsNone(portfolio(series, PORTFOLIO_WEIGHTS))

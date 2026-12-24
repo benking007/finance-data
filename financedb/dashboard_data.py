@@ -666,18 +666,40 @@ def max_drawdown(values):
 
 
 def portfolio(series, weights):
-    """Daily rebalanced NAV on the days every component has a close, starting at 100."""
+    """Daily rebalanced NAV on the union of member dates, starting at 100.
+
+    A member with no quote on a union day uses its previous quoted price, so that
+    day's return for the member is 0. Days before every member has at least one
+    quote are skipped: prices are never invented. Member series dates are not
+    rewritten, and a quote that is not yet stored is not treated as present.
+    """
     members = list(weights)
     if not members or any(not series.get(asset) for asset in members):
         return None
     total = sum(weights[asset] for asset in members)
     lookup = {asset: dict(series[asset]) for asset in members}
-    common = sorted(set.intersection(*(set(values) for values in lookup.values())))
-    if len(common) < 30:
+    union = sorted(set.union(*(set(values) for values in lookup.values())))
+    carried, last = {}, {asset: None for asset in members}
+    usable = []
+    for day in union:
+        ready = True
+        prices = {}
+        for asset in members:
+            if day in lookup[asset]:
+                last[asset] = lookup[asset][day]
+            if last[asset] is None:
+                ready = False
+                break
+            prices[asset] = last[asset]
+        if not ready:
+            continue
+        carried[day] = prices
+        usable.append(day)
+    if len(usable) < 30:
         return None
-    nav, days = [100.0], [common[0]]
-    for prev, day in zip(common, common[1:]):
-        step = sum(weights[a] / total * (lookup[a][day] / lookup[a][prev] - 1) for a in members)
+    nav, days = [100.0], [usable[0]]
+    for prev, day in zip(usable, usable[1:]):
+        step = sum(weights[a] / total * (carried[day][a] / carried[prev][a] - 1) for a in members)
         nav.append(nav[-1] * (1 + step))
         days.append(day)
     points = list(zip(days, nav))

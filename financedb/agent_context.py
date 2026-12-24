@@ -11,7 +11,7 @@ import httpx
 
 # These keys are also the only possible destinations for source links.
 PAGES = {
-    "#market": ("全球市场读数", "日线收盘。组合按七项共同日每日再平衡，spark 是抽样图点"),
+    "#market": ("全球市场读数", "日线收盘。组合按成员交易日并集每日再平衡，缺行情沿用上一交易日价格，spark 是抽样图点"),
     "#macro": ("宏观数据读数", "逐项看日期或统计月。美元指数涨跌幅按相邻收盘复算，利差取两边共同日"),
     "#macro/fedscope": ("美联储观察台", "observed 是实测值，calendar 是日程。概率按观察日和目标会议分别读取"),
     "#industry": ("申万行业估值", "整体法 PE-TTM，pct 为历史分位%，默认近10年。明细 windows 含 5y、10y、all"),
@@ -34,7 +34,7 @@ _OFFLINE = {"assets": "/api/assets", "macro": "/api/macro", "industry": "/api/in
 _VERSION = "/api/readings-version"
 
 _BASIS = {
-    "#market": "组合净值取七项资产共同收盘日",
+    "#market": "组合净值取成员交易日并集，缺行情沿用上一交易日价格",
     "#macro": "各项指标按统计期或报价日标注",
     "#macro/fedscope": "会议概率按观察日和目标会议区分",
     "#industry": "整体法 PE-TTM 在所选历史区间的分位",

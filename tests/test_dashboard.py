@@ -120,6 +120,58 @@ class IndicatorTest(unittest.TestCase):
         self.assertLess(result["stats"]["maxDD"], 0)
         self.assertAlmostEqual(max_drawdown([100, 120, 90, 130]), -25.0)
 
+    def test_portfolio_carries_the_previous_quote_on_a_one_sided_holiday(self):
+        days = daily([100] * 40)
+        bond = [(day, 100 + index) for index, (day, _) in enumerate(days)]
+        stock = [(day, 200) for day, _ in days]
+        holiday = days[20][0]
+        stock = [point for point in stock if point[0] != holiday]
+        original_stock_days = [day for day, _ in stock]
+        result = portfolio({"bond": bond, "stock": stock}, {"bond": 0.5, "stock": 0.5})
+        self.assertIn(holiday, result["d"])
+        self.assertEqual([day for day, _ in stock], original_stock_days)
+        previous, current = result["d"].index(holiday) - 1, result["d"].index(holiday)
+        bond_prev = dict(bond)[result["d"][previous]]
+        bond_now = dict(bond)[holiday]
+        expected = result["nav"][previous] * (1 + 0.5 * (bond_now / bond_prev - 1) + 0.5 * 0)
+        self.assertAlmostEqual(result["nav"][current], expected, places=2)
+
+    def test_portfolio_uses_same_day_prices_when_every_member_quoted(self):
+        bond = daily([100 + index for index in range(40)])
+        stock = daily([200 + 2 * index for index in range(40)])
+        result = portfolio({"bond": bond, "stock": stock}, {"bond": 0.5, "stock": 0.5})
+        day = bond[10][0]
+        previous = bond[9][0]
+        index = result["d"].index(day)
+        expected = result["nav"][index - 1] * (
+            1 + 0.5 * (dict(bond)[day] / dict(bond)[previous] - 1)
+            + 0.5 * (dict(stock)[day] / dict(stock)[previous] - 1))
+        self.assertAlmostEqual(result["nav"][index], expected, places=2)
+
+    def test_portfolio_does_not_invent_prices_before_a_member_starts(self):
+        bond = daily([100] * 40)
+        stock = daily([200] * 40)[8:]
+        result = portfolio({"bond": bond, "stock": stock}, {"bond": 0.5, "stock": 0.5})
+        self.assertEqual(result["d"][0], stock[0][0])
+        self.assertNotIn(bond[0][0], result["d"])
+        self.assertTrue(all(day >= stock[0][0] for day in result["d"]))
+        self.assertEqual(result["nav"][0], 100.0)
+
+    def test_portfolio_still_prints_when_the_latest_day_is_only_partly_updated(self):
+        days = daily([100] * 40)
+        bond = list(days)
+        stock = [(day, 200 + index) for index, (day, _) in enumerate(days)]
+        latest = days[-1][0]
+        bond = bond[:-1]
+        result = portfolio({"bond": bond, "stock": stock}, {"bond": 0.5, "stock": 0.5})
+        self.assertEqual(result["stats"]["date"], latest)
+        self.assertIn(latest, result["d"])
+        self.assertNotIn(latest, dict(bond))
+        previous = result["d"][-2]
+        stock_prev, stock_now = dict(stock)[previous], dict(stock)[latest]
+        expected = result["nav"][-2] * (1 + 0.5 * 0 + 0.5 * (stock_now / stock_prev - 1))
+        self.assertAlmostEqual(result["nav"][-1], expected, places=2)
+
     def test_client_requires_key_and_honours_retry_after(self):
         with self.assertRaises(ValueError):
             PublicApiClient(API, "")
@@ -433,8 +485,10 @@ class DashboardServiceTest(unittest.TestCase):
             service.clock = lambda: clock[0]
             service.refresh()
             self.assertEqual(service.gaps("close:gold"), [("2022-03-01", "2025-11-30")])
+            gold_days = {day for day, _ in service._points("close:gold", "bid_close")}
+            self.assertFalse([day for day in gold_days if "2023" <= day < "2025"])
             portfolio_days = browser.get("/api/assets").json()["portfolio"]["d"]
-            self.assertFalse([day for day in portfolio_days if "2023" <= day < "2025"])
+            self.assertTrue(portfolio_days)
             self.assertEqual(service.gaps("fx:usdcnh"), [])
 
             # Nothing new upstream: gold is not read again within a day.

@@ -42,10 +42,17 @@ def paired_spread(left, right, left_name, right_name, months, **meta):
     return reading(points, months, inputDates=dates, timingNote=note, **meta)
 
 
+PORTFOLIO_MEMBER_NAMES = {
+    "bond": "中证全债", "sse": "上证指数", "hs300": "沪深300", "cyb": "创业板指",
+    "nasdaq": "纳斯达克", "spx": "标普500", "gold": "伦敦金",
+}
+
+
 def portfolio_coverage(series, members):
     """Compare source date labels, without assuming a timezone shift or a market opening."""
     dates = {key: {day for day, _ in series.get(key, ())} for key in members}
-    common = set.intersection(*dates.values())
+    common = set.intersection(*dates.values()) if dates else set()
+    union = set.union(*dates.values()) if dates else set()
     stocks = set.intersection(*(days for key, days in dates.items() if key not in ('bond', 'gold')))
     unmatched = {}
     for key in ('gold', 'bond'):
@@ -53,19 +60,21 @@ def portfolio_coverage(series, members):
         unmatched[key] = {'days': missing, 'count': len(missing),
                           'fridays': sum(date.fromisoformat(day).weekday() == 4 for day in missing)}
     return {'commonCount': len(common), 'lastCommon': max(common, default=None),
+            'unionCount': len(union), 'lastUnion': max(union, default=None),
             'stockCommonCount': len(stocks), 'unmatchedOnStockDays': unmatched,
             'members': {key: {'first': min(days, default=None), 'last': max(days, default=None),
                               'count': len(days)} for key, days in dates.items()}}
 
 
 def portfolio_waiting(coverage, last):
-    """Only explain an observed gap after the last shared date, never declare a missing session."""
-    gaps = coverage["unmatchedOnStockDays"]
-    latest = max((day for data in gaps.values() for day in data["days"] if day > last), default=None)
-    if latest:
-        names = [name for key, name in (("bond", "中证全债"), ("gold", "伦敦金"))
-                 if latest in gaps[key]["days"]]
-        return f"{latest} 暂无{'、'.join(names)}的同日收盘价，组合净值截至 {last}。"
+    """Note members whose latest stored quote is behind the portfolio date; do not treat the curve as stopped."""
+    behind = []
+    for key, info in coverage.get("members", {}).items():
+        member_last = info.get("last")
+        if member_last and last and member_last < last:
+            behind.append(PORTFOLIO_MEMBER_NAMES.get(key, key))
+    if behind:
+        return f"{last} {'、'.join(behind)}沿用上一交易日收盘价，组合净值按沿用价格计算。"
     return None
 
 
