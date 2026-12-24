@@ -42,6 +42,9 @@ toggle.hidden = false;
 get("panel").hidden = get("content").hidden = true;
 get("question").value = "";
 location.pathname = "/operations";
+document.createDocumentFragment = tag;
+window.marked = require(assets + "/marked-18.4.4.umd.js");
+require("node:vm").runInThisContext(fs.readFileSync(assets + "/agent-markdown.js", "utf8"));
 require("node:vm").runInThisContext(fs.readFileSync(assets + "/agent-settings.js", "utf8"));
 request = async (path, options = {}) => {
   const body = options.body ? JSON.parse(options.body) : {};
@@ -64,7 +67,7 @@ request = async (path, options = {}) => {
   } else if (path.endsWith("/test")) {
     return {text:"连接正常"};
   } else if (path.endsWith("/preview")) {
-    return {text: "<b>回答</b>", ms: 81, tokens: 5, sources: [{title:"行业估值", detail:"近 5 年"}]};
+    return {text: "**回答** <img>", ms: 81, tokens: 5, sources: [{title:"行业估值", detail:"近 5 年"}]};
   } else throw new Error("Unexpected request");
   return structuredClone(state);
 };
@@ -128,7 +131,9 @@ assert.equal(state.draft.model, "model-b");
 assert.equal(calls.at(-1).body.published, false);
 for (const id of ["draft-answer", "live-answer"]) {
   const result = get(id).children;
-  assert.equal(result[1].textContent, "<b>回答</b>");
+  const paragraph = result[1].children[0].children[0];
+  assert.deepEqual(paragraph.children[0].children, ["回答"]);
+  assert.deepEqual(paragraph.children.slice(1).join(""), " <img>");
   assert.match(result[2].children[1].children[0].textContent, /行业估值.*5 年/);
 }
 question("换问题");

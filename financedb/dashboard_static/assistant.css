@@ -67,7 +67,7 @@
   border-left: 2px solid var(--face); padding-left: 9px; color: #575f73; font-size: 13px; margin: 2px 0 6px;
 }
 .assistant-progress, .assistant-sources { margin-top: 10px; font-size: 13px; color: var(--muted); }
-.assistant-answer { line-height: 1.75; white-space: pre-wrap; margin-top: 13px; }
+.assistant-answer { margin-top: 13px; }
 .assistant-sources summary, .assistant-sources a { cursor: pointer; color: var(--face); }
 .assistant-sources a { text-decoration: none; }
 .assistant-sources a:hover { text-decoration: underline; }

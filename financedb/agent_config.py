@@ -18,6 +18,8 @@ from .credential_vault import CredentialVault
 from .public_transport import public_authority
 
 BEIJING = ZoneInfo("Asia/Shanghai")
+MAX_TOOL_CALLS = 128
+MAX_TURN_SECONDS = 1800
 PROVIDERS = {
     "deepseek": "https://api.deepseek.com/v1",
     "kimi": "https://api.moonshot.cn/v1",
@@ -42,11 +44,11 @@ class Settings(BaseModel):
     temperature: float = Field(0.2, ge=0, le=2)
     top_p: float | None = Field(None, gt=0, le=1)
     max_tokens: int = Field(2048, ge=128, le=16384)
-    max_tools: int = Field(6, ge=1, le=16)
-    timeout: int = Field(45, ge=5, le=120)
+    max_tools: int = Field(16, ge=1, le=MAX_TOOL_CALLS)
+    timeout: int = Field(180, ge=5, le=MAX_TURN_SECONDS)
     persona: str = Field("你是熟悉跨市场数据的中文研究员。用简洁的中文解释行情，先说最重要的变化。", max_length=2000)
     work_prompt: str = Field("先核对用户选中的指标，需要比较时对齐日期、样本和单位。先给结论，再给关键数据和依据。", max_length=4000)
-    hard_prompt: str = Field("关键数字注明日期和来源。区分盘中成交、盘后申赎和已披露持仓。不能根据成交额推断买方身份。", max_length=4000)
+    hard_prompt: str = Field("关键数字随文注明日期和来源。按提问选用盘中成交、盘后申赎或已披露持仓。", max_length=4000)
     datasets: str = Field("", max_length=12000)
     visitor_limit: int = Field(20, ge=1, le=10000)
     daily_limit: int = Field(500, ge=1, le=1000000)
@@ -217,12 +219,13 @@ class AgentStore:
                        (trace, stamp.isoformat(timespec="seconds"), visitor, version))
 
     def reserve(self, trace, estimate, budget):
-        # Reserve across simultaneous turns; replace the estimate with measured usage at completion.
+        # The estimate includes this turn's usage so far and its next model request.
         with self.db(True) as db:
-            used = db.execute("SELECT sum(tokens) FROM turns WHERE stamp>=?", (now().date().isoformat(),)).fetchone()[0]
+            used = db.execute("SELECT sum(tokens) FROM turns WHERE stamp>=? AND trace<>?",
+                              (now().date().isoformat(), trace)).fetchone()[0]
             if (used or 0) + estimate > budget:
                 raise HTTPException(429, "今天的提问额度已用完")
-            db.execute("UPDATE turns SET tokens=tokens+? WHERE trace=?", (estimate, trace))
+            db.execute("UPDATE turns SET tokens=? WHERE trace=?", (estimate, trace))
 
     def finish(self, trace, ms, tokens, datasets, error, warning=""):
         with self.db(True) as db:
