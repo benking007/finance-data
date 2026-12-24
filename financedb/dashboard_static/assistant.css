@@ -66,8 +66,25 @@
 .assistant-question blockquote, #assistant-quote {
   border-left: 2px solid var(--face); padding-left: 9px; color: #575f73; font-size: 13px; margin: 2px 0 6px;
 }
-.assistant-progress, .assistant-sources { margin-top: 10px; font-size: 13px; color: var(--muted); }
+.assistant-progress, .assistant-actions { margin-top: 8px; font-size: 13px; color: var(--muted); }
 .assistant-answer { margin-top: 13px; }
+.assistant-actions { position: relative; --size: 34px; min-height: var(--size); }
+.assistant-actions summary { width: fit-content; line-height: var(--size); }
+.assistant-copy-status { position: absolute; top: 0; right: calc(var(--size) + 4px); line-height: var(--size); font-size: 12px; }
+#assistant .assistant-copy { position: absolute; right: 0; top: 0; width: var(--size); height: var(--size); }
+#assistant .assistant-copy:hover, #assistant .assistant-copy[data-state="copied"] { color: var(--face); }
+.assistant-copy::before, .assistant-copy::after {
+  content: ''; position: absolute; width: 12px; height: 13px; border: 1.5px solid currentColor;
+  border-radius: 3px; left: 50%; top: 50%; box-sizing: border-box;
+}
+.assistant-copy::before { transform: translate(-8px, -9px); }
+.assistant-copy::after { transform: translate(-4px, -5px); background: var(--card); }
+.assistant-copy:hover::after { background: var(--tint); }
+.assistant-copy[data-state="copied"]::before {
+  width: 16px; height: 9px; border-width: 0 0 2px 2px; border-radius: 1px;
+  transform: translate(-50%, -70%) rotate(-45deg);
+}
+.assistant-copy[data-state="copied"]::after { content: none; }
 .assistant-sources summary, .assistant-sources a { cursor: pointer; color: var(--face); }
 .assistant-sources a { text-decoration: none; }
 .assistant-sources a:hover { text-decoration: underline; }
@@ -94,6 +111,7 @@
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   }
   #assistant-message { font-size: 16px; }
+  .assistant-actions { --size: 42px; }
   #assistant #assistant-close, #assistant #assistant-send, #assistant-quote button { width: 42px; height: 42px; }
   .assistant-head { padding: 8px 8px 8px 14px; }
 }
