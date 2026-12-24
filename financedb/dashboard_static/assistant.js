@@ -147,6 +147,32 @@
     return details;
   }
 
+  function answerActions(message, selection, markdown, sources) {
+    const actions = create('div', 'assistant-actions');
+    if (sources?.length) actions.append(references(sources));
+    const status = create('span', 'assistant-copy-status');
+    status.setAttribute('role', 'status');
+    const copy = create('button', 'assistant-copy');
+    copy.type = 'button';
+    copy.title = '复制问答为 Markdown';
+    copy.setAttribute('aria-label', copy.title);
+    let reset;
+    copy.onclick = async () => {
+      const quote = selection ? selection.split(/\r?\n/).map(line => '> ' + line).join('\n') + '\n\n' : '';
+      const text = '## 提问\n\n' + quote + message + '\n\n## 回答\n\n' + markdown;
+      try {
+        await navigator.clipboard.writeText(text);
+        status.textContent = '已复制';
+      } catch {
+        status.textContent = '复制失败，请重试';
+      }
+      clearTimeout(reset);
+      reset = setTimeout(() => { status.textContent = ''; }, 1800);
+    };
+    actions.append(status, copy);
+    return actions;
+  }
+
   const post = (path, body, signal) => fetch('/api/agent/' + path, {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body), signal
   });
@@ -222,7 +248,7 @@
         }
         if (event.type === 'done') {
           progress.remove();
-          if (event.sources?.length) log.append(references(event.sources));
+          log.append(answerActions(message, body.selection, markdown, event.sources));
         }
         if (scroll) log.scrollTop = log.scrollHeight;
         return event.type === 'done' || event.type === 'error';
