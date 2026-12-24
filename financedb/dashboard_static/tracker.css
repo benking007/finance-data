@@ -105,3 +105,93 @@
   .tk-detail td:first-child { max-width: 126px; white-space: normal; overflow-wrap: anywhere; }
   .tk-detail td { font-size: 12px; }
 }
+
+/* Indicator definitions */
+.tk-info {
+  display: inline-grid; place-items: center; vertical-align: middle; position: relative;
+  width: 24px; height: 24px; background: transparent; border: none; padding: 0;
+  color: #737e90; font: 600 11px/1 Georgia, serif; cursor: pointer; border-radius: 50%;
+}
+.tk-info::before { content: ""; position: absolute; inset: 5px; border: 1px solid currentColor; border-radius: 50%; }
+.tk-info:hover, .tk-info:focus-visible { color: #2852c7; background: #eff3ff; }
+.tk-heading, .tk-caution, .tk-group-foot, #tk-trend-range, .tk-trend-heading, .tk-percentile {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px 10px; flex-wrap: wrap;
+  font-size: 12px; color: var(--tk-mute);
+}
+.tk-heading h3 { margin: 0; font-size: 16px; line-height: 1.5; font-weight: 600; color: var(--ink); }
+#tk-info-dialog {
+  color: var(--ink); border: 0; margin: auto; border-radius: 18px; padding: 20px 22px;
+  max-width: calc(100vw - 28px); width: 396px; box-shadow: 0 12px 50px #121a3a24;
+}
+#tk-info-dialog::backdrop { background: rgb(24 32 52 / 32%); }
+#tk-info-dialog p { font-size: 14px; line-height: 1.75; margin: 12px 0 0; }
+#tk-info-read { padding-top: 12px; border-top: 1px solid var(--line); color: #545f71; }
+#tk-info-close {
+  background: #f3f5f8; border: 0; border-radius: 50%; font-size: 20px;
+  cursor: pointer; color: #525b6a; width: 32px; height: 32px; padding: 0;
+}
+#tk-explain { margin-left: auto; }
+#tk-tail b { margin-right: 6px; }
+#tk-volume-bar .tk-bar { display: block; }
+
+/* End-of-day fund flows */
+#tk-money { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--gap); }
+#tk-money > section { display: flex; flex-direction: column; }
+.tk-money-totals {
+  display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 10px;
+  font-size: 12px; color: var(--tk-mute); margin: 20px 0;
+}
+.tk-money-totals strong { display: block; margin-top: 6px; color: var(--ink); font-size: clamp(16px,1.55vw,21px); font-weight: 600; }
+.tk-trend-heading { padding-top: 14px; border-top: 1px solid var(--line); }
+.tk-trend-heading strong { font-size: 14px; }
+#tk-trend-date { margin-left: 5px; }
+#tk-trend {
+  display: flex; flex: 1; gap: 2px; min-height: 124px; margin: 8px 0;
+  cursor: crosshair; touch-action: pan-y; user-select: none; position: relative;
+}
+#tk-trend:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#tk-trend::before, .tk-rail::before { content: ""; position: absolute; background: #d9dee7; }
+#tk-trend::before { top: 50%; width: 100%; height: 1px; }
+.tk-column { flex: 1; position: relative; }
+.tk-column.selected { background: #f1f4f8; }
+.tk-column i, .tk-rail i { position: absolute; background: currentColor; color: #a0aaba; border-radius: 2px; }
+.tk-column i { width: 100%; bottom: 50%; opacity: .8; }
+.tk-column.selected i { opacity: 1; }
+.tk-column .tk-negative { top: 50%; bottom: auto; }
+.tk-percentile, .tk-group-foot { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); min-height: 37px; }
+.tk-percentile b { color: var(--ink); font-size: 16px; margin-right: auto; }
+#tk-directions { flex: 1; display: grid; gap: 3px; margin-top: 10px; }
+.tk-group {
+  display: grid; align-items: center; gap: 12px; grid-template-columns: 125px 1fr 82px;
+  min-height: 23px; font-size: 13px;
+}
+.tk-group small { color: var(--tk-mute); margin-left: 6px; }
+.tk-group b { text-align: right; font-weight: 600; }
+.tk-rail { position: relative; height: 100%; }
+.tk-rail::before { left: 50%; width: 1px; height: calc(100% + 3px); }
+.tk-rail i { height: 7px; top: calc(50% - 3.5px); left: 50%; }
+.tk-rail .tk-negative { left: auto; right: 50%; }
+
+#tk-event-summary { color: var(--tk-mute); font-size: 13px; line-height: 1.8; margin-top: 6px; }
+#tk-events table { margin-top: 12px; width: 100%; border-collapse: collapse; font-size: 14px; }
+#tk-events :is(td,th) { padding: 8px 12px; text-align: right; }
+#tk-events th { font-size: 13px; color: #606572; font-weight: 500; background: #f6f7f9; }
+#tk-events tr + tr { border-top: 1px solid var(--line); }
+#tk-events :is(td,th):first-child { text-align: left; }
+
+@media (max-width: 980px) {
+  #tk-money { grid-template-columns: minmax(0,1fr); }
+  .tk-group { min-height: 26px; }
+}
+@media (max-width: 680px) {
+  .tk-heading h3 { font-size: 14px; }
+  #tk-money > section, #tk-events { padding: 12px; }
+  .tk-money-totals { grid-template-columns: repeat(2,minmax(0,1fr)); margin: 12px 0; }
+  .tk-money-totals strong { font-size: 19px; margin-top: 3px; }
+  .tk-group { grid-template-columns: 110px 1fr 68px; gap: 6px; font-size: 12px; }
+  #tk-trend { gap: 1px; }
+  #tk-events :is(td,th) { font-size: 11px; padding: 8px 2px; }
+  #tk-events th:last-child { max-width: 68px; }
+  #tk-event-summary { font-size: 12px; }
+  .tk-info::after { content: ""; position: absolute; inset: -4px -2px; }
+}

@@ -55,7 +55,7 @@
       shares[day] = {...shares[day],...rows};
     }
     const dates = Object.keys(shares).sort();
-    return {items:r.items, shares_history:shares, latest_share_date:dates.at(-1),
+    return {items:r.items, shares_history:shares, latest_share_date:dates.at(-1), hs300:replay ? {} : h.hs300 || {},
       sessions:replay ? [] : h.sessions || [], calendar_verified:!replay && h.calendar_verified===true};
   }
 

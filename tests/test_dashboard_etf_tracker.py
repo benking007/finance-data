@@ -41,13 +41,13 @@ class TrackerHistoryTest(unittest.TestCase):
         def public_rows(dataset, *, code, fields, start, end):
             self.assertIn(code, (SH, SZ))
             self.assertIn("trade_date", fields)
+            self.assertEqual(start, "20251115")
             if dataset == "fund_daily":
-                self.assertEqual(start, "20260917")
                 data = {"amount": 3_927_040, "close": 4.071, "pct_chg": 0.15}
             else:
                 self.assertEqual(dataset, "etf_share_size")
-                self.assertEqual(start, "20251115")
-                data = {"total_share": "5993239", "exchange": "SSE" if code == SH else "SZSE"}
+                self.assertIn("nav", fields.split(","))
+                data = {"total_share": "5993239", "nav": "4.074", "exchange": "SSE" if code == SH else "SZSE"}
             return [dict(data, trade_date="20261215", ts_code=c) for c in (SH, SZ, "000000.SZ")]
 
         self.client.rows.side_effect = public_rows
@@ -65,15 +65,37 @@ class TrackerHistoryTest(unittest.TestCase):
         self.assertEqual(history["daily"]["510300"],
                          [{"date": "20261215", "close": 4.071, "pct": 0.15, "amount_yi": 39.2704}])
         self.assertEqual(history["shares_history"], {"20261215": {"510300": 599.3239, "159919": 599.3239}})
+        self.assertEqual(history["nav_history"], {"20261215": {"510300": 4.074, "159919": 4.074}})
         self.assertFalse(history["warnings"])
         self.assertEqual(history["latest_daily_date"], "20261215")
         self.assertEqual(history["latest_share_date"], "20261215")
         self.assertEqual(history["permissions"], {"fund_daily": True, "etf_share_size": True})
 
+    def test_existing_cache_loads_nav_and_older_turnover_without_a_new_trade_date(self):
+        daily, shares = tracker_specs((SH,))
+        day = "2026-12-15"
+        self.put(daily.key, [(day, {"ts_code": SH, "amount": 3904000})])
+        self.put(shares.key, [(day, {"ts_code": SH, "total_share": 12000})])
+
+        def fetch(dataset, **kwargs):
+            self.assertEqual(kwargs["start"], "20251115")
+            if dataset == "fund_daily":
+                return [{"ts_code": SH, "trade_date": "20260210", "amount": 520000}]
+            return [{"ts_code": SH, "trade_date": "20261215", "total_share": 12000, "nav": "3.75"}]
+
+        self.client.rows.side_effect = fetch
+        for spec in (daily, shares):
+            self.service._sync(spec)
+        enriched = tracker_history(self.service, [SH])
+        self.assertEqual(enriched["shares_history"], {"20261215": {"510300": 1.2}})
+        self.assertEqual(enriched["nav_history"], {"20261215": {"510300": 3.75}})
+        self.assertEqual([b["date"] for b in enriched["daily"]["510300"]], ["20260210", "20261215"])
+        self.assertEqual(self.client.rows.call_count, 2)
+
     def test_fractional_coverage_missing_day_and_overlap_with_live_etf_cache(self):
         self.put("tracker:shares:" + SH, [
             ("2026-12-11", {"ts_code": SH, "total_share": 12000}),
-            ("2026-12-15", {"ts_code": SH, "total_share": 9000}),
+            ("2026-12-15", {"ts_code": SH, "total_share": 9000, "nav": 4.00}),
         ])
         self.put("flow:etf", [
             ("2026-12-11", {"ts_code": "510000.SH", "total_share": 1230000}),
@@ -85,16 +107,40 @@ class TrackerHistoryTest(unittest.TestCase):
         self.assertFalse(result["calendar_verified"])
         self.assertEqual(result["sessions"], ["20261211", "20261214", "20261215"])
         self.assertEqual(result["shares_history"], {"20261211": {"510300": 1.2}, "20261215": {"510300": 1.5}})
+        self.assertEqual(result["nav_history"], {})
         self.assertTrue(any("1/2" in m for m in result["warnings"]))
 
     def test_older_shared_cache_cannot_overwrite_a_later_correction(self):
         day = "2026-12-15"
-        self.put("flow:etf", [(day, {"ts_code": SH, "total_share": 12000})])
-        self.put("tracker:shares:" + SH, [(day, {"ts_code": SH, "total_share": 14500})])
+        self.put("flow:etf", [(day, {"ts_code": SH, "total_share": 12000, "nav": 3.12})])
+        self.put("tracker:shares:" + SH, [(day, {"ts_code": SH, "total_share": 14500, "nav": 3.21})])
         self.cache.set_state("flow:etf", attempted_at=10, seen_max=day)
         self.cache.set_state("tracker:shares:" + SH, attempted_at=20, seen_max=day)
         result = tracker_history(self.service, [SH])
         self.assertEqual(result["shares_history"]["20261215"]["510300"], 1.45)
+        self.assertEqual(result["nav_history"]["20261215"]["510300"], 3.21)
+        self.cache.set_state("flow:etf", attempted_at=30, seen_max=day)
+        result = tracker_history(self.service, [SH])
+        self.assertEqual(result["shares_history"]["20261215"]["510300"], 1.2)
+        self.assertEqual(result["nav_history"]["20261215"]["510300"], 3.12)
+
+    def test_benchmark_uses_only_authorized_hs300_closes_in_the_tracker_window(self):
+        self.put("close:hs300", [
+            ("2025-11-14", {"close": 4000}),
+            ("2026-10-07", {"close": "4095.9", "ts_code": "000300.SH"}),
+            ("2026-12-14", {"close": 4098, "ts_code": "000001.SH"}),
+            ("2026-12-15", {"close": "NaN"}),
+            ("2026-12-16", {"close": 4100}),
+            ("2026-12-17", {"close": 4104}),
+        ])
+        result = tracker_history(self.service, [SH])
+        self.assertEqual(result["hs300"], {"20261007": 4095.9, "20261216": 4100})
+        self.assertEqual(result["sessions"], ["20261007", "20261216"])
+        self.service.catalog["index_daily"]["visible_fields"] = ["ts_code", "trade_date"]
+        self.assertFalse(tracker_history(self.service, [SH])["hs300"])
+        del self.service.catalog["index_daily"]
+        self.assertFalse(tracker_history(self.service, [SH])["hs300"])
+        self.client.rows.assert_not_called()
 
     def test_share_revocation_hides_both_caches_even_with_index_still_granted(self):
         self.put("tracker:shares:" + SH, [("2026-12-15", {"ts_code": SH, "total_share": 9000})])
@@ -110,6 +156,7 @@ class TrackerHistoryTest(unittest.TestCase):
 
     def test_numeric_guardrails_and_valid_zero(self):
         rows = [
+            ("2025-11-14", {"ts_code": SH, "amount": 990}),
             ("2026-01-05", {"ts_code": SH, "amount": 360}),
             ("2026-12-09", {"ts_code": SH, "amount": "NaN"}),
             ("2026-12-10", {"ts_code": SH, "amount": True}),
@@ -124,7 +171,10 @@ class TrackerHistoryTest(unittest.TestCase):
             ("2026-12-15", {"ts_code": SH, "total_share": "Infinity"}),
         ])
         result = tracker_history(self.service, [SH])
-        self.assertEqual(result["daily"], {"510300": [{"date": "20261215", "amount_yi": 0, "pct": 0, "close": None}]})
+        self.assertEqual(result["daily"], {"510300": [
+            {"date": "20260105", "amount_yi": .0036, "pct": None, "close": None},
+            {"date": "20261215", "amount_yi": 0, "pct": 0, "close": None},
+        ]})
         self.assertFalse(result["shares_history"])
         json.dumps(result, allow_nan=False)
 
@@ -182,6 +232,8 @@ class TrackerEndpointTest(unittest.TestCase):
                              "exchange": "SSE" if symbol.endswith(".SH") else "SZSE",
                              "amount": 2_550_000, "close": 3.51, "pct_chg": -1.2,
                              "nav": 3.52, "total_share": 1_720_000})
+        fields = url.params["fields"].split(",")
+        rows = [{k: v for k, v in row.items() if k in fields} for row in rows]
         return httpx.Response(200, json={"rows": rows})
 
     def browser(self):
@@ -220,6 +272,7 @@ class TrackerEndpointTest(unittest.TestCase):
             codes = {c[:6] for c in TRACKER_CODES}
             self.assertEqual(set(history["daily"]), codes)
             self.assertEqual(set(history["shares_history"]["20261215"]), codes)
+            self.assertEqual(set(history["nav_history"]["20261215"]), codes)
             self.assertEqual(history["daily"]["510300"][0]["amount_yi"], 25.5)
             self.assertEqual(browser.get("/api/tracker").json()["reference"], payload["reference"])
             self.requests.clear()
@@ -232,7 +285,8 @@ class TrackerEndpointTest(unittest.TestCase):
             self.assertIn('data-view="tracker"', page.text)
             self.assertIn("script-src 'self'", page.headers["Content-Security-Policy"])
             for name in ("tracker.css", "tracker-charts.css", "tracker-model.js", "tracker-quotes.js",
-                         "tracker-charts.js", "tracker.js"):
+                         "tracker-charts.js", "tracker-info.js", "tracker-flows.js", "tracker-insights.js",
+                         "tracker.js"):
                 path = f"/assets/{name}"
                 self.assertIn(path, page.text)
                 asset = browser.get(path)
@@ -287,6 +341,25 @@ class TrackerEndpointTest(unittest.TestCase):
             self.catalog["etf_share_size"]["code_field"] = "ts_code"
             self.assertTrue(service.refresh())
             self.assertEqual(self.history(browser)["shares_history"]["20261215"]["510300"], 172)
+
+    def test_nav_grant_changes_retain_share_chart_and_repopulate_nav_at_same_date(self):
+        with self.browser() as browser:
+            service = self.seed(browser)
+            self.requests.clear()
+            info = self.catalog["etf_share_size"]
+            info["visible_fields"] = ["trade_date", "ts_code", "exchange", "total_share"]
+            self.assertTrue(service.refresh())
+            self.assertTrue(all("nav" not in u.params.get("fields", "") for u in self.requests))
+            history = self.history(browser)
+            self.assertEqual(history["shares_history"]["20261215"]["510300"], 172)
+            self.assertFalse(history["nav_history"])
+            del info["visible_fields"]
+            self.assertTrue(service.refresh())
+            self.assertEqual(self.history(browser)["nav_history"]["20261215"]["510300"], 3.52)
+            info["visible_fields"] = ["trade_date", "ts_code", "exchange", "nav"]
+            self.assertTrue(service.refresh())
+            self.assertFalse(self.history(browser)["shares_history"])
+            self.assertFalse(self.history(browser)["nav_history"])
 
     def test_transient_catalog_error_retains_history_but_authorization_failure_does_not(self):
         with self.browser() as browser:

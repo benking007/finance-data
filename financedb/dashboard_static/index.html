@@ -16,12 +16,15 @@
 <link rel="stylesheet" href="/assets/studies.css?v=1">
 <script src="/assets/studies.js?v=3" defer></script>
 <script src="/assets/flow.js?v=6" defer></script>
-<link rel="stylesheet" href="/assets/tracker.css?v=3">
-<link rel="stylesheet" href="/assets/tracker-charts.css?v=1">
-<script src="/assets/tracker-model.js?v=3" defer></script>
+<link rel="stylesheet" href="/assets/tracker.css?v=4">
+<link rel="stylesheet" href="/assets/tracker-charts.css?v=2">
+<script src="/assets/tracker-model.js?v=4" defer></script>
+<script src="/assets/tracker-info.js?v=1" defer></script>
+<script src="/assets/tracker-flows.js?v=1" defer></script>
+<script src="/assets/tracker-insights.js?v=1" defer></script>
 <script src="/assets/tracker-quotes.js?v=1" defer></script>
-<script src="/assets/tracker-charts.js?v=1" defer></script>
-<script src="/assets/tracker.js?v=3" defer></script>
+<script src="/assets/tracker-charts.js?v=2" defer></script>
+<script src="/assets/tracker.js?v=4" defer></script>
 <script src="/assets/dashboard.js?v=13" defer></script>
 </head>
 <body>
@@ -172,7 +175,7 @@
     <div class="tk-header">
       <div>
         <h2 id="tk-title">汪汪队 ETF 跟踪器</h2>
-        <p>宽基 ETF 成交额与资金动向 · 今日「国家队」上班了吗？</p>
+        <p>20 只重点 ETF · 盘中成交与盘后申赎</p>
       </div>
       <div class="tk-status">
         <div><span id="tk-badge">正在读取行情</span>
@@ -186,22 +189,75 @@
     <div id="tk-content" hidden>
       <section class="tk-card tk-verdict" id="tk-verdict">
         <div class="tk-main">
-          <div><span id="tk-label"></span>
+          <div><span id="tk-label" data-tk-info="signal"><span id="tk-stamp"></span></span>
             <h3 id="tk-headline"></h3>
             <p id="tk-reason"></p>
           </div>
           <div class="tk-stamp"><b id="tk-multiple"></b><span id="tk-baseline"></span></div>
         </div>
-        <div class="tk-caution">汇金持仓取自参考页标注的 2025 年报，仅作历史参考。成交和份额变化都无法确认买方身份。
+        <div class="tk-caution">
+          <span id="tk-tail" hidden><span data-tk-info="tail">尾盘成交占比</span> <b id="tk-tail-value"></b> <span id="tk-tail-base"></span></span>
           <button type="button" id="tk-explain">查看计算口径 ↓</button>
         </div>
       </section>
-      <div class="tk-kpis" id="tk-kpis"></div>
+      <div class="tk-kpis" id="tk-kpis">
+        <div class="tk-card"><span data-tk-info="amount">合计成交额</span><strong></strong><small></small></div>
+        <div class="tk-card"><span data-tk-info="volume">成交额放大倍数</span><strong></strong><small></small><div id="tk-volume-bar"></div></div>
+        <div class="tk-card"><span data-tk-info="active">估算主动净买入</span><strong></strong><small></small></div>
+        <div class="tk-card"><span data-tk-info="weighted">池内加权涨跌</span><strong></strong><small></small></div>
+      </div>
+      <div id="tk-money" hidden>
+        <section class="tk-card tk-money-main">
+          <div class="tk-heading">
+            <h3 data-tk-info="flow">净申购金额估算</h3>
+            <span id="tk-money-date"></span>
+          </div>
+          <div class="tk-money-totals" id="tk-money-totals"></div>
+          <div class="tk-trend-heading">
+            <span>每日净申购 <span id="tk-trend-date"></span></span>
+            <strong id="tk-trend-value"></strong>
+          </div>
+          <div id="tk-trend" role="slider" tabindex="0" aria-label="每日净申购金额，左右方向键切换交易日"></div>
+          <div id="tk-trend-range"></div>
+          <div class="tk-percentile">
+            <span data-tk-info="percentile">当日历史分位</span>
+            <b id="tk-percentile"></b>
+            <span id="tk-percentile-range"></span>
+          </div>
+        </section>
+        <section class="tk-card tk-money-groups">
+          <div class="tk-heading">
+            <h3 data-tk-info="groups">资金流向 · 按跟踪指数</h3>
+            <div class="tc-periods" id="tk-periods" role="group" aria-label="资金流向统计区间">
+              <button type="button" value="1" aria-pressed="true">单日</button>
+              <button type="button" value="5" aria-pressed="false">5 日</button>
+              <button type="button" value="20" aria-pressed="false">20 日</button>
+              <button type="button" value="60" aria-pressed="false">60 日</button>
+            </div>
+          </div>
+          <div id="tk-directions"></div>
+          <div class="tk-group-foot"><span id="tk-groups-date"></span><span>净申购 / 净赎回 · 亿元</span></div>
+        </section>
+      </div>
       <details class="tk-card tk-notes" id="tk-samples" hidden>
         <summary id="tk-sample-title"></summary>
         <div id="tk-sample-days"></div>
       </details>
       <div id="tk-charts"></div>
+      <section id="tk-events" class="tk-card" hidden>
+        <div class="tk-heading">
+          <h3 data-tk-info="events">放量净申购后 · 沪深300 表现</h3>
+          <span id="tk-events-range"></span>
+        </div>
+        <div id="tk-event-summary"></div>
+        <table>
+          <thead><tr>
+            <th>观察期</th><th>样本</th><th>平均涨跌</th><th>上涨比例</th>
+            <th data-tk-info="drawdown">平均最大回撤</th>
+          </tr></thead>
+          <tbody id="tk-study"></tbody>
+        </table>
+      </section>
       <section class="tk-card tk-detail" aria-label="ETF 明细">
         <div class="tk-tools">
           <label>排序<select id="tk-sort">
@@ -221,14 +277,13 @@
           <table>
             <thead><tr>
               <th>ETF</th><th>跟踪指数</th><th>规模(亿)</th><th>成交额(亿)</th><th id="tk-th">较20日均</th>
-              <th>估算主动净买入¹</th><th>涨跌</th><th>份额(亿份)²</th><th>近30日成交额</th><th>汇金持仓<br>25年报 · 亿份</th>
+              <th data-tk-info="active">估算主动净买入</th><th>涨跌</th><th data-tk-info="balance">份额(亿份)</th><th>近30日成交额</th><th data-tk-info="holding">汇金持仓<br>25年报 · 亿份</th>
             </tr></thead>
             <tbody id="tk-rows"></tbody>
             <tfoot id="tk-total"></tfoot>
           </table>
         </div>
         <div class="tk-notes">
-          <p>¹ 按外盘和内盘的手数差估算主动买卖金额，不等于 ETF 净申购额。</p>
           <p id="tk-share-note"></p>
         </div>
       </section>
@@ -241,9 +296,17 @@
         <p>盘中只显示自动采集进度，时间按北京时间计算。收盘后核对全天 48 个时点的累计成交额，用各时点金额除以 15:00 的累计成交额。完整曲线从下一交易日起参与放量比较。</p>
         <p>放量达到 1.3 倍视为温和放量，达到 1.8 倍且估算净买入为正时标为较强承接。全天放量低于 1.3 倍时，若最后半小时成交占比超过平时的 1.6 倍且估算净买入为正，单独提示尾盘集中。</p>
         <p>单只估算主动净买入为成交额 ×（外盘 − 内盘）÷（外盘 + 内盘）。涨跌按规模加权。缺少内外盘、完整成交基准或规模时，相应指标留空。份额图只比较数据齐全的观察日，不用旧份额填补缺口。</p>
-        <p>量价信号只能描述市场交易情况，无法验证特定机构的交易或持仓，不构成投资建议。</p>
+        <p>盘后净申购金额按各 ETF 相邻交易日的份额变化乘当日单位净值，再按跟踪指数汇总。历史表现统计合计成交额达到前 20 日均额 1.8 倍且净申购金额为正的交易日。</p>
       </details>
     </div>
+    <dialog id="tk-info-dialog" aria-labelledby="tk-info-title" aria-describedby="tk-info-calc tk-info-read">
+      <div class="tk-heading">
+        <h3 id="tk-info-title"></h3>
+        <button id="tk-info-close" type="button" aria-label="关闭指标解释" autofocus>×</button>
+      </div>
+      <p id="tk-info-calc"></p>
+      <p id="tk-info-read"></p>
+    </dialog>
   </section>
   <footer class="foot" id="market-foot">
     <p><b>实时报价</b>：全球市场页可见时每秒尝试直连腾讯行情（上证、沪深300、创业板指、纳斯达克综合、标普500）和黄金价格网 jin.js（伦敦金、ICE 布伦特），源数据可能延迟。报价时间为北京时间，曲线按行情源交易日期更新尾点。红底、绿底表示比上一笔有效报价上涨、下跌；涨跌幅按源昨收或昨结算价计算。无新鲜报价时显示最近报价或日线。比特币美元指数、中证全债和组合仅展示日线。</p>

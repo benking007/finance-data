@@ -23,7 +23,15 @@
   justify-content: space-between;
   gap: 6px;
 }
-.tc-header h3 { margin: 0; color: inherit; font-size: 16px; font-weight: 600; line-height: 1.6; }
+.tc-header h3 {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+  color: inherit;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.6;
+}
 .tc-periods {
   display: inline-flex;
   flex: none;
@@ -55,6 +63,12 @@
 .tc-periods button:focus-visible, .tc-plot:focus-visible { outline: 2px solid #0274f4; outline-offset: 1px; }
 .tc-sub, .tc-note { font-size: 12px; color: #757575; line-height: 1.65; }
 .tc-sub { margin: 4px 0 8px; }
+.tc-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; }
+.tc-legend > :first-child { margin-right: auto; }
+.tc-shares, .tc-benchmark { display: inline-flex; align-items: center; gap: 5px; color: #525763; }
+.tc-legend b { color: #24262c; font-weight: 600; }
+.tc-shares::before, .tc-benchmark::before { content: ""; width: 17px; border-top: 2px solid #fe6d1d; }
+.tc-benchmark::before { border-top: 2px dashed #0274f4; }
 .tc-note { margin-top: auto; padding-top: 9px; border-top: 1px solid #efeff1; }
 .tc-note strong { display: block; color: #50545c; margin-bottom: 2px; font-weight: 600; }
 .tc-plot { position: relative; min-width: 0; margin-bottom: 10px; }
