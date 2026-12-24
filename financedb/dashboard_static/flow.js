@@ -274,15 +274,6 @@
       window.renderFlowETF($('fund-etf'), daily?.etf);
     } else rotation(panel === 'crowd');
   }
-  function choose(key) {
-    panel = key;
-    document.querySelectorAll('[data-fund]').forEach(b => {
-      $('fund-' + b.dataset.fund).hidden = b.dataset.fund !== panel;
-      b.setAttribute('aria-pressed', b.dataset.fund === panel);
-    });
-    window.studyPages?.active(panel==='crowding' ? panel : '');
-    paint();
-  }
   async function read(part) {
     if (!active || inflight.has(part)) return;
     const request = new AbortController();
@@ -320,12 +311,6 @@
   $('view-flow').addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b) return;
-    if (b.dataset.fund) {
-      choose(b.dataset.fund);
-      b.scrollIntoView?.({block:'nearest',inline:'nearest'});
-      if (panel!=='crowding' && !daily) read('daily');
-      readSnapshots();
-    }
     if (b.dataset.period || b.hasAttribute('data-open-close')) {
       select(b.dataset.period || 'latest');
       readSnapshots();
@@ -348,10 +333,11 @@
     }
   });
   window.flowPage = {
-    active(on) {
-      if (active===on) return;
-      active=on;
-      if (!active) {
+    active(on, nextPanel = panel) {
+      if (active===on && (!on || panel===nextPanel)) return;
+      const entering = !active;
+      active = on;
+      if (!on) {
         if (panel==='crowding') window.studyPages?.leaveCrowding();
         clearInterval(poll);
         clearInterval(dailyPoll);
@@ -359,16 +345,19 @@
         inflight.clear();
         return;
       }
-      // The previous view may have slept through a session boundary.
-      live = liveMarket = null;
-      errors.delete('live');
-      errors.delete('market');
+      panel = nextPanel;
+      if (entering) {
+        // The previous view may have slept through a session boundary.
+        live = liveMarket = null;
+        errors.delete('live');
+        errors.delete('market');
+        poll=setInterval(readSnapshots,60000);
+        dailyPoll=setInterval(()=>{ if (panel!=='crowding') read('daily'); },600000);
+      }
       window.studyPages?.active(panel==='crowding' ? panel : '');
       paint();
-      if (panel!=='crowding') read('daily');
+      if (panel!=='crowding' && (entering || !daily)) read('daily');
       readSnapshots();
-      poll=setInterval(readSnapshots,60000);
-      dailyPoll=setInterval(()=>{ if (panel!=='crowding') read('daily'); },600000);
     }
   };
 })();

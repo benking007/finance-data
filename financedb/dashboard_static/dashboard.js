@@ -651,8 +651,7 @@
   const loaders = { macro: loadMacro, industry: loadIndustry, metals: loadMetals };
   const loaded = {};
   const pending = new Set();
-  let current = 'market';
-  const selectedStudy = {};
+  let current, study, fundPanel;
   async function load(key) {
     if (pending.has(key)) return;
     pending.add(key);
@@ -688,41 +687,44 @@
       pending.delete(key);
     }
   }
-  function switchView(key) {
-    current = key;
-    document.querySelectorAll('.tab').forEach((t) => {
-      const active = t.dataset.view === key;
-      t.classList.toggle('active', active);
-      if (active) t.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
-    });
-    ['market', 'flow', 'tracker', ...Object.keys(loaders)].forEach((v) => { document.getElementById('view-' + v).hidden = v !== key; });
-    $('.top-meta').hidden = ['industry', 'macro', 'metals', 'flow', 'tracker'].includes(key);
-    const study = selectedStudy[key];
-    $('#market-foot').hidden = !!study || ['metals', 'flow', 'tracker'].includes(key);
-    $('#tracker-date').hidden = key !== 'tracker';
-    $('#flow-date').hidden = key !== 'flow';
-    $('#metals-date').hidden = key !== 'metals' || !!study;
-    $('#macro-date').hidden = key !== 'macro' || !!study;
-    $('#industry-date').hidden = key !== 'industry' || !!study;
-    syncFeed();
-    if (loaders[key] && !study) load(key);
-    window.scrollTo({ top: 0 });
-  }
-  document.querySelectorAll('.tab').forEach((t) => { t.onclick = () => switchView(t.dataset.view); });
+  // Use the navigation links as the list of valid destinations, including subpages.
+  const tabs = [...document.querySelectorAll('.tab')];
+  const sections = new Map();
   document.querySelectorAll('[data-study-view]').forEach(nav => {
-    const key = nav.dataset.studyView;
-    const buttons = nav.querySelectorAll('button[data-study]');
-    buttons.forEach(button => {
-      button.onclick = () => {
-        selectedStudy[key] = button.dataset.study;
-        buttons.forEach(other => {
-          other.setAttribute('aria-pressed', String(other === button));
-          document.getElementById(other.getAttribute('aria-controls')).hidden = other !== button;
-        });
-        switchView(key);
-      };
-    });
+    sections.set(nav.dataset.studyView, [...nav.querySelectorAll('[data-study]')]);
   });
+  sections.set('flow', [...document.querySelectorAll('[data-fund]')]);
+
+  function showLocation() {
+    const hash = window.location.hash;
+    const parent = hash.split('/')[0];
+    const tab = tabs.find(t => t.hash === parent) || tabs[0];
+    current = tab.dataset.view;
+    const links = sections.get(current) || [];
+    const selected = links.find(link => link.hash === hash) || links[0];
+    study = selected?.dataset.study;
+    fundPanel = selected?.dataset.fund;
+
+    tabs.forEach(t => {
+      t.classList.toggle('active', t === tab);
+      t.setAttribute('aria-current', t === tab ? 'page' : 'false');
+      document.getElementById('view-' + t.dataset.view).hidden = t !== tab;
+    });
+    links.forEach(link => {
+      link.setAttribute('aria-current', link === selected ? 'page' : 'false');
+      document.getElementById(link.getAttribute('aria-controls')).hidden = link !== selected;
+    });
+    $('.top-meta').hidden = current !== 'market';
+    $('#market-foot').hidden = !!study || ['metals', 'flow', 'tracker'].includes(current);
+    for (const key of ['tracker', 'flow', 'metals', 'macro', 'industry']) {
+      $('#' + key + '-date').hidden = key !== current || !!study;
+    }
+    tab.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+    selected?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    window.scrollTo({top: 0});
+    syncFeed();
+    refreshReadings();
+  }
 
   const assetNews = window.focusNews?.subscribe('/api/assets/news', data => {
     if (!data.assets || Array.isArray(data.assets) || typeof data.assets !== 'object') throw Error('invalid news');
@@ -738,13 +740,15 @@
     assetNews?.(current === 'market' && !document.hidden);
     if (current === 'market' && !document.hidden) feed.start();
     else feed.stop();
-    if (current !== 'flow') window.studyPages?.active(document.hidden ? '' : selectedStudy[current]);
-    window.flowPage?.active(current === 'flow' && !document.hidden);
+    if (current !== 'flow') window.studyPages?.active(document.hidden ? '' : study);
+    window.flowPage?.active(current === 'flow' && !document.hidden, fundPanel);
     window.trackerPage?.active(current === 'tracker' && !document.hidden);
-    window.metalsPage?.active(current === 'metals' && !selectedStudy.metals && !document.hidden, () => load('metals'));
+    window.metalsPage?.active(current === 'metals' && !study && !document.hidden, () => load('metals'));
   }
   function refreshReadings() {
-    if (!selectedStudy[current] && ['macro', 'industry', 'metals'].includes(current) && !document.hidden) load(current);
+    if (document.hidden || study) return;
+    if (current === 'market') return loadMarket();
+    if (loaders[current]) return load(current);
   }
   document.addEventListener('visibilitychange', () => { syncFeed(); refreshReadings(); });
   window.addEventListener('pagehide', feed.stop);
@@ -753,8 +757,10 @@
   window.addEventListener('pagehide', () => window.trackerPage?.active(false));
   window.addEventListener('pagehide', () => window.metalsPage?.active(false));
   window.addEventListener('pagehide', () => window.studyPages?.active(''));
-  window.addEventListener('pageshow', () => { syncFeed(); refreshReadings(); });
-  loadMarket();
-  syncFeed();
-  setInterval(() => { refreshReadings(); return loadMarket(); }, 10 * 60000);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) { syncFeed(); refreshReadings(); }
+  });
+  window.addEventListener('hashchange', showLocation);
+  showLocation();
+  setInterval(refreshReadings, 10 * 60000);
 })();

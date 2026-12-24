@@ -5,17 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>行情看板 · 全球大类资产行情与日线指标</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/assets/dashboard.css?v=10">
+<link rel="stylesheet" href="/assets/dashboard.css?v=11">
 <link rel="stylesheet" href="/assets/metals.css?v=2">
 <script src="/assets/quotes.js?v=3" defer></script>
 <script src="/assets/metals-news.js?v=2" defer></script>
 <script src="/assets/metals.js?v=3" defer></script>
-<link rel="stylesheet" href="/assets/flow.css?v=3">
+<link rel="stylesheet" href="/assets/flow.css?v=4">
 <link rel="stylesheet" href="/assets/flow-etf.css?v=1">
 <script src="/assets/flow-etf.js?v=2" defer></script>
-<link rel="stylesheet" href="/assets/studies.css?v=1">
+<link rel="stylesheet" href="/assets/studies.css?v=2">
 <script src="/assets/studies.js?v=3" defer></script>
-<script src="/assets/flow.js?v=6" defer></script>
+<script src="/assets/flow.js?v=7" defer></script>
 <link rel="stylesheet" href="/assets/tracker.css?v=4">
 <link rel="stylesheet" href="/assets/tracker-charts.css?v=2">
 <script src="/assets/tracker-model.js?v=4" defer></script>
@@ -25,7 +25,7 @@
 <script src="/assets/tracker-quotes.js?v=1" defer></script>
 <script src="/assets/tracker-charts.js?v=2" defer></script>
 <script src="/assets/tracker.js?v=4" defer></script>
-<script src="/assets/dashboard.js?v=13" defer></script>
+<script src="/assets/dashboard.js?v=14" defer></script>
 </head>
 <body>
 <header class="top">
@@ -44,12 +44,12 @@
   </div>
   <nav class="tabs" aria-label="看板分类">
     <div class="tabs-in">
-      <button class="tab active" type="button" data-view="market" aria-label="全球市场读数">全球市场<span>读数</span></button>
-      <button class="tab" type="button" data-view="macro" aria-label="宏观数据读数">宏观数据<span>读数</span></button>
-      <button class="tab" type="button" data-view="industry" aria-label="行业数据读数">行业数据<span>读数</span></button>
-      <button class="tab" type="button" data-view="flow" aria-label="资金与行业轮动">资金与行业轮动</button>
-      <button class="tab" type="button" data-view="metals">金银读数</button>
-      <button class="tab" type="button" data-view="tracker">汪汪队跟踪器</button>
+      <a class="tab active" href="#market" data-view="market" aria-label="全球市场读数">全球市场<span>读数</span></a>
+      <a class="tab" href="#macro" data-view="macro" aria-label="宏观数据读数">宏观数据<span>读数</span></a>
+      <a class="tab" href="#industry" data-view="industry" aria-label="行业数据读数">行业数据<span>读数</span></a>
+      <a class="tab" href="#flow" data-view="flow" aria-label="资金与行业轮动">资金与行业轮动</a>
+      <a class="tab" href="#metals" data-view="metals">金银读数</a>
+      <a class="tab" href="#tracker" data-view="tracker">汪汪队跟踪器</a>
     </div>
   </nav>
 </header>
@@ -61,8 +61,8 @@
   </section>
   <section id="view-macro" hidden>
     <div class="study-nav" role="group" aria-label="宏观分析" data-study-view="macro">
-      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-macro">宏观概览</button>
-      <button type="button" data-study="fedscope" aria-pressed="false" aria-controls="study-fedscope">美联储观察台</button>
+      <a href="#macro" data-study="" aria-controls="overview-macro">宏观概览</a>
+      <a href="#macro/fedscope" data-study="fedscope" aria-controls="study-fedscope">美联储观察台</a>
     </div>
     <div id="overview-macro">
       <div id="macro-error" class="reading-warning" role="status" hidden></div>
@@ -72,8 +72,8 @@
   </section>
   <section id="view-industry" hidden aria-label="行业数据读数">
     <div class="study-nav" role="group" aria-label="估值与红利" data-study-view="industry">
-      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-industry">申万行业估值</button>
-      <button type="button" data-study="dividend" aria-pressed="false" aria-controls="study-dividend">红利擂台</button>
+      <a href="#industry" data-study="" aria-controls="overview-industry">申万行业估值</a>
+      <a href="#industry/dividend" data-study="dividend" aria-controls="study-dividend">红利擂台</a>
     </div>
     <div id="overview-industry">
     <div class="industry-head">
@@ -101,11 +101,11 @@
   <section id="view-flow" aria-label="资金与行业轮动" hidden>
     <div class="fund-nav">
       <div class="fund-switch" role="group" aria-label="分析维度">
-        <button type="button" data-fund="main" aria-pressed="true">主力资金</button>
-        <button type="button" data-fund="rotation" aria-pressed="false">行业轮动</button>
-        <button type="button" data-fund="crowding" aria-pressed="false">A 股拥挤度</button>
-        <button type="button" data-fund="crowd" aria-pressed="false">行业拥挤度</button>
-        <button type="button" data-fund="etf" aria-pressed="false">ETF 申赎</button>
+        <a href="#flow" data-fund="main" aria-controls="fund-main">主力资金</a>
+        <a href="#flow/rotation" data-fund="rotation" aria-controls="fund-rotation">行业轮动</a>
+        <a href="#flow/crowding" data-fund="crowding" aria-controls="fund-crowding">A 股拥挤度</a>
+        <a href="#flow/crowd" data-fund="crowd" aria-controls="fund-crowd">行业拥挤度</a>
+        <a href="#flow/etf" data-fund="etf" aria-controls="fund-etf">ETF 申赎</a>
       </div>
       <button type="button" class="refresh-btn" id="flow-refresh">↻ 刷新</button>
     </div>
@@ -129,8 +129,8 @@
   </section>
   <section id="view-metals" hidden aria-label="金银读数">
     <div class="study-nav" role="group" aria-label="贵金属分析" data-study-view="metals">
-      <button type="button" data-study="" aria-pressed="true" aria-controls="overview-metals">金银行情</button>
-      <button type="button" data-study="reserves" aria-pressed="false" aria-controls="study-reserves">央行黄金储备</button>
+      <a href="#metals" data-study="" aria-controls="overview-metals">金银行情</a>
+      <a href="#metals/reserves" data-study="reserves" aria-controls="study-reserves">央行黄金储备</a>
     </div>
     <div id="overview-metals">
     <div class="pm-head">

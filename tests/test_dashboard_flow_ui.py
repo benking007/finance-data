@@ -56,11 +56,11 @@ FIXTURE = r"""
   assert.doesNotMatch(html(),/行业历史快照/);
   assert.match(el('fund-participation').innerHTML,/上涨 2 \/ 4 家/);
   assert.doesNotMatch(html(),/样本合计/);
-  click({fund:'etf'});
+  activate(true,'etf');
   polls.get(60000)();
   assert.equal(calls.length,5);
   assert.equal(el('fund-etf').date,'2026-12-15');
-  click({fund:'main'});
+  activate(true,'main');
   activate(false);
   assert.equal(polls.size,0);
   assert(latest('live').signal.aborted && latest('market').signal.aborted);
@@ -195,6 +195,25 @@ class FundsUiTest(unittest.TestCase):
     def test_stale_switching_cancellation_and_escaping(self):
         self.run_script(FIXTURE)
 
+    def test_direct_subpage_skips_the_main_live_feeds_until_selected(self):
+        self.run_script(r"""
+const topics=[];
+window.studyPages={active:key=>topics.push(key)};
+activate(true,'crowding');
+polls.get(60000)();polls.get(600000)();
+assert.deepEqual(calls,[]);
+activate(true,'etf');
+activate(true,'etf');
+polls.get(60000)();
+assert.deepEqual(topics,['crowding','']);
+assert.deepEqual(calls.map(c=>c.path),['/api/flow?part=daily']);
+activate(true,'main');
+assert(latest('live') && latest('market'));
+activate(false);
+calls.forEach(call=>{assert(call.signal.aborted); call.fail();});
+assert.equal(polls.size,0);
+""")
+
     def test_history_hint_is_separate_for_turnover_and_traded_amount(self):
         self.run_script(r"""
 (async()=>{
@@ -204,7 +223,7 @@ class FundsUiTest(unittest.TestCase):
   latest('market').ok(noMarket);
   latest('live').ok({live:data});
   await tick();
-  click({fund:'crowd'});
+  activate(true,'crowd');
   assert.match(el('fund-crowd').innerHTML,/等权换手有 1 个行业仅 12 日，还差 232 日/);
   assert.doesNotMatch(el('fund-crowd').innerHTML,/成交占比有 1 个/);
   activate(false);

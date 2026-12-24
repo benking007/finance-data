@@ -17,7 +17,7 @@ const assert = require('node:assert/strict');
 const node = dataset => ({
   dataset, classList:{toggle(){}}, setAttribute(k,v){this[k]=v}
 });
-const tabs = ['market','industry'].map(view=>node({view}));
+const tabs = ['market','industry'].map(view=>({...node({view}),hash:'#'+view}));
 const buttons = ['5y','10y','all'].map(window=>node({window}));
 const openSamples = [];
 const elements = {}, listeners = {}, timers = {};
@@ -28,7 +28,8 @@ global.document = {
     s==='.industry-sample[open]'?openSamples:[],
   addEventListener:(name,fn)=>{listeners[name]=fn}
 };
-global.window = {addEventListener(){}, scrollTo(){}};
+global.window = {location:{hash:''}, addEventListener:(name,fn)=>{listeners[name]=fn}, scrollTo(){}};
+const navigate = tab => { window.location.hash=tab.hash; listeners.hashchange(); };
 global.setInterval=(fn,ms)=>{timers[ms]=fn};
 global.marketQuotes={createFeed:()=>({stop(){},start(){}})};
 const date='2026-12-14', previous='2026-12-11';
@@ -55,7 +56,7 @@ const card=code=>html().split('data-code="'+code+'">')[1].split('</article>')[0]
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 require(process.argv[1]);
 (async()=>{
-  tabs[1].onclick();
+  navigate(tabs[1]);
   await tick();
   assert.equal(select('#industry-date').textContent, '估值日 '+date);
   assert.equal(select('.top-meta').hidden,true);
@@ -83,12 +84,12 @@ require(process.argv[1]);
   assert.match(card('A'),/中性/);
   assert.doesNotMatch(html(),/分位较高|分位较低/);
   assert.equal(calls,1);
-  tabs[0].onclick();
+  navigate(tabs[0]);
   assert.equal(select('#industry-date').hidden,true);
   assert.equal(select('.top-meta').hidden,false);
   timers[600000]();
   assert.equal(calls,1);
-  tabs[1].onclick();
+  navigate(tabs[1]);
   await tick();
   assert.equal(calls,2);
   assert.match(card('A'),/中性/);

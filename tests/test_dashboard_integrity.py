@@ -115,10 +115,12 @@ const assert = require('node:assert/strict'), fs = require('node:fs');
 const html = fs.readFileSync(process.argv[1].replace('dashboard.js','index.html'), 'utf8');
 const els = new Map([...html.matchAll(/id="([^"]+)"/g)].map(x=>['#'+x[1], {}]));
 els.set('.top-meta', {});
-const tabs = ['market','macro'].map(view=>({dataset:{view},classList:{toggle(){}}}));
+const tabs = ['market','macro'].map(view=>({dataset:{view},hash:'#'+view,classList:{toggle(){}},
+  setAttribute(k,v){this[k]=v;}}));
 const events = {}, document = {querySelector:s=>els.get(s), getElementById:id=>els.get('#'+id),
   querySelectorAll:s=>s==='.tab'?tabs:[], addEventListener:(n,f)=>events[n]=f};
-const window = {addEventListener:(n,f)=>events[n]=f,scrollTo(){}};
+const window = {location:{hash:''},addEventListener:(n,f)=>events[n]=f,scrollTo(){}};
+const navigate = tab => { window.location.hash=tab.hash; events.hashchange(); };
 const marketQuotes = {createFeed:()=>({start(){},stop(){}})};
 let tick, fail=false, calls=0;
 const setInterval=(fn,ms)=>{if(ms===600000)tick=fn;};
@@ -134,7 +136,7 @@ new Function('document','window','marketQuotes','fetch','setInterval',fs.readFil
 const flush=()=>new Promise(r=>setImmediate(r));
 (async()=>{
   const box=els.get('#macro-results'), err=els.get('#macro-error');
-  tabs[1].onclick(); events.pageshow(); await flush();
+  navigate(tabs[1]); events.pageshow({persisted:false}); await flush();
   assert.equal(calls,1); assert.match(box.innerHTML,/49.4/); assert.match(box.innerHTML,/样本不足/);
   assert.match(els.get('#macro-date').textContent,/21:29/);
   const first=box.innerHTML;
@@ -143,8 +145,8 @@ const flush=()=>new Promise(r=>setImmediate(r));
   document.hidden=true; tick(); await flush(); assert.equal(calls,2);
   document.hidden=false; fail=false; events.visibilitychange(); await flush();
   assert.equal(calls,3); assert.equal(err.hidden,true);
-  tabs[0].onclick(); tick(); await flush(); assert.equal(calls,3);
-  tabs[1].onclick(); await flush(); assert.equal(calls,4);
+  navigate(tabs[0]); tick(); await flush(); assert.equal(calls,3);
+  navigate(tabs[1]); await flush(); assert.equal(calls,4);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         result = subprocess.run(["node", "-e", checks, str(script)], text=True, capture_output=True, timeout=10)

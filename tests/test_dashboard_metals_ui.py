@@ -21,10 +21,15 @@ function el(selector) {
 }
 const events = {}, listen = (name, fn) => { events[name] = fn; };
 const tabs = [...read('index.html').matchAll(/data-view="([^"]+)"/g)]
-  .map(m => ({dataset:{view:m[1]}, classList:{toggle(){}}}));
+  .map(([,view]) => ({dataset:{view}, hash:'#'+view, classList:{toggle(){}},
+    setAttribute(k,v){this[k]=v;}}));
 const document = {querySelector:el, getElementById:id=>el('#'+id), addEventListener:listen,
                   querySelectorAll:s=>s==='.tab'?tabs:[]};
-const window = {addEventListener:listen, scrollTo(){}, innerHeight:700};
+const window = {location:{hash:''}, addEventListener:listen, scrollTo(){}, innerHeight:700};
+const navigate = view => {
+  window.location.hash=tabs.find(t=>t.dataset.view===view).hash;
+  events.hashchange();
+};
 const plot = el('#pm-plot'), chart = el('.pm-chart'), box = el('#metals-results');
 const text = node => node.innerHTML.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();
 const buttons = {};
@@ -148,7 +153,7 @@ new Function('document','window','marketQuotes','fetch','setInterval',read('dash
 const flush = () => new Promise(resolve=>setImmediate(resolve));
 const error = el('#pm-error'), refresh = el('#pm-refresh');
 assert.equal(calls,0);
-tabs.find(t=>t.dataset.view==='metals').onclick();
+navigate('metals');
 await flush();
 assert.ok(running);
 assert.equal(error.hidden,false);
@@ -170,7 +175,7 @@ assert.equal(calls,3);
 document.hidden=false; fail=false; events.visibilitychange(); await flush();
 assert.equal(error.hidden,true);
 assert.equal(calls,4);
-tabs.find(t=>t.dataset.view==='market').onclick(); timer(); await flush();
+navigate('market'); timer(); await flush();
 assert.equal(running,false);
 assert.equal(calls,4);
 """)
