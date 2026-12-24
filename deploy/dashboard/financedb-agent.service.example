@@ -1,0 +1,29 @@
+# /etc/systemd/system/financedb-agent.service
+# 仓库路径、服务账户和环境文件路径按实际部署修改。
+
+[Unit]
+Description=finance-data 行情助手 (serve-public agent, 127.0.0.1:8774)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=finance-data
+Group=finance-data
+WorkingDirectory=/opt/finance-data
+EnvironmentFile=/etc/finance-data/agent.env
+ExecStart=/opt/finance-data/.venv/bin/python -m financedb serve-public agent
+Restart=on-failure
+RestartSec=5
+
+UMask=0077
+StateDirectory=finance-data-agent
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/finance-data-agent
+
+[Install]
+WantedBy=multi-user.target

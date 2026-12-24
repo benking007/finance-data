@@ -975,6 +975,21 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
                 raise HTTPException(403, "模拟数据演示库仅支持查看运营页面")
             return request.app.state.jobs
 
+        @app.get("/ops/agent", include_in_schema=False)
+        async def agent_state(request: Request):
+            require_user(request, admin=True)
+            if demo or request.app.state.jobs is None:
+                raise HTTPException(404, "当前工作台未连接行情助手")
+            from .agent_admin import forward
+            return await forward()
+
+        @app.post("/ops/agent/{action}", include_in_schema=False)
+        async def agent_configure(action: str, request: Request):
+            if editable_operations(request) is None:
+                raise HTTPException(404, "当前没有运营工作台")
+            from .agent_admin import forward
+            return await forward(action, await request.body())
+
         @app.post("/ops/realtime/refresh", status_code=202, include_in_schema=False)
         def ops_refresh_realtime(request: Request):
             return job_response(request, run_operation(editable_operations(request).refresh_realtime))

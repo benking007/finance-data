@@ -143,6 +143,7 @@ class DashboardService:
         self._last_grants = cache.snapshot("reading_grants")
         self.refreshed_at = None
         self.refresh_error = None
+        self._readings_revoked = False
         self._industry_error = None
         self.payloads = {}
         self._refresh_lock = Lock()
@@ -181,6 +182,7 @@ class DashboardService:
             except (UpstreamError, httpx.HTTPError) as exc:
                 self.refresh_error = str(exc)
                 if isinstance(exc, UpstreamError) and exc.status in (401, 403):
+                    self._readings_revoked = True
                     self._clear_market()
                     self._flow_live = None
                     self.study_readings = {}
@@ -225,6 +227,7 @@ class DashboardService:
                             & (self.catalog.keys() - self._tracker_denied))
             if grants != self._last_grants:
                 if set(self._last_grants or ()) - set(grants):
+                    self._readings_revoked = True
                     self.payloads = {k: v for k, v in self.payloads.items() if k not in {"metals", "flow", "tracker"}}
                     self._flow_codes = ()
                     self._flow_live = None
@@ -821,6 +824,8 @@ class DashboardService:
             extras = {k: previous[k] for k in ("rotation", "etf", "market") if k in previous}
             self.payloads = {**self.payloads, "assets": self._assets(bonds), "macro": self._macro(bonds),
                              "industry": self._industry(), "flow": {**self._flow(), **extras}}
+            if self.catalog and self.refresh_error is None:
+                self._readings_revoked = False
             if not sync_metals:
                 self._publish_flow_extras()
         except Exception:
@@ -1336,6 +1341,7 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     @app.get("/assets/{name}", include_in_schema=False)
     def asset(name: str):
         types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript", "quotes.js": "text/javascript",
+                 "assistant.css": "text/css", "assistant.js": "text/javascript",
                  "tracker.css": "text/css", "tracker-charts.css": "text/css",
                  "tracker-model.js": "text/javascript", "tracker.js": "text/javascript",
                  "tracker-info.js": "text/javascript", "tracker-flows.js": "text/javascript",
@@ -1426,5 +1432,49 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     @app.get("/api/status")
     def status(request: Request):
         return request.app.state.service.status()
+
+    # Published dictionaries are replaced, not mutated, by refresh. Give a reader
+    # cheap opaque validators without serializing every chart or exposing the catalog.
+    version_lock = Lock()
+    previous, rights = (), None
+    revision = scope = None
+
+    @app.get("/api/readings-version", include_in_schema=False)
+    def readings_version(request: Request):
+        nonlocal previous, rights, revision, scope
+        service = request.app.state.service
+        if service._readings_revoked:
+            return JSONResponse({}, status_code=503)
+        backfill = service.tracker_backfill
+        published = service.payloads
+        # Use only snapshots the regular dashboard has already published. A chat
+        # turn must never start an upstream news refresh or a sector polling cycle.
+        recent = {}
+        calendar = service.cache.snapshot("market_calendar_v1:SSE") or {}
+        now = datetime.fromtimestamp(service.clock(), SHANGHAI)
+        market, sector = service._market_live, service._flow_live
+        if market:
+            recent["market"] = market_state(market, now, calendar, published.get("flow", {}).get("market"))
+        if sector:
+            recent["sector"] = snapshot_state(sector, now, calendar)
+        if not service.metal_news.blocked and service.metal_news._cached:
+            recent["news"] = service.metal_news._cached
+        current = tuple(published.get(k) for k in ("assets", "macro", "metals", "industry", "flow", "tracker")) + (
+            service.study_readings, backfill.curves,
+            service.tracker_curves.data() if service.tracker_curves and service._tracker_catalog_ok else None,
+        )
+        grants = frozenset(service._last_grants or ())
+        allowed = (grants, frozenset(service.study_denied),
+                   service.metal_news.blocked, service._tracker_catalog_ok, backfill.info is not None,
+                   bool(market and market.get("asOf")), bool(sector and sector.get("asOf")),
+                   frozenset((k, tuple(v.get("visible_fields") or ())) for k, v in service.catalog.copy().items()
+                             if k in grants))
+        with version_lock:
+            if allowed != rights:
+                rights, scope = allowed, uuid4().hex
+                revision = None
+            if not revision or any(a is not b for a, b in zip(current, previous)):
+                previous, revision = current, uuid4().hex
+            return {"version": revision, "scope": scope, "recent": recent}
 
     return app
