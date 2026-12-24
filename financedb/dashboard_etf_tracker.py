@@ -4,16 +4,23 @@ from datetime import timedelta
 import re
 
 from .dashboard_calendars import read_calendars
-from .dashboard_data import SeriesSpec, _number, iso_day
+from .dashboard_data import INDEX_CODES, SeriesSpec, _number, iso_day
 
 
-TRACKER_DATASETS = frozenset({"fund_daily", "etf_share_size"})
-DAILY_DAYS = 90
-SHARE_YEARS = 13 / 12
+REQUIRED_FIELDS = {"fund_daily": "trade_date,ts_code,amount,close,pct_chg",
+                   "etf_share_size": "trade_date,ts_code,total_share,exchange"}
+TRACKER_DATASETS = frozenset(REQUIRED_FIELDS)
+HISTORY_YEARS = 13 / 12
 EXCHANGES = {"SH": "SSE", "SZ": "SZSE"}
 
 
-def tracker_specs(codes):
+def tracker_allowed(dataset, info):
+    visible = info.get("visible_fields")
+    return (bool(info.get("date_field", True)) and bool(info.get("code_field", True))
+            and (visible is None or set(REQUIRED_FIELDS[dataset].split(",")).issubset(visible)))
+
+
+def tracker_specs(codes, *, with_nav=True):
     """One small slice per code, refreshed by the existing max_date and repair logic."""
     specs = []
     seen = set()
@@ -22,11 +29,12 @@ def tracker_specs(codes):
             raise ValueError("跟踪器需要唯一的沪深 ETF 代码")
         seen.add(code[:6])
         specs.extend([
-            SeriesSpec(f"tracker:daily:{code}", "fund_daily", DAILY_DAYS / 365.25,
-                       "trade_date,ts_code,amount,close,pct_chg", code=code,
+            SeriesSpec(f"tracker:daily:{code}", "fund_daily", HISTORY_YEARS,
+                       REQUIRED_FIELDS["fund_daily"], code=code,
                        keep=lambda row, c=code: row.get("ts_code") == c),
-            SeriesSpec(f"tracker:shares:{code}", "etf_share_size", SHARE_YEARS,
-                       "trade_date,ts_code,total_share,exchange", code=code,
+            SeriesSpec(f"tracker:shares:{code}", "etf_share_size", HISTORY_YEARS,
+                       REQUIRED_FIELDS["etf_share_size"] + (",nav" if with_nav else ""), code=code,
+                       version=2 if with_nav else 1,
                        keep=lambda row, c=code: row.get("ts_code") == c and _exchange_matches(row, c)),
         ])
     return specs
@@ -56,21 +64,28 @@ def _dates(service, first, last):
 def tracker_history(service, codes):
     """Return raw observations, not forward-filled balances or inferred ownership."""
     specs = tracker_specs(codes)
-    allowed = {key: service._granted(key) and all(service.catalog.get(key, {}).get(field, True)
-                                                 for field in ("date_field", "code_field"))
+    allowed = {key: service._granted(key) and tracker_allowed(key, service.catalog.get(key, {}))
                for key in TRACKER_DATASETS}
     today = service.today()
-    first = today - timedelta(days=round(SHARE_YEARS * 365.25))
-    daily_start = (today - timedelta(days=DAILY_DAYS)).isoformat()
+    first = today - timedelta(days=round(HISTORY_YEARS * 365.25))
     possible, sessions, verified = _dates(service, first, today)
-    daily, history, failed, share_reads = {}, {}, set(), {}
+    daily, history, nav_history, failed, share_reads = {}, {}, {}, set(), {}
     watched = {spec.code for spec in specs}
+    visible = service.catalog.get("etf_share_size", {}).get("visible_fields")
+    nav_allowed = "etf_share_size" in service.catalog and (visible is None or "nav" in visible)
 
     def add_share(day, row):
         code = row.get("ts_code")
         shares = _value(row.get("total_share"))
         if code in watched and _exchange_matches(row, code) and shares is not None and shares > 0:
-            history.setdefault(day.replace("-", ""), {})[code[:6]] = shares / 10_000  # 万份 → 亿份
+            stamp, symbol = day.replace("-", ""), code[:6]
+            history.setdefault(stamp, {})[symbol] = shares / 10_000  # 万份 → 亿份
+            # A newer batch replaces the whole observation, including a missing NAV.
+            nav = _value(row.get("nav"))
+            if nav_allowed and nav is not None and nav > 0:
+                nav_history.setdefault(stamp, {})[symbol] = nav
+            elif stamp in nav_history:
+                nav_history[stamp].pop(symbol, None)
             sessions.add(day)
 
     for spec in specs:
@@ -88,7 +103,7 @@ def tracker_history(service, codes):
                 add_share(day, row)
                 continue
             amount = _value(row.get("amount"))
-            if day < daily_start or amount is None or amount < 0:
+            if amount is None or amount < 0:
                 continue
             close = _value(row.get("close"))
             daily.setdefault(spec.code[:6], []).append({
@@ -110,6 +125,19 @@ def tracker_history(service, codes):
                 continue
             add_share(day, row)
 
+    hs300 = {}
+    index = service.catalog.get("index_daily")
+    visible = (index or {}).get("visible_fields")
+    if (index and service._granted("index_daily") and index.get("date_field", True)
+            and index.get("code_field", True) and (visible is None or "close" in visible)):
+        for day, row in service.cache.rows("close:hs300"):
+            if day not in possible or row.get("ts_code", INDEX_CODES["hs300"]) != INDEX_CODES["hs300"]:
+                continue
+            close = _value(row.get("close"))
+            if close is not None and close > 0:
+                hs300[day.replace("-", "")] = close
+                sessions.add(day)
+
     sessions = sorted(d.replace("-", "") for d in sessions)
     latest_daily = max((series[-1]["date"] for series in daily.values()), default=None)
     latest_share = max(history, default=None)
@@ -130,5 +158,6 @@ def tracker_history(service, codes):
         elif count < len(watched):
             warnings.append(f"{label}在 {iso_day(latest)} 仅收到 {count}/{len(watched)} 只。")
     return {"daily": daily, "shares_history": dict(sorted(history.items())),
+            "nav_history": {day: rows for day, rows in sorted(nav_history.items()) if rows}, "hs300": hs300,
             "latest_daily_date": latest_daily, "latest_share_date": latest_share,
             "permissions": allowed, "sessions": sessions, "calendar_verified": verified, "warnings": warnings}

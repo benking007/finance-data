@@ -30,7 +30,7 @@ from .dashboard_data import (
     within,
 )
 from .dashboard_etf import etf_flow
-from .dashboard_etf_tracker import TRACKER_DATASETS, tracker_history, tracker_specs
+from .dashboard_etf_tracker import TRACKER_DATASETS, tracker_allowed, tracker_history, tracker_specs
 from .dashboard_flow import (
     FLOW_DATASETS, FLOW_SPECS, FLOW_TAILS, FLOW_TOTAL_TOP, flow_block, live_participation, live_sector,
     MARKET_CODE, MARKET_DAILY, MARKET_DATASET, daily_market, live_market, market_state, rotation_readings,
@@ -219,7 +219,7 @@ class DashboardService:
             self._tracker_denied.clear()
             for dataset in TRACKER_DATASETS:
                 info = self.catalog.get(dataset)
-                if info and (not info.get("date_field", True) or not info.get("code_field", True)):
+                if info and not tracker_allowed(dataset, info):
                     self._deny_tracker(dataset)
             grants = sorted((set(OFFLINE_DATASETS) | METAL_DATASETS | FLOW_DATASETS | TRACKER_DATASETS | studies.DATASETS)
                             & (self.catalog.keys() - self._tracker_denied))
@@ -240,13 +240,18 @@ class DashboardService:
             # Delay optional histories until prices, existing flow and metals are published.
             for spec in FLOW_SPECS:
                 if spec.dataset in self.catalog and spec.dataset not in self._tracker_denied:
+                    fields = self.catalog[spec.dataset].get("visible_fields")
+                    if spec.key == "flow:etf" and fields is not None and not set(spec.fields.split(",")).issubset(fields):
+                        self.cache.reset(spec.key, spec.version)
+                        continue
                     self._sync(spec)
             if "flow" not in self.payloads:
                 self.payloads = {**self.payloads, "flow": self._flow()}
             self._publish_flow_extras()
             self._sync_studies()
             # Keep tracker backfills out of the other pages' first paint and out of browser requests.
-            for spec in TRACKER_SPECS:
+            fields = self.catalog.get("etf_share_size", {}).get("visible_fields")
+            for spec in tracker_specs(TRACKER_CODES, with_nav=fields is None or "nav" in fields):
                 info = self.catalog.get(spec.dataset)
                 if info and spec.dataset not in self._tracker_denied:
                     self._sync(spec)
@@ -1333,6 +1338,8 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
         types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript", "quotes.js": "text/javascript",
                  "tracker.css": "text/css", "tracker-charts.css": "text/css",
                  "tracker-model.js": "text/javascript", "tracker.js": "text/javascript",
+                 "tracker-info.js": "text/javascript", "tracker-flows.js": "text/javascript",
+                 "tracker-insights.js": "text/javascript",
                  "tracker-charts.js": "text/javascript", "tracker-quotes.js": "text/javascript",
                  "flow.css": "text/css", "flow.js": "text/javascript",
                  "studies.css": "text/css", "studies.js": "text/javascript",

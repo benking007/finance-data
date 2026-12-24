@@ -48,7 +48,7 @@ const row = n => ({'510300':n,'159919':10,'159339':n*20});
 class TrackerChartsTest(unittest.TestCase):
     def run_js(self, checks):
         result = subprocess.run(
-            ["node", "-e", DOM + checks, str(SCRIPT)], capture_output=True, text=True, timeout=10,
+            ["node", "-e", DOM + checks, str(SCRIPT), str(SCRIPT.with_name("tracker-info.js"))], capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -136,4 +136,96 @@ assert.equal(chart.attrs['aria-valuenow'],'3');
 assert.ok(parseFloat(tip.style.left)+tip.offsetWidth<=chart.clientWidth);
 chart.onpointerleave({pointerType:'mouse'});
 assert.equal(tip.hidden,true);
+""")
+
+    def test_benchmark_rebases_with_shares_and_preserves_independent_periods(self):
+        self.run_js(r"""
+const history = Object.fromEntries(dates.map((d,i) => [d,row(100+i)]));
+const hs300 = Object.fromEntries(dates.map((d,i) => [d,4000+i*10]));
+const input = {shares_history:history, sessions:dates, hs300};
+render(input);
+const benchmark = () => plot(1).all('path').filter(p => p.attrs['stroke-dasharray']==='5 3');
+assert.equal(benchmark().length,1);
+assert.equal(root.querySelector('.tc-benchmark').children[0].textContent,(6490/4070*100).toFixed(2));
+const buttons = root.all('button');
+buttons[3].onclick();
+assert.equal(plot(0).all('rect').length,242);
+assert.equal(plot(1).attrs['aria-valuemax'],'61');
+assert.ok(plot(1).attrs['aria-valuetext'].includes('沪深300 '+(6490/5890*100).toFixed(2)));
+const chart = plot(1);
+chart.onkeydown({key:'Home',preventDefault(){}});
+assert.match(chart.attrs['aria-valuetext'],/指数 100\.00.*\n沪深300 100\.00/);
+chart.onpointerdown({clientX:359,pointerType:'touch'});
+assert.ok(chart.querySelector('.tc-tip').textContent.includes('沪深300 '+(6490/5890*100).toFixed(2)));
+render(input);
+assert.equal(plot(1),chart);
+hs300[dates.at(-1)] = 5890 * 2;
+render(input);
+assert.match(plot(1).attrs['aria-valuetext'],/沪深300 200\.00 .*\+100\.00%/);
+assert.ok(plot(1).all('text').some(t=>Number(t.textContent)>200));
+delete input.hs300;
+render(input);
+assert.equal(benchmark().length,0);
+assert.equal(root.querySelector('.tc-benchmark').children[0].textContent,'—');
+assert.match(note(1).children[1].textContent,/基期缺少沪深300收盘价/);
+""")
+
+    def test_benchmark_requires_the_same_base_and_breaks_at_unpaired_or_unverified_days(self):
+        self.run_js(r"""
+const sessions = dates.slice(0,5);
+const shares_history = Object.fromEntries(sessions.map((d,i) => [d,row(100+i)]));
+const hs300 = Object.fromEntries(sessions.map((d,i) => [d,4400+i*44]));
+const input = {shares_history,sessions,hs300};
+const curves = () => plot(1).all('path').filter(p => p.attrs.stroke);
+for (const missing of [undefined, null, 0, -1, Infinity, true, '4300', '<svg>']) {
+  hs300[sessions[0]] = missing;
+  render(input);
+  assert.equal(curves().length,1);
+  assert.match(plot(1).attrs['aria-valuetext'],/103\.64.*\n沪深300 无法对照/);
+}
+hs300[sessions[0]] = 4400;
+delete hs300[sessions[2]];
+render(input);
+assert.equal(curves().length,3); // One share path and two benchmark paths.
+assert.match(note(1).children[1].textContent,/4 日可对照沪深300/);
+plot(1).onkeydown({key:'Home',preventDefault(){}});
+for(let i=0;i<2;i++) plot(1).onkeydown({key:'ArrowRight',preventDefault(){}});
+assert.match(plot(1).attrs['aria-valuetext'],/指数 101\.82.*\n沪深300 无法对照/);
+hs300[sessions[2]] = 4488;
+delete shares_history[sessions[2]];
+render(input);
+assert.equal(curves().length,4);
+delete shares_history[sessions[0]];
+render(input);
+assert.match(plot(1).attrs['aria-valuetext'],/沪深300 102\.97/);
+shares_history[sessions[0]] = row(100);
+render({...input, sessions:[], calendar_verified:false});
+assert.equal(curves().length,4);
+""")
+
+    def test_chart_info_buttons(self):
+        self.run_js(r"""
+const nodes = {};
+document.getElementById = id => nodes[id] ??= new Element('div');
+const dialog = document.getElementById('tk-info-dialog');
+dialog.showModal = () => { dialog.open = true; };
+dialog.close = () => { dialog.open = false; };
+const label = new Element('span');
+label.dataset = {tkInfo: 'flow'};
+document.querySelectorAll = () => [label];
+new Function('window','document',fs.readFileSync(process.argv[2], 'utf8'))(window, document);
+render({shares_history:{20261211:row(90),20261214:row(95)}});
+const titles = [label, ...root.all('h3')];
+assert.equal(titles.length, 3);
+for (const [i, heading] of titles.entries()) {
+  const icon = heading.querySelector('button');
+  assert.equal(icon.attrs['aria-haspopup'],'dialog');
+  assert.match(icon.attrs['aria-label'],/指标解释/);
+  icon.onclick();
+  assert.equal(dialog.open,true);
+  assert.match(nodes['tk-info-calc'].textContent,[/单位净值/,/总份额/,/沪深300/][i]);
+  assert.ok(nodes['tk-info-read'].textContent.length);
+  nodes['tk-info-close'].onclick();
+  assert.equal(dialog.open,false);
+}
 """)

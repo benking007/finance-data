@@ -39,7 +39,8 @@
       // Without a calendar, only consecutive weekdays and Fri → Mon are unambiguous.
       const adjacent = !prev || (data.calendar_verified !== false && calendar.has(prev) && calendar.has(day)) ||
         Date.parse(iso(day)) - Date.parse(iso(prev)) === (new Date(iso(prev)).getUTCDay() === 5 ? 3 : 1) * 86400000;
-      return {day, sum, adjacent, count: codes.length};
+      const close = data.hs300?.[day];
+      return {day, sum, adjacent, count: codes.length, close: Number.isFinite(close) && close > 0 ? close : null};
     });
   }
 
@@ -53,7 +54,11 @@
         if (line) value = 100 * (d.sum / base.sum);
         else if (d.adjacent && previous?.sum != null) value = (d.sum - previous.sum) / 1e8;
       }
-      return {day: d.day, value: Number.isFinite(value) ? value : null, adjacent: d.adjacent};
+      // Keep the shares' original base even if index history starts later.
+      // A comparison requires both series on the base date and the observation date.
+      const benchmark = line && value !== null && base.close && d.close ? 100 * (d.close / base.close) : null;
+      return {day: d.day, value: Number.isFinite(value) ? value : null, adjacent: d.adjacent,
+              benchmark: Number.isFinite(benchmark) ? benchmark : null};
     });
     return {base, points: line ? points : points.slice(1)};
   }
@@ -76,9 +81,11 @@
     return (v > 0 ? '+' : '') + v.toFixed(2);
   }
   function reading(point, line) {
-    if (point.value === null) return line ? '份额数据不全' : '缺少可比数据';
-    return line ? '指数 ' + point.value.toFixed(2) + ' · 较基期 ' + signed(point.value - 100) + '%' :
-      '份额变化 ' + signed(point.value) + ' 亿份';
+    if (point.value === null) return line ? '份额数据不全，无法对照' : '缺少可比数据';
+    if (!line) return '份额变化 ' + signed(point.value) + ' 亿份';
+    const relative = value => value.toFixed(2) + ' · 较基期 ' + signed(value - 100) + '%';
+    return (point.benchmark === null ? '指数 ' : '加仓指数 ') + relative(point.value) +
+      '\n沪深300 ' + (point.benchmark === null ? '无法对照' : relative(point.benchmark));
   }
   function ceiling(max) {
     if (!max) return 1;
@@ -92,7 +99,7 @@
     const left = width < 380 ? 40 : 48, right = width - 12, top = 18, bottom = height - 26;
     const n = points.length, step = (right - left) / (line ? n - 1 : n);
     const x = i => left + (i + (line ? 0 : 0.5)) * step;
-    const values = points.map(p => p.value).filter(Number.isFinite);
+    const values = points.flatMap(p => [p.value, p.benchmark]).filter(Number.isFinite);
     let high, low;
     if (line) {
       low = Math.min(...values);
@@ -125,24 +132,29 @@
       svg(gradient, 'stop', {offset:'0%', 'stop-color':orange, 'stop-opacity':0.25});
       svg(gradient, 'stop', {offset:'100%', 'stop-color':orange, 'stop-opacity':0});
       svg(root, 'line', {x1:left, x2:right, y1:y(100), y2:y(100), stroke:'#aaa', 'stroke-dasharray':'4 4'});
-      svg(root, 'text', {x:right, y:y(100)-5, 'text-anchor':'end'}, '基期 100');
-      const segments = [];
-      points.forEach((p, i) => {
-        if (p.value === null) return;
-        if (!i || !p.adjacent || points[i - 1].value === null) segments.push([]);
-        segments.at(-1).push([x(i), y(p.value)]);
-      });
-      for (const segment of segments) {
-        const path = 'M' + segment.join(' L');
-        if (segment.length > 1) {
-          svg(root, 'path', {d:path + ' L' + segment.at(-1)[0] + ',' + bottom + ' L' + segment[0][0] + ',' + bottom + ' Z',
-                            fill:'url(#' + id + ')'});
-          svg(root, 'path', {d:path, fill:'none', stroke:orange, 'stroke-width':2, 'stroke-linejoin':'round'});
-        }
-        for (const [cx, cy] of n <= 70 ? segment : [segment.at(-1)]) {
-          svg(root, 'circle', {cx, cy, r:3, fill:orange, stroke:'#fff', 'stroke-width':1.3});
+      function curve(field, color, primary) {
+        const segments = [];
+        points.forEach((p, i) => {
+          if (p[field] === null) return;
+          if (!i || !p.adjacent || points[i - 1][field] === null) segments.push([]);
+          segments.at(-1).push([x(i), y(p[field])]);
+        });
+        for (const segment of segments) {
+          const path = 'M' + segment.join(' L');
+          if (segment.length > 1) {
+            if (primary) svg(root, 'path', {
+              d:path + ' L' + segment.at(-1)[0] + ',' + bottom + ' L' + segment[0][0] + ',' + bottom + ' Z',
+              fill:'url(#' + id + ')'});
+            svg(root, 'path', {d:path, fill:'none', stroke:color, 'stroke-width':2, 'stroke-linejoin':'round',
+                               'stroke-dasharray':primary ? 'none' : '5 3'});
+          }
+          for (const [cx, cy] of primary && n <= 70 ? segment : [segment.at(-1)]) {
+            svg(root, 'circle', {cx, cy, r:3, fill:color, stroke:'#fff', 'stroke-width':1.3});
+          }
         }
       }
+      curve('value', orange, true);
+      curve('benchmark', blue, false);
     } else {
       const w = Math.min(34, step * (n > 140 ? 0.78 : 0.62));
       points.forEach(({value}, i) => {
@@ -161,7 +173,7 @@
     const label = i => iso(points[i].day) + ' · ' + reading(points[i], line);
     box.tabIndex = 0;
     box.setAttribute('role', 'slider');
-    box.setAttribute('aria-label', (line ? '份额指数' : '每日份额变化') + '，按左右方向键查看各日读数');
+    box.setAttribute('aria-label', (line ? '加仓指数与沪深300' : '每日份额变化') + '，按左右方向键查看各日读数');
     box.setAttribute('aria-valuemin', '1');
     box.setAttribute('aria-valuemax', String(n));
     function select(i, visible = true) {
@@ -197,6 +209,18 @@
     };
   }
 
+  function comparisonLegend(last) {
+    const legend = html('div', 'tc-legend');
+    const item = (label, cls, value) => {
+      const entry = html('span', cls, label);
+      entry.append(html('b', '', value === null ? '—' : value.toFixed(2)));
+      return entry;
+    };
+    legend.append(html('span', '', iso(last.day)), item('加仓指数', 'tc-shares', last.value),
+                  item('沪深300', 'tc-benchmark', last.benchmark));
+    return legend;
+  }
+
   function createCard(line) {
     const card = html('section', 'tc-card');
     const header = html('div', 'tc-header');
@@ -204,9 +228,11 @@
     const controls = html('div', 'tc-periods');
     controls.setAttribute('role', 'group');
     controls.setAttribute('aria-label', title + '区间');
-    header.append(html('h3', '', title), controls);
-    const sub = html('div', 'tc-sub', line ? '区间首个完整交易日 = 100 · 跟踪总份额的相对变化' :
-      '单位为亿份 · 红色表示份额增加，蓝色表示份额减少');
+    const heading = html('h3', '', title);
+    const info = window.TrackerInfo?.button(line ? 'accumulation' : 'shares');
+    if (info) heading.append(info);
+    header.append(heading, controls);
+    const sub = html('div', 'tc-sub', line ? '' : '单位为亿份 · 红色表示份额增加，蓝色表示份额减少');
     const note = html('div', 'tc-note');
     const id = 'tracker-curve-' + (++nextId);
     let rows = [], size = 242, box = html('div', 'tc-plot');
@@ -227,20 +253,27 @@
       const valid = points.filter(p => p.value !== null);
       const gaps = points.length - valid.length;
       if (valid.length < (line ? 2 : 1)) {
+        if (line) sub.replaceChildren();
         box.append(html('div', 'tc-empty', line ? '至少需要两个份额齐全的交易日' : '暂无连续两个交易日的完整份额'));
-        note.textContent = '待重点 ETF 份额齐全后再计算，缺少的份额不按零处理。';
+        note.textContent = '';
         return;
       }
       draw(box, points, line, id);
       const last = points.at(-1);
       const start = line ? base.day : rows.at(-1 - points.length).day;
-      const caption = iso(start) + ' 至 ' + iso(last.day) + ' · ' + reading(last, line);
-      const formula = line ? '以首个完整交易日的总份额为基准。指数仅反映份额变化，不能据此确认机构持仓。' :
-        base.count + ' 只重点 ETF 的总份额与上一交易日之差。份额变化可能来自不同投资者的申赎或基金份额折算。';
+      const caption = iso(start) + ' 至 ' + iso(last.day) + ' · ' + (line ? '基期 = 100' : reading(last, line));
+      let comparison = '';
+      if (line) {
+        sub.replaceChildren(comparisonLegend(last));
+        const paired = points.filter(p => p.benchmark !== null).length;
+        comparison = !base.close ? '基期缺少沪深300收盘价，无法对照。' :
+          paired < 2 ? '基期后缺少同日收盘价，无法对照沪深300。' :
+          paired + ' 日可对照沪深300。';
+      }
       const missing = gaps || points.some((p, i) => i && !p.adjacent);
       const coverage = valid.length + '/' + points.length + (line ? ' 日有完整份额' : ' 日可比');
-      note.replaceChildren(html('strong', '', caption), html('div', '', coverage + '。' + formula +
-        (missing ? ' 数据缺失或交易日无法核实处留空。' : '')));
+      note.replaceChildren(html('strong', '', caption), html('div', '', coverage + '。' + comparison +
+        (missing ? ' 缺口留空。' : '')));
     }
     let measured;
     if (window.ResizeObserver) {

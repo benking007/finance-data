@@ -54,6 +54,7 @@ class TrackerModelTest(unittest.TestCase):
         self.run_js(r"""
 const source = JSON.stringify(snapshot);
 history.shares_history['20261215']={[a]:345.6};
+history.hs300={'20261215':4030};
 const saved = {reference:snapshot,history,curves:{[yesterday]:{[a]:Array(48).fill(1)}}};
 const replay = m.build(saved,quotes(),{...noon,replay:true});
 assert.equal(replay.origin,'file');
@@ -85,6 +86,8 @@ near(merged.shares_history['20261215'][a],345.6);
 near(merged.shares_history['20261215'][b],old.shares_history['20261215'][b]);
 near(merged.shares_history[yesterday][a],10);
 assert.deepEqual(old.sessions,[]);
+assert.deepEqual(old.hs300,{});
+assert.deepEqual(merged.hs300,history.hs300);
 assert.equal(JSON.stringify(snapshot),source);
 """)
 
