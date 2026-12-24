@@ -4,6 +4,7 @@ import os
 from fastapi import HTTPException
 import httpx
 
+from .agent_config import MAX_TURN_SECONDS
 from .public_transport import public_authority
 
 
@@ -19,7 +20,8 @@ async def forward(action="", body=None):
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     try:
         public_authority(url, preview=True)  # plaintext only on loopback
-        async with httpx.AsyncClient(trust_env=False, timeout=130 if action in {"test", "preview"} else 6) as client:
+        timeout = MAX_TURN_SECONDS + 10 if action in {"test", "preview"} else 6
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
             response = await client.request("POST" if action else "GET",
                 url + "/internal/agent" + ("/" + action if action else ""), headers=headers, content=body)
             result = response.json()

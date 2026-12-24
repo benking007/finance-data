@@ -20,8 +20,8 @@
 #agent-results { display: grid; gap: .75rem; overflow-wrap: anywhere; }
 #agent-results > :empty { display: none; }
 #agent-results > div { border-top: 1px solid #dfe6f1; padding-top: .75rem; }
-#agent-results p { margin: .45rem 0; white-space: pre-wrap; }
-#agent-results ul { margin: 0; padding-left: 1.1rem; }
+#agent-results .agent-markdown { margin: .45rem 0; }
+#agent-results details ul { margin: 0; padding-left: 1.1rem; }
 #agent-panel #agent-logs td { white-space: normal; overflow-wrap: anywhere; }
 #agent-model { overflow-wrap: anywhere; }
 @media (max-width: 900px) {

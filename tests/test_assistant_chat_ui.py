@@ -46,7 +46,8 @@ sub.innerText='电子 PE 15.1 倍 ' + '""'.repeat(5000);
 other.innerText='盘中报价';
 const hooks={}, docEvents={};
 const document={
-  getElementById:id=>nodes.get(id),createElement:node,addEventListener:(name,fn)=>docEvents[name]=fn,
+  getElementById:id=>nodes.get(id),createElement:node,createDocumentFragment:()=>node('fragment'),
+  addEventListener:(name,fn)=>docEvents[name]=fn,
   querySelector:s=>({'.tab.active':tab,'.top':header,main})[s],
   querySelectorAll:()=>[date],elementFromPoint:()=>null
 };
@@ -56,6 +57,12 @@ const selection={rangeCount:1,isCollapsed:false,toString:()=>'15.1 倍',
 const size={matches:false,addEventListener(){}};
 const window={addEventListener:(name,fn)=>hooks[name]=fn, matchMedia:()=>size, getSelection:()=>selection,
   innerWidth:1024, innerHeight:768};
+const shared = process.argv[1] + '/../static/';
+window.marked = require(shared + 'marked-18.4.4.umd.js');
+const renderer = fs.readFileSync(shared + 'agent-markdown.js', 'utf8');
+assert.doesNotMatch(renderer, /innerHTML|insertAdjacentHTML/);
+new Function('window','document',renderer)(window,document);
+const tree = n => [n,...n.children.flatMap(tree)];
 let enabled=false;
 const calls=[];
 const fetch = async (url,options)=>{
@@ -64,7 +71,9 @@ const fetch = async (url,options)=>{
   if (url.endsWith('/clear')) return {ok:true};
   if (calls.length>1) return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(Error())));
   const events=[{type:'session',session_id:'s1'}, {type:'status',text:'正在核对…'},
-    {type:'delta',text:'电子'}, {type:'delta',text:'<img> 15.1 倍'},
+    {type:'delta',text:'### 电子\n\n- 估值 **15.'},
+    {type:'delta',text:'1 倍**\n- <img> 见 [来源](javascript:alert)\n\n'},
+    {type:'delta',text:'1. 日期\n2. 样本\n\n|读数|放量|\n|---|---:|\n|ETF|0.88×|'},
     {type:'done',sources:[{href:'#market',title:'市场',detail:'数据日期'},
                           {href:'javascript:alert(1)',title:'<img>'}]}];
   const raw=Buffer.from(':keepalive\n\n'+events.map(e=>'data: '+JSON.stringify(e)+'\r\n\r\n').join(''));
@@ -96,7 +105,16 @@ async function test() {
   assert.equal(body.session_id,'');assert.equal(body.context.page,'#industry');
   assert.equal(body.selection,'15.1 倍');assert.equal(body.context.filters,'近 5 年');
   assert.equal(body.context.as_of,'估值日 2026-12-23');assert(JSON.stringify(body.context).length<=6000);
-  assert.equal(log.children[1].textContent,'电子<img> 15.1 倍');
+  const rendered=tree(log.children[1]);
+  const tags=name=>rendered.filter(n=>n.tagName===name);
+  assert.equal(tags('H4')[0].textContent,'电子');
+  assert.equal(tags('STRONG')[0].textContent,'15.1 倍');
+  assert.equal(tags('UL').length,1);
+  assert.equal(tags('OL').length,1);
+  assert.equal(tags('LI')[1].textContent,'<img> 见 来源');
+  assert.equal(tags('IMG').length+tags('A').length,0);
+  assert.equal(tags('TD')[1].textContent,'0.88×');
+  assert.equal(tags('TD')[1].className,'align-right');
   assert.match($('page').textContent,/汪汪队/);
   const rows=log.children.at(-1).children;
   assert.equal(rows[1].children[0].href,'#market');

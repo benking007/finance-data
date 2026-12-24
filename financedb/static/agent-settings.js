@@ -83,7 +83,9 @@
     const output = get(published ? "live-answer" : "draft-answer");
     const title = (published ? "线上 v" + state.version : "草稿") + " · "
       + number.format(reply.tokens) + " tokens · " + number.format(reply.ms) + " 毫秒";
-    output.replaceChildren(node("strong", title, "fine"), node("p", reply.text));
+    const answer = node("div", undefined, "agent-markdown");
+    window.renderAgentAnswer(answer, reply.text);
+    output.replaceChildren(node("strong", title, "fine"), answer);
     if (reply.sources?.length) {
       const details = node("details");
       const list = node("ul", undefined, "fine muted");

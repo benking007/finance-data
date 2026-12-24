@@ -1340,6 +1340,10 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
 
     @app.get("/assets/{name}", include_in_schema=False)
     def asset(name: str):
+        shared = {"marked-18.4.4.umd.js": "text/javascript", "agent-markdown.js": "text/javascript",
+                  "agent-markdown.css": "text/css"}
+        if name in shared:
+            return FileResponse(ASSETS.with_name("static") / name, media_type=shared[name])
         types = {"dashboard.css": "text/css", "dashboard.js": "text/javascript", "quotes.js": "text/javascript",
                  "assistant.css": "text/css", "assistant.js": "text/javascript",
                  "tracker.css": "text/css", "tracker-charts.css": "text/css",

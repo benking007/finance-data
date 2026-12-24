@@ -23,7 +23,7 @@ PAGES = {
     "#flow/etf": ("ETF 申赎", "沪深可比样本。份额变化万份×当日净值，金额万元。totals 缺失时无合计"),
     "#metals": ("金银读数", "日线。FXCM 美元/盎司，境内和折算价金元/克、银元/千克，Spread 为同日溢价%"),
     "#metals/reserves": ("央行黄金储备", "吨。持有量按各主体报告月，净变动为同源相邻月全部可比主体"),
-    "#tracker": ("汪汪队跟踪器", "仅20只重点ETF。成交额、净申购估算单位亿元，份额亿份。盘中成交无法识别买方"),
+    "#tracker": ("汪汪队跟踪器", "合计含 20 只重点 ETF。成交额、估算净申购金额单位为亿元，份额单位为亿份。"),
 }
 _STUDIES = {"#macro/fedscope": "fedscope", "#industry/dividend": "dividend",
             "#flow/crowding": "crowding", "#metals/reserves": "reserves"}

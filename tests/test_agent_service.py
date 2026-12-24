@@ -153,6 +153,22 @@ class AgentTest(unittest.TestCase):
         self.assertNotIn("成交放量", str(self.requests[-1]))
         self.assertNotIn("query_rows", str(self.requests[-1]["tools"]))
 
+    def test_tracker_screen_stays_usable_without_a_published_summary(self):
+        self.configure()
+        screen = "收盘复盘 12 月 24 日 20 只重点 ETF 合计成交额为近 20 日均额的 0.88 倍"
+        result = self.browser.post(self.guest + "chat", json={
+            "message": "这个倍数是什么意思？", "context": {"page": "#tracker", "screen": screen}})
+        self.assertEqual(result.status_code, 200)
+        system, question = self.requests[0]["messages"]
+        self.assertIn("Markdown", system["content"])
+        self.assertIn("当前页有答案就直接解释", system["content"])
+        self.assertIn("不要向用户描述内部快照状态", system["content"])
+        self.assertIn("不能据此认定买方", system["content"])
+        data = json.loads(question["content"])
+        self.assertEqual(data["context"]["screen"], screen)
+        self.assertEqual(data["全站读数"]["#tracker"]["title"], "汪汪队跟踪器")
+        self.assertFalse(any("available" in item for item in data["全站读数"].values()))
+
     def test_clear_visitor_isolation_and_revocation(self):
         self.configure()
         session = self.chat(message="属于甲")[0]["session_id"]

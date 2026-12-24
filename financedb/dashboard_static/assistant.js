@@ -147,12 +147,6 @@
     return details;
   }
 
-  // Render only emphasis. Links come exclusively from the dashboard route list.
-  function formatAnswer(answer) {
-    const parts = answer.textContent.split(/\*\*([^*\n]+)\*\*/);
-    if (parts.length > 1) answer.replaceChildren(...parts.map((s, i) => i % 2 ? create('strong', '', s) : s));
-  }
-
   const post = (path, body, signal) => fetch('/api/agent/' + path, {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body), signal
   });
@@ -195,7 +189,16 @@
     const question = create('div', 'assistant-question', message);
     if (citation) question.prepend(create('blockquote', '', citation.text));
     const progress = create('div', 'assistant-progress', '正在核对数据…');
-    const answer = create('div', 'assistant-answer');
+    const answer = create('div', 'assistant-answer agent-markdown');
+    // A Markdown construct may span many SSE frames. Batch DOM updates and
+    // flush the final fragment on completion, interruption or cancellation.
+    let markdown = '', pending = null;
+    function paint() {
+      pending = null;
+      const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 50;
+      window.renderAgentAnswer(answer, markdown);
+      if (follow) log.scrollTop = log.scrollHeight;
+    }
     log.append(question, answer, progress);
     log.scrollTop = log.scrollHeight;
     input.value = '';
@@ -210,7 +213,8 @@
         if (event.type === 'status') progress.textContent = event.text;
         if (event.type === 'delta') {
           progress.hidden = true;
-          answer.append(event.text);
+          markdown += event.text;
+          if (pending === null) pending = setTimeout(paint, 80);
         }
         if (event.type === 'error') {
           progress.hidden = false;
@@ -227,7 +231,10 @@
       progress.hidden = false;
       progress.textContent = controller.signal.aborted ? '已停止' : '暂时无法回答，请稍后再试。';
     } finally {
-      formatAnswer(answer);
+      if (pending !== null) {
+        clearTimeout(pending);
+        paint();
+      }
       busy(null);
     }
   }

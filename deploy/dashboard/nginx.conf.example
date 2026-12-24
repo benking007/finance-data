@@ -46,7 +46,7 @@ server {
         client_max_body_size 48k;
         proxy_pass http://127.0.0.1:8774/api/agent/chat;
         proxy_buffering off;
-        proxy_read_timeout 135s;
+        proxy_read_timeout 1815s;
         gzip off;
     }
 

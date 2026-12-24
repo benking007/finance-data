@@ -146,6 +146,19 @@ class ContextTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PublishedVersionTest(unittest.TestCase):
+    def test_assistant_assets_are_shared_without_exposing_workbench_scripts(self):
+        host = "https://board.test"
+        with TemporaryDirectory() as tmp:
+            app = create_dashboard(origin=host, api_url="https://api.test", api_key="private",
+                                   cache_path=Path(tmp) / "cache.sqlite3", client=object(), refresh_seconds=0)
+            with TestClient(app, base_url=host) as client:
+                html = client.get("/").text
+                for name in ("agent-markdown.js", "agent-markdown.css", "marked-18.4.4.umd.js"):
+                    self.assertIn("/assets/" + name, html)
+                    self.assertEqual(client.get("/assets/" + name).content,
+                                     (Path("financedb/static") / name).read_bytes())
+                self.assertEqual(client.get("/assets/agent-settings.js").status_code, 404)
+
     def test_dashboard_read_only_opaque_validators(self):
         host = "https://board.test"
         with TemporaryDirectory() as tmp:
