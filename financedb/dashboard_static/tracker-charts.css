@@ -75,6 +75,8 @@
 .tc-plot[role=slider] { cursor: crosshair; touch-action: pan-y pinch-zoom; user-select: none; }
 .tc-plot svg { display: block; width: 100%; height: auto; overflow: visible; }
 .tc-plot svg text { fill: #767676; font-family: inherit; font-size: 11px; }
+.tc-plot svg text.tc-axis-left { fill: #fe6d1d; }
+.tc-plot svg text.tc-axis-right { fill: #0274f4; }
 .tc-empty {
   min-height: 192px;
   display: grid;

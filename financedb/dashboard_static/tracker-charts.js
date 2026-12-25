@@ -96,29 +96,47 @@
   function draw(box, points, line, id) {
     const width = Math.max(248, Math.round(box.clientWidth || 560));
     const height = Math.min(306, Math.max(195, Math.round(width * 232 / 560)));
-    const left = width < 380 ? 40 : 48, right = width - 12, top = 18, bottom = height - 26;
+    const left = width < 380 ? 40 : 48, top = 18, bottom = height - 26;
+    const shareValues = points.map(p => p.value).filter(Number.isFinite);
+    const benchValues = line ? points.map(p => p.benchmark).filter(Number.isFinite) : [];
+    const dual = benchValues.length > 0;
+    const right = width - (dual ? (width < 380 ? 36 : 44) : 12);
     const n = points.length, step = (right - left) / (line ? n - 1 : n);
     const x = i => left + (i + (line ? 0 : 0.5)) * step;
-    const values = points.flatMap(p => [p.value, p.benchmark]).filter(Number.isFinite);
-    let high, low;
-    if (line) {
-      low = Math.min(...values);
-      high = Math.max(...values);
+    function padded(values) {
+      let low = Math.min(...values), high = Math.max(...values);
       const pad = Math.max(0.6, (high - low) * 0.18);
-      low -= pad;
-      high += pad;
+      return {low: low - pad, high: high + pad};
+    }
+    let high, low, benchHigh, benchLow;
+    if (line) {
+      ({low, high} = padded(shareValues));
+      if (dual) ({low: benchLow, high: benchHigh} = padded(benchValues));
     } else {
+      const values = points.map(p => p.value).filter(Number.isFinite);
       high = ceiling(Math.max(...values.map(Math.abs)));
       low = -high;
     }
     const y = value => top + (high - value) / (high - low) * (bottom - top);
+    const yBench = value => top + (benchHigh - value) / (benchHigh - benchLow) * (bottom - top);
     const root = svg(box, 'svg', {viewBox: '0 0 ' + width + ' ' + height, 'aria-hidden': true});
-    svg(root, 'text', {x: 4, y: 11}, line ? '指数' : '亿份');
+    const leftTitle = svg(root, 'text', {x: 4, y: 11}, line ? (dual ? '加仓指数' : '指数') : '亿份');
+    if (dual) leftTitle.setAttribute('class', 'tc-axis-left');
+    if (dual) {
+      const rightTitle = svg(root, 'text', {x: width - 4, y: 11, 'text-anchor': 'end'}, '沪深300');
+      rightTitle.setAttribute('class', 'tc-axis-right');
+    }
     for (let i = 0; i <= 4; i++) {
       const value = high - (high - low) * i / 4;
       svg(root, 'line', {x1:left, x2:right, y1:y(value), y2:y(value), stroke:value === 0 ? '#c7c7c7' : '#ececec'});
       const label = line ? value.toFixed(1) : String(Number(value.toPrecision(4)));
-      svg(root, 'text', {x:left - 6, y:y(value) + 4, 'text-anchor':'end'}, label);
+      const tick = svg(root, 'text', {x:left - 6, y:y(value) + 4, 'text-anchor':'end'}, label);
+      if (dual) tick.setAttribute('class', 'tc-axis-left');
+      if (dual) {
+        const benchTick = benchHigh - (benchHigh - benchLow) * i / 4;
+        const rightTick = svg(root, 'text', {x:right + 6, y:y(value) + 4, 'text-anchor':'start'}, benchTick.toFixed(1));
+        rightTick.setAttribute('class', 'tc-axis-right');
+      }
     }
     const ticks = Math.min(n, Math.max(2, Math.floor((right - left) / 68)));
     for (let t = 0; t < ticks; t++) {
@@ -131,13 +149,16 @@
       const gradient = svg(svg(root, 'defs', {}), 'linearGradient', {id, x1:'0%', x2:'0%', y1:'0%', y2:'100%'});
       svg(gradient, 'stop', {offset:'0%', 'stop-color':orange, 'stop-opacity':0.25});
       svg(gradient, 'stop', {offset:'100%', 'stop-color':orange, 'stop-opacity':0});
-      svg(root, 'line', {x1:left, x2:right, y1:y(100), y2:y(100), stroke:'#aaa', 'stroke-dasharray':'4 4'});
-      function curve(field, color, primary) {
+      svg(root, 'line', {x1:left, x2:right, y1:y(100), y2:y(100), stroke: dual ? orange : '#aaa',
+                         'stroke-dasharray':'4 4', 'stroke-opacity': dual ? 0.45 : 1});
+      if (dual) svg(root, 'line', {x1:left, x2:right, y1:yBench(100), y2:yBench(100), stroke:blue,
+                                  'stroke-dasharray':'4 4', 'stroke-opacity':0.45});
+      function curve(field, color, primary, scale) {
         const segments = [];
         points.forEach((p, i) => {
           if (p[field] === null) return;
           if (!i || !p.adjacent || points[i - 1][field] === null) segments.push([]);
-          segments.at(-1).push([x(i), y(p[field])]);
+          segments.at(-1).push([x(i), scale(p[field])]);
         });
         for (const segment of segments) {
           const path = 'M' + segment.join(' L');
@@ -153,8 +174,8 @@
           }
         }
       }
-      curve('value', orange, true);
-      curve('benchmark', blue, false);
+      curve('value', orange, true, y);
+      curve('benchmark', blue, false, dual ? yBench : y);
     } else {
       const w = Math.min(34, step * (n > 140 ? 0.78 : 0.62));
       points.forEach(({value}, i) => {
@@ -216,8 +237,8 @@
       entry.append(html('b', '', value === null ? '—' : value.toFixed(2)));
       return entry;
     };
-    legend.append(html('span', '', iso(last.day)), item('加仓指数', 'tc-shares', last.value),
-                  item('沪深300', 'tc-benchmark', last.benchmark));
+    legend.append(html('span', '', iso(last.day)), item('加仓指数 · 左轴', 'tc-shares', last.value),
+                  item('沪深300 · 右轴', 'tc-benchmark', last.benchmark));
     return legend;
   }
 
