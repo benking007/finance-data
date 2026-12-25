@@ -22,7 +22,7 @@ class Element {
   setAttribute(key, value) { this.attrs[key] = String(value); }
   getBoundingClientRect() { return {left:30, width:this.clientWidth}; }
   all(tag) {
-    const match = tag.startsWith('.') ? this.className === tag.slice(1) : this.tag === tag;
+    const match = tag.startsWith('.') ? (this.className === tag.slice(1) || this.attrs.class === tag.slice(1)) : this.tag === tag;
     return [...(match ? [this] : []), ...this.children.flatMap(c => c.all(tag))];
   }
   querySelector(tag) { return this.all(tag)[0]; }
@@ -201,6 +201,52 @@ assert.match(plot(1).attrs['aria-valuetext'],/沪深300 102\.97/);
 shares_history[sessions[0]] = row(100);
 render({...input, sessions:[], calendar_verified:false});
 assert.equal(curves().length,4);
+""")
+
+    def test_dual_axis_separates_share_index_and_hs300_across_periods(self):
+        self.run_js(r"""
+const history = Object.fromEntries(dates.map((d,i) => [d,row(100+i)]));
+// HS300 stays near 100 after rebase so a shared axis would hide its moves.
+const hs300 = Object.fromEntries(dates.map((d,i) => [d, 4000 + Math.sin(i/8)*80]));
+render({shares_history:history, sessions:dates, hs300});
+const axisClass = el => el.attrs.class || el.className;
+const leftTicks = () => plot(1).all('text').filter(t => axisClass(t) === 'tc-axis-left' && t.textContent !== '加仓指数');
+const rightTicks = () => plot(1).all('text').filter(t => axisClass(t) === 'tc-axis-right' && t.textContent !== '沪深300');
+const titles = () => plot(1).all('text').filter(t => axisClass(t) === 'tc-axis-left' || axisClass(t) === 'tc-axis-right').map(t => t.textContent);
+function assertDual(period, size) {
+  assert.equal(plot(1).attrs['aria-valuemax'], String(size + 1), period);
+  assert.deepEqual(titles().filter(t => t === '加仓指数' || t === '沪深300'), ['加仓指数', '沪深300'], period);
+  const left = leftTicks().map(t => Number(t.textContent));
+  const right = rightTicks().map(t => Number(t.textContent));
+  assert.equal(left.length, 5, period);
+  assert.equal(right.length, 5, period);
+  assert.ok(left.every(Number.isFinite) && right.every(Number.isFinite), period);
+  // Share index swings far from 100; HS300 stays in a tight band around 100.
+  const leftSpan = Math.max(...left) - Math.min(...left);
+  const rightSpan = Math.max(...right) - Math.min(...right);
+  assert.ok(leftSpan > rightSpan * 2, period + ' independent scales');
+  assert.ok(rightSpan < 20, period + ' right span');
+  const orange = plot(1).all('path').filter(p => p.attrs.stroke === '#fe6d1d');
+  const blue = plot(1).all('path').filter(p => p.attrs['stroke-dasharray'] === '5 3');
+  assert.equal(orange.length, 1, period);
+  assert.equal(blue.length, 1, period);
+  assert.match(root.querySelector('.tc-shares').textContent, /加仓指数 · 左轴/);
+  assert.match(root.querySelector('.tc-benchmark').textContent, /沪深300 · 右轴/);
+}
+assertDual('近1年', 242);
+const buttons = root.all('button');
+buttons[3].onclick();
+assert.equal(plot(0).all('rect').length, 242);
+assert.equal(plot(0).all('text').some(t => axisClass(t) === 'tc-axis-right'), false);
+assertDual('近3月', 60);
+buttons[4].onclick();
+assertDual('近6月', 120);
+buttons[5].onclick();
+assertDual('近1年', 242);
+delete hs300[dates[0]];
+render({shares_history:history, sessions:dates});
+assert.equal(plot(1).all('text').some(t => axisClass(t) === 'tc-axis-right'), false);
+assert.ok(plot(1).all('text').some(t => t.textContent === '指数'));
 """)
 
     def test_chart_info_buttons(self):
