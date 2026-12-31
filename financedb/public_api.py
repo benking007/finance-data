@@ -67,8 +67,9 @@ class RealtimeQuoteResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     ts_code: str
-    source: str = Field(description="实际行情来源，例如 tencent、tushare 或 platform")
-    source_layer: Literal["internet", "tushare", "platform"]
+    source: str = Field(description="实际行情来源，例如 tencent 或 platform")
+    source_layer: Literal["internet", "tushare", "platform"] = Field(
+        description="取数层级，默认取值为 internet 或 platform")
     source_time: str | None = Field(description="上游行情时间，未提供时为 null")
     collected_at: str = Field(description="采集时间，UTC")
     age_seconds: int = Field(description="按行情时间计算的秒数，无行情时间时使用采集时间")
@@ -214,8 +215,8 @@ def _routes(app):
 
     @app.get("/v1/realtime/{dataset_id}", summary="按代码批量获取最新行情", tags=["实时行情"],
              response_model=RealtimeResponse, response_model_exclude_unset=True,
-             description="默认读取互联网行情和本库平台快照，不穿透 Tushare 实时接口。"
-                         "仅当账号开通 Tushare 实时穿透权限时，才对支持穿透且缺失或已过期的代码补查。"
+             description="先看 /v1/realtime，按代码最多 20 个，必须读 stale。"
+                         "默认读取互联网行情和本库平台快照。"
                          "未取得新行情时保留平台旧快照，过期状态见 stale。"
                          "只返回最新值和实际来源，部分缺失时列出相应代码。")
     def realtime_rows(dataset_id: str, request: Request,

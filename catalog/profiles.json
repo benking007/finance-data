@@ -12013,7 +12013,7 @@
       "category": "公募基金",
       "doc_id": 207,
       "doc_url": "https://tushare.pro/document/2?doc_id=207",
-      "description": "Tushare fund_share 按自然日不带 market 分页，校验后仅保留 .OF。单位万份，不是申购或赎回流量，不承诺全市场或历史覆盖。近 5 天空结果暂不结案。",
+      "description": "按自然日提供场外基金份额，仅保留 .OF。单位万份。该数据不是申购或赎回流量，也不承诺覆盖全市场或全部历史。近 5 天若结果为空，暂不结案。",
       "api_name": "fund_share",
       "mode": "history",
       "fund_review": true,
@@ -15906,7 +15906,7 @@
       "category": "期货数据",
       "doc_id": 468,
       "doc_url": "https://tushare.pro/document/2?doc_id=468",
-      "description": "按 Tushare 接口列出的南华指数代码和日期区间采集日线行情。",
+      "description": "南华期货指数日线行情，按指数代码和日期区间提供。",
       "api_name": "fut_index_daily",
       "mode": "history",
       "key": [
@@ -29817,7 +29817,7 @@
         "data_api": {
           "type": "str",
           "default": true,
-          "description": "tushare对应接口"
+          "description": "对应数据接口"
         }
       },
       "request": {

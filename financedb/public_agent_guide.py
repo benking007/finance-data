@@ -8,7 +8,7 @@ def agent_guide_text(*, api_url, docs_url):
     docs = docs_url.rstrip("/")
     return f"""# 金融数据库公开 API 取数说明
 
-面向外部 Agent 和脚本。按本库表契约取数，不另做能力型 URL，也不默认穿透 Tushare。
+面向外部 Agent 和脚本。按本库表契约取数，不另做能力型 URL。
 人类可读说明书：{docs}/
 OpenAPI：{docs}/openapi.json
 本文件：{docs}{AGENT_GUIDE_PATH}
@@ -48,7 +48,7 @@ OpenAPI：{docs}/openapi.json
 1. 先看 `GET {api}/v1/realtime`。
 2. 再请求 `GET {api}/v1/realtime/{{id}}?codes=`，逗号分隔，最多 20 个代码。
 3. 每行必须读 `stale`。`stale=true` 表示过期或时间异常，不能当成新行情。同时看 `source_time` 和 `collected_at`。
-4. 默认读取互联网行情和本库平台快照，不穿透 Tushare。只有账号在开放站点单独打开「Tushare 实时穿透」后，才可能补查。
+4. 默认读取互联网行情和本库平台快照。
 
 ## 错误与重试
 

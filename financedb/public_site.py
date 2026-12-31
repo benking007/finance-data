@@ -66,8 +66,8 @@ REALTIME_RESPONSE_FIELDS = {
     "rows": ("array", "各代码的最新行情，沿用请求中去重后的代码顺序。"),
     "missing_codes": ("array", "本次未取得行情的代码列表。"),
     "platform_refresh_seconds": ("integer", f"平台快照轮询间隔，当前为 {PLATFORM_REFRESH_SECONDS} 秒。"),
-    "source": ("string", "本行的来源，例如 tencent、tushare 或 platform。"),
-    "source_layer": ("string", "取数层级，取值为 internet、tushare 或 platform。"),
+    "source": ("string", "本行的来源，例如 tencent 或 platform。"),
+    "source_layer": ("string", "取数层级，默认取值为 internet 或 platform。"),
     "source_time": ("string / null", "上游行情时间，使用 UTC。上游未提供时为 null。"),
     "collected_at": ("string", "服务实际取得快照的时间，使用 UTC。"),
     "age_seconds": ("integer", "行情时间距响应的秒数。上游未提供行情时间时，按采集时间计算。"),
@@ -221,7 +221,7 @@ def _docs_index(entries, website, api):
 <li>然后按 <code>code</code>、<code>start</code>、<code>end</code>、<code>fields</code> 取行；带公告日的表可用 <code>as_of</code>。</li>
 <li>用 <code>next_cursor</code> 翻页。CSV 只下载当前页。</li>
 </ol>
-<p>外部 Agent 和脚本请按 <a href="/agent">取数说明</a> 或 <a href="{AGENT_GUIDE_PATH}"><code>/llms.txt</code></a> 调用。实时先看 <code>/v1/realtime</code>，按代码最多 20 个，必须读 <code>stale</code>。默认不穿透 Tushare。空值保持空，不要补零。未授权是 403，未登记是 404。大结果先落盘，对话只报摘要。</p>
+<p>外部 Agent 和脚本请按 <a href="/agent">取数说明</a> 或 <a href="{AGENT_GUIDE_PATH}"><code>/llms.txt</code></a> 调用。实时先看 <code>/v1/realtime</code>，按代码最多 20 个，必须读 <code>stale</code>。默认读取互联网行情和本库平台快照。空值保持空，不要补零。未授权是 403，未登记是 404。大结果先落盘，对话只报摘要。</p>
 </section>
 <section id="windows"><h2>大表查询纪律</h2>
 <p>有日期或代码字段的大表必须带代码或日期窗口，禁止用行接口无筛选扫全表。继续使用游标和 CSV。名录、日历等小表可以不带窗口。当前服务端仍接受缺窗口的大表请求；这是公开契约里的调用纪律。</p>
@@ -306,7 +306,7 @@ def _realtime_guide(entries, realtime, website, api):
 <h3>合成响应示例</h3><pre><code>{_pack(quote_example)}</code></pre>
 <p>示例中，<code>600000.SH</code> 命中了平台保存的旧快照，<code>000001.SZ</code> 未能取得行情。返回状态为 HTTP 200，<code>status</code> 为 <code>partial</code>。</p></section>
 <section id="response"><h2>返回字段与行情来源</h2>
-<p>服务按代码先查已启用的互联网行情，再查平台快照。只有账号开通「Tushare 实时穿透」后，服务才会向 Tushare 补查仍缺失或快照已过期的代码。</p>
+<p>先看 <code>/v1/realtime</code>，按代码最多 20 个，必须读 <code>stale</code>。默认读取互联网行情和本库平台快照。</p>
 <p>未取得新行情时，接口会保留已有的平台快照，并用 <code>stale: true</code> 标记过期行情。同一次查询可能返回多个来源的数据，字段以各来源实际提供的内容为准。</p>
 <p><code>rt_cb_k</code> 查询使用已启用的互联网行情和平台快照。该表的上游额度由后台统一使用，按每小时 1 次轮换更新沪市和深市。</p>
 {_realtime_fields(REALTIME_RESPONSE_FIELDS, REALTIME_RESPONSE_FIELDS)}
