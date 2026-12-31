@@ -344,6 +344,8 @@ class JobManager:
         self.alerts = ops_alerts.OpsAlerts(self.ops_log)
         self._check_pool_capacity()
         self._stale_since = {}
+        self._freshness_cache = None
+        self._freshness_cached_at = None
         self._alerts_checked_at = 0.0
         self._freshness_logged_at = monotonic() - FRESHNESS_LOG_INTERVAL + FRESHNESS_LOG_DELAY
         try:
@@ -493,6 +495,8 @@ class JobManager:
                               message=f"已连接目标数据库（{kind}）", detail={"kind": kind})
             self._target_reachable = True
             self._status_cache = ops_status.StatusCache()
+            self._freshness_cache = None
+            self._freshness_cached_at = None
             self._wake.set()
             if previous is not None:
                 self._reset_realtime()
@@ -674,11 +678,48 @@ class JobManager:
                             if self._table_refresh_eligible(profile)}
                 snapshot_plans = self._snapshot_plans(profiles)
             report = inspect_freshness(store, profiles, datetime.now(LOCAL_ZONE), snapshot_plans=snapshot_plans)
+        with self._lock:
+            self._freshness_cache = deepcopy(report)
+            self._freshness_cached_at = monotonic()
         try:
             self._log_freshness(report)
         except Exception as exc:
             self.ops_log.exception("freshness.log_failed", exc, level="WARN", kind="freshness")
         return report
+
+    def cached_freshness(self):
+        """Return the last freshness report without inspecting tables or writing logs."""
+        with self._lock:
+            report = deepcopy(self._freshness_cache) if self._freshness_cache is not None else None
+            cached_at = self._freshness_cached_at
+        age = None if cached_at is None else monotonic() - cached_at
+        return {"report": report, "checked_at": None if report is None else report.get("checked_at"),
+                "age_seconds": age}
+
+    def stale_since(self):
+        with self._lock:
+            return dict(self._stale_since.get(self.target_id(), {}))
+
+    def inspect_runtime(self):
+        """Memory-only job snapshot for the inspect summary. Does not read business rows."""
+        with self._lock:
+            active = []
+            for run in self._runs.values():
+                job = run.job
+                if job.get("status") not in ACTIVE:
+                    continue
+                visible = [item for item in run.datasets.values() if not item.get("dependency")]
+                active.append({
+                    "id": job.get("id"),
+                    "lane": job.get("lane"),
+                    "status": job.get("status"),
+                    "dataset_count": len(visible),
+                })
+            slots = {"limit": self._job_limit, "running": len(self._admitted), "queued": len(self._waiting)}
+            runs = deepcopy((self._table_schedule or {}).get("runs") or {})
+        with self._ops_lock:
+            pending = sorted(self._pending_ops)
+        return {"active_jobs": active, "job_slots": slots, "pending_writes": pending, "table_runs": runs}
 
     def start_table_refresh(self, *, dataset_id):
         with self._lock:
