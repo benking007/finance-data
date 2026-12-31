@@ -239,7 +239,8 @@ class PublicApiTest(unittest.TestCase):
                                   openapi=personal_openapi(ORIGIN), accounts_path=self.accounts_path)
         headers = {"Origin": WEBSITE}
         with TestClient(site, base_url=WEBSITE) as browser:
-            result = browser.post("/auth/register", json={"username": "website-reader", "password": PASSWORD},
+            result = browser.post("/auth/register", json={"username": "website-reader", "password": PASSWORD,
+                                                         "accepted_license": True},
                                   headers=headers)
             self.assertEqual(result.status_code, 200, result.text)
             created = browser.post("/account/api-key", headers=headers)

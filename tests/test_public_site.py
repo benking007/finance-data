@@ -86,10 +86,15 @@ class PublicSiteTest(unittest.TestCase):
             self.assertIn("金融数据库", homepage.text)
             self.assertIn(DOCS, homepage.text)
             self.assertIn('href="/register"', homepage.text)
+            self.assertIn('href="/license"', homepage.text)
+            self.assertIn("许可与使用说明", homepage.text)
+            self.assertIn('href="/mit"', homepage.text)
             self.assertIn(f'href="{WEBSITE}/account"', homepage.text)
             self.assertIn("connect-src 'none'", homepage.headers["Content-Security-Policy"])
             register = browser.get("/register")
             self.assertEqual(register.status_code, 200)
+            self.assertIn("许可与使用说明", register.text)
+            self.assertIn('id="account-register-accept"', register.text)
             self.assertIn("connect-src 'self'", register.headers["Content-Security-Policy"])
             self.assertIn("no-store", register.headers["Cache-Control"])
             for asset in ("public.css", "public.js", "account.css", "account.js", "app.css"):
@@ -104,6 +109,8 @@ class PublicSiteTest(unittest.TestCase):
             self.assertEqual(index.status_code, 200)
             self.assertIn("X-API-Key", index.text)
             self.assertIn(f'href="{WEBSITE}/register"', index.text)
+            self.assertIn('href="/license"', index.text)
+            self.assertIn("许可与使用说明", index.text)
             self.assertIn("FINANCEDB_API_KEY", index.text)
             self.assertIn("curl --fail-with-body", index.text)
             self.assertNotIn("Signature-Input", index.text)
@@ -267,3 +274,42 @@ class PublicSiteTest(unittest.TestCase):
                     self.assertNotIn('"series_id": null', page.text)
                     self.assertNotIn('"rate_code": null', page.text)
                     self.assertNotIn('"curve_id": null', page.text)
+
+    def test_license_pages_and_registration_require_consent(self):
+        forbidden = ("Tushare", "tushare", "穿透", "SEC", "国家统计局")
+        for role, origin in (("website", WEBSITE), ("docs", DOCS)):
+            with self.subTest(role=role), TestClient(self.app(role), base_url=origin) as browser:
+                license_page = browser.get("/license")
+                self.assertEqual(license_page.status_code, 200)
+                self.assertIn("许可与使用说明", license_page.text)
+                self.assertIn("本站数据不可再分发", license_page.text)
+                self.assertIn("页面或接口如已标明来源，请保留", license_page.text)
+                self.assertIn('href="/mit"', license_page.text)
+                self.assertNotIn("请保留该说明", license_page.text)
+                for phrase in forbidden:
+                    self.assertNotIn(phrase, license_page.text)
+                mit_page = browser.get("/mit")
+                self.assertEqual(mit_page.status_code, 200)
+                self.assertIn("MIT License", mit_page.text)
+                self.assertIn("Copyright (c) 2026 benwang", mit_page.text)
+                self.assertIn("Permission is hereby granted, free of charge", mit_page.text)
+                self.assertIn('href="/license"', mit_page.text)
+
+        headers = {"Origin": WEBSITE}
+        with TestClient(self.app("website"), base_url=WEBSITE) as browser:
+            session = browser.get("/auth/session")
+            self.assertTrue(session.json()["license_required"])
+            denied = browser.post("/auth/register", json={"username": "no-consent", "password": "fixture-public-pass"},
+                                  headers=headers)
+            self.assertEqual(denied.status_code, 422, denied.text)
+            self.assertIn("许可与使用说明", denied.json()["detail"])
+            refused = browser.post("/auth/register", json={"username": "no-consent", "password": "fixture-public-pass",
+                                                          "accepted_license": False},
+                                   headers=headers)
+            self.assertEqual(refused.status_code, 422, refused.text)
+            accepted = browser.post("/auth/register", json={"username": "with-consent", "password": "fixture-public-pass",
+                                                           "accepted_license": True},
+                                    headers=headers)
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            self.assertEqual(accepted.json()["user"]["username"], "with-consent")
+

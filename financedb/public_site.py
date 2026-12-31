@@ -15,6 +15,7 @@ from .public_agent_guide import AGENT_GUIDE_PATH, agent_guide_html, agent_guide_
 from .business_tables import business_tables
 from .catalog import catalog_snapshot, is_tushare_link, load_profiles, public_profiles
 from .public_accounts import mount_public_accounts
+from .public_license import LICENSE_PATH, LICENSE_TITLE, MIT_PATH, MIT_TITLE, public_license_page, public_mit_page
 from .realtime import realtime_catalog
 from .realtime_query import PLATFORM_REFRESH_SECONDS, STALE_SECONDS
 from .storage import as_of_field_name
@@ -117,7 +118,7 @@ def _page(title, current, content, website, docs):
 <nav aria-label="主导航"><a href="{escape(website)}/"{home_state}>概览</a><a href="{escape(docs)}/"{docs_state}>API 说明书</a><a href="{escape(website)}/account">我的账户</a></nav>
 </div></header>
 <main id="main">{content}</main>
-<footer class="footer"><div class="frame"><span>金融数据库</span><a href="{escape(docs)}/">API 说明书</a></div></footer>
+<footer class="footer"><div class="frame"><span>金融数据库</span><nav aria-label="页脚"><a href="{escape(docs)}/">API 说明书</a><a href="{LICENSE_PATH}">{LICENSE_TITLE}</a><a href="{MIT_PATH}">{MIT_TITLE}</a></nav></div></footer>
 </body></html>"""
 
 
@@ -428,6 +429,14 @@ def create_public_site(role, *, website_url, docs_url, api_url, openapi, account
         if role == "website":
             return _page("金融数据库", role, _website(entries, docs), website, docs)
         return _page("API 说明书 · 金融数据库", role, _docs_index(entries, website, api), website, docs)
+
+    @app.get(LICENSE_PATH, response_class=HTMLResponse)
+    def license_page():
+        return _page(f"{LICENSE_TITLE} · 金融数据库", role, public_license_page(), website, docs)
+
+    @app.get(MIT_PATH, response_class=HTMLResponse)
+    def mit_page():
+        return _page(f"{MIT_TITLE} · 金融数据库", role, public_mit_page(), website, docs)
 
     if role == "website":
         mount_public_accounts(app, origin=website, docs_url=docs, profiles=profiles, accounts_path=accounts_path,
