@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field, SecretStr, StrictInt
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import ops_log
+from . import ops_inspect, ops_log
 from .accounts import (
     SESSION_SECONDS, AccountConflict, AccountForbidden, AccountNotFound, Accounts, InvalidCredentials, QuotaExceeded,
 )
@@ -384,6 +384,8 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
     allowed_datasets = {value.strip() for value in configured.split(",") if value.strip()}
     published_fields: dict[str, list[str]] = {}
     policies = read_policies(os.getenv("FINANCEDB_API_KEYS_JSON", "{}"), set(profiles))
+    inspect_key = ops_inspect.parse_inspect_key(os.getenv(ops_inspect.INSPECT_ENV))
+    started_at = datetime.now(SHANGHAI_ZONE).isoformat(timespec="seconds")
     if published:
         publish_url = os.getenv("FINANCEDB_PUBLISH_DATABASE_URL")
         if not publish_url or publish_url == private_url:
@@ -445,6 +447,13 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             raise HTTPException(403, "仅管理员可以访问")
         return user
 
+    def require_inspect(request: Request) -> None:
+        require_site(request)
+        provided = request.headers.get(ops_inspect.INSPECT_HEADER, "")
+        if (not inspect_key or not provided or len(provided) != len(inspect_key)
+                or not hmac.compare_digest(provided, inspect_key)):
+            raise HTTPException(401, "巡检凭据无效")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if published:
@@ -465,6 +474,8 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             app.state.jobs = JobManager(private_url)
         else:
             app.state.jobs = job_manager
+        if inspect_key and getattr(app.state, "jobs", None) is not None:
+            app.state.jobs.ops_log.add_secret(inspect_key)
         try:
             yield
         finally:
@@ -484,6 +495,11 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
         redoc_url=None,
         swagger_ui_parameters={"tryItOutEnabled": False},
     )
+
+    @app.get("/healthz", include_in_schema=False)
+    def health(request: Request):
+        require_site(request)
+        return {"status": "ok"}
 
     last_slow_poll = {}
 
@@ -953,6 +969,20 @@ def create_app(database_url: str | None = None, *, job_manager=None, accounts_pa
             if entered is not None:
                 request.state.ops_timing = (entered, authorized, time.perf_counter(), state.get("ops_target_id"))
             return state if progress else {**state, "catalog_coverage": coverage}
+
+        @app.get("/ops/inspect/health", include_in_schema=False)
+        def ops_inspect_health(request: Request):
+            require_inspect(request)
+            return ops_inspect.build_health(
+                request.app.state.jobs, started_at=started_at, code_version=ops_log.CODE_VERSION,
+            )
+
+        @app.get("/ops/inspect/summary", include_in_schema=False)
+        def ops_inspect_summary(request: Request):
+            require_inspect(request)
+            return ops_inspect.build_summary(
+                request.app.state.jobs, started_at=started_at, code_version=ops_log.CODE_VERSION,
+            )
 
         @app.get("/ops/state", include_in_schema=False)
         def ops_state(request: Request):
