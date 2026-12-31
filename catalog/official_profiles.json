@@ -3904,7 +3904,7 @@
       "provider": "official",
       "source_url": "https://gu.qq.com/sh510300",
       "doc_url": "https://gu.qq.com/sh510300",
-      "description": "跟踪器固定名单的日内成交曲线。腾讯财经分时按 5 分钟时点实时同步，历史区间用 Tushare ETF 分钟行情补缺。单日先查腾讯，日期未覆盖且已配置 Token 时再查 Tushare。北京时间 15:05 起核对当日 48 个时点，按 15:00 累计成交额计算比例。",
+      "description": "跟踪器固定名单的日内成交曲线。腾讯财经分时按 5 分钟时点实时同步，历史区间用 ETF 分钟行情补缺。单日先查腾讯，日期未覆盖时再补历史分钟。北京时间 15:05 起核对当日 48 个时点，按 15:00 累计成交额计算比例。",
       "api_name": "etf_tracker_curve",
       "mode": "history",
       "offline_enabled": true,
@@ -3946,7 +3946,7 @@
         "source": {
           "type": "str",
           "default": true,
-          "description": "腾讯实时同步为 tencent_live，腾讯历史回刷为 tencent，Tushare 历史分钟合成为 tushare_etf_mins"
+          "description": "腾讯实时同步为 tencent_live，腾讯历史回刷为 tencent，历史分钟合成为 tushare_etf_mins"
         },
         "collected_at": {
           "type": "str",

@@ -401,7 +401,7 @@ class Accounts:
 
     def set_user_tushare_realtime(self, admin_id, user_id, allowed):
         if type(allowed) is not bool:
-            raise ValueError("穿透权限必须是开启或关闭")
+            raise ValueError("实时补查必须是开启或关闭")
         with self._connection(write=True) as conn:
             self._require_admin(conn, admin_id)
             user = self._find_user(conn, user_id)

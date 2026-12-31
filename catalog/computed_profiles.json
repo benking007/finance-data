@@ -864,7 +864,7 @@
       "provider": "computed",
       "mode": "history",
       "offline_enabled": true,
-      "description": "上证指数、沪深300、创业板指成分股的等权 PE(TTM)。等权 PE 是每只成分股等额持有时组合的市盈率，等于正 PE(TTM) 的调和平均；Tushare 对亏损股不给 PE(TTM)，这些股票不参与计算、计入 loss_count。沪深300 和创业板指的成分取 index_weight 当天或之前最近一期快照（快照超过 62 天就不写那天）；上证指数不在 index_weight 里，取 daily_basic 当天全部沪市 A 股（60 开头，科创板 2020-07-23 纳入指数后计入），没有扣除风险警示股和上市未满一年的新股，是近似口径。PE 取 daily_basic 当天的值，daily_basic 当天没有数据就不写那天。",
+      "description": "上证指数、沪深300、创业板指成分股的等权 PE(TTM)。等权 PE 是每只成分股等额持有时组合的市盈率，等于正 PE(TTM) 的调和平均；亏损股没有 PE(TTM)，这些股票不参与计算、计入 loss_count。沪深300 和创业板指的成分取 index_weight 当天或之前最近一期快照（快照超过 62 天就不写那天）；上证指数不在 index_weight 里，取 daily_basic 当天全部沪市 A 股（60 开头，科创板 2020-07-23 纳入指数后计入），没有扣除风险警示股和上市未满一年的新股，是近似口径。PE 取 daily_basic 当天的值，daily_basic 当天没有数据就不写那天。",
       "api_name": "index_ew_pe",
       "key": [
         "trade_date",
@@ -901,7 +901,7 @@
         "method": {
           "type": "str",
           "default": true,
-          "description": "成分来源：index_weight 为 Tushare 指数成分快照；exchange 为沪市全部 A 股（上证指数）"
+          "description": "成分来源：index_weight 为指数成分快照；exchange 为沪市全部 A 股（上证指数）"
         },
         "member_date": {
           "type": "str",
@@ -921,7 +921,7 @@
         "loss_count": {
           "type": "int",
           "default": true,
-          "description": "PE(TTM) 为空或不大于 0 的成分股数（Tushare 对亏损股不给 PE）"
+          "description": "PE(TTM) 为空或不大于 0 的成分股数（亏损股没有 PE）"
         },
         "pe_ttm_ew": {
           "type": "float",
