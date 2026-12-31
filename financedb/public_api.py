@@ -2,6 +2,7 @@
 
 from collections import Counter, deque
 from contextlib import ExitStack, asynccontextmanager, closing
+import hmac
 import os
 from pathlib import Path
 from secrets import token_bytes
@@ -23,7 +24,9 @@ from .accounts import Accounts, QuotaExceeded
 from .api_reference import API_KEY_HEADER
 from .catalog import load_profiles
 from .ingest import RateLimiter, TushareClient
+from .inspect_logs import LOG_LIMIT, configured_snapshot_path, read_inspect_logs
 from .live_headlines import HeadlinesUnavailable, LiveHeadlines
+from .ops_inspect import INSPECT_ENV, INSPECT_HEADER, parse_inspect_key
 from .public_query import PublicQuery, PublicQueryError
 from .public_transport import matches_public_origin, public_authority
 from .realtime import (
@@ -303,6 +306,8 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
         raise ValueError("FINANCEDB_REALTIME_PUBLISHED_DATASETS 包含未登记的实时数据集")
     realtime_database_url = os.getenv("FINANCEDB_REALTIME_DATABASE_URL", "").strip()
     tushare_token = os.getenv("TUSHARE_TOKEN", "").strip()
+    inspect_key = parse_inspect_key(os.getenv(INSPECT_ENV))
+    inspect_snapshot = configured_snapshot_path()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -338,6 +343,33 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
             yield
 
     app = _new_app(origin, lifespan)
+
+    def inspect_authorized(request: Request) -> bool:
+        provided = request.headers.get(INSPECT_HEADER, "")
+        return bool(
+            inspect_key and provided and len(provided) == len(inspect_key)
+            and hmac.compare_digest(provided, inspect_key)
+        )
+
+    @app.get("/inspect/logs", include_in_schema=False)
+    def inspect_log_entries(request: Request):
+        if not inspect_authorized(request):
+            return JSONResponse(
+                {"error_code": "invalid_inspect_key", "message": "巡检凭据无效",
+                 "request_id": request.state.request_id},
+                status_code=401,
+            )
+        names = [name for name, _ in request.query_params.multi_items()]
+        if len(set(names)) != len(names) or set(names) - {"limit"}:
+            raise HTTPException(422, "查询参数重复或未登记")
+        raw_limit = request.query_params.get("limit")
+        try:
+            limit = LOG_LIMIT if raw_limit is None else int(raw_limit)
+        except ValueError:
+            raise HTTPException(422, "查询参数格式有误") from None
+        if not 1 <= limit <= LOG_LIMIT:
+            raise HTTPException(422, "查询参数格式有误")
+        return read_inspect_logs(inspect_snapshot, limit=limit)
 
     @app.middleware("http")
     async def protocol(request: Request, call_next):
