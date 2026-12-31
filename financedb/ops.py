@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeoutError
 
-from . import ops_alerts, ops_log, ops_settings, ops_status
+from . import inspect_logs, ops_alerts, ops_log, ops_settings, ops_status
 from . import code_migrations, dashboard_check, dashboard_repair, date_recheck, date_reset
 from .audit import AUDIT_ACTIVE, AUDIT_SCOPE, compare_category, repair_category
 from .catalog import catalog_snapshot, load_profiles, retention_policy
@@ -342,6 +342,9 @@ class JobManager:
         self.ops_log.add_secret(self._token)
         ops_log.install(self.ops_log)
         self.alerts = ops_alerts.OpsAlerts(self.ops_log)
+        self._inspect_log_snapshot = inspect_logs.snapshot_path_for_log(self.ops_log.path)
+        self.ops_log.subscribe(self._refresh_inspect_log_snapshot)
+        self._refresh_inspect_log_snapshot()
         self._check_pool_capacity()
         self._stale_since = {}
         self._freshness_cache = None
@@ -541,7 +544,26 @@ class JobManager:
             self._targets.close()
         self._close_log()
 
+    def _refresh_inspect_log_snapshot(self, _rows=None):
+        path = getattr(self, "_inspect_log_snapshot", None)
+        log = getattr(self, "ops_log", None)
+        if path is None or log is None or getattr(log, "_closed", False):
+            return
+        try:
+            events = log.query(limit=inspect_logs.LOG_LIMIT)["events"]
+            if not inspect_logs.write_log_snapshot(path, events):
+                LOGGER.warning("Inspect log snapshot could not be written", extra=QUIET)
+        except Exception:
+            if getattr(log, "_closed", False):
+                return
+            LOGGER.warning("Inspect log snapshot could not be written", extra=QUIET)
+
     def _close_log(self):
+        try:
+            self.ops_log.flush(timeout=1.0)
+        except Exception:
+            pass
+        self._refresh_inspect_log_snapshot()
         ops_log.uninstall(self.ops_log)
         self.ops_log.close()
 

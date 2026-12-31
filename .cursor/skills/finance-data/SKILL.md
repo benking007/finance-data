@@ -144,16 +144,18 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 
 ## 只读巡检入口
 
-运营站给巡检 agent 单独做了只读摘要，完整运行日志仍只给工作台管理员会话。巡检说明见仓库 [docs/inspection-agent.md](../../../docs/inspection-agent.md)。
+运营站给巡检 agent 单独做了只读摘要。远程巡检只能走公开 HTTPS，通过公开 API 读取脱敏后的最近运行日志。完整运行日志、导出和单条详情仍只给工作台管理员会话。巡检说明见仓库 [docs/inspection-agent.md](../../../docs/inspection-agent.md)。
 
 - 进程：`GET /healthz` 只表示运营站进程应答，返回 `{"status":"ok"}`，不查库、不查采集、不查日志。公开 API 和看板本来就有同类 `/healthz`。
-- 摘要：`GET /ops/inspect/health`、`GET /ops/inspect/summary`。只挂在 `financedb serve`，公开 API、官网、说明书、看板不挂。只接受 GET，其他方法 405。不启动任务，不写业务库，不跑新鲜度检测，不确认告警。
-- 凭据：环境变量 `FINANCEDB_INSPECT_KEY`，由部署的人设置和轮换，至少 16 位可见 ASCII，不进仓库，接口不回显。请求头 `X-Inspect-Key`。未配置、没带、带错一律 401，不区分原因。公开 API Key（`X-API-Key`）和管理员会话都不能代替。巡检凭据不能调任何写接口，不能读 `/ops/logs*`、`/ops/state`、`/ops/freshness`、`/ops/alerts`。
+- 摘要：`GET /ops/inspect/health`、`GET /ops/inspect/summary`。只挂在 `financedb serve`，公开 API、官网、说明书、看板不挂。只接受 GET，其他方法 405。不启动任务，不写业务库，不跑新鲜度检测，不确认告警。公开 API 不提供 `/inspect/summary`。
+- 远程运行日志：`GET /inspect/logs` 只挂在公开 API 进程。只接受 GET。返回最近最多 50 条：`ts`、`level`、`dataset_id`、`run_id`、一句脱敏 `message`。不返回导出、详情、traceback、主机、端口、库名、路径。
+- 快照：工作台把脱敏后的最近日志写到私有库旁的 `<库名>.ops-inspect-logs.json`，权限 0600。可用 `FINANCEDB_INSPECT_LOG_SNAPSHOT` 改路径。公开 API 只读这份快照，不持有管理员会话，也不打开完整日志库。公开 API 进程必须配置同一路径。
+- 凭据：环境变量 `FINANCEDB_INSPECT_KEY`，由部署的人设置和轮换，至少 16 位可见 ASCII，不进仓库，接口不回显。请求头 `X-Inspect-Key`。工作台巡检摘要和公开 API `/inspect/logs` 共用这枚凭据，但公开 API 进程要单独配置。未配置、没带、带错一律 401，不区分原因。公开 API Key（`X-API-Key`）和管理员会话都不能代替。巡检凭据不能调任何写接口，不能读工作台 `/ops/logs*`、`/ops/state`、`/ops/freshness`、`/ops/alerts`。
 - 摘要只含：进程（启动时间、`code_version`、目标库状态和固定说明、Token 是否已保存、日志是否仅内存/写失败/积压）、覆盖（已初始化分类数、表级统计、落后表和空表的 `dataset_id` 与日期、代码核对表的 `updated`/`complete_date`/`coverage_ratio` 或 `coverage_pending`）、新鲜度（读工作台已缓存的检测结果；缓存超过 30 分钟或还没有结果时 `freshness_stale_cache: true`，并给出 `freshness_checked_at`）、失败任务（运行中/排队任务的 id、通道、状态、表数，最近失败或部分完成的表及截断消息，`job_slots`，`pending_writes` 名字）、告警摘要（未关闭条数和规则、对象、级别、次数、时间、标题）。不含密钥、主机、SQLite 路径、完整日志、业务明细、缺码清单。
 - 新鲜度：工作台自己的定时检测和管理员 `GET /ops/freshness` 仍会算一遍并在状态变化时写运行日志。巡检入口只读这份缓存，不触发检测。表级 `max_date` 不等于每个代码都已更新。
-- 相关表：业务覆盖在 `dataset_counts`；运行日志 `ops_events`、告警 `ops_alerts` 在私有库旁的 `<库名>.ops-log.sqlite3`。巡检不读这些表的全文。
+- 相关表：业务覆盖在 `dataset_counts`；运行日志 `ops_events`、告警 `ops_alerts` 在私有库旁的 `<库名>.ops-log.sqlite3`。远程巡检不读这些表的全文。
 - 授权仍只在 `https://open-api.invstbot.com/admin/users`。巡检凭据不授予任何数据集读取权。
-- 测试见 `tests/test_ops_inspect.py`。
+- 测试见 `tests/test_ops_inspect.py`、`tests/test_public_inspect_logs.py`。
 
 ## 公开 API 数据集授权
 

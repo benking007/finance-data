@@ -24,7 +24,7 @@ python3.11 -m venv .venv
 
 新站首次启动后打开 [注册](http://127.0.0.1:8765/register)，先创建管理员账号。第一个注册账号自动成为管理员，后续注册为普通账号。管理员登录后可以进入「数据运营」和「用户管理」。
 
-运营站 `GET /healthz` 只表示进程应答。只读巡检摘要在 `GET /ops/inspect/health` 和 `GET /ops/inspect/summary`，请求头使用独立的 `X-Inspect-Key`。凭据由部署的人设置环境变量 `FINANCEDB_INSPECT_KEY`，不进仓库，不回显。公开 API Key 和管理员会话都不能代替这枚凭据。巡检入口不能读完整运行日志，也不能启动采集。说明见 [docs/inspection-agent.md](docs/inspection-agent.md)。
+运营站 `GET /healthz` 只表示进程应答。只读巡检摘要在 `GET /ops/inspect/health` 和 `GET /ops/inspect/summary`，请求头使用独立的 `X-Inspect-Key`。远程巡检通过公开 API `GET /inspect/logs` 读取最近运行日志的脱敏结果，同样使用 `X-Inspect-Key`。凭据由部署的人设置环境变量 `FINANCEDB_INSPECT_KEY`，不进仓库，不回显。公开 API 还须配置 `FINANCEDB_INSPECT_LOG_SNAPSHOT`，指向工作台写出的脱敏快照。公开 API Key 和管理员会话都不能代替这枚凭据。巡检入口不能读完整运行日志，也不能启动采集。说明见 [docs/inspection-agent.md](docs/inspection-agent.md)。
 
 ### 任务提交与状态刷新
 
