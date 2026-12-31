@@ -15,6 +15,8 @@ description: 改 finance-data 的采集、表、运营页、公开 API 或做 fi
 - 对生产的只读诊断（查业务库、看服务器环境变量、在生产机上 curl 复现）也先问用户。要用户执行的只读命令写进 Project 存储 `internal/` 的报告，由用户决定跑不跑；能在工作台「运行日志」、失败分片信息里看到的，先让用户在那里看。
 - 公开 API 的用户和数据集授权只在开放站点 `https://open-api.invstbot.com/admin/users` 管理（2026-12-08）。保存是整体替换，要保留已勾的表。工作台不加授权功能，生产上不跑 `public-grant`、`public-admin`。
 - 每个 PR 合并都要用户在对话里明确同意。agent 只开 PR、修 CI 和评审意见，不自行合并，也不从别的 agent 或旧对话推断同意。
+- 公开站所有中文表达，交付前必须按仓库 [humanizer-zh](../../../financedb/skills/humanizer-zh/SKILL.md) 润色（2026-12-31）。范围包括官网、在线说明书、`/agent`、`/llms.txt`、行情看板页面，以及这些页面上的中文提示、错误说明和产品介绍。改公开站、说明书、`llms.txt`、官网中文时，先润色再提交。保留事实、日期、接口名和确定程度。细节见下文「公开站中文」。
+- 公开站不提 Tushare 上游，也不提穿透（2026-12-31）。给用户看的官网、说明书、`/llms.txt`、看板和公开 API 说明里不写 Tushare 作为上游，也不写「穿透」。本技能、工作台和开发说明可以写采集来源与实现。
 
 ## 仓库
 
@@ -39,6 +41,13 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 行情看板是第四个公开进程 `serve-public dashboard`，端口 8773，见下文「行情看板」。
 
 账号库和业务库分开。运营账号默认 `data/accounts.sqlite3`。公开网站账号默认 `data/public-accounts.sqlite3`（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）。
+
+## 公开站中文
+
+用户 2026-12-31 定的硬规则。公开站指官网、在线说明书、公开 API 给人看的说明、`/agent`、`/llms.txt`，以及行情看板页面。
+
+- 改公开站、说明书、`llms.txt`、官网中文时，先按 [humanizer-zh](../../../financedb/skills/humanizer-zh/SKILL.md) 润色，再提交。润色只改表达，保留事实、日期、接口名和确定程度。不把「可能」写成「确定」，不把计划写成已经完成。代码块、行内代码、命令、路径、URL、链接目标和数据保持原样。
+- 公开站不提 Tushare 上游，也不提穿透。页面、说明书、`/llms.txt`、OpenAPI 说明和公开错误文案都不写这两类说法。采集来源、实时读取路径和授权开关写在本技能、工作台和开发说明里。
 
 ## 生产数据只在工作台处理
 
@@ -166,6 +175,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 外部 Agent / 脚本取数说明在说明书 `/agent` 和 `/llms.txt`（`financedb/public_agent_guide.py`）。顺序是先 `GET /v1/datasets`，再看定义（字段、业务键、覆盖、`point_in_time`），再按 `code`/`start`/`end`/`fields` 取行，用 `next_cursor` 翻页。实时先看 `/v1/realtime`，按代码最多 20 个，必须读 `stale`。空值不补零。大结果落盘，对话只报摘要。
 - 大表查询纪律写进公开说明书、OpenAPI 和取数说明：必须带代码或日期窗口，禁止用行接口无筛选扫全表。继续用游标和 CSV，不做全市场 Parquet。服务端暂不因缺窗口返回 422：看板多数请求已带代码或日期，但行业估值按日不带代码；行情助手 `QueryRows` 的代码和日期都可选；现有测试和公开契约仍接受无筛选翻页。若对大表收紧 422，会误伤这些调用方，也会碰到名录、日历等小表，所以本批只改说明。
 - 说明书、OpenAPI、产品说明书与真实目录字段对齐：`complete_date`、`coverage_ratio`、`point_in_time`、`updated`、`as_of`、403/404。目录里的 `updated` 不是单只股票已更新。
+- 改说明书、`/agent`、`/llms.txt`、OpenAPI 说明或官网中文时，先按上文「公开站中文」润色再提交。公开说明不提 Tushare 上游，也不提穿透。
 - 本地核对说明书：`.venv/bin/python -m financedb serve-public docs --preview`，打开 `http://127.0.0.1:8771/`。测试：`.venv/bin/python -m unittest tests.test_public_api tests.test_public_site tests.test_review_optimizations`。
 
 ## 接入
@@ -175,7 +185,7 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 数据集写在 `catalog/official_profiles.json`，`provider` 为 `official`，`category` 为「官方公开数据」。`load_profiles()` 会把它和 Tushare 的 `catalog/profiles.json` 合在一起。业务表名等于数据集 `id`。
 - HTTP 读取走 `OfficialClient`。历史和增量走 `plan_partitions` 和已有检查点。生产上在工作台用「单表历史回刷」补历史，在「按表定时增量」启用增量。本地开发库可以用 `python -m financedb --database-url sqlite:///data/dev.sqlite3 ingest history|incremental --dataset <id>` 试跑。
 - 公开 API 是 `GET /v1/datasets/{id}` 和 `GET /v1/datasets/{id}/rows`，新表要管理员授权后用户才能读。在线说明书是 `/datasets/{id}`，示例放在 `financedb/api_reference.py` 的合成行里，不拿真实上游响应当示例。
-- 给 C 端的响应不带 `tushare.pro` 直链。`GET /v1/realtime` 仍返回 `doc_url`，值为 `null`，不按 `doc_id` 拼链接。说明书 `/realtime` 的页面和示例 JSON 同样不放该直链。`GET /v1/source-catalog` 保留 `document_url` 和顶层 `source`，其中的直链改为 `null`。本地运营站对非管理员（普通注册用户和不带 `admin` 的 API 密钥）同样不给直链：`/v1/datasets` 和 `/v1/datasets/{id}` 保留 `source_url`，值是 tushare.pro 直链时改为 `null`；`/v1/api-reference*` 只对管理员带 `source_url`。管理员看到的不变。运营页和说明书页的「来源文档」链接只看 `source_doc_url`：服务端只在管理员且链接是 tushare.pro 时填值，其他情况为 `null`；前端有值就显示，不在 `financedb/static/` 的任何文件里写 tushare.pro 字样或主机名判断，静态资源不鉴权，普通用户也能下载。采集目录里的 `doc_url` 仍用来按 `doc_id` 对齐数据集。不改数据集 `id`、`doc_id` 和业务键。行情字段 `source` 的值 `tushare` 是来源名，不是链接。
+- 给 C 端的响应不带 `tushare.pro` 直链。公开站中文也不提 Tushare 上游，也不提穿透，见上文「公开站中文」。`GET /v1/realtime` 仍返回 `doc_url`，值为 `null`，不按 `doc_id` 拼链接。说明书 `/realtime` 的页面和示例 JSON 同样不放该直链。`GET /v1/source-catalog` 保留 `document_url` 和顶层 `source`，其中的直链改为 `null`。本地运营站对非管理员（普通注册用户和不带 `admin` 的 API 密钥）同样不给直链：`/v1/datasets` 和 `/v1/datasets/{id}` 保留 `source_url`，值是 tushare.pro 直链时改为 `null`；`/v1/api-reference*` 只对管理员带 `source_url`。管理员看到的不变。运营页和说明书页的「来源文档」链接只看 `source_doc_url`：服务端只在管理员且链接是 tushare.pro 时填值，其他情况为 `null`；前端有值就显示，不在 `financedb/static/` 的任何文件里写 tushare.pro 字样或主机名判断，静态资源不鉴权，普通用户也能下载。采集目录里的 `doc_url` 仍用来按 `doc_id` 对齐数据集。不改数据集 `id`、`doc_id` 和业务键。行情字段 `source` 的值 `tushare` 是来源名，不是链接。
 - 不改已经入库的 Tushare 表，也不改已经入库的官方表的列和业务键。
 - 测试用夹具，不请求真实上游。
 - SEC 必须设置 `FINANCEDB_SEC_CONTACT`（或 `SEC_CONTACT`），内容是真实姓名和邮箱（「Name name@example.com」，原样作 User-Agent）。403 的分类和全进程共用的限速见「采集行为」。
@@ -664,4 +674,4 @@ FRED 同比（`fred_us_macro` 的 CPI、核心 CPI，`fred_us_series` 的 `AHETP
 
 ## 习惯
 
-每完成一批接入，更新 [datasets.md](datasets.md) 的表清单（含历史起点和增量时间）和 [migration.md](migration.md) 的不迁范围，PR 描述写好「部署后」的工作台和开放站点步骤，等用户明确同意后再合并进 main。2026-12-14 起，还没迁进本库的 fin-data 部分不再开新的迁移，见 migration.md。
+每完成一批接入，更新 [datasets.md](datasets.md) 的表清单（含历史起点和增量时间）和 [migration.md](migration.md) 的不迁范围，PR 描述写好「部署后」的工作台和开放站点步骤，等用户明确同意后再合并进 main。改公开站、说明书、`llms.txt`、官网中文时，先按「公开站中文」润色再提交。2026-12-14 起，还没迁进本库的 fin-data 部分不再开新的迁移，见 migration.md。

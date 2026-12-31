@@ -264,6 +264,8 @@ LIMIT 20;
 
 公开服务使用三个独立入口。用户在官网注册并登录，在「我的账户」生成、重置或撤销 API Key，并查看今日已用和剩余额度。API 通过 `X-API-Key` 请求头鉴权，直接查询现有业务库。在线说明书提供字段字典、合成示例、OpenAPI 文件，以及给外部 Agent 和脚本的取数说明（`/agent`、`/llms.txt`）。详细设计见 [产品实现说明书](金融数据库对外%20API%20产品实现说明书.md)。
 
+改官网、说明书、`/llms.txt` 或看板的中文时，先按 [`financedb/skills/humanizer-zh/SKILL.md`](financedb/skills/humanizer-zh/SKILL.md) 润色再提交，保留事实、日期、接口名和确定程度。公开站不提 Tushare 上游，也不提穿透。开发与采集说明仍按 [`.cursor/skills/finance-data/SKILL.md`](.cursor/skills/finance-data/SKILL.md)。
+
 ### 配置业务库和账号库
 
 将 API 的 `FINANCEDB_DATABASE_URL` 指向现有采集库。也可在 `serve-public` 前通过全局选项 `--database-url` 传入连接。生产建议使用独立 MySQL 账号，只授予业务表及 `dataset_counts`、`schema_versions` 的 SELECT 权限。官网与 API 运行在同一主机，使用相同的 `FINANCEDB_PUBLIC_ACCOUNTS_PATH` 绝对路径，默认 `data/public-accounts.sqlite3`。将该文件所在目录放在持久化卷中。说明书只需要站点地址。
