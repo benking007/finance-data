@@ -132,21 +132,21 @@ def _website(entries, docs):
     return f"""
 <section class="hero"><div class="frame hero-inner"><div>
 <h1>金融数据库</h1>
-<p class="hero-description">在自己的程序中读取已入库的金融数据。通过统一 API 查看数据集、按代码和日期筛选记录，并用游标获取后续页面。</p>
+<p class="hero-description">全A、美股、港股、基金、商品及衍生品全金融数据库</p>
 <div class="actions"><a class="button primary" href="/register">注册账户</a>
 <a class="button secondary" href="{escape(docs)}/">阅读 API 说明书</a></div>
 </div><aside class="architecture" aria-label="查询流程">
-<h2>一次查询如何完成</h2>
+<h2>如何使用</h2>
 <ol><li><strong>生成 API Key</strong><span>注册并在账户中生成密钥</span></li>
 <li><strong>HTTPS 接入</strong><span>通过 X-API-Key 请求头提交密钥</span></li>
-<li><strong>返回查询结果</strong><span>命中内存缓存或直接查询业务库</span></li></ol>
+<li><strong>返回API数据</strong><span>命中内存缓存或直接查询业务库</span></li></ol>
 </aside></div></section>
 <section id="scope" class="frame section"><div class="section-heading"><h2>数据范围</h2><p>具体数据集、字段和筛选条件见说明书。</p></div>
 <div class="markets">{catalog}</div></section>
 <section class="frame section boundaries"><div class="section-heading"><h2>接入方式</h2><p>可以通过 cURL、Python 或自己的程序读取数据。</p></div>
 <div class="facts"><div><h3>API Key</h3><p>登录后可以生成、重置或撤销密钥，查看当天的调用额度。</p></div>
-<div><h3>只读查询</h3><p>API 直接读取已入库的数据，采集写入由内部服务处理。</p></div>
-<div><h3>查询缓存</h3><p>同权限的相同查询可短时复用内存结果，每次请求均校验凭证。</p></div></div></section>
+<div><h3>只读查询</h3><p>API 直接读取已入库的数据</p></div>
+<div><h3>查询缓存</h3><p>为满足查询效率最优，部分数据会提前进行缓存处理</p></div></div></section>
 """
 
 
@@ -212,7 +212,6 @@ def _docs_index(entries, website, api):
 {_command(api + '/v1/datasets')}
 {_python_example(api + '/v1/datasets')}
 <p>我的账户显示今日用量和剩余额度，额度在北京时间 00:00 重置。重置或撤销后，旧密钥立即失效。</p>
-<p>数据集授权只在开放站点 <a href="{escape(website)}/admin/users">用户管理</a>办理。生产地址是 <code>https://open-api.invstbot.com/admin/users</code>。</p>
 <p>从目录选择数据集，通过记录接口获取数据。把 <code>next_cursor</code> 传给下一次调用，并保持查询条件和字段顺序一致。分页期间，后续页面可能反映采集服务新写入的数据。</p>
 </section>
 <section id="fetch"><h2>推荐取数顺序</h2>
