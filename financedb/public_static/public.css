@@ -116,6 +116,8 @@ code { overflow-wrap: anywhere; }
 table { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--paper); border: 1px solid var(--line); border-radius: .45rem; text-align: left; min-width: min(100%, 24rem); }
 thead th { color: #304c5a; background: #eef5f5; font-size: .9rem; }
 th, td { padding: .65rem .8rem; vertical-align: top; overflow-wrap: anywhere; }
+#errors td:first-child, #errors th:first-child { white-space: nowrap; width: 4.5rem; }
+.documentation table code { overflow-wrap: normal; word-break: keep-all; }
 tbody tr + tr > * { border-top: 1px solid var(--line); }
 tbody th { font-weight: 650; }
 .table-scroll + p { margin-top: .9rem; }
