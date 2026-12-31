@@ -1,0 +1,10 @@
+.license-body { background: #fff; }
+.license-body .brand { text-decoration: none; color: inherit; }
+.license-page { max-width: 46rem; padding-top: 28px; }
+.license-page h1 { margin: 0 0 12px; font-size: 28px; }
+.license-page h2 { margin: 22px 0 8px; font-size: 18px; }
+.license-page p { margin: 0 0 10px; line-height: 1.75; color: #374151; }
+.license-page a { color: #1d4ed8; }
+.license-text { white-space: pre-wrap; overflow-wrap: anywhere; padding: 14px 16px; background: #111827; color: #e5e7eb; border-radius: 10px; font-size: 12.5px; line-height: 1.6; }
+.license-back { margin-top: 24px; }
+.license-body .foot { max-width: 1280px; margin: 0 auto 32px; padding: 14px 24px 0; }

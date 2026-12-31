@@ -49,6 +49,10 @@
         <label>密码<input id="account-register-password" type="password" autocomplete="new-password" minlength="10" maxlength="256" aria-describedby="account-password-help" required></label>
         <p id="account-password-help" class="muted fine">至少 10 个字符。</p>
         <label>确认密码<input id="account-register-confirm" type="password" autocomplete="new-password" minlength="10" maxlength="256" required></label>
+        <label class="account-license" id="account-register-license" hidden>
+          <input id="account-register-accept" type="checkbox">
+          <span>我已阅读并同意<a href="/license">许可与使用说明</a></span>
+        </label>
         <button type="submit" class="primary">注册并登录</button>
         <p id="account-register-status" class="feedback" role="status"></p>
       </form>

@@ -17,7 +17,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 import httpx
 
 from . import dashboard_studies as studies
@@ -44,6 +44,7 @@ from .dashboard_tracker_backfill import DATASET as TRACKER_CURVE_DATASET, Tracke
 from .dashboard_valuation import index_valuation, sync_index_samples
 from .dashboard_readings import (dxy_change, month_context, paired_spread, portfolio_coverage, portfolio_waiting,
                                  reading)
+from .public_license import LICENSE_PATH, MIT_PATH, dashboard_license_html, dashboard_mit_html
 from .public_transport import matches_public_origin, public_authority
 from .realtime_sector_flow import sector_flow_open
 
@@ -1338,6 +1339,14 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
     def index():
         return FileResponse(ASSETS / "index.html", media_type="text/html")
 
+    @app.get(LICENSE_PATH, include_in_schema=False)
+    def license_page():
+        return HTMLResponse(dashboard_license_html())
+
+    @app.get(MIT_PATH, include_in_schema=False)
+    def mit_page():
+        return HTMLResponse(dashboard_mit_html())
+
     @app.get("/assets/{name}", include_in_schema=False)
     def asset(name: str):
         shared = {"marked-18.4.4.umd.js": "text/javascript", "agent-markdown.js": "text/javascript",
@@ -1357,6 +1366,7 @@ def create_dashboard(*, origin, api_url, api_key, cache_path, preview=False, cli
                  **{topic + ".js": "text/javascript" for topic in studies.TOPICS},
                  "flow-etf.css": "text/css", "flow-etf.js": "text/javascript",
                  "metals.css": "text/css", "metals.js": "text/javascript", "metals-news.js": "text/javascript",
+                 "license.css": "text/css",
                  "jin-frame.html": "text/html", "jin-frame.js": "text/javascript"}
         if name not in types:
             return JSONResponse({"error_code": "not_found", "message": "资源不存在"}, status_code=404)

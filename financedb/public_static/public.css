@@ -79,7 +79,15 @@ code { overflow-wrap: anywhere; }
 .facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2rem; }
 .facts > div { border-left: 3px solid #6cc3af; padding-left: .9rem; }
 .footer { border-top: 1px solid var(--line); padding-block: 1.4rem; color: var(--muted); font-size: .9rem; }
-.footer .frame { display: flex; align-items: center; justify-content: space-between; }
+.footer .frame { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem 1.25rem; }
+.footer nav { display: flex; flex-wrap: wrap; gap: .75rem 1.15rem; }
+.license-page { max-width: 46rem; }
+.license-page h1 { font-size: clamp(1.8rem, 4vw, 2.4rem); }
+.license-page > p { margin-top: .85rem; color: var(--muted); }
+.license-page section { margin-top: 1.6rem; }
+.license-page h2 { font-size: 1.15rem; margin-bottom: .45rem; }
+.license-page p { margin-top: .55rem; }
+.license-text { white-space: pre-wrap; overflow-wrap: anywhere; background: #132c38; color: #e4f4f1; }
 
 .docs-layout { display: grid; grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr); align-items: start; gap: clamp(1.7rem, 5vw, 4.5rem); padding-block: 2.5rem 4rem; }
 .sidebar { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow: auto; padding: 1.15rem; border: 1px solid var(--line); border-radius: .6rem; background: var(--paper); }

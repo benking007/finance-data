@@ -16,6 +16,7 @@ from .accounts import (
     public_accounts_path,
 )
 from .public_transport import matches_public_origin, public_authority
+from .public_license import REGISTER_CONSENT_ERROR
 from .web import AUDIT, AccountInput, DailyLimitInput, STATIC, grantable_datasets, parse_trusted_proxies, resolve_client_ip
 
 
@@ -29,6 +30,10 @@ class DatasetGrantsInput(BaseModel):
 
 class TushareRealtimeInput(BaseModel):
     allowed: bool
+
+
+class RegisterInput(AccountInput):
+    accepted_license: bool = Field(default=False, strict=True)
 
 
 async def _read_form(request, model, limit=4096):
@@ -47,6 +52,10 @@ async def _read_form(request, model, limit=4096):
 
 async def _credentials(request: Request) -> AccountInput:
     return await _read_form(request, AccountInput)
+
+
+async def _register_form(request: Request) -> RegisterInput:
+    return await _read_form(request, RegisterInput)
 
 
 async def _quota(request: Request) -> DailyLimitInput:
@@ -187,10 +196,13 @@ def mount_public_accounts(app, *, origin, docs_url, profiles, accounts_path=None
     @app.get("/auth/session", include_in_schema=False)
     def session(request: Request):
         return {"user": accounts.session_user(session_token(request)), "registration_enabled": True,
-                "can_revoke_api_key": True, "operations": False, "dataset_grants": True}
+                "can_revoke_api_key": True, "operations": False, "dataset_grants": True,
+                "license_required": True}
 
     @app.post("/auth/register", include_in_schema=False)
-    def register(request: Request, form: AccountInput = Depends(_credentials)):
+    def register(request: Request, form: RegisterInput = Depends(_register_form)):
+        if form.accepted_license is not True:
+            raise HTTPException(422, REGISTER_CONSENT_ERROR)
         return issue_session(request, form, registering=True)
 
     @app.post("/auth/login", include_in_schema=False)

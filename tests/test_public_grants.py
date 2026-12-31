@@ -47,7 +47,8 @@ class PublicGrantsTest(unittest.TestCase):
         ))
 
     def login(self, username, *, admin=False):
-        response = self.site.post("/auth/register", json={"username": username, "password": PASSWORD})
+        response = self.site.post("/auth/register", json={"username": username, "password": PASSWORD,
+                                                         "accepted_license": True})
         self.assertEqual(response.status_code, 200, response.text)
         if admin:
             self.public.promote_user(username)

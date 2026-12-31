@@ -9,6 +9,7 @@ const authSuffix = Object.hasOwn(nextPaths, nextPage) ? `?next=${nextPage}` : ""
 let viewer = null;
 let canRevokeApiKey = false;
 let grantsEnabled = false;
+let licenseRequired = false;
 const grants = {catalog: null, user: null, saved: new Set(), saving: false, counts: new Map()};
 
 function showAccountStatus(id, message = "", failed = false) {
@@ -75,11 +76,18 @@ async function submitCredentials(event, registering) {
     accountElement("account-register-confirm").focus();
     return;
   }
+  if (registering && licenseRequired && !accountElement("account-register-accept").checked) {
+    showAccountStatus(`${id}-status`, "请先阅读并同意许可与使用说明。", true);
+    accountElement("account-register-accept").focus();
+    return;
+  }
   const button = form.querySelector("button[type=submit]");
   button.disabled = true;
   showAccountStatus(`${id}-status`, registering ? "正在注册…" : "正在登录…");
   try {
-    const {user} = await accountRequest(`/auth/${action}`, "POST", {username, password});
+    const payload = {username, password};
+    if (registering && licenseRequired) payload.accepted_license = true;
+    const {user} = await accountRequest(`/auth/${action}`, "POST", payload);
     form.reset();
     location.replace(user.is_admin && authSuffix ? nextPaths[nextPage] : "/account");
   } catch (error) {
@@ -401,6 +409,12 @@ async function initializeAccount() {
     viewer = session.user;
     canRevokeApiKey = Boolean(session.can_revoke_api_key);
     grantsEnabled = Boolean(session.dataset_grants);
+    licenseRequired = Boolean(session.license_required);
+    const licenseBox = accountElement("account-register-license");
+    if (licenseBox) {
+      licenseBox.hidden = !licenseRequired;
+      accountElement("account-register-accept").required = false;
+    }
     accountElement("account-nav").hidden = !viewer;
     if (accountPath === "/account") accountElement("account-nav").setAttribute("aria-current", "page");
     accountElement("account-logout").hidden = !viewer;
