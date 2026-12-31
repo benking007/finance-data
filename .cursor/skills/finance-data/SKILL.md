@@ -145,6 +145,16 @@ Python 3.11 或更新版本，FastAPI，SQLAlchemy 2。默认业务库是 SQLite
 - 已有账户升级后没有任何授权。生产上一律由开放站点管理员在 `/admin/users` 勾选，不在生产终端跑 `public-grant`。命令行 `public-grant`（`--all-users`、`--dataset`、`--category`、`--all-datasets`、`--revoke`、`--list`）和 `public-admin` 只用于本地开发账号库。
 - 新加的测试账户要先 `set_dataset_grants`，否则读表会 403。
 
+## 公开 API 调用契约
+
+2026-12-31 按评估报告补的公开契约。不改表名、业务键和已入库列。不灌外部数据，不改成能力型 URL，不默认开放，不默认穿透 Tushare。生产授权仍只在 `https://open-api.invstbot.com/admin/users`。
+
+- 429 不再共用 `quota_exceeded`：分钟频率 `rate_limited`，日额度 `daily_quota_exceeded`，并发上限 `concurrency_limited`，账号限流表打满 `limiter_saturated`。四种都保留 `Retry-After`。日额度等到北京时间次日 00:00，调用方应停止自动重试。旧调用方若写死 `quota_exceeded`，说明书要求把这四个码都视为 429。403 仍是 `dataset_forbidden`，未登记仍是 404 `dataset_not_found`。实现见 `financedb/public_api.py`。
+- 外部 Agent / 脚本取数说明在说明书 `/agent` 和 `/llms.txt`（`financedb/public_agent_guide.py`）。顺序是先 `GET /v1/datasets`，再看定义（字段、业务键、覆盖、`point_in_time`），再按 `code`/`start`/`end`/`fields` 取行，用 `next_cursor` 翻页。实时先看 `/v1/realtime`，按代码最多 20 个，必须读 `stale`。空值不补零。大结果落盘，对话只报摘要。
+- 大表查询纪律写进公开说明书、OpenAPI 和取数说明：必须带代码或日期窗口，禁止用行接口无筛选扫全表。继续用游标和 CSV，不做全市场 Parquet。服务端暂不因缺窗口返回 422：看板多数请求已带代码或日期，但行业估值按日不带代码；行情助手 `QueryRows` 的代码和日期都可选；现有测试和公开契约仍接受无筛选翻页。若对大表收紧 422，会误伤这些调用方，也会碰到名录、日历等小表，所以本批只改说明。
+- 说明书、OpenAPI、产品说明书与真实目录字段对齐：`complete_date`、`coverage_ratio`、`point_in_time`、`updated`、`as_of`、403/404。目录里的 `updated` 不是单只股票已更新。
+- 本地核对说明书：`.venv/bin/python -m financedb serve-public docs --preview`，打开 `http://127.0.0.1:8771/`。测试：`.venv/bin/python -m unittest tests.test_public_api tests.test_public_site tests.test_review_optimizations`。
+
 ## 接入
 
 新的官方数据只加进现有链路，不另起框架：

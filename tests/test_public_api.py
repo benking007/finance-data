@@ -88,7 +88,7 @@ class PublicApiTest(unittest.TestCase):
                 self.assertEqual(self.get(browser, path, rotated).status_code, 200)
                 rejected = self.get(browser, path, rotated)
                 self.assertEqual(rejected.status_code, 429)
-                self.assertEqual(rejected.json()["error_code"], "quota_exceeded")
+                self.assertEqual(rejected.json()["error_code"], "daily_quota_exceeded")
                 self.assertGreater(int(rejected.headers["Retry-After"]), 0)
         self.assertEqual(self.accounts.api_user(rotated)["used_today"], 3)
         with TestClient(self.app(), base_url=ORIGIN) as browser:
@@ -105,7 +105,8 @@ class PublicApiTest(unittest.TestCase):
                 rotated, _ = self.accounts.generate_api_key(self.user["id"])
                 rejected = self.get(browser, ROWS, rotated)
                 self.assertEqual(rejected.status_code, 429)
-                self.assertEqual(rejected.json()["error_code"], "quota_exceeded")
+                self.assertEqual(rejected.json()["error_code"], "rate_limited")
+                self.assertGreater(int(rejected.headers["Retry-After"]), 0)
                 self.assertEqual(self.get(browser, ROWS, other_key).status_code, 200)
         self.assertEqual(self.accounts.api_user(rotated)["used_today"], 1)
         self.assertEqual(self.accounts.api_user(other_key)["used_today"], 1)
@@ -123,11 +124,13 @@ class PublicApiTest(unittest.TestCase):
                 self.assertEqual(self.get(browser, ROWS, exempt_key).status_code, 200)
                 daily = self.get(browser, ROWS, exempt_key)
                 self.assertEqual(daily.status_code, 429)
+                self.assertEqual(daily.json()["error_code"], "daily_quota_exceeded")
                 self.assertEqual(daily.json()["message"], "今日查询额度已用完")
                 self.assertGreater(int(daily.headers["Retry-After"]), 0)
                 self.assertEqual(self.get(browser, ROWS).status_code, 200)
                 minute = self.get(browser, ROWS)
                 self.assertEqual(minute.status_code, 429)
+                self.assertEqual(minute.json()["error_code"], "rate_limited")
                 self.assertEqual(minute.json()["message"], "请求频率超限")
                 self.assertGreater(int(minute.headers["Retry-After"]), 0)
         self.assertEqual(self.accounts.api_user(exempt_key)["used_today"], 2)
@@ -155,6 +158,7 @@ class PublicApiTest(unittest.TestCase):
                             ready.wait()
                             rejected = self.get(browser, path)
                             self.assertEqual(rejected.status_code, 429)
+                            self.assertEqual(rejected.json()["error_code"], "concurrency_limited")
                             self.assertEqual(rejected.json()["message"], "此账户的并发请求已达上限")
                             self.assertEqual(rejected.headers["Retry-After"], "1")
                         finally:
@@ -205,7 +209,9 @@ class PublicApiTest(unittest.TestCase):
                 self.assertEqual(body["error_code"], "dataset_forbidden")
                 self.assertEqual(body["request_id"], denied.headers["X-Request-ID"])
                 self.assertNotIn("20261124", denied.text)
-            self.assertEqual(self.get(browser, "/v1/datasets/no_such_dataset", key).status_code, 404)
+            missing = self.get(browser, "/v1/datasets/no_such_dataset", key)
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(missing.json()["error_code"], "dataset_not_found")
             self.assertEqual(self.get(browser, "/v1/datasets/operation_state/rows", key).status_code, 404)
 
             self.accounts.set_dataset_grants("stranger", ["daily", "cn_credit_curve"])
@@ -297,6 +303,20 @@ class PublicApiTest(unittest.TestCase):
             self.assertEqual(methods["get"]["security"], [{"ApiKey": []}])
         params = doc["paths"][ROWS.replace("daily", "{dataset_id}")]["get"]["parameters"]
         self.assertIn("limit", {item["name"] for item in params})
+        self.assertIn("code", {item["name"] for item in params})
+        rows_ok = doc["paths"]["/v1/datasets/{dataset_id}/rows"]["get"]["responses"]["200"]["description"]
+        self.assertIn("日期窗口", rows_ok)
+        limited = doc["paths"]["/v1/datasets"]["get"]["responses"]["429"]
+        self.assertIn("rate_limited", limited["description"])
+        self.assertIn("daily_quota_exceeded", limited["description"])
+        self.assertIn("concurrency_limited", limited["description"])
+        self.assertIn("limiter_saturated", limited["description"])
+        self.assertIn("quota_exceeded", limited["description"])
+        self.assertIn("Retry-After", limited["headers"])
+        self.assertEqual(doc["paths"]["/v1/datasets"]["get"]["responses"]["403"]["description"].count("dataset_forbidden"), 1)
+        self.assertIn("dataset_not_found", doc["paths"]["/v1/datasets/{dataset_id}"]["get"]["responses"]["404"]["description"])
+        self.assertIn("daily_quota_exceeded", doc["paths"]["/v1/datasets"]["get"]["responses"]["429"]["content"]
+                      ["application/json"]["schema"]["properties"]["error_code"]["enum"])
         here = "http://127.0.0.1:8772"
         with self.assertRaises(ValueError):
             self.app(origin=here)
@@ -304,6 +324,25 @@ class PublicApiTest(unittest.TestCase):
             self.assertEqual(self.get(browser, ROWS).status_code, 200)
         with TestClient(self.app(origin=here, preview=True), base_url=here, client=("192.0.2.1", 49000)) as browser:
             self.assertEqual(self.get(browser, ROWS).status_code, 400)
+
+    def test_limiter_table_full_uses_its_own_error_code(self):
+        other, _ = self.accounts.register("second-reader", PASSWORD)
+        other_key, _ = self.accounts.generate_api_key(other["id"])
+        self.accounts.set_dataset_grants("second-reader", ["daily"])
+        with patch("financedb.public_api.ATTEMPT_TABLE_LIMIT", 1):
+            with TestClient(self.app(), base_url=ORIGIN) as browser:
+                self.assertEqual(self.get(browser, "/v1/datasets").status_code, 200)
+                rejected = self.get(browser, "/v1/datasets", other_key)
+                self.assertEqual(rejected.status_code, 429)
+                self.assertEqual(rejected.json()["error_code"], "limiter_saturated")
+                self.assertEqual(rejected.json()["message"], "请求过多，请稍后重试")
+                self.assertEqual(rejected.headers["Retry-After"], "60")
+
+    def test_unfiltered_daily_rows_are_still_accepted(self):
+        with TestClient(self.app(), base_url=ORIGIN) as browser:
+            page = self.get(browser, ROWS + "?limit=1")
+            self.assertEqual(page.status_code, 200, page.text)
+            self.assertEqual(page.json()["dataset_id"], "daily")
 
     def test_accounts_cannot_use_the_business_database_file(self):
         app = create_public_api(origin=ORIGIN, database_url=self.database_url, accounts_path=self.database_path)

@@ -38,6 +38,29 @@ from .web import parse_account_rate_limit
 
 API_KEY = APIKeyHeader(name=API_KEY_HEADER, scheme_name="ApiKey", auto_error=False)
 DIRECT_REALTIME_REQUESTS_PER_MINUTE = 20
+ATTEMPT_TABLE_LIMIT = 4096
+LIMIT_ERROR_CODES = {
+    "rate_limited": "分钟请求频率超限，按 Retry-After 等待后重试",
+    "daily_quota_exceeded": "今日查询额度已用完，等到北京时间次日 00:00",
+    "concurrency_limited": "此账户的并发请求已达上限，按 Retry-After 等待后重试",
+    "limiter_saturated": "账号限流表已满，按 Retry-After 等待后重试",
+}
+STABLE_ERROR_CODES = (
+    "invalid_api_key", "dataset_forbidden", "dataset_not_found", "not_found",
+    "invalid_query", "invalid_cursor", "cursor_expired", "csv_forbidden",
+    "rate_limited", "daily_quota_exceeded", "concurrency_limited", "limiter_saturated",
+    "query_timeout", "query_busy", "database_unavailable", "auth_unavailable",
+    "realtime_unavailable", "headlines_unavailable", "invalid_transport",
+    "invalid_target", "headers_too_large", "unexpected_body", "method_not_allowed",
+    "request_error",
+)
+
+
+class PublicLimitError(Exception):
+    def __init__(self, error_code, message, retry_after):
+        super().__init__(message)
+        self.error_code = error_code
+        self.retry_after = retry_after
 
 
 class RealtimeQuoteResponse(BaseModel):
@@ -104,21 +127,21 @@ def _routes(app):
         user_id = account["id"]
         with guard:
             if active[user_id] >= 8:
-                raise HTTPException(429, "此账户的并发请求已达上限", headers={"Retry-After": "1"})
+                raise PublicLimitError("concurrency_limited", "此账户的并发请求已达上限", 1)
             if account["username"] not in request.app.state.unlimited_minute_users:
                 now = monotonic()
-                if len(attempts) >= 4096:
+                if len(attempts) >= ATTEMPT_TABLE_LIMIT:
                     for label, recent in list(attempts.items()):
                         if now - recent[-1] >= 60:
                             del attempts[label]
-                    if user_id not in attempts and len(attempts) >= 4096:
-                        raise HTTPException(429, "请求过多，请稍后重试", headers={"Retry-After": "60"})
+                    if user_id not in attempts and len(attempts) >= ATTEMPT_TABLE_LIMIT:
+                        raise PublicLimitError("limiter_saturated", "请求过多，请稍后重试", 60)
                 history = attempts.setdefault(user_id, deque())
                 while history and now - history[0] >= 60:
                     history.popleft()
                 if len(history) >= request.app.state.requests_per_minute:
                     retry_after = max(1, int(61 - (now - history[0])))
-                    raise HTTPException(429, "请求频率超限", headers={"Retry-After": str(retry_after)})
+                    raise PublicLimitError("rate_limited", "请求频率超限", retry_after)
                 history.append(now)
             active[user_id] += 1
         try:
@@ -150,9 +173,12 @@ def _routes(app):
     @app.get("/v1/datasets/{dataset_id}/rows", summary="筛选并分页读取业务记录")
     def rows(
         dataset_id: str, request: Request,
-        code: str | None = Query(None, max_length=128),
-        start: str | None = Query(None, max_length=10),
-        end: str | None = Query(None, max_length=10),
+        code: str | None = Query(None, max_length=128,
+                                 description="按数据集 code_field 精确匹配。大表应带代码或日期窗口，不要无筛选扫全表。"),
+        start: str | None = Query(None, max_length=10,
+                                  description="日期窗口起点。大表应带代码或日期窗口。两端都给出时跨度上限见说明书。"),
+        end: str | None = Query(None, max_length=10,
+                                description="日期窗口终点。大表应带代码或日期窗口。"),
         as_of: str | None = Query(None, max_length=10, description="只返回公告日不晚于该日的记录"),
         fields: str | None = Query(None, max_length=4000),
         cursor: str | None = Query(None, max_length=1800),
@@ -224,7 +250,12 @@ def _new_app(origin, lifespan=None):
 def personal_openapi(origin):
     schema = _new_app(origin).openapi()
     error = {"type": "object", "required": ["error_code", "message", "request_id"],
-             "properties": {name: {"type": "string"} for name in ("error_code", "message", "request_id")}}
+             "properties": {
+                 "error_code": {"type": "string", "enum": list(STABLE_ERROR_CODES),
+                                "description": "稳定错误码。HTTP 429 按码区分分钟限流、日额度、并发上限和限流表打满。"},
+                 "message": {"type": "string"},
+                 "request_id": {"type": "string"},
+             }}
     for path, methods in schema["paths"].items():
         responses = methods["get"]["responses"]
         responses["200"]["headers"] = {
@@ -232,10 +263,28 @@ def personal_openapi(origin):
         }
         if path.endswith("/rows"):
             responses["200"]["content"]["text/csv"] = {"schema": {"type": "string"}}
-        for code, description in ((401, "API Key 缺失、无效或已撤销"), (403, "账号未获授权读取该数据集，或操作未授权"),
-                                  (404, "数据集未开放"), (409, "分页游标已失效"),
-                                  (422, "查询参数无效"), (429, "达到请求额度"), (503, "服务暂不可用")):
-            responses[str(code)] = {"description": description, "content": {"application/json": {"schema": error}}}
+            responses["200"]["description"] = (
+                "分页记录。大表须带 code 或 start/end 日期窗口，用 next_cursor 翻页；"
+                "CSV 只下载当前页。名录、日历等小表可以不带窗口。"
+            )
+        for code, description in (
+            (401, "API Key 缺失、无效或已撤销。error_code 为 invalid_api_key。"),
+            (403, "账号未获授权读取该数据集。error_code 为 dataset_forbidden。目录不列出未授权表。"),
+            (404, "数据集未登记或未开放。error_code 为 dataset_not_found 或 not_found。"),
+            (409, "分页游标已失效。error_code 为 cursor_expired。"),
+            (422, "查询参数无效。error_code 为 invalid_query 或 invalid_cursor。"),
+            (429, "调用受限。error_code 为 rate_limited（分钟频率）、daily_quota_exceeded（日额度）、"
+                  "concurrency_limited（并发上限）或 limiter_saturated（限流表打满）。"
+                  "响应头带 Retry-After。旧调用方若写死 quota_exceeded，应把这四个码都视为 429 限流。"),
+            (503, "服务暂不可用。error_code 可能为 query_timeout、query_busy、database_unavailable、"
+                  "auth_unavailable、realtime_unavailable 或 headlines_unavailable。"),
+        ):
+            headers = {"X-Request-ID": {"schema": {"type": "string"}, "description": "请求编号"}}
+            if code == 429:
+                headers["Retry-After"] = {"schema": {"type": "integer"},
+                                          "description": "建议等待的秒数。日额度等到北京时间次日 00:00。"}
+            responses[str(code)] = {"description": description, "headers": headers,
+                                    "content": {"application/json": {"schema": error}}}
     return schema
 
 
@@ -309,7 +358,11 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
 
     @app.exception_handler(QuotaExceeded)
     async def daily_quota_error(request, exc):
-        return _problem(request, 429, "quota_exceeded", str(exc), exc.retry_after)
+        return _problem(request, 429, "daily_quota_exceeded", str(exc), exc.retry_after)
+
+    @app.exception_handler(PublicLimitError)
+    async def limit_error(request, exc):
+        return _problem(request, 429, exc.error_code, str(exc), exc.retry_after)
 
     @app.exception_handler(sqlite3.Error)
     async def account_error(request, exc):
@@ -326,7 +379,7 @@ def create_public_api(*, origin, database_url, accounts_path, preview=False):
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):
         codes = {401: "invalid_api_key", 404: "not_found", 405: "method_not_allowed",
-                 422: "invalid_query", 429: "quota_exceeded"}
+                 422: "invalid_query"}
         response = _problem(request, exc.status_code, codes.get(exc.status_code, "request_error"), str(exc.detail))
         if exc.headers:
             response.headers.update(exc.headers)

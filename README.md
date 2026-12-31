@@ -196,7 +196,7 @@ export FINANCEDB_TUSHARE_ENDPOINT_REQUESTS_PER_MINUTE=500
 
 用户可在 `/register` 注册、在 `/login` 登录，在「我的账户」查看今日已用额度和剩余额度。每个账号可生成一个有效 API Key。重置后旧密钥立即失效，新密钥在生成时完整显示。API 客户端通过 `X-API-Key` 请求头传递密钥，浏览器登录后可直接使用数据目录和 API 文档。
 
-每个账号默认每日 3,000 次调用，登录会话和 API Key 共用同一个计数。北京时间每天 00:00 开始计算新一天，超额时返回 HTTP 429 和 `Retry-After`。管理员可在「用户管理」调整每个账号的每日额度。账户和额度保存在独立的 `data/accounts.sqlite3`，可用 `FINANCEDB_ACCOUNTS_PATH` 指定持久化路径。
+每个账号默认每日 3,000 次调用，登录会话和 API Key 共用同一个计数。北京时间每天 00:00 开始计算新一天。公开 API 的 429 按 `error_code` 区分：`rate_limited` 分钟频率、`daily_quota_exceeded` 日额度、`concurrency_limited` 并发上限、`limiter_saturated` 限流表打满，响应头都带 `Retry-After`。管理员可在「用户管理」调整每个账号的每日额度。账户和额度保存在独立的 `data/accounts.sqlite3`，可用 `FINANCEDB_ACCOUNTS_PATH` 指定持久化路径。
 
 部署在自有域名时，让服务继续监听 `127.0.0.1:8765`，在服务环境中设置 `FINANCEDB_SITE_ORIGIN=https://finance.example.com`，并用可信 HTTPS 反向代理把同域请求转发到该端口。代理须保留原始 `Host`。初次配置应先通过站点注册管理员，再开放给其他用户。
 
@@ -260,7 +260,7 @@ LIMIT 20;
 
 ## 对外 API、官网与在线说明书
 
-公开服务使用三个独立入口。用户在官网注册并登录，在「我的账户」生成、重置或撤销 API Key，并查看今日已用和剩余额度。API 通过 `X-API-Key` 请求头鉴权，直接查询现有业务库。在线说明书提供字段字典、合成示例和 OpenAPI 文件。详细设计见 [产品实现说明书](金融数据库对外%20API%20产品实现说明书.md)。
+公开服务使用三个独立入口。用户在官网注册并登录，在「我的账户」生成、重置或撤销 API Key，并查看今日已用和剩余额度。API 通过 `X-API-Key` 请求头鉴权，直接查询现有业务库。在线说明书提供字段字典、合成示例、OpenAPI 文件，以及给外部 Agent 和脚本的取数说明（`/agent`、`/llms.txt`）。详细设计见 [产品实现说明书](金融数据库对外%20API%20产品实现说明书.md)。
 
 ### 配置业务库和账号库
 
@@ -275,11 +275,11 @@ export FINANCEDB_PUBLIC_ACCOUNTS_PATH='/var/lib/financedb/public-accounts.sqlite
 
 ### 数据集授权
 
-公开 API 按用户名白名单开放离线业务表，默认拒绝。没有授权的账户在 `GET /v1/datasets` 看到空目录；读取 `GET /v1/datasets/{id}`、`/rows` 或 `?format=csv` 时返回 HTTP 403，`error_code` 为 `dataset_forbidden`。未登记的数据集仍返回 404。授权保存在公开网站账号库（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）的 `account_dataset_grants` 表，和业务库是 SQLite 还是 MySQL 无关，修改后下一次请求即生效，不需要重启。`GET /v1/realtime` 的 Tushare 实时表不看这份白名单，仍只按 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 开放；`rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k` 只对已授权账户开放。
+公开 API 按用户名白名单开放离线业务表，默认拒绝。没有授权的账户在 `GET /v1/datasets` 看到空目录；读取 `GET /v1/datasets/{id}`、`/rows` 或 `?format=csv` 时返回 HTTP 403，`error_code` 为 `dataset_forbidden`。未登记的数据集仍返回 404，`error_code` 为 `dataset_not_found`。授权保存在公开网站账号库（`FINANCEDB_PUBLIC_ACCOUNTS_PATH`）的 `account_dataset_grants` 表，和业务库是 SQLite 还是 MySQL 无关，修改后下一次请求即生效，不需要重启。`GET /v1/realtime` 的 Tushare 实时表不看这份白名单，仍只按 `FINANCEDB_REALTIME_PUBLISHED_DATASETS` 开放；`rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`、`rt_global_quote`、`rt_sector_flow`、`rt_market_flow`、`rt_sw_participation` 只对已授权账户开放。
 
 升级后，账号库在服务首次打开时自动补建 `account_dataset_grants`，已有账户没有任何授权，原来能读的 API Key 会收到 403，直到管理员授权。官网管理员也一样需要授权。旧版程序无法打开已补表的账号库，回退前请先备份。
 
-授权在官网的「管理用户」（`/admin/users`，生产为 `https://open-api.invstbot.com/admin/users`）里按用户管理。官网管理员在用户行的「数据集授权」列点「管理」，按分类勾选或全选数据集（包括按用户授权的实时表 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`），点「保存授权」。只有官网管理员能查看或修改授权。本地运营站（`financedb serve`）不管理官网用户，也不提供授权界面。
+授权在官网的「管理用户」（`/admin/users`，生产为 `https://open-api.invstbot.com/admin/users`）里按用户管理。官网管理员在用户行的「数据集授权」列点「管理」，按分类勾选或全选数据集（包括按用户授权的实时表 `rt_precious`、`gold_cross_spread`、`rt_global_idx`、`rt_us_k`、`rt_global_quote`、`rt_sector_flow`、`rt_market_flow`、`rt_sw_participation`），点「保存授权」。只有官网管理员能查看或修改授权。本地运营站（`financedb serve`）不管理官网用户，也不提供授权界面。
 
 生产授权只在官网「管理用户」里做，不在服务器终端运行 `public-grant`。本地开发账号库可以用 `public-grant` 批量授权：`--dataset` 和 `--category` 可重复，`--all-datasets` 选择全部可读表，`--all-users` 作用于所有已注册账户，`--revoke` 撤销，`--list` 只查看。`public-admin USERNAME` 把开发账号库里的账户提升为官网管理员：
 

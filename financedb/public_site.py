@@ -8,9 +8,10 @@ import shlex
 from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
 from .api_reference import dataset_entry, dataset_paths, reference_dataset
+from .public_agent_guide import AGENT_GUIDE_PATH, agent_guide_html, agent_guide_text
 from .business_tables import business_tables
 from .catalog import catalog_snapshot, is_tushare_link, load_profiles, public_profiles
 from .public_accounts import mount_public_accounts
@@ -200,7 +201,9 @@ with urlopen(request, timeout=15) as response:
 def _docs_index(entries, website, api):
     return f"""<div class="frame docs-layout">{_sidebar(entries)}<article class="documentation">
 <h1>API 说明书</h1><p class="lead">直接查询已入库的金融数据。每个数据集均提供调用方法、字段说明和合成示例。</p>
-<div class="actions"><a class="button secondary" href="/openapi.json" download="financedb-openapi.json">下载 OpenAPI</a></div>
+<div class="actions"><a class="button secondary" href="/openapi.json" download="financedb-openapi.json">下载 OpenAPI</a>
+<a class="button secondary" href="/agent">取数说明</a>
+<a class="button secondary" href="{AGENT_GUIDE_PATH}">下载 llms.txt</a></div>
 <dl class="api-origin"><dt>API 地址</dt><dd><code>{escape(api)}</code></dd></dl>
 <section id="quickstart"><h2>快速开始</h2><ol>
 <li><a href="{escape(website)}/register">注册账户</a>，然后在<a href="{escape(website)}/account">我的账户</a>生成 API Key。完整密钥仅在生成时显示。</li>
@@ -208,14 +211,30 @@ def _docs_index(entries, website, api):
 {_command(api + '/v1/datasets')}
 {_python_example(api + '/v1/datasets')}
 <p>我的账户显示今日用量和剩余额度，额度在北京时间 00:00 重置。重置或撤销后，旧密钥立即失效。</p>
+<p>数据集授权只在开放站点 <a href="{escape(website)}/admin/users">用户管理</a>办理。生产地址是 <code>https://open-api.invstbot.com/admin/users</code>。</p>
 <p>从目录选择数据集，通过记录接口获取数据。把 <code>next_cursor</code> 传给下一次调用，并保持查询条件和字段顺序一致。分页期间，后续页面可能反映采集服务新写入的数据。</p>
+</section>
+<section id="fetch"><h2>推荐取数顺序</h2>
+<ol>
+<li>先 <code>GET /v1/datasets</code>，只看到已授权的表。</li>
+<li>再 <code>GET /v1/datasets/{{dataset_id}}</code>，核对字段、业务键、覆盖和 <code>point_in_time</code>。</li>
+<li>然后按 <code>code</code>、<code>start</code>、<code>end</code>、<code>fields</code> 取行；带公告日的表可用 <code>as_of</code>。</li>
+<li>用 <code>next_cursor</code> 翻页。CSV 只下载当前页。</li>
+</ol>
+<p>外部 Agent 和脚本请按 <a href="/agent">取数说明</a> 或 <a href="{AGENT_GUIDE_PATH}"><code>/llms.txt</code></a> 调用。实时先看 <code>/v1/realtime</code>，按代码最多 20 个，必须读 <code>stale</code>。默认不穿透 Tushare。空值保持空，不要补零。未授权是 403，未登记是 404。大结果先落盘，对话只报摘要。</p>
+</section>
+<section id="windows"><h2>大表查询纪律</h2>
+<p>有日期或代码字段的大表必须带代码或日期窗口，禁止用行接口无筛选扫全表。继续使用游标和 CSV。名录、日历等小表可以不带窗口。当前服务端仍接受缺窗口的大表请求；这是公开契约里的调用纪律。</p>
+</section>
+<section id="catalog-fields"><h2>目录字段</h2>
+<p>目录和定义接口会返回 <code>complete_date</code>、<code>coverage_ratio</code>、<code>point_in_time</code>、<code>updated</code>。目录里的 <code>updated</code> 只表示最新一期覆盖达标，不是单只股票已经更新。陆续披露表看 <code>complete_date</code>，不要把表级 <code>max_date</code> 当成全部代码都已到齐。带公告日的表可用 <code>as_of</code>。</p>
 </section>
 <section><h2>接口概览</h2><div class="table-scroll"><table><thead><tr><th scope="col">方法与路径</th><th scope="col">用途</th></tr></thead><tbody>
 <tr><td><code>GET /v1/datasets</code></td><td>查看当前凭证可读取的数据集。</td></tr>
 <tr><td><code>GET /v1/datasets/{{dataset_id}}</code></td><td>查看该数据集的字段及数据覆盖。</td></tr>
-<tr><td><code>GET /v1/datasets/{{dataset_id}}/rows</code></td><td>筛选、分页读取记录，默认返回 JSON。</td></tr>
+<tr><td><code>GET /v1/datasets/{{dataset_id}}/rows</code></td><td>筛选、分页读取记录，默认返回 JSON。大表须带代码或日期窗口。</td></tr>
 <tr><td><a href="/realtime#directory"><code>GET /v1/realtime</code></a></td><td>查看已开放的实时行情表和字段。</td></tr>
-<tr><td><a href="/realtime#query"><code>GET /v1/realtime/{{dataset_id}}?codes=...</code></a></td><td>按代码批量查询最新行情及数据来源。</td></tr>
+<tr><td><a href="/realtime#query"><code>GET /v1/realtime/{{dataset_id}}?codes=...</code></a></td><td>按代码批量查询最新行情及数据来源。最多 20 个代码，须读 stale。</td></tr>
 </tbody></table></div></section>
 <section id="realtime"><h2>实时行情</h2>
 <p>查看各实时数据集的市场、支持的字段和代码示例，再选择要查询的数据集。</p>
@@ -223,14 +242,14 @@ def _docs_index(entries, website, api):
 {_command(api + '/v1/realtime')}
 {_command(api + '/v1/realtime/rt_k?codes=600000.SH,000001.SZ')}
 </section>
-<section><h2>响应状态</h2><div class="table-scroll"><table><thead><tr><th scope="col">状态</th><th scope="col">处理方式</th></tr></thead><tbody>
+<section id="errors"><h2>响应状态</h2><div class="table-scroll"><table><thead><tr><th scope="col">状态</th><th scope="col">处理方式</th></tr></thead><tbody>
 <tr><td>401</td><td>检查 X-API-Key 请求头，在账户中确认密钥仍有效。</td></tr>
-<tr><td>403</td><td>账户未获授权读取该数据集，请联系管理员开通。<code>GET /v1/datasets</code> 只列出已授权的数据集。</td></tr>
-<tr><td>404</td><td>检查数据集 ID。</td></tr>
-<tr><td>409</td><td>游标已失效，从第一页重新开始。</td></tr>
+<tr><td>403</td><td><code>dataset_forbidden</code>：账户未获授权读取该数据集。授权只在开放站点用户管理办理。<code>GET /v1/datasets</code> 只列出已授权的数据集。</td></tr>
+<tr><td>404</td><td><code>dataset_not_found</code>：数据集未登记或未开放。检查数据集 ID。未授权是 403，不是 404。</td></tr>
+<tr><td>409</td><td><code>cursor_expired</code>：游标已失效，从第一页重新开始。</td></tr>
 <tr><td>422</td><td>检查查询参数、字段和分页条件。</td></tr>
-<tr><td>429</td><td>请求达到额度，按 <code>Retry-After</code> 等待后重试。</td></tr>
-<tr><td>503</td><td>服务暂不可用，稍后重试。</td></tr>
+<tr><td>429</td><td>按 <code>error_code</code> 区分：<code>rate_limited</code> 分钟频率超限，按 <code>Retry-After</code> 退避重试；<code>concurrency_limited</code> 并发上限；<code>limiter_saturated</code> 限流表打满；<code>daily_quota_exceeded</code> 今日额度用尽，停止自动重试，等到北京时间次日 00:00。四种情况都保留 <code>Retry-After</code>。旧调用方若写死 <code>quota_exceeded</code>，应把这四个码都视为 429。</td></tr>
+<tr><td>503</td><td>服务暂不可用。查询超时或繁忙时可缩短日期窗口后重试。</td></tr>
 </tbody></table></div><p>错误返回包含 <code>error_code</code>、<code>message</code> 和 <code>request_id</code>。</p></section>
 </article></div>"""
 
@@ -297,7 +316,7 @@ def _realtime_guide(entries, realtime, website, api):
 <tr><th scope="row">401</th><td>检查 <code>X-API-Key</code> 是否有效。</td></tr>
 <tr><th scope="row">404</th><td>数据集不存在或未开放，先查询实时目录。</td></tr>
 <tr><th scope="row">422</th><td>检查代码格式、数量及是否重复传了 <code>codes</code> 参数。</td></tr>
-<tr><th scope="row">429</th><td>触及调用额度，按 <code>Retry-After</code> 等待后重试。</td></tr>
+<tr><th scope="row">429</th><td>按 <code>error_code</code> 区分分钟限流、日额度、并发上限和限流表打满，并按 <code>Retry-After</code> 处理。日额度用尽后停止自动重试。</td></tr>
 <tr><th scope="row">503</th><td><code>realtime_unavailable</code> 表示本次请求的代码均无可用行情。</td></tr>
 </tbody></table></div></section></article></div>"""
 
@@ -338,10 +357,21 @@ def _operation(api, operation):
     )
     query = urlencode(operation.get("example_query", {}))
     url = f'{api}{operation["path"]}' + (f"?{query}" if query else "")
+    response_fields = "".join(
+        f'<tr><th scope="row"><code>{escape(field["name"])}</code></th><td>{escape(field["type"] or "—")}</td>'
+        f'<td>{escape(field["description"])}</td></tr>'
+        for field in operation.get("response_fields") or ()
+    )
+    response_table = (
+        '<h3>返回字段</h3><div class="table-scroll"><table><thead><tr><th scope="col">字段</th>'
+        f'<th scope="col">类型</th><th scope="col">说明</th></tr></thead><tbody>{response_fields}</tbody></table></div>'
+        if response_fields else ""
+    )
     return f"""<section><h2>{escape(operation['title'])}</h2>
 <div class="endpoint"><span class="method">GET</span><code>{escape(operation['path'])}</code></div>
 <p>{escape(operation['description'])}</p><div class="table-scroll"><table><thead><tr><th scope="col">参数</th>
 <th scope="col">位置</th><th scope="col">说明</th></tr></thead><tbody>{parameters}</tbody></table></div>
+{response_table}
 <h3>调用示例</h3>{_command(url)}<h3>合成响应示例</h3><pre><code>{_pack(operation['response_example'])}</code></pre></section>"""
 
 
@@ -431,6 +461,15 @@ def create_public_site(role, *, website_url, docs_url, api_url, openapi, account
             field = as_of_field_name(profiles[dataset_id], business_tables[dataset_id])
             detail = reference_dataset(entries[dataset_id], fields, local=False, admin=False, as_of_field=field)
             return _page(f"{detail['title']} · API 说明书", role, _dataset_page(entries, detail, api), website, docs)
+
+        @app.get("/agent", response_class=HTMLResponse)
+        def agent_guide():
+            return _page("取数说明 · 金融数据库", role, agent_guide_html(api_url=api, docs_url=docs), website, docs)
+
+        @app.get(AGENT_GUIDE_PATH)
+        def agent_guide_text_file():
+            return PlainTextResponse(agent_guide_text(api_url=api, docs_url=docs),
+                                     media_type="text/plain; charset=utf-8")
 
         @app.get("/openapi.json")
         def openapi_document():

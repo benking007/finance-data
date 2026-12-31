@@ -81,28 +81,45 @@ def _coverage_fields(*, local):
         _field("row_count", "integer", "当前目标库或发布库的记录数。"),
         _field("queryable", "boolean", "数据集是否提供记录查询。"),
         _field("min_date", "string / null", "已入库记录的最早日期。"),
-        _field("max_date", "string / null", "已入库记录的最新日期。"),
+        _field("max_date", "string / null", "已入库记录的最新日期。表级最新日期不能证明单只股票已更新。"),
         _field("last_sync", "string / null", "最近一次成功同步的时间。"),
         _field("can_export", "boolean", "当前密钥是否具有 CSV 权限。"),
-        _field("complete_partitions", "integer", "已完成的分片数。"),
-        _field("pending_partitions", "integer", "待处理的分片数。"),
     ]
     if local:
-        fields.append(_field("source_url", "string / null", "上游来源文档。"))
-        fields.append(_field("source_doc_url", "string / null", "管理员可见的上游文档链接，其他用户为 null。"))
-        fields.append(_field("storage_table", "string / null", "管理员可见的业务物理表名。"))
+        fields.extend((
+            _field("complete_partitions", "integer", "已完成的分片数。"),
+            _field("pending_partitions", "integer", "待处理的分片数。"),
+            _field("source_url", "string / null", "上游来源文档。"),
+            _field("source_doc_url", "string / null", "管理员可见的上游文档链接，其他用户为 null。"),
+            _field("storage_table", "string / null", "管理员可见的业务物理表名。"),
+        ))
+    else:
+        fields.extend((
+            _field("point_in_time", "string", "时点口径。latest 表示最新入库值；as_reported 表示可按公告日做 as_of 筛选。"),
+            _field("point_in_time_note", "string", "时点口径说明。默认返回最新入库值，不是回测时点值。"),
+            _field("complete_date", "string / null", "最近一次覆盖达标的日期。陆续披露表用它判断可用日期。"),
+            _field("coverage_ratio", "number / null", "最新一期的覆盖比例。"),
+            _field("updated", "boolean", "最新一期覆盖是否达标。这不是单只股票已经更新。"),
+            _field("coverage_pending", "boolean", "覆盖计算尚未完成时出现，下次查询再取结果。"),
+            _field("coverage_unavailable", "boolean", "本次无法核对覆盖时出现。"),
+            _field("staggered", "boolean", "是否为陆续披露表。"),
+        ))
     return fields
 
 
-def _dataset_example(dataset, csv_allowed):
-    return {"id": dataset["id"], "title": dataset["title"], "category": dataset["category"],
-            "code_field": dataset.get("code_field"), "date_field": dataset.get("date_field"),
-            "row_count": 0, "can_export": csv_allowed}
+def _dataset_example(dataset, csv_allowed, *, local=False):
+    example = {"id": dataset["id"], "title": dataset["title"], "category": dataset["category"],
+               "code_field": dataset.get("code_field"), "date_field": dataset.get("date_field"),
+               "row_count": 0, "can_export": csv_allowed}
+    if not local:
+        example.update(min_date=None, max_date=None, point_in_time="latest",
+                       complete_date=None, coverage_ratio=None, updated=False)
+    return example
 
 
 def _definition_operation(dataset, preferred, fields=(), *, local, csv_allowed):
     entry = dataset or preferred
-    example = _dataset_example(entry, csv_allowed) | {"fields": list(fields[:3]), "key": []}
+    example = _dataset_example(entry, csv_allowed, local=local) | {"fields": list(fields[:3]), "key": []}
     coverage = _coverage_fields(local=local)
     coverage.extend((
         _field("fields", "array<object>", "当前可读取字段的名称、类型、单位和说明。"),
@@ -666,7 +683,7 @@ def _rows_operation(dataset, preferred, fields=(), *, csv_allowed, code_supporte
             "翻页时须保留相同的 as_of。", example="2026-08-01"))
     params.extend((
         _parameter("fields", "以逗号分隔的字段名，最长 4000 字符。字段须在当前数据集的字段字典中，省略时返回可见字段。", example=",".join(item["name"] for item in fields[:3]) or None),
-        _parameter("cursor", "把上一页返回的 next_cursor 原样传入，并保持数据集、代码和日期筛选一致。首屏省略，最长 1000 字符。"),
+        _parameter("cursor", "把上一页返回的 next_cursor 原样传入，并保持数据集、代码和日期筛选一致。首屏省略，最长 1000 字符。大表须先带代码或日期窗口，再用游标翻页。"),
         _parameter("limit", "每页记录数，范围 1 至 1000。", kind="integer", default=100, example=5),
         _parameter("format", "json 返回分页对象，csv 下载本页并要求密钥具有 CSV 权限。分页游标通过 JSON 响应获取。" if csv_allowed else "当前访问权限提供 JSON 查询。",
                    default="json", options=["json", "csv"] if csv_allowed else ["json"]),
@@ -686,7 +703,8 @@ def _rows_operation(dataset, preferred, fields=(), *, csv_allowed, code_supporte
     if columns and not sample:
         example_query["fields"] = ",".join(columns)
     return _operation("rows", "读取数据记录", _dataset_url(dataset) + "/rows",
-                      "查询当前数据库内的记录。有日期的记录按日期倒序排列，保留精度的十进制值可能以 JSON 字符串返回。",
+                      "查询当前数据库内的记录。有日期的记录按日期倒序排列，保留精度的十进制值可能以 JSON 字符串返回。"
+                      "大表须带 code 或 start/end 日期窗口，禁止无筛选扫全表；继续用 next_cursor 翻页，CSV 只下载当前页。",
                       params, [
                           _field("dataset_id", "string", "数据集 ID。"),
                           _field("rows", "array<object>", "本页记录。字段见数据集的字段字典。"),
@@ -718,7 +736,8 @@ def reference_index(datasets, *, auth_required, rate_limit, local, admin, csv_al
     preferred = next((entry for entry in datasets if entry["id"] == "daily"), None)
     preferred = preferred or next(iter(datasets), {"id": "dataset_id", "title": "数据集", "category": "分类"})
     catalog = _operation("datasets", "列出数据集", "/v1/datasets", "列出当前访问权限内的数据集、字段维度和入库覆盖。", [],
-                         [_field("datasets", "array<object>", "数据集定义摘要与覆盖范围。")], {"datasets": [_dataset_example(preferred, csv_allowed)]})
+                         [_field("datasets", "array<object>", "数据集定义摘要与覆盖范围。")],
+                         {"datasets": [_dataset_example(preferred, csv_allowed, local=local)]})
     groups = [
         {"id": "catalog", "title": "目录与定义", "description": "查找数据集 ID、字段和覆盖范围。",
          "operations": [catalog, _definition_operation(None, preferred, local=local, csv_allowed=csv_allowed)]},
@@ -733,13 +752,18 @@ def reference_index(datasets, *, auth_required, rate_limit, local, admin, csv_al
     errors = [
         {"status": 401, "description": "缺少有效的查询 API 密钥，或提供的密钥无效。"},
         {"status": 403, "description": "当前密钥没有对应的管理或 CSV 权限，或请求超出本地访问范围。"
-         if local else "当前密钥没有 CSV 权限。"},
-        {"status": 404, "description": "数据集不存在，或当前密钥未获授权。"},
+         if local else "账号未获授权读取该数据集，error_code 为 dataset_forbidden。目录只列出已授权的表。"},
+        {"status": 404, "description": "数据集不存在，或当前密钥未获授权。"
+         if local else "数据集未登记或未开放，error_code 为 dataset_not_found。未授权是 403，不是 404。"},
         {"status": 422, "description": "查询参数、日期范围、字段或分页游标无效。"},
         {"status": 503, "description": "目标数据库尚未连接，或暂时无法查询。"},
     ]
     if rate_limit is not None and daily_limit is not None:
-        errors.insert(-1, {"status": 429, "description": "达到当前账户或密钥的分钟请求上限（等待 Retry-After 秒后重试），或已用完今日额度（北京时间 00:00 重置）。"})
+        errors.insert(-1, {"status": 429, "description": "调用受限，响应头带 Retry-After。"
+                           "rate_limited 表示分钟频率超限，应降频并按秒数重试；"
+                           "daily_quota_exceeded 表示今日额度用尽，应停止自动重试，等到北京时间 00:00；"
+                           "concurrency_limited 表示并发上限；limiter_saturated 表示限流表打满。"
+                           "旧调用方若写死 quota_exceeded，应把这四个码都视为 429。"})
     elif rate_limit is not None:
         errors.insert(-1, {"status": 429, "description": "达到当前密钥的分钟请求上限，等待 Retry-After 指定的秒数后重试。"})
     elif daily_limit is not None:
